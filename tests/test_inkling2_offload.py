@@ -5,6 +5,7 @@ GPU. Two runs of the same steps give the same bits (decode steps too: the messag
 partial sums in a fixed order). The checkpoint's first SEVENTY_TEST_INKLING_OFFLOAD_LAYERS layers (default 8: the
 loop core's first two layers run 3 times), one GPU."""
 
+import gc
 import os
 
 import pytest
@@ -39,7 +40,8 @@ def checkpoint_path():
 def run(offload: float, path) -> tuple[torch.Tensor, dict]:
     """The logits of prompts of 90 tokens (the MoE's large path) and 40 tokens (its small path), then of 6 decode
     steps of both sequences, with the share offload of the experts in host memory; and facts about the layers'
-    experts."""
+    experts. The model's modules refer to each other, so a garbage collection gives its GPU memory back before the
+    next load."""
     from seventy.engine.cache import ModelCache
     from seventy.engine.step import SequenceChunk, StepInput
     from seventy.engine.worker import load_shard
@@ -66,7 +68,8 @@ def run(offload: float, path) -> tuple[torch.Tensor, dict]:
              "staged": model.prefill_stage is not None and len(model.prefill_stage.layers),
              "order": model.prefill_stage.order if model.prefill_stage is not None else None}
     moe.EXPERT_OFFLOAD = 0.0
-    del model
+    del model, cache, mlps, step
+    gc.collect()
     torch.cuda.empty_cache()
     return torch.cat(rows), facts
 
