@@ -328,17 +328,49 @@ def top_p_only(p: SamplingParams) -> bool:
     return p.temperature > 0 and p.top_k == 0 and p.top_p < 1.0
 
 
-def on_device(row: RowState) -> bool:
-    """Whether sample_top can give a row's next token: no penalties, at least min_tokens out, and greedy, a top_k of
-    1 .. KMAX, min_p alone (min_p_only) or top_p without top_k (top_p_only); for the last two, sample_top tells
-    whether its top logits hold every kept token."""
+def plain_row(row: RowState) -> bool:
+    """Whether the logits of a row need no host work before its filters: no penalties left to apply, at least
+    min_tokens out, no logit bias, no field of host_only and no forced token."""
     p = row.params
     if len(row.output) < p.min_tokens or p.logit_bias or host_only(p):
         return False
-    if not row.penalized and (p.repetition_penalty != 1.0 or p.presence_penalty or p.frequency_penalty
-                              or forced_token(p, row.output) is not None):
-        return False
-    return p.temperature == 0 or 1 <= p.top_k <= KMAX or min_p_only(p) or top_p_only(p)
+    return row.penalized or not (p.repetition_penalty != 1.0 or p.presence_penalty or p.frequency_penalty
+                                 or forced_token(p, row.output) is not None)
+
+
+def on_device(row: RowState) -> bool:
+    """Whether sample_top can give a row's next token: plain_row, and greedy, a top_k of 1 .. KMAX, min_p alone
+    (min_p_only) or top_p without top_k (top_p_only); for the last two, sample_top tells whether its top logits hold
+    every kept token."""
+    p = row.params
+    return plain_row(row) and (p.temperature == 0 or 1 <= p.top_k <= KMAX or min_p_only(p) or top_p_only(p))
+
+
+def whole_vocab_keyed(row: RowState) -> bool:
+    """Whether a row takes the keyed token of the whole vocabulary with no filter: a seed and a temperature above 0
+    (RowState.key), no top_k, top_p 1, min_p 0 and plain_row. For these rows the host path computes
+    noise.pick_vocab of the scaled logits; sample_start computes the same token for all of them in one launch of
+    kernels.keyed_vocab_best (keyed_whole_vocab)."""
+    p = row.params
+    return row.key is not None and p.top_k == 0 and p.top_p == 1.0 and p.min_p == 0.0 and plain_row(row)
+
+
+def keyed_whole_vocab(logits: torch.Tensor, rows: list[RowState]) -> torch.Tensor:
+    """The keyed tokens int64 [len(rows)] of whole_vocab_keyed rows from their CUDA FP32 logits [len(rows), vocab]:
+    kernels.keyed_vocab_best with min_p 0. A token whose logit is so far below the top logit that its weight in FP32
+    is 0 is skipped; the Gumbel number of a token is below 16.7 and above -2.9, so such a token cannot win, and the
+    token is that of noise.pick_vocab over every finite logit."""
+    from ..ops import kernels
+
+    dev = logits.device
+    n = len(rows)
+    temp = torch.tensor([r.params.temperature for r in rows], dtype=torch.float32)
+    keys = torch.tensor([[1, r.key, r.position] for r in rows], dtype=torch.long)
+    x = logits.contiguous()
+    _, tokens = kernels.keyed_vocab_best(x, 0, x.max(-1).values, temp.to(dev, non_blocking=True),
+                                         torch.zeros(n, dtype=torch.float32, device=dev),
+                                         keys.to(dev, non_blocking=True))
+    return tokens
 
 
 MIN_P_MARGIN = 1e-4
@@ -431,9 +463,21 @@ def sample_start(logits: torch.Tensor, rows: list[RowState], eos_ids: tuple[int,
     their tokens to pinned host memory; Sampled.finish waits for that copy only and gives what sample() gives. Work
     queued on the device after this call (the next part of a decode step) then runs while the host finishes.
     keep: that work can write logits or raw (a CUDA graph's output buffer): the rows that finish reads (the host
-    path rows, the min_p_only and top_p_only rows, the logprobs rows) are copied first."""
+    path rows, the min_p_only and top_p_only rows, the logprobs rows) are copied first. The whole_vocab_keyed rows
+    of CUDA FP32 logits take keyed_whole_vocab together with the kernel library, else the host path."""
     fast = [i for i, r in enumerate(rows) if on_device(r)]
-    got = exact = event = None
+    whole = []
+    if logits.is_cuda and logits.dtype == torch.float32:
+        from ..ops import kernels_available
+
+        whole = [i for i, r in enumerate(rows) if whole_vocab_keyed(r)] if kernels_available() else []
+    got = exact = event = whole_tokens = None
+    copied = bool(whole)
+    if whole:
+        index = torch.tensor(whole, device=logits.device)
+        whole_tokens = keyed_whole_vocab(logits[index], [rows[i] for i in whole])
+        whole_tokens = torch.empty(whole_tokens.shape, dtype=whole_tokens.dtype,
+                                   pin_memory=True).copy_(whole_tokens, non_blocking=True)
     if fast:
         sel = logits if len(fast) == len(rows) else logits[torch.tensor(fast, device=logits.device)]
         params = [rows[i].params for i in fast]
@@ -454,15 +498,17 @@ def sample_start(logits: torch.Tensor, rows: list[RowState], eos_ids: tuple[int,
             got, exact = sample_top(sel, settings.to(logits.device, non_blocking=True),
                                     whole_vocab=any(top_p_only(p) for p in params), keys=keys)
         if got.is_cuda:
+            copied = True
             got = torch.empty(got.shape, dtype=got.dtype, pin_memory=True).copy_(got, non_blocking=True)
             if exact is not None:
                 exact = torch.empty(exact.shape, dtype=exact.dtype, pin_memory=True).copy_(exact, non_blocking=True)
-            event = torch.cuda.Event()
-            event.record(torch.cuda.current_stream(logits.device))
+    if copied:
+        event = torch.cuda.Event()
+        event.record(torch.cuda.current_stream(logits.device))
     want = [i for i, r in enumerate(rows) if r.params.logprobs is not None]
     kept = None
     if keep:
-        on = set(fast)
+        on = set(fast) | set(whole)
         need = sorted(set(want) | {i for i, r in enumerate(rows)
                                    if i not in on or min_p_only(r.params) or top_p_only(r.params)})
         kept = {i: k for k, i in enumerate(need)}
@@ -470,7 +516,7 @@ def sample_start(logits: torch.Tensor, rows: list[RowState], eos_ids: tuple[int,
             index = torch.tensor(need, device=logits.device)
             logits = logits[index]
             raw = raw[index] if raw is not None else None
-    return Sampled(rows, eos_ids, logits, raw, kept, fast, got, exact, event, want)
+    return Sampled(rows, eos_ids, logits, raw, kept, fast, got, exact, event, want, whole, whole_tokens)
 
 
 @dataclass
@@ -488,6 +534,10 @@ class Sampled:
     exact: torch.Tensor | None
     event: torch.cuda.Event | None
     want: list[int]
+    whole: list[int] = field(default_factory=list)
+    """The rows of keyed_whole_vocab."""
+    whole_tokens: torch.Tensor | None = None
+    """Their tokens (int64, pinned host memory, ready after event)."""
 
     def _row(self, i: int, raw: bool = False) -> torch.Tensor:
         """Row i of the logits (raw: of the logits of the logprobs)."""
@@ -499,9 +549,13 @@ class Sampled:
         rows, eos_ids = self.rows, self.eos_ids
         tokens = [0] * len(rows)
         done = set()
+        if self.event is not None:
+            self.event.synchronize()
+        if self.whole:
+            for i, t in zip(self.whole, self.whole_tokens.tolist(), strict=True):
+                tokens[i] = t
+                done.add(i)
         if self.fast:
-            if self.event is not None:
-                self.event.synchronize()
             got = self.got.tolist()
             exact = self.exact.tolist() if self.exact is not None else [True] * len(self.fast)
             for i, t, ok in zip(self.fast, got, exact, strict=True):

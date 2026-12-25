@@ -2,9 +2,10 @@
 and from verify steps with any drafts, whatever random numbers its generator gave before, and keeps the target's
 distribution."""
 
+import pytest
 import torch
 
-from seventy.engine import noise
+from seventy.engine import noise, spec
 from seventy.engine.sampling import RowState, SamplingParams, _filter, sample, sample_top
 from seventy.engine.spec import accept
 
@@ -141,3 +142,33 @@ def test_verify_steps_give_the_tokens_of_plain_steps_for_seeded_rows():
         for trial in range(3):
             got = toy.speculative([5, 6], 60, torch.Generator().manual_seed(trial))
             assert got == want, (params, trial)
+
+
+@pytest.mark.gpu
+def test_whole_vocabulary_keyed_rows_take_one_launch_with_the_host_tokens(monkeypatch):
+    """Seeded rows with a temperature and no filter (whole_vocab_keyed) get the keyed token of the host path
+    (noise.pick_vocab over every finite logit) from one kernel launch for all of them, beside greedy, top_k and
+    unseeded rows, with logits far below the top and -inf logits. The host path does not run for them."""
+    from seventy.engine import sampling
+    from seventy.ops import kernels_available
+
+    if not torch.cuda.is_available() or not kernels_available():
+        pytest.skip("needs CUDA and the kernel library")
+    g = torch.Generator().manual_seed(11)
+    v, n = 201024, 24
+    logits = torch.randn(n, v, generator=g) * 4
+    logits[:, ::997] -= 400.0
+    logits[:, 5::1013] = float("-inf")
+    logits = logits.cuda()
+    kinds = [SamplingParams(temperature=1.0, seed=3), SamplingParams(temperature=0.7, seed=-9),
+             SamplingParams(temperature=1.6, seed=2**63 + 5), SamplingParams(temperature=0.0),
+             SamplingParams(temperature=1.0, top_k=20, seed=4), SamplingParams(temperature=1.0)]
+    rows = [_row(kinds[i % 6], [7] * i, torch.Generator().manual_seed(i)) for i in range(n)]
+    whole = [i for i in range(n) if i % 6 < 3]
+    want = [spec.keyed_token(logits[i], rows[i], ()) for i in whole]
+    calls = []
+    real = sampling.pick_vocab
+    monkeypatch.setattr(sampling, "pick_vocab", lambda *a: calls.append(1) or real(*a))
+    tokens = sample(logits, rows)[0]
+    assert [tokens[i] for i in whole] == want
+    assert not calls
