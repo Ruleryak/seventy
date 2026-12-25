@@ -228,6 +228,29 @@ struct MXFP4 {
   }
 };
 
+/* A UE4M3 scale byte s of NVFP4 as ggml_ue4m3_to_fp32(s), which halves it: the sign bit is ignored, 0 and 0x7F give 0,
+   else with exponent e = bits 3-6 and mantissa m = bits 0-2, m * 2^-10 for e = 0 and (8 + m) * 2^(e - 11) for e > 0.
+   Exact. */
+__device__ __forceinline__ float ue4m3_half(uint8_t s) {
+  if (s == 0 || s == 0x7F) return 0.0f;
+  const int e = (s >> 3) & 15, m = s & 7;
+  return e == 0 ? ldexpf(static_cast<float>(m), -10) : ldexpf(static_cast<float>(8 + m), e - 11);
+}
+
+/* NVFP4: 64 values in 36 bytes (4 UE4M3 scale bytes, one per sub-block of 16 values; then 32 bytes of 4-bit E2M1
+   codes, byte 8 s + j holding value j of sub-block s in its low half and value j + 8 in its high half); a value is
+   kValuesMxfp4[code] * ue4m3_half(scale of its sub-block) (ggml's dequantize_row_nvfp4). */
+struct NVFP4 {
+  static constexpr int kValues = 64, kBytes = 36;
+  static __device__ __forceinline__ void group(const uint8_t *b, int g, float (&v)[8]) {
+    const float d = ue4m3_half(b[g >> 1]);
+    const uint8_t *q = b + 4 + 8 * (g >> 1);
+    const int shift = (g & 1) * 4;
+#pragma unroll
+    for (int t = 0; t < 8; ++t) v[t] = d * static_cast<float>(kValuesMxfp4[(q[t] >> shift) & 15]);
+  }
+};
+
 struct IQ4_XS {
   static constexpr int kValues = 256, kBytes = 136;
   static __device__ __forceinline__ void group(const uint8_t *b, int g, float (&v)[8]) {
@@ -515,6 +538,7 @@ int dispatch(int type, F &&f) {
     case 22: f(IQ2_S{}); return SEVENTY_OK;
     case 23: f(IQ4_XS{}); return SEVENTY_OK;
     case 39: f(MXFP4{}); return SEVENTY_OK;
+    case 40: f(NVFP4{}); return SEVENTY_OK;
     case 42: f(Q2_0{}); return SEVENTY_OK;
     case 30: f(RowBF16{}); return SEVENTY_OK;
     case 200: f(RowE4M3{}); return SEVENTY_OK;
