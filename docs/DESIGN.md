@@ -153,7 +153,7 @@ API server process ──requests/tokens──────┘
 | BF16 weights | converted to FP16 at load |
 | Norm weights | FP32, the `1 + w` offset folded in at load |
 | Gated DeltaNet and Gated DeltaProduct states | FP32 |
-| KV cache | INT8 with an FP32 scale per token and head (default), or FP16; Inkling 2 local rings FP16 |
+| KV cache | INT8, an FP32 scale per token and head (default), or FP16 (Qwen4 MoE default); Inkling 2 local rings FP16 |
 | Indexer keys (Mistral 5 Nano) | FP8 E4M3 with a power-of-two scale per token |
 | Vision towers | FP16 weights and GEMM inputs, FP32 residual stream; `--vision-precision fp32` for Mistral 5 Nano |
 

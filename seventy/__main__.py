@@ -552,7 +552,11 @@ def build_parser() -> argparse.ArgumentParser:
     eng.add_argument("--activation-reserve", type=float, default=None,
                      help="GiB of each GPU kept free for activations and CUDA graphs (default: measured at start with "
                           "a prompt step of the whole prefill budget, the largest image and the CUDA graphs)")
-    eng.add_argument("--kv-cache-dtype", choices=("int8", "fp16"), default="int8")
+    eng.add_argument("--kv-cache-dtype", choices=("int8", "fp16"), default=None,
+                     help="the KV cache format (default: the model's: fp16 for Qwen4 MoE models, int8 for the others). "
+                          "int8 takes about half the memory of fp16. On Qwen4-35B-A3B it moves the attention output by "
+                          "about 1.4 %% (fp16: 0.02 %%) and the answer letters' log probabilities 0.08 nats further "
+                          "from an FP32 run")
     eng.add_argument("--no-cuda-graphs", action="store_true")
     eng.add_argument("--no-prefix-cache", action="store_true")
     eng.add_argument("--no-vision", action="store_true",

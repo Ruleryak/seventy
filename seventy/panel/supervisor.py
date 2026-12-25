@@ -53,7 +53,7 @@ class Settings:
     gpu_memory_utilization: float = 1.0
     gpu_memory: float | None = None
     prefill_budget: int = 8192
-    kv_cache_dtype: str = "int8"
+    kv_cache_dtype: str | None = None
     host: str = "127.0.0.1"
     port: int = 8000
     api_key: str | None = None
@@ -115,9 +115,11 @@ class Settings:
         cmd = [sys.executable, "-m", "seventy", "engine", "--model", self.model,
                "--gpus", ",".join(map(str, self.gpus)), "--host", self.host, "--port", str(self.port),
                "--gpu-memory-utilization", str(self.gpu_memory_utilization),
-               "--prefill-budget", str(self.prefill_budget), "--kv-cache-dtype", self.kv_cache_dtype,
+               "--prefill-budget", str(self.prefill_budget),
                "--max-images-per-request", str(self.max_images_per_request),
                "--max-videos-per-request", str(self.max_videos_per_request)]
+        if self.kv_cache_dtype is not None:
+            cmd += ["--kv-cache-dtype", self.kv_cache_dtype]
         if self.max_num_seqs is not None:
             cmd += ["--max-num-seqs", str(self.max_num_seqs)]
         if self.gpu_memory:

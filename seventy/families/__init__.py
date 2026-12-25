@@ -375,6 +375,10 @@ class Family:
         """Display values of the control panel's model check, beyond the shared ones."""
         return {}
 
+    def kv_dtype_default(self, cfg) -> str:
+        """The KV cache format (one of kv_dtypes) of a start that does not choose one (--kv-cache-dtype): int8."""
+        return "int8"
+
     def split_problems(self, cfg, tp: int) -> list[str]:
         """Why the family's model code cannot split the model over tp GPUs, beyond the shared checks of
         memory.split_problems (empty when it can)."""

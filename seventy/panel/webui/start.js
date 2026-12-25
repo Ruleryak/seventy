@@ -39,8 +39,8 @@ Object.assign(TIPS, {
   ngram: ["N-gram table (Qwen4)",
     "Qwen4 models look up rows of a large n-gram table (11 to 41 GB) for every token. The GPUs never hold it. Copy in host memory reads the table once when the model loads and keeps it in pinned memory: the fastest, but it needs that much free memory. Read from the file as used reads only the rows that requests need; the system keeps them in its cache while memory is free. Stream from the file reads the rows for each step and keeps almost nothing in memory: the slowest, for machines with little memory; a fast NVMe disk helps. Automatic copies the table when it takes at most half of the free memory, else reads it from the file as used."],
   kv: ["KV cache format",
-    "The KV cache is the model's memory of each conversation. INT8 stores it in half the memory of FP16, so it holds about twice as many tokens (longer contexts or more streams), with a very small effect on the answers.",
-    "Choose FP16 only if you need the exact values and have memory to spare."],
+    "The KV cache is the model's memory of each conversation. INT8 stores it in half the memory of FP16, so it holds about twice as many tokens (longer contexts or more streams), with a very small effect on the answers of most models.",
+    "Qwen4 MoE models start with FP16: there INT8 moves the output of each attention layer by about 1.4 % (FP16: 0.02 %), and on 500 multiple-choice questions on 1 to 4 GPUs the right letter gets about 0.011 nats less log probability. The other models start with INT8: choose FP16 if you need the exact values and have memory to spare."],
   think: ["Thinking by default",
     "When it is on, the model writes out its reasoning before the answer. This gives better answers to hard questions, but uses more tokens and time.",
     "Each request can still turn it on or off (chat_template_kwargs: enable_thinking)."],
@@ -265,6 +265,11 @@ const NANO_FP8_NA = "Only Mistral's checkpoint of Mistral 5 Nano has 16-bit weig
 function nanoFp8Block(s, d) { return d.fp8_masters ? null : NANO_FP8_NA; }
 const MXFP8_NA = "Only checkpoints with MXFP8 weights (for example Qwen3.8 Flash-Next) have this option.";
 function mxfp8Block(s, d) { return d.mxfp8_values ? null : MXFP8_NA; }
+/* The notes under the KV cache format: FP16; INT8; INT8 for a model whose default is FP16 (its measured effect). */
+const KV_NOTES = ["The exact values; half the conversation memory of INT8.",
+  "Twice the conversation memory of FP16; a very small effect on answers.",
+  "Twice the conversation memory of FP16; each attention layer's output moves by about 1.4 %."];
+
 /* Why Repeatable replies cannot be on: the model's family has no row-invariant kernels for the chosen KV cache format
    (details.repeatable, Family.row_invariant_gap). The streams and drafter limits are plan errors. */
 function repeatableBlock(s, d) {
@@ -393,7 +398,7 @@ function modelDefaults(m) {
   return {
     model: m ? m.path : "", draft_model: d.default_drafter || null, mtp_tokens: null, mtp_experts: "model", gguf_int8: false, dense_q8: false, nano_fp8: false, mxfp8_rows: false, repeatable: false,
     ngram_table: "auto", gpus: firstGpus(n), max_model_len: null, max_num_seqs: null, gpu_memory_utilization: 1, prefill_budget: 8192,
-    kv_cache_dtype: "int8", host: "127.0.0.1", port: 8000, api_key: null, served_model_name: null, thinking: true,
+    kv_cache_dtype: d.kv_default || "int8", host: "127.0.0.1", port: 8000, api_key: null, served_model_name: null, thinking: true,
     preserve_thinking: d.preserve !== false, max_image_pixels: null, max_images_per_request: 20, max_videos_per_request: 1,
     cuda_graphs: true, prefix_cache: true, vision: true, vision_precision: "fp16", expert_offload: 0, expert_profile: null, expert_compute: "gpu", expert_cache: "auto", expert_disk: 0, expert_prefetch: 0, yarn_factor: null,
     activation_reserve: null, cache_entries: 0, host_cache_gib: null, max_tokens_default: null,
@@ -639,8 +644,8 @@ const FIELDS = [
     const ok = d.kv_dtypes || ["int8", "fp16"];
     const why = `${d.family_name || "This model"} runs only with the ${ok.map((x) => x.toUpperCase()).join(" or ")} KV cache.`;
     return [pillsEl([["int8", "INT8"], ["fp16", "FP16"]].map(([v, t]) => [v, t, ok.includes(v) ? null : why]), s.kv_cache_dtype, (v) => set("kv_cache_dtype", v), "KV cache format", { "data-key": "kv_cache_dtype" }),
-      ok.length < 2 ? why : s.kv_cache_dtype === "int8" ? "Twice the conversation memory of FP16; a very small effect on answers." : "The exact values; half the conversation memory of INT8.",
-      { alts: ["Twice the conversation memory of FP16; a very small effect on answers.", "The exact values; half the conversation memory of INT8."] }];
+      ok.length < 2 ? why : s.kv_cache_dtype === "fp16" ? KV_NOTES[0] : d.kv_default === "fp16" ? KV_NOTES[2] : KV_NOTES[1],
+      { alts: KV_NOTES }];
   } },
   { id: "expert_offload", g: "gpus", label: "Experts in host memory", tip: "offload", render(s, d, set) {
     const ok = !!d.offload;

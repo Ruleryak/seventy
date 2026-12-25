@@ -70,6 +70,14 @@ def thinking_values(details: dict, think: str) -> dict:
     return out
 
 
+def kv_format(priority: str, details: dict) -> str:
+    """The KV cache format of a priority: FP16 for "exact" when the model takes it, else the model's default
+    (details["kv_default"]: Family.kv_dtype_default)."""
+    if priority == "exact" and "fp16" in (details.get("kv_dtypes") or ("int8", "fp16")):
+        return "fp16"
+    return details.get("kv_default") or "int8"
+
+
 def derive(profile: dict, details: dict, inv: Inventory, profiles: Profiles | None = None,
            probes: Probes | None = None) -> dict:
     """The settings that the profile decides (SLOT_KEYS, and the model): its GPUs (the GPU count with the most
@@ -83,7 +91,7 @@ def derive(profile: dict, details: dict, inv: Inventory, profiles: Profiles | No
     gpus = count_gpus(inv, n)
     use, priority = profile["use"], profile["priority"]
     gguf = details.get("weights") == "gguf"
-    kv = "fp16" if priority == "exact" and "fp16" in (details.get("kv_dtypes") or ("int8", "fp16")) else "int8"
+    kv = kv_format(priority, details)
     out = {"model": model, "gpus": gpus, "draft_model": details.get("default_drafter"), "kv_cache_dtype": kv,
            "dense_q8": priority == "fast" and not gguf,
            "gguf_int8": priority == "fast" and gguf and details.get("family") in GGUF_INT8_FAMILIES,

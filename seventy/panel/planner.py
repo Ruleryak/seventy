@@ -132,10 +132,24 @@ def repeatable_problems(s: Settings, cfg) -> list[str]:
             "turn it off or change them"]
 
 
+def with_kv(s: Settings, cfg=None) -> Settings:
+    """s with its KV cache format: the model's default (Family.kv_dtype_default) when s leaves it open (None), as the
+    engine takes it. cfg: the model's ModelConfig (else read from s.model)."""
+    if s.kv_cache_dtype is not None:
+        return s
+    cfg = cfg if cfg is not None else load_config(s.model)
+    return dataclasses.replace(s, kv_cache_dtype=families.of(cfg).kv_dtype_default(cfg))
+
+
 def profile_key(s: Settings, gpu_bytes: int) -> str:
     """The key of a measured start (Profiles): every setting that changes the weights, the drafter or the memory
     outside them that the start measured. The context length changes only the family's buffers
     (Family.workspace_bytes), which a profile stores apart (profile_entry), so it is not in the key."""
+    if s.kv_cache_dtype is None:
+        try:
+            s = with_kv(s)
+        except (OSError, ValueError, KeyError):
+            pass
     draft = s.draft_model if s.draft_model in (None, "", "mtp") else str(Path(s.draft_model).resolve())
     key = [str(Path(s.model).resolve()), draft or None, len(s.gpus), s.kv_cache_dtype, gpu_bytes]
     if s.draft_model == "mtp" and s.mtp_experts != "model":
@@ -480,6 +494,7 @@ def _plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes:
         reasons = e.reasons if isinstance(e, UnsupportedModel) else [str(e)]
         errors.extend(reasons)
         return out
+    s = with_kv(s, cfg)
     errors.extend(kernel_problems(cfg))
     t = cfg.text
     drafter = None

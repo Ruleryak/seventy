@@ -58,7 +58,8 @@ class EngineConfig:
     gpu_memory_utilization: float = 1.0
     gpu_memory_limit: int | None = None
     prefill_budget: int = 8192
-    kv_dtype: str = "int8"
+    kv_dtype: str | None = None
+    """int8 or fp16; None: the model's default (Family.kv_dtype_default). The engine sets the format it took here."""
     activation_reserve_gib: float | None = None
     tensor_parallel: int = 1
     cuda_graphs: bool = True
@@ -402,6 +403,8 @@ class Engine:
         loop = (config.loop_adapter, config.loop_passes) if config.loop_adapter and config.loop_passes > 1 else None
         self.model_config = load_config(path, yarn_factor=config.yarn_factor, loop=loop)
         family = families.of(self.model_config)
+        if config.kv_dtype is None:
+            config.kv_dtype = family.kv_dtype_default(self.model_config)
         if config.kv_dtype not in family.kv_dtypes:
             raise ValueError(f"{family.display_name} models take only the KV cache format "
                              f"{', '.join(family.kv_dtypes)}, not {config.kv_dtype}")

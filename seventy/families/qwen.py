@@ -294,6 +294,18 @@ class QwenFamily(Family):
                          closing=closing_tokens(encoder, tokenizer), reply_format="qwen",
                          close_with=lambda text: closing_tokens(encoder, tokenizer, text))
 
+    def kv_dtype_default(self, cfg) -> str:
+        """fp16 for the Qwen4 MoE models (model_type qwen4_moe: ExpConfig.mtp_full_norm), int8 for the others.
+        Qwen4-35B-A3B NVFP4 with int8: the attention output moves by 1.4 % from the fp16 one (median layer, 48
+        multiple-choice prompts; one FP16 rounding of the output: 0.02 %), mostly from the values. The log
+        probabilities of the answer letters are then 0.26 to 0.34 nats from an FP32 run of the same weights on 1, 2
+        and 4 GPUs (fp16: 0.18 to 0.26; median per letter), and two GPU counts differ by 0.29 (fp16: 0.21 to 0.23).
+        On 500 multiple-choice questions on 1 to 4 GPUs, fp16 gives the right letter 0.011 +- 0.010 nats more log
+        probability. Its KV cache takes 1.9 times the memory of int8 (21,132 against 11,052 bytes per token on one
+        GPU); the sparse attention reads at most indexer_budget tokens per query, so the bytes per decode step stay
+        small."""
+        return "fp16" if cfg.text.exp is not None and cfg.text.exp.mtp_full_norm else "int8"
+
     def panel_details(self, cfg) -> dict:
         """The residual streams of a Qwen4-Exp model (hyper-connections); thinking on or off and the thinking of
         earlier turns (enable_thinking, preserve_thinking)."""

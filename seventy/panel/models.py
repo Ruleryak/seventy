@@ -88,9 +88,9 @@ def fit_tokens(cfg, size: int, gpu_bytes: int, gpu_count: int, routed: int = 0, 
     from .planner import kv_plan, overhead_guess
     from .supervisor import Settings
 
-    s = Settings(model="", gpus=[])
-    shape, drafter_bytes = drafter if drafter is not None else (None, {})
     family = families.of(cfg)
+    s = Settings(model="", gpus=[], kv_cache_dtype=family.kv_dtype_default(cfg))
+    shape, drafter_bytes = drafter if drafter is not None else (None, {})
     if offload > 0 and routed and family.prefill_banks and not bank_arrays:
         raise ValueError("an estimate with experts in host memory needs the bank_arrays fact of the build")
     on_mtp = bool(mtp or mtp_layer)
@@ -236,7 +236,8 @@ def classify(raw: dict, where: str, name: str, size: int, tokenizer: bool, mtp: 
         "repeatable": {kv: family.row_invariant_gap(cfg, kv) for kv in family.kv_dtypes},
         "repeatable_tokens": family.row_invariant_tokens(cfg),
         "drafter_order": list(DRAFTER_ORDER.get(t.family, DEFAULT_DRAFTER_ORDER)),
-        "kv_dtypes": list(family.kv_dtypes), "vision_precisions": list(family.vision_precisions),
+        "kv_dtypes": list(family.kv_dtypes), "kv_default": family.kv_dtype_default(cfg),
+        "vision_precisions": list(family.vision_precisions),
         "gpu_counts": [n for n in GPU_COUNTS if not split_problems(cfg, n)],
         "fits": [n for n, t in tokens.items() if t >= 1024] if tokens is not None else None,
         "fit_tokens": {str(n): t for n, t in tokens.items()} if tokens is not None else None,
