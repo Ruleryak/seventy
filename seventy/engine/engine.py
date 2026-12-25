@@ -982,7 +982,7 @@ class Engine:
                 return "stop"
         if len(r.output) >= p.max_tokens:
             return "length"
-        if r.length >= self.config.max_model_len:
+        if r.length >= self.config.max_model_len or r.length > self.scheduler.capacity:
             return "length"
         if p.repetition_detection and len(r.output) >= p.min_tokens and repeats(r.output, *p.repetition_detection):
             return "repetition"

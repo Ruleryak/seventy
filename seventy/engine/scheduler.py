@@ -657,7 +657,8 @@ class PrefixCache(_IndexedList):
         self.pinned: CacheEntry | None = None
         self.fresh: set[int] = set()
         """ids of the snapshots made in the current schedule pass: their slot copies come later in the plan than the
-        spill copies, so evict() keeps them until the next pass."""
+        spill copies, so evict() keeps them while the pass plans. The pass ends with the set empty: the engine makes
+        the plan's copies before anything else can evict (Scheduler.finish after the step)."""
         self.hits = 0
         self.hit_tokens = 0
 
@@ -789,12 +790,20 @@ class PrefixCache(_IndexedList):
                 best = max(best, common_prefix(tokens, e.tokens, end))
         return best - 1 if need <= best < end else None
 
+    def room(self) -> bool:
+        """Whether add() can keep one more entry now: the cache holds fewer than max_entries entries, or evict() can
+        take one (an entry that is neither pinned nor fresh)."""
+        return len(self._entries) < self.max_entries or any(
+            x is not self.pinned and id(x) not in self.fresh for x in self._entries)
+
     def add(self, tokens: list[int], blocks: list[int], slot: int, snapshot: bool = False,
-            branch: bool = False, owner: str | None = None) -> None:
+            branch: bool = False, owner: str | None = None) -> bool:
+        """Keep blocks and slot as the entry of tokens. Returns False when the cache cannot keep it (no entries, or
+        a full cache whose entries are all pinned or fresh, room): blocks and slot are then given back."""
         if not self.max_entries:
             self.blocks.give(blocks)
             self.slots.give(slot)
-            return
+            return False
         n = len(tokens)
         if self._index is None:
             same = None
@@ -810,7 +819,11 @@ class PrefixCache(_IndexedList):
             same.branch = same.branch or branch
             self.blocks.give(blocks)
             self.slots.give(slot)
-            return
+            return True
+        if not self.room():
+            self.blocks.give(blocks)
+            self.slots.give(slot)
+            return False
         entries, walked, budget = self._all(), None, self._credit
         if len(entries) > INDEX_FACTOR and (scans := sum(
                 len(e.tokens) for e in entries
@@ -841,8 +854,8 @@ class PrefixCache(_IndexedList):
         elif host is not None:
             for e in host.index.exact(tokens):
                 e.superseded = True
-        while len(self._entries) >= self.max_entries:
-            self.evict()
+        while len(self._entries) >= self.max_entries and self.evict():
+            pass
         entry = CacheEntry(tokens, blocks, slot, next(self.clock), snapshot, branch=branch, owner=owner)
         if self._index is not None:
             index = self.index
@@ -854,6 +867,7 @@ class PrefixCache(_IndexedList):
         if budget:
             self._credit = 0
             self._catch_up(budget)
+        return True
 
     def evict(self) -> bool:
         """Free the GPU blocks and slot of one entry (spare first, then the least recently used); an entry that is
@@ -1062,7 +1076,8 @@ class Scheduler:
     def _keep_as_entry(self, r: Request) -> bool:
         """Make a preempted request's computed tokens a prefix-cache entry (when there is a host tier to move it
         to), so that it goes on from there instead of from its prompt."""
-        if self.cache.host is None or not r.cacheable or r.slot is None or r.computed < SNAPSHOT_MIN:
+        if (self.cache.host is None or not r.cacheable or r.slot is None or r.computed < SNAPSHOT_MIN
+                or not self.cache.room()):
             return False
         keep = -(-r.computed // self.block_size)
         self.blocks.give(r.blocks[keep:])
@@ -1107,7 +1122,7 @@ class Scheduler:
                 if r.status is Status.RUNNING:
                     plan.replay.append(Work(r, r.computed, 1, "none"))
                 continue
-            if r.draft and r.computed + 1 + len(r.draft) > self.max_model_len:
+            if r.draft and r.computed + 1 + len(r.draft) > min(self.max_model_len, self.capacity):
                 r.draft, r.draft_q, r.draft_cand = [], None, None
             count = 1 + len(r.draft)
             while not self._grow(r, r.computed + count):
@@ -1165,9 +1180,31 @@ class Scheduler:
             if self.exact_reuse and r.computed == r.length - 1:
                 continue
             budget = self._plan_prefill(plan, r, budget)
+        if self.running and not (plan.decode or plan.prefill or plan.replay):
+            self._unblock(plan, budget)
         if self.cache.host is not None:
             plan.copies = self.cache.host.take_spills() + plan.copies
+        self.cache.fresh.clear()
         return plan
+
+    @property
+    def capacity(self) -> int:
+        """The most tokens that one sequence can hold in the KV cache (every block)."""
+        return self.blocks.total * self.block_size
+
+    def _unblock(self, plan: Plan, budget: int) -> None:
+        """A plan with no work while sequences run: each running sequence is inside its prompt and cannot take the
+        blocks of its next chunk, because the KV cache holds the partial prompts of all of them. Nothing finishes
+        then, so nothing frees blocks: preempt the newest running sequence until a chunk fits. One sequence alone
+        always fits (add: a prompt fits in the KV cache; Engine._stop_reason: a sequence stops before it outgrows
+        it) once the cache entries give their blocks back; a snapshot made in this pass keeps its blocks until the
+        next pass (PrefixCache.fresh), so the next step makes progress at the latest."""
+        while len(self.running) > 1 and not plan.prefill:
+            self._preempt(max(self.running, key=lambda x: x.arrival))
+            for r in [x for x in self.running if x.computed < x.length - 1]:
+                if self.single_prefill and plan.prefill:
+                    break
+                budget = self._plan_prefill(plan, r, budget)
 
     def exact_entry(self, e: CacheEntry, r: Request) -> bool:
         """With exact_reuse: whether entry e holds the rows that r computes itself from token 0 (a snapshot at a
@@ -1222,6 +1259,8 @@ class Scheduler:
         if same is not None:
             same.used = next(self.cache.clock)
             same.branch = same.branch or branch
+            return
+        if not self.cache.room():
             return
         slot = self.slots.take()
         while slot is None and self.cache.entries and self.cache.evict():

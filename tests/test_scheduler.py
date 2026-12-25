@@ -411,3 +411,110 @@ def test_single_prefill_takes_one_prompt_per_step_in_its_own_chunks():
     multiples of the budget, as when the request is alone; by default the prompts share steps and the budget."""
     assert _prefill_chunks(False) == [[("a", 0, 30), ("b", 0, 70)], [("b", 70, 80), ("c", 0, 20)], [("c", 20, 20)]]
     assert _prefill_chunks(True) == [[("a", 0, 30)], [("b", 0, 100)], [("b", 100, 50)], [("c", 0, 40)]]
+
+
+def _bounded_evict(monkeypatch, calls: int = 1000) -> None:
+    """PrefixCache.evict raises after `calls` calls: a loop that never ends fails the test instead of hanging it."""
+    from seventy.engine.scheduler import PrefixCache
+
+    real, count = PrefixCache.evict, [0]
+
+    def evict(self):
+        count[0] += 1
+        assert count[0] <= calls, "evict() called again and again: a loop that does not end"
+        return real(self)
+
+    monkeypatch.setattr(PrefixCache, "evict", evict)
+
+
+def test_a_finish_beside_two_new_snapshots_in_a_full_cache_ends(monkeypatch):
+    """Two prompts reach their prompt snapshots in the same step and fill a cache of two entries; a third request
+    finishes in that step. Its entry cannot evict the new snapshots (PrefixCache.fresh): the step must still end.
+    Inkling 2 Mini with DFlash2 on one GPU (4 streams, 2 saved prompt states) stopped its steps for good this way,
+    with /health answering and the engine at full CPU. Every block and slot comes back at the end."""
+    _bounded_evict(monkeypatch)
+    s = Scheduler(num_blocks=512, block_size=16, num_slots=6, max_model_len=8192, prefill_budget=4096,
+                  max_running=4, cache_entries=2)
+    a = Request("a", list(range(600)), SamplingParams(max_tokens=50))
+    b = Request("b", list(range(1000, 1600)), SamplingParams(max_tokens=50))
+    c = Request("c", list(range(5000, 5010)), SamplingParams(max_tokens=2))
+    for r in (a, b, c):
+        s.add(r)
+    run_step(s, s.schedule())
+    plan = s.schedule()
+    assert sorted(w.request.id for w in plan.decode) == ["a", "b", "c"] and len(s.cache.entries) == 2
+    run_step(s, plan)
+    assert c.status is Status.FINISHED
+    finish_all(s, steps=200)
+    assert not s.has_work()
+    s.cache.clear()
+    assert len(s.blocks.free) == 512 and len(s.slots.free) == 6
+
+
+def test_a_third_snapshot_in_one_pass_waits_for_room(monkeypatch):
+    """Three prompts reach their prompt snapshots in the same pass, with free slots but a cache of two entries:
+    the third snapshot is not made (the two new ones stay), and the pass ends."""
+    _bounded_evict(monkeypatch)
+    s = Scheduler(num_blocks=512, block_size=16, num_slots=6, max_model_len=8192, prefill_budget=4096,
+                  max_running=3, cache_entries=2)
+    reqs = [Request(n, list(range(i * 1000, i * 1000 + 600)), SamplingParams(max_tokens=4))
+            for i, n in enumerate("abc")]
+    for r in reqs:
+        s.add(r)
+    run_step(s, s.schedule())
+    plan = s.schedule()
+    assert len(plan.decode) == 3 and len(s.cache.entries) == 2
+    assert sum(1 for c in plan.copies if c[0] == "slot") == 2
+
+
+def test_prompts_that_fill_the_kv_cache_inside_their_prompts_preempt_the_newest():
+    """a stops at its branch point (an earlier prompt shares its first 700 tokens) and b takes the rest of the
+    budget; then the KV cache holds both partial prompts and neither next chunk fits. Nothing would finish, so
+    nothing would free blocks: the newest (b) is preempted, a goes on, and both finish."""
+    s = Scheduler(num_blocks=230, block_size=16, num_slots=8, max_model_len=8192, prefill_budget=2048,
+                  cache_entries=4)
+    base = list(range(10000, 10700))
+    e = Request("e", base + list(range(20000, 20010)), SamplingParams(max_tokens=1))
+    s.add(e)
+    finish_all(s)
+    a = Request("a", base + list(range(30000, 31800)), SamplingParams(max_tokens=4))
+    b = Request("b", list(range(40000, 42900)), SamplingParams(max_tokens=4))
+    s.add(a)
+    s.add(b)
+    plan = s.schedule()
+    assert [(w.request.id, w.count) for w in plan.prefill] == [("a", 699), ("b", 1349)]
+    run_step(s, plan)
+    plan = s.schedule()
+    assert plan.prefill and b.preemptions == 1
+    run_step(s, plan)
+    finish_all(s, steps=100)
+    assert a.status is Status.FINISHED and b.status is Status.FINISHED
+    assert len(a.output) == 4 and len(b.output) == 4
+
+
+def test_drafts_that_go_past_the_kv_cache_are_dropped():
+    """A sequence whose drafts would need more tokens than the whole KV cache holds verifies no drafts in that step
+    (as at the context limit) instead of preempting itself again and again."""
+    s = Scheduler(num_blocks=4, block_size=16, num_slots=2, max_model_len=4096, prefill_budget=4096)
+    r = Request("a", list(range(60)), SamplingParams(max_tokens=100))
+    s.add(r)
+    run_step(s, s.schedule())
+    r.draft = [1, 2, 3, 4, 5, 6, 7]
+    plan = s.schedule()
+    assert [(w.request.id, w.count) for w in plan.decode] == [("a", 1)] and not r.draft and r.preemptions == 0
+
+
+def test_a_sequence_stops_before_it_outgrows_the_kv_cache():
+    """With a KV cache shorter than the context limit (a small cache warns at the start), a sequence stops with
+    "length" when its next step would need more tokens than the whole cache holds, instead of waiting forever."""
+    from types import SimpleNamespace
+
+    from seventy.engine.engine import Engine
+
+    s = Scheduler(num_blocks=4, block_size=16, num_slots=2, max_model_len=4096)
+    engine = SimpleNamespace(config=SimpleNamespace(max_model_len=4096), scheduler=s, eos=())
+    r = Request("a", list(range(60)), SamplingParams(max_tokens=100))
+    r.output = [7] * 4
+    assert Engine._stop_reason(engine, r, 7) is None
+    r.output.append(7)
+    assert Engine._stop_reason(engine, r, 7) == "length"
