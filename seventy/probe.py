@@ -6,7 +6,8 @@ of Qwen4-Exp models, an indexer, the KV heads of tensor-parallel ranks that shar
 GPU (NVFP4 scales that the checkpoint compresses, FP8 weights that the engine keeps in FP16, GGUF tensors that it
 dequantizes), and the MTP layer's experts never leave the GPU. As llama.cpp sizes its buffers with a dry run of its
 loader, probe() builds what rank 0 builds (the first layers up to one of each kind, the embeddings and the output
-head, the vision tower, the MTP layer) with the engine's own loader on one GPU, and measures each part.
+head, the vision tower, the MTP layer) with the engine's own loader and allocator settings on one GPU, and measures
+each part.
 memory.probe_weights scales the measurement to all layers and to a share of experts in host memory.
 
   python -m seventy.probe MODEL TP [--no-vision] [--mtp]   (prints the measurement as JSON)
@@ -18,6 +19,7 @@ import argparse
 import contextlib
 import gc
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -112,6 +114,24 @@ def _kept_storages(obj, device_type: str):
     return alive
 
 
+@contextlib.contextmanager
+def engine_allocator():
+    """New GPU memory from PyTorch's CUDA allocator with the settings of the engine (memory.engine_alloc_conf:
+    expandable segments by default) while the context is open, then with those of the environment again (PyTorch's
+    defaults without PYTORCH_CUDA_ALLOC_CONF). Memory that the allocator holds and nothing uses goes back to the GPU
+    first, so that the build takes new memory."""
+    from .memory import engine_alloc_conf
+
+    gc.collect()
+    torch.cuda.empty_cache()
+    torch._C._accelerator_setAllocatorSettings(engine_alloc_conf())
+    try:
+        yield
+    finally:
+        torch._C._accelerator_setAllocatorSettings(os.environ.get("PYTORCH_CUDA_ALLOC_CONF",
+                                                                  "expandable_segments:False"))
+
+
 def layer_kind(cfg, i: int) -> str:
     """The kind of layer i for the probe, from the model's family (families.Family.layer_kind): for the qwen family
     its mixer type, and "+ple" for a Qwen4-Exp layer with n-gram embeddings."""
@@ -123,8 +143,8 @@ def layer_kind(cfg, i: int) -> str:
 def build_rank0(model_path: str, tp: int, layers: int | None = None, vision: bool = True, offload: float = 0.0,
                 device: str = "cuda:0"):
     """(model, bytes it allocated on device): rank 0's shard of model_path for tp GPUs, built as the engine builds it
-    (worker.load_shard) without the process group, with the first `layers` layers (None: all) and the share
-    `offload` of the routed experts in host memory."""
+    (worker.load_shard, with the engine's allocator settings: engine_allocator) without the process group, with the
+    first `layers` layers (None: all) and the share `offload` of the routed experts in host memory."""
     from . import families, memory
     from .checkpoint import Checkpoint
     from .config import load_config
@@ -136,25 +156,27 @@ def build_rank0(model_path: str, tp: int, layers: int | None = None, vision: boo
     moe.EXPERT_PROFILE = builtin_profile(cfg.text) if offload > 0 else None
     dev = torch.device(device)
     torch.cuda.set_device(dev)
-    torch.empty(1, device=dev)
-    torch.cuda.synchronize(dev)
-    start = torch.cuda.memory_allocated(dev)
-    with Checkpoint(Path(model_path)) as ckpt:
-        family = families.of(cfg)
-        model = family.text_model(cfg)(cfg, ckpt, dev, torch.float16, par=Parallel(0, tp), layers=layers)
-        model.vision = None
-        if vision and cfg.vision is not None:
-            model.vision = family.vision_tower(cfg, ckpt, dev, Parallel(0, tp))
-    torch.cuda.synchronize(dev)
-    torch.cuda.empty_cache()
-    return model, torch.cuda.memory_allocated(dev) - start
+    with engine_allocator():
+        torch.empty(1, device=dev)
+        torch.cuda.synchronize(dev)
+        start = torch.cuda.memory_allocated(dev)
+        with Checkpoint(Path(model_path)) as ckpt:
+            family = families.of(cfg)
+            model = family.text_model(cfg)(cfg, ckpt, dev, torch.float16, par=Parallel(0, tp), layers=layers)
+            model.vision = None
+            if vision and cfg.vision is not None:
+                model.vision = family.vision_tower(cfg, ckpt, dev, Parallel(0, tp))
+        torch.cuda.synchronize(dev)
+        torch.cuda.empty_cache()
+        return model, torch.cuda.memory_allocated(dev) - start
 
 
 @alone()
 def probe(model_path: str, tp: int, vision: bool = True, mtp: bool = False, device: str = "cuda:0") -> dict:
     """Rank 0's GPU bytes of model_path split over tp GPUs, measured by building the first k layers, up to one of each
-    kind (layer_kind), with the engine's loader, without experts in host memory. A layer's bytes are what the
-    allocator gives for it, which is more than its tensors (a large block whose rest is under 1 MiB is not split):
+    kind (layer_kind), with the engine's loader and allocator settings (engine_allocator), without experts in host
+    memory. A layer's bytes are what the allocator gives for it, which can be more than its tensors (a large block
+    whose rest is under 1 MiB is not split):
     a second build of 2k layers gives the allocated bytes of k layers, which the tensors of each kind divide. The
     buffers that stay allocated after the 2k-layer model is deleted (the workspaces that the kernels keep for a
     device, which all layers share, such as kernels.hc_split_work; the k-layer build does not allocate them again)
@@ -179,7 +201,7 @@ def probe(model_path: str, tp: int, vision: bool = True, mtp: bool = False, devi
     dev = torch.device(device)
     more = min(count, 2 * layers)
     total_more = None
-    kept: set = set()
+    outlived: set = set()
     persistent = 0
     if more > layers:
         gc.collect()
@@ -192,9 +214,9 @@ def probe(model_path: str, tp: int, vision: bool = True, mtp: bool = False, devi
         gc.collect()
         torch.cuda.empty_cache()
         persistent = _allocated(dev) - before
-        kept = alive()
+        outlived = alive()
     model, total = build_rank0(model_path, tp, layers, vision, 0.0, device)
-    seen = set(kept)
+    seen = set(outlived)
     vision_bytes = _device_bytes(model.vision, seen, dev.type) if model.vision is not None else 0
     per_kind, experts, alpha, per_rank = {}, {}, {}, 0
     for i, layer in enumerate(model.layers):
@@ -222,26 +244,27 @@ def probe(model_path: str, tp: int, vision: bool = True, mtp: bool = False, devi
     base = total + persistent - vision_bytes - built
     mtp_bytes = mtp_q2_0 = 0
     if mtp and has_mtp(model_path):
-        torch.cuda.synchronize(dev)
-        before = torch.cuda.memory_allocated(dev)
-        drafter = make_drafter("mtp:3", str(model_path), model, dev, torch.float16, model.par)
-        torch.cuda.synchronize(dev)
-        mtp_bytes = torch.cuda.memory_allocated(dev) - before
-        del drafter
-        if is_gguf_folder(Path(model_path)):
-            from .model import moe
+        with engine_allocator():
+            torch.cuda.synchronize(dev)
+            before = torch.cuda.memory_allocated(dev)
+            drafter = make_drafter("mtp:3", str(model_path), model, dev, torch.float16, model.par)
+            torch.cuda.synchronize(dev)
+            mtp_bytes = torch.cuda.memory_allocated(dev) - before
+            del drafter
+            if is_gguf_folder(Path(model_path)):
+                from .model import moe
 
-            gc.collect()
-            torch.cuda.empty_cache()
-            kept, moe.MTP_EXPERTS = moe.MTP_EXPERTS, "q2_0"
-            try:
-                before = torch.cuda.memory_allocated(dev)
-                drafter = make_drafter("mtp:3", str(model_path), model, dev, torch.float16, model.par)
-                torch.cuda.synchronize(dev)
-                mtp_q2_0 = torch.cuda.memory_allocated(dev) - before
-                del drafter
-            finally:
-                moe.MTP_EXPERTS = kept
+                gc.collect()
+                torch.cuda.empty_cache()
+                kept, moe.MTP_EXPERTS = moe.MTP_EXPERTS, "q2_0"
+                try:
+                    before = torch.cuda.memory_allocated(dev)
+                    drafter = make_drafter("mtp:3", str(model_path), model, dev, torch.float16, model.par)
+                    torch.cuda.synchronize(dev)
+                    mtp_q2_0 = torch.cuda.memory_allocated(dev) - before
+                    del drafter
+                finally:
+                    moe.MTP_EXPERTS = kept
     out = {"version": PROBE_VERSION, "seventy": __version__, "tp": tp, "vision": vision_bytes, "base": base,
            "mtp": mtp_bytes, "mtp_q2_0": mtp_q2_0, "layer": per_kind, "experts": experts, "alpha": alpha,
            "experts_per_rank": per_rank, "count": {k: kinds.count(k) for k in first}, "layers_built": layers}
@@ -286,6 +309,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mtp", action="store_true")
     a = ap.parse_args(argv)
     from .hub import resolve
+    from .memory import ENGINE_ALLOC_CONF
+
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", ENGINE_ALLOC_CONF)
 
     print(json.dumps(probe(resolve(a.model, draft_mtp=a.mtp, vision=not a.no_vision), a.tp, not a.no_vision, a.mtp)))
     return 0

@@ -202,11 +202,11 @@ def cmd_engine(args: argparse.Namespace) -> int:
     if args.gpus:
         os.environ["CUDA_VISIBLE_DEVICES"] = args.gpus
     os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
-    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-    if args.gguf_int8:
-        os.environ["SEVENTY_GGUF_INT8"] = "1"
     from . import memory
 
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", memory.ENGINE_ALLOC_CONF)
+    if args.gguf_int8:
+        os.environ["SEVENTY_GGUF_INT8"] = "1"
     memory.set_expert_cache(args.expert_cache)
     if args.mtp_tokens is not None and not 1 <= args.mtp_tokens <= 7:
         print(f"seventy: the MTP drafter drafts 1 to 7 tokens per step, not {args.mtp_tokens} (--mtp-tokens)",

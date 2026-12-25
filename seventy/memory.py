@@ -2097,10 +2097,25 @@ def loop_pool_bytes(path: str | Path, cfg: ModelConfig, tp: int, offload: float,
     return total
 
 
+ENGINE_ALLOC_CONF = "expandable_segments:True"
+"""The settings of PyTorch's CUDA allocator that seventy engine sets when PYTORCH_CUDA_ALLOC_CONF is not set
+(expandable segments: less fragmentation). seventy.probe builds with the same settings (engine_alloc_conf): with
+PyTorch's default settings the allocator kept the rest of blocks that it did not split, which the engine does not
+have. Flash-Next FP4 on 4 GPUs (rank 0): the start measured 20,528,071,168 bytes of weights, the tensors plus
+0.14 MB; the shard built with the default settings took 61.6 MB more, and the probe's layers 1.9 MB more each."""
+
+
+def engine_alloc_conf() -> str:
+    """The CUDA allocator settings of an engine that starts in this environment: PYTORCH_CUDA_ALLOC_CONF, else
+    ENGINE_ALLOC_CONF."""
+    return os.environ.get("PYTORCH_CUDA_ALLOC_CONF", ENGINE_ALLOC_CONF)
+
+
 PROBE_VERSION = 4
 """The format of seventy.probe's measurement; the panel measures again when its stored one has another version (3:
 FP8 routed experts measured in FP8, and the experts of every format counted as movable; 4: the workspaces that the
-kernels keep for a device count once, in base, not in the bytes of each layer)."""
+kernels keep for a device count once, in base, not in the bytes of each layer; the builds use the engine's allocator
+settings, ENGINE_ALLOC_CONF)."""
 
 
 def probe_weights(probe: dict, offload: float = 0.0, vision: bool = True, mtp: bool = False,

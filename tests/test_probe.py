@@ -1,4 +1,5 @@
 import gc
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -165,6 +166,34 @@ def test_a_workspace_that_the_layers_share_counts_once(monkeypatch, tmp_path, ke
     model, used = dev.build_rank0(str(tmp_path), 4)
     assert measured["layers_built"] == 4 and host == 0
     assert est == used == sum(sizes[k] for k in kinds) + dev.base + (0 if kept_before else dev.workspace)
+
+
+def test_the_probe_builds_with_the_engines_allocator_settings(monkeypatch):
+    """seventy engine starts PyTorch's CUDA allocator with expandable segments (memory.ENGINE_ALLOC_CONF, when
+    PYTORCH_CUDA_ALLOC_CONF is not set). The probe and probe.build_rank0 built with PyTorch's default settings, which
+    kept the rest of blocks that the allocator did not split: Flash-Next FP4 on 4 GPUs (rank 0) took 61.6 MB more
+    than its tensors and the engine's start, and the probe's layers 1.9 MB more each, so with half of the experts in
+    host memory the estimate was 69.7 MB (0.56 %) above the shard. engine_allocator applies the engine's settings
+    for a build and gives back those of the environment after it; python -m seventy.probe (the panel's probe) starts
+    with the engine's settings."""
+    calls = []
+    monkeypatch.setattr(torch._C, "_accelerator_setAllocatorSettings", calls.append)
+    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    with probe.engine_allocator():
+        assert calls == [memory.ENGINE_ALLOC_CONF] == ["expandable_segments:True"]
+    assert calls[1:] == ["expandable_segments:False"]
+    calls.clear()
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:False,max_split_size_mb:512")
+    with probe.engine_allocator():
+        pass
+    assert calls == ["expandable_segments:False,max_split_size_mb:512"] * 2
+    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF")
+    from seventy import hub
+
+    seen = []
+    monkeypatch.setattr(hub, "resolve", lambda model, **kwargs: model)
+    monkeypatch.setattr(probe, "probe", lambda *args: seen.append(os.environ.get("PYTORCH_CUDA_ALLOC_CONF")) or {})
+    assert probe.main(["/path/to/model", "4"]) == 0 and seen == [memory.ENGINE_ALLOC_CONF]
 
 
 @pytest.mark.gpu
