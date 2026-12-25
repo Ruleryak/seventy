@@ -755,17 +755,23 @@ class LatentMoE(moe.MoE):
         CPU (cpu_experts, on side stream 5), the others on the GPU at the same time (the plan and the sum skip the
         CPU picks, whose id becomes -1 there). With expert use counts (--expert-profile), every pick counts (the
         layer has no GPU slots, so the plan needs no cache). A layer of the expert disk tier first gets the host
-        experts that the step uses into the staging bank (_stage_disk), before the CPU and the GPU read them."""
+        experts that the step uses into the staging bank (_stage_disk), before the CPU and the GPU read them. The
+        router logits and the latent input come from one launch (logits_and_latent). Without GPU picks (gpu_any False:
+        the CPU holds every local expert) the CPU takes the local ids as they are: the library skips the ids of other
+        ranks' experts (below 0 or above its experts)."""
         t, k, s = r.shape[0], self.top_k, self.spec
-        ids, weights = self.route(r)
+        logits, lat = self.logits_and_latent(r)
+        ids, weights = self.route_logits(logits)
         if self.disk_layer is not None:
             self._stage_disk(ids.reshape(-1).to(torch.int32).contiguous())
-        lat = self.latent(r)
         if self.cache is not None and self.cache.uses is not None:
             local = ids.reshape(-1).long() - self.e0
             inside = (local >= 0) & (local < self.cache.uses.numel())
             self.cache.uses.index_add_(0, local.clamp(0, self.cache.uses.numel() - 1), inside.int())
-        host, cpu_ids = self._host_picks(ids)
+        if self.gpu_any:
+            host, cpu_ids = self._host_picks(ids)
+        else:
+            cpu_ids = ids if self.e0 == 0 else ids - self.e0
         cur = torch.cuda.current_stream(r.device)
         side = side_stream(r.device, 5)
         side.wait_stream(cur)
@@ -805,8 +811,11 @@ class LatentMoE(moe.MoE):
 
     def route(self, r: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """(ids int32 [T, k], weights FP32 [T, k]) of the routed input r (moe_route_sigmoid; reference on the CPU)."""
+        return self.route_logits(self.logits(r))
+
+    def route_logits(self, lg: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """route from the router logits lg FP32 [T, E]."""
         s = self.spec
-        lg = self.logits(r)
         if lg.is_cuda:
             return latent_moe.moe_route_sigmoid(lg, s.top_k, self.bias, s.routed_scale, eps=0.0,
                                                 bias_on_logits=s.bias_on_logits)
