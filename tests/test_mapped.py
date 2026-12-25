@@ -20,12 +20,14 @@ def small_pieces(monkeypatch):
 
 
 def _mapping(path, size: int, seed: int = 0):
+    """(mapping, its bytes, the data written) of a file of size random bytes, mapped and registered as GGUFFile maps
+    its file (mapped.bytes_of: the array that torch.from_numpy takes without a warning)."""
     data = np.random.default_rng(seed).integers(0, 256, size, dtype=np.uint8)
     path.write_bytes(data.tobytes())
     with open(path, "rb") as f:
         buf = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
     mapped.register(buf, path)
-    return buf, np.frombuffer(buf, dtype=np.uint8), data
+    return buf, mapped.bytes_of(buf), data
 
 
 def test_fill_and_prefetch_give_the_mapped_bytes(tmp_path, small_pieces):
