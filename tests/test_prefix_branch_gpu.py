@@ -5,7 +5,9 @@ the greedy tokens and log probabilities of a resumed request equal those of a co
 an engine without a prefix cache (other step sizes) the first token has the same log probabilities, and greedy tokens
 differ only after a near tie.
 
-The engine runs in this process (tensor parallel ranks as worker processes); the checks read rank 0. Each model needs
+The engine runs in this process (tensor parallel ranks as worker processes); the checks read rank 0. It starts with
+REQUEST_STEPS, so that the decode steps of a request (plain or verify, and the verify rows) depend on the requests
+alone and two runs of a request take the same steps. Each model needs
 its checkpoint in the Hugging Face cache or a folder in the variable of FOLDERS
 and the GPUs of its tensor-parallel size (CUDA_VISIBLE_DEVICES). Select one with -k, for example:
 CUDA_VISIBLE_DEVICES=0,1,2,3 python -m pytest -q -s -m gpu tests/test_prefix_branch_gpu.py -k inkling
@@ -39,6 +41,10 @@ FOLDERS = {"RadixArk/Qwen4-35B-A3B-NVFP4": "SEVENTY_TEST_QWEN4_NVFP4",
            "mistralai/NemoChonk-Nano-95B-A7B-Preview": "SEVENTY_TEST_NANO_MODEL"}
 """Environment variables that give the folder of a checkpoint instead of the Hugging Face cache (the names that the
 other tests use for these checkpoints)."""
+REQUEST_STEPS = {"SEVENTY_SPEC_PLAIN": "0", "SEVENTY_SPEC_ADAPTIVE": "0"}
+"""The engine's settings while it starts: no plain steps and no adaptive verify rows, so the steps of a request depend
+on the requests alone (seventy/engine/spec_graphs.py). By default the engine chooses each speculative step from the
+measured times of earlier steps, so two runs of the same request can take other steps, which give a row other bits."""
 DOC = 3000
 SAME_STEPS_TOLERANCE = 0.0
 """Largest error of an entry's tensors against a cold prefill in the same steps: the same steps give the same sums, so
@@ -75,10 +81,23 @@ def engine(request):
         pytest.skip(f"{repo} and {draft} are not in the Hugging Face cache")
     if torch.cuda.device_count() < tp:
         pytest.skip(f"{request.param} needs {tp} GPUs")
-    eng = Engine(EngineConfig(model=path, draft_model=draft_path, tensor_parallel=tp, max_num_seqs=4,
-                              max_model_len=16384, cache_entries=12, host_cache_gib=0.0, vision=False))
-    yield eng
-    eng.close()
+    keep = {name: os.environ.get(name) for name in REQUEST_STEPS}
+    os.environ.update(REQUEST_STEPS)
+    eng = None
+    try:
+        eng = Engine(EngineConfig(model=path, draft_model=draft_path, tensor_parallel=tp, max_num_seqs=4,
+                                  max_model_len=16384, cache_entries=12, host_cache_gib=0.0, vision=False))
+        g = eng.runner.spec_graphs
+        assert g is None or not (g.plain or g.adaptive), "the step options must depend on the requests alone"
+        yield eng
+    finally:
+        if eng is not None:
+            eng.close()
+        for name, value in keep.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
 
 
 def run(eng, prompt: list[int], tokens: int = 1, logprobs: int | None = None):
