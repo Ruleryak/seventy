@@ -1702,6 +1702,39 @@ def test_a_first_plan_shows_a_range_that_holds_the_engine(model, drafter, gpus, 
     assert first["kv_tokens"] < first["kv_tokens_high"] or first["overhead"] == first["overhead_least"]
 
 
+CPU_EXPERT_STARTS = [
+    ("cpu", 313_584, 2_144_353_280, 28_383_912_448, 505_249_877),
+    ("gpu", 382_736, 2_123_365_376, 28_112_562_688, 505_249_877),
+]
+"""Starts of Mistral's checkpoint of Mistral 5 Nano with the default settings on one V100-SXM2 32 GB (2.1.0 code,
+2026-12-25) with --expert-offload 0.7: (--expert-compute, KV tokens, the measured reserve, the weights, the state slots'
+bytes). With cpu, the GPU expert cache is on (auto)."""
+
+
+@pytest.mark.parametrize("compute, engine_tokens, reserve, weights, state", CPU_EXPERT_STARTS)
+def test_a_first_plan_with_cpu_experts_holds_the_engine(compute, engine_tokens, reserve, weights, state, tmp_path):
+    """Mistral's checkpoint of Nano on one GPU with 70 % of the experts in host memory: the first plan's weights are
+    within 0.2 % of the start's, and the start's KV tokens lie in the plan's range, as
+    test_a_first_plan_shows_a_range_that_holds_the_engine requires of the other starts. With --expert-compute cpu the
+    first plan promised 394,608 KV tokens and the engine had 313,584: the weights were 256 MB above the plan (the GPU
+    expert pool's copy of the row factors: 278,921,216 bytes, memory.pool_factor_bytes), and the memory outside the
+    weights was 214 MiB above the most of the measured starts of Nano on one GPU (GGUF builds only: 149 MiB on the GPU
+    path, 65 MiB more with the CPU path)."""
+    target = folder("SEVENTY_TEST_NANO_MODEL", NANO)
+    inv = fake_inventory()
+    inv.cpu_experts = True
+    settings = dict(model=str(target), gpus=[0], expert_offload=0.7, expert_compute=compute)
+    first = planner.plan(Settings(**settings), inv, planner.Profiles(tmp_path), planner.Probes(tmp_path))
+    exact = planner.plan(Settings(**settings, activation_reserve=reserve / 2**30), inv, planner.Profiles(tmp_path),
+                         planner.Probes(tmp_path))
+    assert first["errors"] == [] and first["weights_source"] == "estimate" and exact["reserve"] == reserve
+    assert abs(first["weights"] - weights) <= 0.002 * weights, (first["weights"] - weights) / 2**20
+    off = abs(exact["weights"] - weights) + abs(exact["state"] - state)
+    slack = -(-off * exact["kv_tokens"] // exact["kv"]) + 32
+    assert exact["kv_tokens"] - slack <= engine_tokens <= exact["kv_tokens_high"] + slack
+    assert first["kv_tokens"] <= engine_tokens + slack
+
+
 def test_the_inkling_estimate_without_a_probe_counts_its_mxfp8_experts_in_fp16(tmp_path):
     """Before a probe, the plan's weights of Inkling 2 Mini on one GPU come from the checkpoint's files with the MXFP8
     experts of layers 20 to 23 at two bytes a value, as the engine keeps them: within 0.5 GiB of the weights that the

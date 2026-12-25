@@ -306,5 +306,7 @@ Limits:
 
 - When the free host memory less 4 GiB does not hold the copies, the engine starts without the cache and says so.
   The panel's plan does the same and shows the copies in its host memory figure.
+- With the experts of an NVFP4 or MXFP4 checkpoint (not a GGUF build), the cache keeps a second copy of the experts'
+  FP32 row factors on the GPU: 0.26 GiB for Mistral's Nano checkpoint on one GPU. The panel's plan counts it.
 - Not with `--expert-disk`.
 - The replies repeat at one setting. `on` and `off` can differ where two tokens are almost tied.

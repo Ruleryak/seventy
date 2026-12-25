@@ -1,5 +1,5 @@
 {
- "about": "Memory outside the weights, the drafter, the KV cache and the activation reserve on the tightest GPU of engine starts (CUDA context, libraries, NCCL buffers, allocator blocks and kept buffers), less the family's workspace (Family.workspace_bytes) and less memory that other programs held: the least and the most of the starts of each family, GPU count and drafter class (none, mtp, draft: a DFlash2 or DSpark checkpoint). Starts of the seventy 2.0.2 wheel on V100s (2026-12-22) with their settings (default settings, shares of experts in host memory, 2 to 8 streams, CPU expert computation); the qwen rows: starts of 2026-12-21 with the default settings.",
+ "about": "Memory outside the weights, the drafter, the KV cache and the activation reserve on the tightest GPU of engine starts (CUDA context, libraries, NCCL buffers, allocator blocks and kept buffers), less the family's workspace (Family.workspace_bytes) and less memory that other programs held: the least and the most of the starts of each family, GPU count and drafter class (none, mtp, draft: a DFlash2 or DSpark checkpoint). Starts of the seventy 2.0.2 wheel on V100s (2026-12-22) with their settings (default settings, shares of experts in host memory, 2 to 8 streams, CPU expert computation), and two starts of the 2.1.0 code (2026-12-25) of Mistral's checkpoint of Mistral 5 Nano on one GPU with --expert-offload 0.7, with and without CPU expert computation; the qwen rows: starts of 2026-12-21 with the default settings.",
  "entries": [
   {
    "family": "inkling2",
@@ -368,10 +368,11 @@
    "gpus": 1,
    "drafter": "none",
    "least": 682761728,
-   "most": 859560960,
-   "starts": 11,
+   "most": 1084069376,
+   "starts": 13,
    "builds": [
     "grokked-it/Mistral-5-Nano-95B-A7B-Preview-GGUF Mistral-5-Nano-95B-A7B-IQ3_M.gguf",
+    "mistralai/NemoChonk-Nano-95B-A7B-Preview",
     "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
     "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf"
    ],
@@ -379,7 +380,8 @@
     "V100-SXM2-32GB"
    ],
    "code": [
-    "2.0.2"
+    "2.0.2",
+    "2.1.0"
    ]
   },
   {
