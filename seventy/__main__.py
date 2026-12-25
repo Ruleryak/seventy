@@ -594,8 +594,8 @@ def build_parser() -> argparse.ArgumentParser:
     eng.add_argument("--vision-precision", choices=("fp16", "fp32"), default="fp16",
                      help="the numbers of the vision tower: fp16 (default; FP16 products with FP32 sums) or fp32 "
                           "(Mistral 5 Nano only: every product in FP32, image embeddings 0.02 %% off the exact ones "
-                          "instead of about 3 %%; 4.5 to 5.3 times the time to read an image and up to 0.4 GiB more "
-                          "memory per GPU)")
+                          "instead of about 3 %%; 3 to 5 times the time to read an image (3 GPUs to one) and up to "
+                          "0.4 GiB more memory per GPU)")
     eng.add_argument("--cache-entries", type=int, default=0,
                      help="prefix-cache entries (state slots) besides the running streams (default: three per stream, "
                           "down to one when they would take more than a tenth of the memory and the host tier is on, "

@@ -264,7 +264,8 @@ def test_the_start_page_has_the_precision_pills():
     assert 'vision_precision: "fp16"' in js
     assert 'if (visionPrecisionBlock(out, d)) out.vision_precision = "fp16";' in js
     tip = re.search(r'TIPS\.visionprec = \[(.*?)\];\n', js, re.S).group(1)
-    for fact in ("1.7 to 3.2 %", "7.2 to 8.1 %", "0.02 %", "4.5 to 5.3 times", "0.4 GiB", "6.6 GB", "0.6 to 2.4 %"):
+    for fact in ("1.7 to 3.2 %", "7.2 to 8.1 %", "0.02 %", "3 to 5 times", "3.0 s instead of 0.9 s", "0.4 GiB",
+                 "6.6 GB", "0.6 to 2.4 %"):
         assert fact in tip, fact
     node = shutil.which("node")
     if node is None:

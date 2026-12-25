@@ -87,7 +87,7 @@ Tested on four Tesla V100-PCIE-16GB GPUs (no NVLink):
 | `--nano-fp8` | off | Mistral's Nano checkpoint: BF16 masters in FP8 (~1.3 GB less). The output changes. |
 | `--mxfp8-rows` | off | MXFP8 weights with one scale per row. The output can change a little. |
 | `--no-vision` | | No vision tower: text only, and its memory goes to the KV cache. |
-| `--vision-precision` | `fp16` | Mistral 5 Nano: `fp32` vision tower (~0.02 % error instead of ~3 %; ~5 times slower). |
+| `--vision-precision` | `fp16` | Mistral 5 Nano: `fp32` vision tower (~0.02 % error instead of ~3 %; an image takes 3 to 5 times as long). |
 | `--max-image-pixels` | the model's limit | Larger images are made smaller to this many pixels. |
 | `--max-images-per-request`, `--max-videos-per-request` | `20`, `1` | Images and videos in one request. |
 | `--default-chat-template-kwargs` | none | Chat template settings for all requests, for example `'{"enable_thinking": false}'`. |

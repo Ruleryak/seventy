@@ -175,7 +175,7 @@ TIP_MAKERS.vision = () => {
 };
 TIPS.visionprec = ["Vision tower precision",
   "How the vision tower computes. FP16 (the default) multiplies in FP16 and adds in FP32: Mistral 5 Nano's image embeddings are 1.7 to 3.2 % off an exact FP32 tower on photos and charts, closer than Mistral's own BF16 numerics (7.2 to 8.1 % off). FP32 does all of it in FP32: 0.02 % off, and the output on 1 to 4 GPUs is within 0.02 % of each other (FP16: 0.6 to 2.4 % apart). A reply can still change with the GPU count where two tokens are almost tied, as with text prompts: the model's own sums run in another order.",
-  "FP32 takes 4.5 to 5.3 times as long to read an image (one V100: 0.54 s instead of 0.12 s for a 0.3-megapixel photo, 7.2 s instead of 1.4 s for the largest image, 1540 × 1540) and up to 0.4 GiB more memory per GPU while it reads one (0.08 GiB on 4 GPUs). A Q8_0 vision projector file (ggml-org's) takes twice the memory in FP32: 6.6 GB instead of 3.3 GB, divided over the GPUs. Mistral 5 Nano only."];
+  "FP32 takes 3 to 5 times as long to read an image (one V100: 0.54 s instead of 0.12 s for a 0.3-megapixel photo, 7.2 s instead of 1.4 s for the largest image, 1540 × 1540; three V100s: 3.0 s instead of 0.9 s for that image) and up to 0.4 GiB more memory per GPU while it reads one (0.08 GiB on 4 GPUs). A Q8_0 vision projector file (ggml-org's) takes twice the memory in FP32: 6.6 GB instead of 3.3 GB, divided over the GPUs. Mistral 5 Nano only."];
 /* Why the vision tower precision FP32 does not apply to settings s of the model with details d (--vision-precision
    fp32: the families of details.vision_precisions), or null. */
 function visionPrecisionBlock(s, d) {
@@ -892,7 +892,7 @@ const FIELDS = [
   } },
   { id: "vision_precision", g: "vision", label: "Vision tower precision", tip: "visionprec", render(s, d, set) {
     const why = visionPrecisionBlock(s, d);
-    const notes = ["FP16 products, FP32 sums: about 3 % off the exact embeddings.", "All in FP32: 0.02 % off; an image takes about 5 times as long."];
+    const notes = ["FP16 products, FP32 sums: about 3 % off the exact embeddings.", "All in FP32: 0.02 % off; an image takes 3 to 5 times as long."];
     return [pillsEl([["fp16", "FP16"], ["fp32", "FP32", why]], why ? "fp16" : s.vision_precision, (v) => set("vision_precision", v), "Vision tower precision", { "data-key": "vision_precision" }),
       why || (s.vision_precision === "fp32" ? notes[1] : notes[0]),
       { na: !!why, alts: [visionPrecisionBlock({ ...s, vision: false }, d), ...notes] }];
