@@ -300,7 +300,9 @@ class QwenFamily(Family):
         the fp16 one (median layer, 48 multiple-choice prompts; one FP16 rounding of the output: 0.02 %), mostly
         from a few large value channels that coarsen the steps of all the others; the log probabilities of the
         answer letters are then 0.26 to 0.34 nats from an FP32 run of the same weights on 1, 2 and 4 GPUs (fp16:
-        0.18 to 0.26; median per letter). int8g32 gives each group of 32 values its own scale."""
+        0.18 to 0.26; median per letter). int8g32 gives each group of 32 values its own scale: on the same prompts the
+        attention output moves by 0.58 % (median layer; worst layer 0.88 %, int8 1.94 %) for 4.3 % more KV cache
+        memory per token than int8 (one GPU, with the MTP layer)."""
         return "int8g32" if cfg.text.exp is not None and cfg.text.exp.mtp_full_norm else "int8"
 
     def kv_formats(self, cfg) -> tuple[str, ...]:

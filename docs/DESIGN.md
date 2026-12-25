@@ -168,7 +168,10 @@ KV cache formats (`--kv-cache-dtype`, `Family.kv_formats`, `Family.kv_dtype_defa
   values: 544 instead of 520 bytes per token and KV head (keys and values, head 256). The sparse attention
   (`csrc/qsa.cu`) keeps the keys and values INT8 in shared memory: the tensor-core kernel sums each warp's two
   32-value key groups apart and scales them before the warps' sum, and gives the values of each 32-value output tile
-  their group's scale with the probabilities (one FP16 rounding).
+  their group's scale with the probabilities (one FP16 rounding). Measured on Qwen4-35B-A3B NVFP4 (attention output
+  against FP16 keys and values, 48 multiple-choice prompts, median layer; bytes per token and KV head): one scale per
+  head 1.35 % (520), per 64 values 0.76 % (528), per 32 values 0.58 % (544), per 16 values 0.44 % (576); one FP16
+  rounding of the output 0.02 %.
 - `fp16`.
 
 ## Sampling in the graphs

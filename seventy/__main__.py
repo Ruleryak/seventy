@@ -557,7 +557,8 @@ def build_parser() -> argparse.ArgumentParser:
     eng.add_argument("--kv-cache-dtype", choices=KV_FORMATS, default=None,
                      help="the KV cache format (default: the model's: int8g32 for Qwen4 MoE models, int8 for the "
                           "others). int8: one scale per token and head; int8g32: one scale per 32 values (Qwen4-Exp "
-                          "models: Qwen4, Flash-Next); both take about half the memory of fp16")
+                          "models: Qwen4, Flash-Next); both take about half the memory of fp16. On Qwen4-35B-A3B the "
+                          "attention output moves by about 0.6 %% with int8g32, 1.4 %% with int8")
     eng.add_argument("--no-cuda-graphs", action="store_true")
     eng.add_argument("--no-prefix-cache", action="store_true")
     eng.add_argument("--no-vision", action="store_true",
