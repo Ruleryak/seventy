@@ -2027,9 +2027,19 @@ def test_without_max_num_seqs_a_start_takes_the_streams_that_leave_a_usable_kv_c
     (seventy 2.1.0 starts) kept 326 blocks (5,216 tokens) with 8 streams and 3,492 (55,872 tokens) with 2 streams, each
     from its own budget. Without --max-num-seqs the engine takes memory.auto_streams of its budget: the most streams
     up to 8 that leave at least 32,768 KV tokens, here 3 (37,616 tokens) instead of the 8 that left 5,216. The command
-    line passes that choice to the engine; --max-num-seqs still sets the streams."""
+    line passes that choice to the engine; --max-num-seqs still sets the streams. The command line sets
+    CUDA_VISIBLE_DEVICES and two allocator variables of its process: the test gives them back after it, so that later
+    tests of the session start engines on every GPU."""
+    import os
+
     from seventy import __main__ as cli
     from seventy.api import server
+
+    for key in ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "PYTORCH_CUDA_ALLOC_CONF"):
+        had = key in os.environ
+        monkeypatch.setenv(key, os.environ.get(key, ""))
+        if not had:
+            monkeypatch.delenv(key)
 
     inkling = skeleton(INKLING, cache)
     cfg = load_config(inkling)
