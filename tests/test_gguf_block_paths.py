@@ -12,7 +12,10 @@ have these types) has a path on every loader path, so that an accepted file also
 
 A dense qwen35 model of NVFP4 blocks beside other types loads in its blocks also where one projection fuses both, as a
 Gated DeltaNet input projection of Q5_K rows (qkv, z) and NVFP4 rows (b, a). The NVFP4 scale bytes are read as ggml
-reads them (UE4M3)."""
+reads them (UE4M3).
+
+The types of gguf.TABLE_TYPES (F8_E4M3: the PLE n-gram table only, tests/test_gguf_f8_e4m3.py) have none of these
+paths: a file with such a tensor anywhere else is refused before any loader path, with the reason."""
 
 import numpy as np
 import pytest
@@ -24,8 +27,9 @@ from seventy.ops import kernels_available
 from test_gguf import _write_meta, random_blocks
 
 GPU = torch.cuda.is_available() and kernels_available()
-BLOCK_TYPES = [kind for kind in gguf.TYPE_NAMES.values() if kind not in gguf.FLOAT_TYPES]
-"""The block types of the GGUF reader (the types that the Models page accepts)."""
+BLOCK_TYPES = [kind for kind in gguf.TYPE_NAMES.values() if kind not in gguf.FLOAT_TYPES + tuple(gguf.TABLE_TYPES)]
+"""The block types of the GGUF reader that weights of every loader path may have (the types that the Models page
+accepts for them)."""
 N, K = 512, 4096
 """Rows and values per row of each test weight: more than 1 MB of blocks for every type, so the FP16 path of a weight
 takes the GPU kernel (GGUFCheckpoint._dequantize)."""
@@ -120,6 +124,20 @@ def test_nvfp4_scale_bytes_are_read_as_ggml_reads_them():
 
 def test_the_cpu_experts_take_every_block_type():
     assert set(BLOCK_TYPES) <= set(memory.CPU_EXPERT_TYPES)
+
+
+@pytest.mark.parametrize("name", ["blk.0.ffn_down.weight", "blk.0.ffn_down_exps.weight", "token_embd.weight",
+                                  "output.weight"])
+def test_a_table_type_is_refused_as_a_weight(tmp_path, name):
+    """F8_E4M3 as a projection, routed experts, the embedding table or the output head: the model is refused with
+    the reason (seventy reads the type only as the PLE n-gram table), before any loader path."""
+    dims = (256, 4, 2) if "_exps" in name else (256, 4)
+    meta = {"general.architecture": "qwen35", "qwen35.ssm.group_count": 2, "qwen35.ssm.time_step_rank": 2,
+            "qwen35.ssm.state_size": 4, "qwen35.ssm.inner_size": 8, "qwen35.block_count": 1}
+    _write_meta(tmp_path / "m.gguf", meta, [(name, dims, "F8_E4M3", bytes(int(np.prod(dims))))])
+    with pytest.raises(ValueError, match=f"tensor {name} is F8_E4M3 .GGML type 43., which seventy reads only for "
+                                         "per_layer_token_embd.weight"):
+        gguf.GGUFCheckpoint(tmp_path)
 
 
 @pytest.mark.parametrize("kind", BLOCK_TYPES)

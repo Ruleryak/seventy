@@ -20,8 +20,9 @@ REFERENCE = Path(__file__).parent / "data" / "gguf_reference.json"
 PARTS = 32
 """Parts per type, each with its own sum (a failure names the part)."""
 FP16_FIELDS = {"Q6_K": [208], "Q4_K": [0, 2], "Q5_K": [0, 2], "Q4_1": [0, 2], "Q5_1": [0, 2], "Q2_K": [80, 82],
-               "Q3_K": [108], "IQ1_M": [], "MXFP4": [], "NVFP4": []}
-"""Byte offsets of the FP16 fields of a block (d, dmin, m); the other types have one at offset 0."""
+               "Q3_K": [108], "IQ1_M": [], "MXFP4": [], "NVFP4": [], "F8_E4M3": []}
+"""Byte offsets of the FP16 fields of a block (d, dmin, m); the other types have one at offset 0. F8_E4M3 (one byte
+per value, no scale) has none: its reference blocks are all 256 bytes, NaN codes included."""
 QUANT_TYPES = [kind for kind in gguf.BLOCKS if kind not in gguf.FLOAT_TYPES]
 
 

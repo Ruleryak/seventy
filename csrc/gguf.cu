@@ -64,8 +64,9 @@ struct Q8_0 {
   }
 };
 
-/* Rows of plain values (no blocks): FP8 E4M3 (an n-gram table of a fine-grained FP8 checkpoint; its one scale is
-   applied after the gather) and BF16. Their type ids are 200 (seventy's own) and 30 (GGUF's BF16). */
+/* Rows of plain values (no blocks): FP8 E4M3 (an n-gram table of a fine-grained FP8 checkpoint, or GGUF's F8_E4M3
+   table; its one scale is applied after the gather) and BF16. Their type ids are 200 (seventy's own) and 30 (GGUF's
+   BF16). E4M3 bytes 0x7F and 0xFF are NaN (OCP FP8 E4M3, as ggml_f8_e4m3_to_fp32 and PyTorch read them). */
 struct RowE4M3 {
   static constexpr int kValues = 8, kBytes = 8;
   static __device__ __forceinline__ void group(const uint8_t *b, int, float (&v)[8]) {
@@ -74,7 +75,7 @@ struct RowE4M3 {
       const uint32_t x = b[t], e = (x >> 3) & 15, m = x & 7;
       const float mag = e ? __half2float(__ushort_as_half(static_cast<unsigned short>(((e + 8) << 10) | (m << 7))))
                           : static_cast<float>(m) * (1.0f / 512.0f);
-      v[t] = (x & 0x80u) ? -mag : mag;
+      v[t] = (x & 0x7Fu) == 0x7Fu ? __int_as_float(0x7fc00000) : (x & 0x80u) ? -mag : mag;
     }
   }
 };

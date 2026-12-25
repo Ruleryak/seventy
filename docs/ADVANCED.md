@@ -206,7 +206,7 @@ Architectures: `qwen35` (Qwen3.8-27B, dense Qwen3.5), `qwen4exp` (Flash-Next, Qw
 (MiniCPM5-15B-A2.5B), `llama` (dense, heads of 128: MiniCPM5-2B, MiniCPM5-1B).
 
 Block formats: Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS,
-IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, MXFP4, NVFP4, F32, F16, BF16.
+IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, MXFP4, NVFP4, F32, F16, BF16; F8_E4M3 only for the Flash-Next n-gram table.
 
 - `--model OWNER/NAME:VARIANT` (or the panel's **Download**) makes the model folder in `~/.local/state/seventy/models`:
   the variant's files, the base model's configuration and tokenizer, and the vision projector file.

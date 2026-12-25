@@ -995,7 +995,7 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
     without the GGUF ending, gguf_twin), and for Flash-Next a separate MTP file (in the repository, or ggml-org's of
     the base model). seventy reads the GGUF architectures of gguf.ARCHITECTURES (gguf_header_reasons). With only, the
     reasons of that variant are the check's reasons: the check refuses a variant that the engine cannot load."""
-    from ..gguf import ARCHITECTURES, HADAMARD_KEY, is_projector_name
+    from ..gguf import ARCHITECTURES, HADAMARD_KEY, is_projector_name, tensor_problems
 
     from huggingface_hub import HfApi, HfFileSystem
 
@@ -1064,6 +1064,7 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
             v["gpu_bytes"], v["host_bytes"], unknown = _gguf_gpu_bytes(tensors, arch)
             if unknown:
                 v["reasons"].append(f"{len(unknown)} tensors in block formats that seventy does not read yet")
+            v["reasons"] += tensor_problems(tensors)[:1]
             v["mtp"] = int(meta.get(f"{arch}.nextn_predict_layers", 0) or 0) > 0
             v["hadamard"] = f"{HADAMARD_KEY}version" in meta
         except hub_errors() as e:

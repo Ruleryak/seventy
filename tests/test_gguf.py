@@ -671,23 +671,24 @@ def test_header_of_the_first_bytes_and_the_repository_accounting(tmp_path):
 @pytest.mark.parametrize("kind", ["ROW_E4M3", "ROW_BF16"])
 def test_gather_of_plain_rows(kind):
     """gguf_gather on rows of plain FP8 E4M3 or BF16 values (the n-gram tables of fine-grained FP8 and BF16
-    checkpoints) gives the values that PyTorch's own conversion gives (FP8 NaN codes excluded)."""
+    checkpoints) gives the values that PyTorch's own conversion gives (FP8 NaN codes included)."""
     from seventy.ops import kernels
 
     g = torch.Generator().manual_seed(4)
     rows, dim, heads = 300, 128, 3
     if kind == "ROW_E4M3":
         raw = torch.randint(0, 256, (rows, dim), generator=g, dtype=torch.uint8)
-        raw[(raw & 0x7F) == 0x7F] = 0x30
+        raw[10:12] = torch.arange(256, dtype=torch.uint8).reshape(2, dim)
         values = raw.view(torch.float8_e4m3fn).float()
     else:
         values = torch.randn(rows, dim, generator=g).bfloat16()
         raw = values.view(torch.uint8).reshape(rows, 2 * dim)
         values = values.float()
     ids = torch.randint(10, rows, (5, heads + 2), generator=g, dtype=torch.int64)
+    ids[0, 1:3] = torch.tensor([20, 21])
     out = kernels.gguf_gather(ids.cuda(), 1, 1 + heads, raw.cuda(), 10, dim, kind)
     want = values[ids[:, 1 : 1 + heads] - 10].reshape(5, heads * dim)
-    torch.testing.assert_close(out.float().cpu(), want.half().float(), rtol=0, atol=0)
+    torch.testing.assert_close(out.float().cpu(), want.half().float(), rtol=0, atol=0, equal_nan=True)
 
 
 @pytest.mark.gpu

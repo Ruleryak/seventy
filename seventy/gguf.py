@@ -8,13 +8,18 @@ is a sequence of T's blocks along its first dimension (ne0), row after row.
 The block formats and their dequantization follow ggml (ggml/src/ggml-quants.c and ggml-common.h of llama.cpp, MIT
 License, Copyright (c) 2023-2026 The ggml authors), vectorized over the blocks with NumPy: F32, F16, BF16, Q4_0,
 Q4_1, Q5_0, Q5_1, Q8_0, Q2_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S,
-IQ4_NL, IQ4_XS, MXFP4 and NVFP4. The lookup tables of the i-quants and the E2M1 values of MXFP4 and NVFP4 are in
-seventy/gguf_tables.py.
+IQ4_NL, IQ4_XS, MXFP4, NVFP4 and F8_E4M3. The lookup tables of the i-quants and the E2M1 values of MXFP4 and NVFP4
+are in seventy/gguf_tables.py.
 
 An NVFP4 tensor can come with a companion F32 tensor `<name>.scale` (one value, or one value per expert) that
 multiplies the product with the weight (llama.cpp's convert_hf_to_gguf.py writes it from the ModelOpt outer scale,
 amax / denominator). dequantize() does not apply it; nvfp4_blocks_to_modelopt() gives the blocks in the layout of
 seventy.nvfp4.Nvfp4Weight, whose global_scale is 1 / scale.
+
+F8_E4M3 (GGML type 43) holds one OCP FP8 E4M3 byte per value and no block scale; llama.cpp's converter keeps the bytes
+of an FP8 checkpoint and writes the checkpoint's scale as the F32 tensor `<name>.scale` (one value). seventy reads this
+type only for the tensors of TABLE_TYPES (the PLE n-gram table of qwen4exp, with its scale applied to the gathered
+rows, as llama.cpp applies it); a file with an F8_E4M3 tensor elsewhere is refused (table_type_problem).
 """
 
 from __future__ import annotations
@@ -34,7 +39,7 @@ from . import gguf_tables as tables
 TYPE_NAMES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 10: "Q2_K", 11: "Q3_K",
               12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 16: "IQ2_XXS", 19: "IQ1_S", 29: "IQ1_M",
               17: "IQ2_XS", 18: "IQ3_XXS", 20: "IQ4_NL", 21: "IQ3_S", 22: "IQ2_S", 23: "IQ4_XS", 30: "BF16",
-              39: "MXFP4", 40: "NVFP4", 42: "Q2_0"}
+              39: "MXFP4", 40: "NVFP4", 42: "Q2_0", 43: "F8_E4M3"}
 """The GGML types this module reads, by type id."""
 
 BLOCKS = {"F32": (1, 4), "F16": (1, 2), "BF16": (1, 2), "Q4_0": (32, 18), "Q8_0": (32, 34), "Q2_0": (64, 18),
@@ -42,14 +47,48 @@ BLOCKS = {"F32": (1, 4), "F16": (1, 2), "BF16": (1, 2), "Q4_0": (32, 18), "Q8_0"
           "IQ1_S": (256, 50), "IQ1_M": (256, 56),
           "Q4_K": (256, 144), "Q5_K": (256, 176), "Q6_K": (256, 210), "IQ2_XXS": (256, 66), "IQ2_XS": (256, 74),
           "IQ2_S": (256, 82), "IQ3_XXS": (256, 98), "IQ3_S": (256, 110), "IQ4_NL": (32, 18), "IQ4_XS": (256, 136),
-          "MXFP4": (32, 17), "NVFP4": (64, 36)}
+          "MXFP4": (32, 17), "NVFP4": (64, 36), "F8_E4M3": (1, 1)}
 """(values, bytes) of one block of each type."""
+
+TABLE_TYPES = {"F8_E4M3": ("per_layer_token_embd.weight",)}
+"""The types that seventy reads only in some tensors, with those tensors' names: F8_E4M3 only as the PLE n-gram table
+(model.qwen4_exp.NGramTable: host memory, rows gathered and multiplied by the table's one scale). No GGUF build writes
+F8_E4M3 projections, embedding tables, output heads or experts that seventy serves; a file with one is refused."""
 
 FLOAT_TYPES = ("F32", "F16", "BF16")
 """The types that hold values, not blocks. Routed experts of these types load as FP16 values (expert_values), which
 --expert-offload moves as the experts of a BF16 checkpoint (memory.gguf_gpu_stack_bytes)."""
 
 _VALUE_TYPES = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
+
+
+def table_type_problem(name: str, kind: str | None) -> str | None:
+    """The reason to refuse tensor name of type kind when kind is a type of TABLE_TYPES and name is not one of the
+    tensors that seventy reads in that type, else None."""
+    names = TABLE_TYPES.get(kind)
+    if names is None or name in names:
+        return None
+    ids = {v: k for k, v in TYPE_NAMES.items()}
+    return (f"tensor {name} is {kind} (GGML type {ids[kind]}), which seventy reads only for {', '.join(names)} (the "
+            "PLE n-gram table)")
+
+
+def tensor_problems(tensors) -> list[str]:
+    """The reasons to refuse the GGUF tensors (name, dims, type name) of one model (all its files): a type of
+    TABLE_TYPES outside its tensors (table_type_problem), and a scale `<name>.scale` of such a tensor that is not one
+    F32 value (llama.cpp refuses it too)."""
+    out = []
+    found = {name: (dims, kind) for name, dims, kind in tensors}
+    for name, _, kind in tensors:
+        problem = table_type_problem(name, kind)
+        if problem:
+            out.append(problem)
+        elif kind in TABLE_TYPES:
+            scale = name.removesuffix(".weight") + ".scale"
+            dims, scale_kind = found.get(scale, ((1,), "F32"))
+            if scale_kind != "F32" or int(np.prod(dims, dtype=np.int64)) != 1:
+                out.append(f"tensor {scale} must be one F32 value, not {scale_kind} {list(dims)}")
+    return out
 
 
 @dataclass(frozen=True)
@@ -188,6 +227,9 @@ class GGUFFile:
             kind = TYPE_NAMES.get(t)
             if kind is None:
                 raise ValueError(f"{self.path}: tensor {name} has GGML type {t}, which seventy does not read")
+            problem = table_type_problem(name, kind)
+            if problem:
+                raise ValueError(f"{self.path}: {problem}")
             values, size = BLOCKS[kind]
             if dims[0] % values:
                 raise ValueError(f"{self.path}: tensor {name} rows of {dims[0]} are not whole {kind} blocks")
@@ -565,6 +607,21 @@ def _ue4m3_half_table() -> np.ndarray:
 
 
 _UE4M3_HALF = _ue4m3_half_table()
+
+
+def _e4m3_table() -> np.ndarray:
+    """The 256 F8_E4M3 bytes as FP32 (ggml_f8_e4m3_to_fp32, OCP FP8 E4M3): sign = bit 7, exponent e = bits 3-6 (bias
+    7), mantissa m = bits 0-2: m * 2^-9 for e = 0, else (1 + m / 8) * 2^(e - 7); 0x7F and 0xFF are NaN (no infinity;
+    the largest value is 448). 0x80 is -0."""
+    codes = np.arange(256)
+    e, m = (codes >> 3) & 15, (codes & 7).astype(np.float64)
+    v = np.where(e == 0, np.ldexp(m, -9), np.ldexp(1 + m / 8, e - 7))
+    v = np.where(codes & 0x80, -v, v)
+    v[(codes & 0x7F) == 0x7F] = np.nan
+    return v.astype(np.float32)
+
+
+_E4M3 = _e4m3_table()
 _IQ1S_DELTA = np.float32(tables.IQ1S_DELTA)
 _HALF, _QUARTER = np.float32(0.5), np.float32(0.25)
 _BITS8 = np.array(tables.KMASK_IQ2XS, dtype=np.uint8)
@@ -764,6 +821,8 @@ def dequantize(data: np.ndarray, kind: str) -> np.ndarray:
     if kind == "BF16":
         u = data.view("<u2").astype(np.uint32) << 16
         return u.view(np.float32).reshape(rows, -1)
+    if kind == "F8_E4M3":
+        return _E4M3[data.view(np.uint8)].reshape(rows, -1)
     values, size = BLOCKS[kind]
     blocks = np.ascontiguousarray(data).reshape(-1, size)
     return _blocks(kind, blocks).reshape(rows, -1)
@@ -917,6 +976,9 @@ class GGUFCheckpoint:
         if arch not in ARCHITECTURES:
             raise ValueError(f"{main[0]}: GGUF architecture {arch!r} is not supported "
                              f"({', '.join(ARCHITECTURES)} are)")
+        problems = tensor_problems([(n, t.dims, t.type) for n, t in self.raw.items()])
+        if problems:
+            raise ValueError(f"{main[0]}: {problems[0]}")
         m = self.metadata
         self.arch = arch
         a = arch + "."
@@ -989,7 +1051,8 @@ class GGUFCheckpoint:
                 self.meta_tensors[pe + name] = np.asarray(values, dtype=np.int64)
         known = {r for v in self.names_map.values() for r in v} | {r for r, *_ in self.slices.values()} | {
             r for r, *_ in self.row_views.values()} | {
-            r for v in self.stacks.values() for r in v} | {"per_layer_token_embd.weight"} | self._skipped
+            r for v in self.stacks.values() for r in v} | {"per_layer_token_embd.weight"} | {
+            "per_layer_token_embd.scale"} | self._skipped
         experts = {id(t) for e in self.expert_map.values() for t in e.values()}
         unknown = sorted(r for r, t in self.raw.items() if r not in known and id(t) not in experts)
         if unknown:
@@ -1325,6 +1388,12 @@ class GGUFCheckpoint:
     def ple_table(self) -> Tensor:
         """The PLE n-gram table [rows, dim] in its GGUF blocks."""
         return self.raw["per_layer_token_embd.weight"]
+
+    def ple_scale(self) -> float:
+        """The scale that multiplies the gathered rows of the PLE n-gram table: per_layer_token_embd.scale (one F32
+        value; llama.cpp's converter writes the FP8 checkpoint's scale beside an F8_E4M3 table), 1.0 without one."""
+        t = self.raw.get("per_layer_token_embd.scale")
+        return 1.0 if t is None else float(dequantize(t.data, t.type).reshape(-1)[0])
 
     def close(self) -> None:
         pass

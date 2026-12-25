@@ -297,13 +297,15 @@ class HyperConnection:
 
 class NGramTable:
     """The n-gram embedding table of one PLE layer, read where the checkpoint stores it (memory-mapped shards, no
-    copy): NVFP4 rows (packed values, E4M3 block scales of 16, one global scale) or dense rows (BF16, FP16, or FP8
-    with one scale). rows(ids) dequantizes the rows of ids [n] to FP32 [n, dim]."""
+    copy): NVFP4 rows (packed values, E4M3 block scales of 16, one global scale), dense rows (BF16, FP16, or FP8
+    with one scale), or the rows of a GGUF file (its blocks; an F8_E4M3 table with its one scale, ple_scale).
+    rows(ids) dequantizes the rows of ids [n] to FP32 [n, dim] and applies the scale."""
 
     def __init__(self, ckpt: Checkpoint, p: str):
         self.gguf = ckpt.ple_table() if hasattr(ckpt, "ple_table") else None
         if self.gguf is not None:
             self.nvfp4, self.dim, self.shards, self.starts = False, self.gguf.dims[0], [], [0, self.gguf.data.shape[0]]
+            self.scale, self.dtype = ckpt.ple_scale(), self.gguf.type
             return
         names = [n for n in ckpt.names(f"{p}.shard_") if n.endswith(".weight")]
         names.sort(key=lambda n: int(n[len(f"{p}.shard_") :].split(".")[0]))
@@ -328,6 +330,11 @@ class NGramTable:
     def num_rows(self) -> int:
         return self.starts[-1]
 
+    def gguf_kind(self) -> dict:
+        """The gather kernel's type of a GGUF table (kernels.gguf_gather: its GGUF type, ROW_E4M3 for F8_E4M3) and the
+        scale of the gathered rows."""
+        return dict(kind="ROW_E4M3" if self.dtype == "F8_E4M3" else self.dtype, scale=self.scale)
+
     @property
     def nbytes(self) -> int:
         """Bytes of the whole table in its files."""
@@ -340,7 +347,8 @@ class NGramTable:
         if self.gguf is not None:
             from .. import gguf
 
-            return torch.from_numpy(gguf.dequantize(self.gguf.data[flat], self.gguf.type)).to(ids.device)
+            v = torch.from_numpy(gguf.dequantize(self.gguf.data[flat], self.gguf.type))
+            return (v * self.scale if self.scale != 1.0 else v).to(ids.device)
         shard = np.searchsorted(self.starts_np, flat, side="right") - 1
         out = np.empty((flat.size, self.shards[0][0].shape[1]), dtype=self.shards[0][0].dtype)
         sc = np.empty((flat.size, self.shards[0][1].shape[1]), dtype=np.uint8) if self.nvfp4 else None
@@ -432,8 +440,9 @@ class PLE:
     def _to_gpu(self, ckpt: Checkpoint, p: str, device, dtype) -> None:
         """The GPU path: this rank's heads (split.balanced) of the table in pinned host memory, which the gather
         kernel reads directly: NVFP4 rows, GGUF blocks, or FP8 E4M3 and BF16 values (ROW_E4M3 with its one scale
-        applied to the gathered rows, ROW_BF16). The ranks sum their heads' columns of the embedding (an all-gather
-        through the all-reduce) and each computes the key and value projections in full."""
+        applied to the gathered rows, ROW_BF16; a GGUF F8_E4M3 table is ROW_E4M3 with its scale too). The ranks sum
+        their heads' columns of the embedding (an all-gather through the all-reduce) and each computes the key and
+        value projections in full."""
         heads = self.vocab_sizes.numel()
         h0, h1 = balanced(heads, self.par.size, self.par.rank)
         dim = self.table.dim // 1
@@ -460,7 +469,7 @@ class PLE:
             for a in range(r0, r1, 1 << 22):
                 b = min(r1, a + (1 << 22))
                 rows.numpy()[a - r0 : b - r0] = src.data[a:b].view(np.uint8)
-            self.gpu = dict(common, rows=rows, kind=src.type)
+            self.gpu = dict(common, rows=rows, **self.table.gguf_kind())
             self.key_proj = self.value_proj = None
             self.table = None
             torch.cuda.empty_cache()
@@ -502,7 +511,7 @@ class PLE:
         t = self.table
         if t.gguf is not None:
             planes = [[(0, t.gguf.data)]]
-            extra = dict(kind=t.gguf.type)
+            extra = t.gguf_kind()
         elif not t.nvfp4:
             planes = [[(t.starts[s], v) for s, (v, _) in enumerate(t.shards)]]
             extra = dict(kind="ROW_E4M3" if t.dtype == "F8_E4M3" else "ROW_BF16", scale=t.scale)
