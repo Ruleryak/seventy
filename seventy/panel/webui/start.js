@@ -13,7 +13,7 @@ const START = {
   mode: localStorage.getItem("seventy-start-mode") || "guided", countPlans: {}, catalogEntries: [], restoring: false,
   plan: null, planError: null, planSeq: 0, planTimer: null, planRetry: null, guidedError: null, readErrors: {},
   recalc: { plan: false }, blockedPick: null, probeAsked: false,
-  profileCheck: null, starting: false, startError: "", open: null, downloads: [],
+  profileCheck: null, starting: false, startError: "", open: null, downloads: [], cpuDrafterOff: false,
 };
 let startPick = null;
 
@@ -221,6 +221,25 @@ function cpuExpertsBlock(s, d) {
   return null;
 }
 
+/* The drafter change that goes with a change of the CPU switch: on, its new state; over and base, the page's values set
+   by hand and its base; byCpu, whether the switch set the drafter override that is there now. Returns "none" (the
+   drafter becomes None), "auto" (the override goes: the automatic drafter again) or null (no change). On: None when
+   the drafter is the automatic one, because a verify step makes the CPU read about 2.3 times the experts of a plain
+   step (docs/MOE.md). Off: the automatic drafter again when the switch set None. Another drafter set by hand
+   stays. */
+function cpuSwitchDrafter(on, over, base, byCpu) {
+  if (on) return !("draft_model" in over) && base.draft_model ? "none" : null;
+  return byCpu && over.draft_model === null ? "auto" : null;
+}
+/* The CPU switch: expert_compute through set, with the drafter change of cpuSwitchDrafter. */
+function setCpuExperts(on, set) {
+  const change = cpuSwitchDrafter(on, START.over, START.base, START.cpuDrafterOff);
+  if (change === "none") START.over.draft_model = null;
+  if (change === "auto") delete START.over.draft_model;
+  if (change) START.cpuDrafterOff = change === "none";
+  set("expert_compute", on ? "cpu" : "gpu");
+}
+
 /* Why the GPU expert cache setting does not apply to settings s of the model with details d (--expert-cache), or
    null. */
 function expertCacheBlock(s, d) {
@@ -423,8 +442,10 @@ function setModel(path) {
   if (!START.restoring) guidedModelChanged();
 }
 
-/* One change of a setting: kept as a value set by hand unless it equals the base. */
+/* One change of a setting: kept as a value set by hand unless it equals the base. A drafter set this way is the
+   user's choice, which the CPU switch then keeps (setCpuExperts). */
 function setValue(key, value, quiet) {
+  if (key === "draft_model") START.cpuDrafterOff = false;
   if (same(value, START.base[key])) delete START.over[key]; else START.over[key] = value;
   if (!quiet) schedulePlan();
 }
@@ -656,10 +677,13 @@ const FIELDS = [
   { id: "expert_compute", g: "gpus", label: "CPU computes the host experts", tip: "cpuexperts", render(s, d, set) {
     const why = cpuExpertsBlock(s, d), layers = d.cpu_expert_layers;
     const part = layers && layers.cpu < layers.moe ? ` It takes ${layers.cpu} of the ${layers.moe} expert layers of this build: the ${listJoin(layers.refused)} experts of the others stay on the GPU path.` : "";
-    const ok = "In decoding steps the CPU computes the experts in host memory; prompt steps still read them over PCIe." + part;
+    const drafter = START.base && START.base.draft_model ? " Turning it on sets the automatic drafter to None: a verify"
+      + " step makes the CPU read about 2.3 times the experts of a plain step." : "";
+    const ok = "In decoding steps the CPU computes the experts in host memory; prompt steps still read them over"
+      + " PCIe." + part + drafter;
     const alts = [ok, ...[0, 0.5].map((x) => cpuExpertsBlock({ ...s, expert_offload: x }, d))];
     return [switchEl({ "aria-labelledby": "lbl-expert_compute", "data-key": "expert_compute", disabled: why ? true : null }, s.expert_compute === "cpu" && !why,
-      (v) => set("expert_compute", v ? "cpu" : "gpu")), why || ok, { na: !!why, alts }];
+      (v) => setCpuExperts(v, set)), why || ok, { na: !!why, alts }];
   } },
   { id: "expert_cache", g: "gpus", label: "GPU expert cache", tip: "expertcache", render(s, d, set) {
     const why = expertCacheBlock(s, d), v = why ? "auto" : s.expert_cache || "auto";
@@ -1099,7 +1123,11 @@ function sideFacts(s, p) {
   const d = details();
   if (s.draft_model) {
     const dr = drafters().find((x) => x.path === s.draft_model);
-    out.push(`${s.draft_model === "mtp" ? d.mtp_name || "MTP layer" : drafterLabel(dr && dr.details)} on: faster replies, the same answers.`);
+    const name = s.draft_model === "mtp" ? d.mtp_name || "MTP layer" : drafterLabel(dr && dr.details);
+    out.push(s.expert_compute === "cpu" && !cpuExpertsBlock(s, d)
+      ? `${name} on with CPU computes the host experts: a verify step makes the CPU read about 2.3 times the experts`
+        + " of a plain step, so replies can be slower than without a drafter."
+      : `${name} on: faster replies, the same answers.`);
   }
   const host = (p.host_table || 0) + (p.host_experts || 0) + (p.host_buffers || 0) + (p.host_cache || 0);
   if (host) out.push(`Host RAM: ${fmt.gib(host)} (${[p.host_table ? `n-gram tables ${fmt.gib(p.host_table)}` : "", p.host_experts ? `experts ${fmt.gib(p.host_experts - (p.host_expert_cache || 0))}` : "", p.host_expert_cache ? `copies of the GPU expert cache ${fmt.gib(p.host_expert_cache)}` : "", p.host_buffers ? `engine buffers ${fmt.gib(p.host_buffers)}` : "", p.host_cache ? `prefix cache up to ${fmt.gib(p.host_cache)}` : ""].filter(Boolean).join(", ")}) of ${fmt.gib(p.ram_available)} free.`);

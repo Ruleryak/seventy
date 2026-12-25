@@ -1283,6 +1283,56 @@ def test_the_cpu_experts_switch_keeps_its_place_and_says_why_it_is_off():
     assert got == [want for *_, want in cases]
 
 
+def test_the_cpu_experts_switch_turns_the_automatic_drafter_off():
+    """The automatic drafter is not part of a start with "CPU computes the host experts" on: a verify step makes the
+    CPU read about 2.3 times the experts of a plain step (docs/MOE.md; Mistral 5 Nano UD-IQ2_XXS on one V100, all
+    experts on the CPU: 17.4 tok/s with MTP on a prose prompt, ~31 without). Turning the switch on sets the drafter to
+    None when it is the automatic one; turning it off gives the automatic drafter again. A drafter set by hand that
+    is not the automatic one, and None set by hand, stay. A model without a drafter does not change. The switch's
+    note and the plan's facts say so."""
+    import re
+    import shutil
+    import subprocess
+
+    js = (Path(planner.__file__).parent / "webui" / "start.js").read_text()
+    block = re.search(r'\{ id: "expert_compute".*?\n  \} \},', js, re.S).group(0)
+    assert "(v) => setCpuExperts(v, set)" in block and "sets the automatic drafter to None" in block
+    facts = re.search(r"function sideFacts\(s, p\) \{.*?\n\}", js, re.S).group(0)
+    assert "replies can be slower than without a drafter" in facts
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("no node to run the page's rule")
+    parts = [re.search(r"const same = .*?;\n", js).group(0),
+             re.search(r"function setValue\(key, value, quiet\) \{.*?\n\}\n", js, re.S).group(0),
+             re.search(r"function cpuSwitchDrafter\(on, over, base, byCpu\) \{.*?\n\}\n", js, re.S).group(0),
+             re.search(r"function setCpuExperts\(on, set\) \{.*?\n\}\n", js, re.S).group(0)]
+    steps = {
+        "auto": [("cpu", True), ("cpu", False)],
+        "other": [("hand", "/drafters/other"), ("cpu", True), ("cpu", False)],
+        "none": [("hand", None), ("cpu", True), ("cpu", False)],
+        "picked": [("cpu", True), ("hand", "mtp"), ("cpu", False)],
+        "plain": [("cpu", True)],
+    }
+    script = ("const START = { base: null, over: {}, cpuDrafterOff: false };\nfunction schedulePlan() {}\n"
+              + "".join(parts) + "const set = (k, v) => setValue(k, v, true);\nconst out = {};\n")
+    for name, seq in steps.items():
+        base = {"draft_model": None if name == "plain" else "mtp", "expert_compute": "gpu"}
+        script += (f"START.base = {json.dumps(base)}; START.over = {{}}; START.cpuDrafterOff = false;\n"
+                   f"out.{name} = [];\n")
+        for kind, value in seq:
+            call = f"setCpuExperts({json.dumps(value)}, set)" if kind == "cpu" else \
+                f"setValue('draft_model', {json.dumps(value)}, true)"
+            script += f"{call}; out.{name}.push({{ ...START.base, ...START.over }});\n"
+    script += "console.log(JSON.stringify(out));\n"
+    got = json.loads(subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout)
+    pairs = {k: [(s["draft_model"], s["expert_compute"]) for s in v] for k, v in got.items()}
+    assert pairs["auto"] == [(None, "cpu"), ("mtp", "gpu")]
+    assert pairs["other"] == [("/drafters/other", "gpu"), ("/drafters/other", "cpu"), ("/drafters/other", "gpu")]
+    assert pairs["none"] == [(None, "gpu"), (None, "cpu"), (None, "gpu")]
+    assert pairs["picked"] == [(None, "cpu"), ("mtp", "cpu"), ("mtp", "gpu")]
+    assert pairs["plain"] == [(None, "cpu")]
+
+
 def test_the_panel_answers_its_own_names_and_refuses_rebound_names(tmp_path, monkeypatch, capsys):
     """DNS rebinding, always on and with no token: a request whose Host header is a name that a web site controls
     gets 403 on every path (the page and the API); the names of the machine on the local network pass, for a panel

@@ -278,7 +278,7 @@ Limits:
 
 - An x86-64 CPU with AVX2, FMA, F16C and BMI2. AVX-512 is faster.
 - The speed depends on the CPU's memory bandwidth and free cores.
-- MTP verify steps read ~2.3 times the experts of a plain step.
+- A drafter's verify step makes the CPU read ~2.3 times the experts of a plain step, so decoding can be slower.
 - The replies repeat from run to run at one setting. Against the GPU path they can differ where two tokens are
   almost tied.
 - Layers with expert types that the CPU does not compute (for example Q4_0) stay on the GPU path; the log says so.
