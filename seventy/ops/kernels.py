@@ -2026,6 +2026,9 @@ GGUF_TYPE_IDS = {"Q4_0": 2, "Q4_1": 3, "Q5_0": 6, "Q5_1": 7, "Q8_0": 8, "Q2_K": 
                  "Q8_0P": 108, "IQ4_NLP": 120, "Q2_0P": 142, "Q8_0T": 208, "Q4_KT": 212, "Q5_KT": 213,
                  "Q6_KT": 214, "IQ2_XXST": 216, "IQ2_XST": 217, "IQ3_XXST": 218, "IQ1_ST": 219, "IQ3_ST": 221,
                  "IQ2_ST": 222, "IQ4_XST": 223, "IQ1_MT": 229, "ROW_BF16": 30, "ROW_E4M3": 200}
+GGUF_DEQUANT_TYPE_IDS = {**GGUF_TYPE_IDS, "NVFP4": 40}
+"""The type ids of gguf_dequant and gguf_gather (csrc/gguf.cu): the types of GGUF_TYPE_IDS and NVFP4, which the
+product kernels do not take (dense NVFP4 weights take the NVFP4 GEMM: layers.Linear, nvfp4.from_gguf_blocks)."""
 
 
 def gguf_planar(rows: torch.Tensor, kind: str) -> torch.Tensor:
@@ -2316,7 +2319,7 @@ def gguf_dequant(rows: torch.Tensor, kind: str, k: int) -> torch.Tensor:
         rows, kind = gguf_untile_k_gpu(rows, kind, k) if rows.is_cuda else gguf_untile_k(rows, kind)
     out = torch.empty(rows.shape[0], k, dtype=torch.float16, device=rows.device)
     check("gguf_dequant", lib().seventy_gguf_dequant(out.data_ptr(), rows.data_ptr(), rows.shape[0], k,
-                                                     GGUF_TYPE_IDS[kind], _stream(rows)))
+                                                     GGUF_DEQUANT_TYPE_IDS[kind], _stream(rows)))
     return out
 
 
@@ -2681,7 +2684,8 @@ def gguf_gather(ids: torch.Tensor, h0: int, h1: int, rows: torch.Tensor, row_bas
     t = ids.shape[0]
     out = torch.empty(t, (h1 - h0) * dim, dtype=torch.float16, device=ids.device)
     check("gguf_gather", lib().seventy_gguf_gather(out.data_ptr(), ids.data_ptr(), ids.shape[1], h0, h1, t,
-                                                   rows.data_ptr(), row_base, dim, GGUF_TYPE_IDS[kind], _stream(ids)))
+                                                   rows.data_ptr(), row_base, dim, GGUF_DEQUANT_TYPE_IDS[kind],
+                                                   _stream(ids)))
     return out
 
 

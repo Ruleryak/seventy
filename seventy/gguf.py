@@ -598,11 +598,17 @@ def nvfp4_blocks_to_modelopt(data: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """(packed uint8 [rows, k / 2], scales uint8 [rows, k / 16]) of NVFP4 rows data [rows, k / 64 * 36]: the layout of
     seventy.nvfp4.Nvfp4Weight and of the ModelOpt checkpoints (values 2i and 2i + 1 in the low and high halves of a
     byte; one E4M3 scale byte per 16 values). A GGUF block holds 4 scale bytes, then 32 bytes where byte 8s + j has
-    value j of sub-block s in its low half and value j + 8 in its high half. Only bits move: the scale bytes are the
-    same, and e2m1(code) * e4m3(scale) equals ggml's kvalues_mxfp4[code] * ue4m3(scale) / 2."""
+    value j of sub-block s in its low half and value j + 8 in its high half. Only bits move: e2m1(code) * e4m3(scale)
+    equals ggml's kvalues_mxfp4[code] * ue4m3(scale) / 2 for the scale bytes 0 to 0x7E that llama.cpp writes; other
+    bytes become the E4M3 byte of ggml's value as in nvfp4.from_gguf_blocks (0x7F gives 0, the sign bit is ignored,
+    0xFF raises ValueError)."""
     rows = data.shape[0]
     b = np.ascontiguousarray(data).reshape(rows, -1, 36)
     scales = b[:, :, :4].reshape(rows, -1)
+    if scales.size and int(scales.max()) >= 0x7F:
+        if bool((scales == 0xFF).any()):
+            raise ValueError("a GGUF NVFP4 scale byte is 0xFF: ggml reads it as 480, which E4M3 does not hold")
+        scales = np.where(scales == 0x7F, 0, scales & 0x7F).astype(np.uint8)
     q = b[:, :, 4:].reshape(rows, -1, 8)
     codes = np.concatenate((q & 0xF, q >> 4), axis=2).reshape(rows, -1)
     packed = (codes[:, 0::2] | (codes[:, 1::2] << 4)).astype(np.uint8)

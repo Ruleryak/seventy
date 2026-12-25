@@ -149,6 +149,7 @@ API server process ──requests/tokens──────┘
 | Norms, softmax, rotary, gates, logits | FP32 math |
 | NVFP4 weights | E2M1 with E4M3 scales per 16 values and an FP32 scale per tensor; dequantized to FP16 in the GEMM |
 | MXFP4 weights | E2M1 with an E8M0 scale per 32 values; on the tensor cores |
+| GGUF block weights | in their blocks on the exact GGUF kernels; NVFP4 blocks as NVFP4 weights of the same values (the scale bytes as ggml reads them), also where one projection fuses them with other types |
 | FP8 block weights | E4M3 with an E8M0 scale per 32 inputs |
 | BF16 weights | converted to FP16 at load |
 | Norm weights | FP32, the `1 + w` offset folded in at load |

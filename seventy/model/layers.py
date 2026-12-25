@@ -92,7 +92,9 @@ class Linear:
     Dense FP16 modules of checkpoints that ask for it (pack_dense: GGUF, whose dense tensors arrive dequantized) are
     kept packed for the dense GEMM kernel, which batches of up to 4 x SMALL_BATCH rows use (in parts of SMALL_BATCH)
     instead of cuBLAS; prefill unpacks them. Block-quantized GGUF weights stay in their blocks (GGUFCheckpoint.
-    gguf_part) for the int8 kernel; prefill dequantizes them to FP16.
+    gguf_part) for the int8 kernel; prefill dequantizes them to FP16. GGUF NVFP4 blocks become NVFP4 weights as stored
+    (nvfp4.from_gguf_blocks), also with quantize: a weight of NVFP4 blocks only takes the NVFP4 path above, NVFP4
+    blocks beside other GGUF types are a part of their own on the NVFP4 GEMM.
     """
 
     def __init__(
@@ -125,23 +127,33 @@ class Linear:
         self.gguf_native = False
         on_gpu = torch.device(device).type == "cuda" and dtype == torch.float16 and not keep_dense and not quantize
         if on_gpu and hasattr(ckpt, "gguf_part") and self._gguf(ckpt, sources, device, cols):
-            self.out_features = sum(w.n if isinstance(w, kernels.DenseWeight) else w.shape[0] for w, _, _ in self.gguf)
+            self.out_features = (self.gemm.n if self.gguf is None
+                                 else sum(_part_rows(w) for w, _, _ in self.gguf))
             return
         if (not quantized[0] and on_gpu and FP8_LINEAR and self._fp8(ckpt, sources, device, cols)):
             head = self.fp8.n if self.fp8 is not None else self.block.n
             self.out_features = head + (self.fp8_tail.n if self.fp8_tail is not None else 0)
             return
         pieces = []
+        stored = quantize and torch.device(device).type == "cuda" and dtype == torch.float16 and hasattr(
+            ckpt, "gguf_part")
         for s in sources:
             n = ckpt.out_rows(s.module)
             for r in s.rows or ((0, n),):
                 if quantized[0]:
                     self.parts.append(ckpt.nvfp4_part(s.module, rows=r, cols=cols).to(device))
+                    continue
+                part = ckpt.gguf_part(s.module, rows=r, cols=cols) if stored else None
+                if part is not None and part[1] == "NVFP4":
+                    pieces.append(nvfp4.from_gguf_blocks(to_device(torch.from_numpy(part[0]), device)))
+                    self.gguf_native = True
                 else:
                     pieces.append(ckpt.linear_part(s.module, rows=r, cols=cols))
         if pieces and quantize and torch.device(device).type == "cuda" and dtype == torch.float16 \
                 and pieces[0].shape[1] % 64 == 0:
-            self.gemm = nvfp4.pack_for_gemm([nvfp4.quantize(to_device(_to_dtype(p, dtype), device)) for p in pieces])
+            self.gemm = nvfp4.pack_for_gemm([p if isinstance(p, Nvfp4Weight)
+                                             else nvfp4.quantize(to_device(_to_dtype(p, dtype), device))
+                                             for p in pieces])
         elif pieces:
             self.dense = to_device(_to_dtype(torch.cat(pieces), dtype), device)
             if DENSE_Q8 and on_gpu and self._q8(self.dense):
@@ -179,7 +191,9 @@ class Linear:
     def _gguf(self, ckpt, sources: list[Source], device, cols) -> bool:
         """Keep the weight in its GGUF blocks (GGUFCheckpoint.gguf_part): one part per run of source row ranges of the
         same type; a row range that is not block-quantized (such as the BF16 gate rows a and b of the Flash-Next Gated
-        DeltaNet projection) is an FP16 part (type "F16"). False, and nothing kept, when no part is block-quantized."""
+        DeltaNet projection) is an FP16 part (type "F16"). NVFP4 blocks become an NVFP4 GemmWeight as stored (type
+        "NVFP4", nvfp4.from_gguf_blocks); when that is the only part, it is self.gemm (the NVFP4 path) and self.gguf
+        stays None. False, and nothing kept, when no part is block-quantized."""
         from ..ops.kernels import GGUF_TYPE_IDS
 
         parts = []
@@ -187,7 +201,7 @@ class Linear:
             n = ckpt.out_rows(s.module)
             for r in s.rows or ((0, n),):
                 part = ckpt.gguf_part(s.module, rows=r, cols=cols)
-                if part is None or part[1] not in GGUF_TYPE_IDS or part[2] % 32:
+                if part is None or (part[1] not in GGUF_TYPE_IDS and part[1] != "NVFP4") or part[2] % 32:
                     part = (ckpt.linear_part(s.module, rows=r, cols=cols), "F16", None)
                 parts.append(part)
         if all(kind == "F16" for _, kind, _ in parts):
@@ -208,6 +222,9 @@ class Linear:
                 if w.is_cuda and w.shape[1] % 64 == 0:
                     w = kernels.DenseWeight(w)
                 self.gguf.append((w, kind, w.k if isinstance(w, kernels.DenseWeight) else w.shape[1]))
+            elif kind == "NVFP4":
+                self.gguf.append((nvfp4.pack_for_gemm([nvfp4.from_gguf_blocks(to_device(torch.from_numpy(x), device))
+                                                       for x in d]), kind, k))
             else:
                 w = to_device(torch.from_numpy(np.concatenate(d) if len(d) > 1 else d[0]), device)
                 if (kind == "Q8_0" and w.is_cuda and w.shape[0] % 32 == 0
@@ -221,9 +238,12 @@ class Linear:
                 elif kind in kernels.GGUF_PLANAR and w.is_cuda and kernels.gguf_gemv_fits(kind, k):
                     w, kind = kernels.gguf_planar(w, kind), kernels.GGUF_PLANAR[kind]
                 self.gguf.append((w, kind, k))
-        self.gguf_exact = [kind != "F16" and torch.device(device).type == "cuda"
+        if len(self.gguf) == 1 and self.gguf[0][1] == "NVFP4":
+            self.gemm, self.gguf = self.gguf[0][0], None
+            return True
+        self.gguf_exact = [kind not in ("F16", "NVFP4") and torch.device(device).type == "cuda"
                            and kernels.gguf_exact(kind, k, "dense weights", INT8_PATH) for _, kind, k in self.gguf]
-        if GGUF_INT8 and any(kind != "F16" and kernels.GGUF_INT8_DENSE_TABLE.get((kind, w.shape[0], k))
+        if GGUF_INT8 and any(kind not in ("F16", "NVFP4") and kernels.GGUF_INT8_DENSE_TABLE.get((kind, w.shape[0], k))
                              for w, kind, k in self.gguf):
             kernels.gguf_row_plan(1, torch.device(device))
         return True
@@ -254,6 +274,9 @@ class Linear:
     @staticmethod
     def _gguf_part(x: torch.Tensor, y: torch.Tensor, w, kind: str, k: int, exact: bool, col: int) -> int:
         """One part of _gguf_call into its columns of y from col; returns the next part's first column."""
+        if kind == "NVFP4":
+            y[:, col : col + w.n] = kernels.nvfp4_gemm(x, w)
+            return col + w.n
         if kind == "F16":
             rows = w.n if isinstance(w, kernels.DenseWeight) else w.shape[0]
             if isinstance(w, kernels.DenseWeight) and x.shape[0] <= 64:
@@ -311,11 +334,13 @@ class Linear:
         for r in range(0, x.shape[0], GGUF_ROWS):
             col = 0
             for w, kind, k in self.gguf:
-                rows = w.n if isinstance(w, kernels.DenseWeight) else w.shape[0]
+                rows = _part_rows(w)
                 part = y[r : r + GGUF_ROWS, col : col + rows]
                 if kind == "F16":
                     dense = kernels.dense_unpack(w) if isinstance(w, kernels.DenseWeight) else w
                     part.copy_(x[r : r + GGUF_ROWS].float() @ dense.float().T)
+                elif kind == "NVFP4":
+                    part.copy_(kernels.nvfp4_gemm(x[r : r + GGUF_ROWS], w))
                 else:
                     kernels.gguf_gemv(x[r : r + GGUF_ROWS], w, kind, k, part)
                 col += rows
@@ -381,6 +406,7 @@ class Linear:
             return self.dense
         if self.gguf is not None:
             return torch.cat([(kernels.dense_unpack(w) if isinstance(w, kernels.DenseWeight) else w) if kind == "F16"
+                              else kernels.nvfp4_gemm_dequantize(w) if kind == "NVFP4"
                               else kernels.gguf_dequant(w, kind, k) for w, kind, k in self.gguf])
         if self.packed is not None:
             return kernels.dense_unpack(self.packed)
@@ -448,6 +474,11 @@ class Linear:
             return y if out is None else out.copy_(y)
         y = F.linear(kernels.pad_rows(x), self.weight())[: x.shape[0]]
         return y if out is None else out.copy_(y)
+
+
+def _part_rows(w) -> int:
+    """Output rows of a part of Linear.gguf: a DenseWeight or GemmWeight (n), or GGUF blocks or FP16 values (rows)."""
+    return w.n if isinstance(w, (kernels.DenseWeight, GemmWeight)) else w.shape[0]
 
 
 def _to_dtype(t: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:

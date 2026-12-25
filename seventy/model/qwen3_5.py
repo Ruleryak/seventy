@@ -52,9 +52,12 @@ HEAD_PATH = "it loads in FP16 (two bytes a value)"
 
 def gguf_head(ckpt, module: str, v0: int, v1: int, dtype, device):
     """The LM head rows v0 .. v1 kept in their GGUF blocks (a Linear for the exact GGUF kernel, see
-    Linear.gguf_logits), or None when the checkpoint is not GGUF, the head is not block-quantized or the kernel does
-    not take its rows (reported: HEAD_PATH)."""
+    Linear.gguf_logits; NVFP4 blocks: the NVFP4 GemmWeight as stored, as the head of an NVFP4 checkpoint), or None when
+    the checkpoint is not GGUF, the head is not block-quantized or the kernel does not take its rows (reported:
+    HEAD_PATH)."""
     kind = ckpt.gguf_type(module) if hasattr(ckpt, "gguf_type") else None
+    if kind == "NVFP4" and torch.device(device).type == "cuda" and dtype == torch.float16:
+        return Linear(ckpt, [Source(module, ((v0, v1),))], dtype, device).gemm
     if (kind is None or kind not in kernels.GGUF_TYPE_IDS or torch.device(device).type != "cuda"
             or dtype != torch.float16 or not kernels.gguf_exact(kind, ckpt.shape(f"{module}.weight")[1],
                                                                  "the output head", HEAD_PATH)):

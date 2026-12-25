@@ -278,13 +278,14 @@ def gguf_expert_kinds(ckpt, prefix: str) -> dict[str, str] | None:
 
 def gguf_shared_linear(ckpt, module: str, device, rows: tuple[int, int] | None, cols: tuple[int, int] | None):
     """A GGUF weight of a type other than Q8_0 kept in its blocks (layers.Linear on the exact GGUF kernel, or
-    llama.cpp's int8 product for rows that kernel does not take: reported), or None for other weights."""
+    llama.cpp's int8 product for rows that kernel does not take: reported; NVFP4 blocks on the NVFP4 GEMM), or None
+    for other weights."""
     from .layers import Linear, Source
 
     if not hasattr(ckpt, "gguf_part") or ckpt.gguf_type(module) in (None, "Q8_0"):
         return None
     lin = Linear(ckpt, [Source(module, (rows,) if rows else None)], torch.float16, device, cols=cols)
-    return lin if lin.gguf is not None else None
+    return lin if lin.gguf is not None or lin.gemm is not None else None
 
 
 class GGUFLinearWeight:
