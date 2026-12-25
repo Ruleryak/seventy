@@ -224,8 +224,8 @@ Limits:
 - GGUF builds of Qwen, MiniCPM5, Mistral 5 Nano and Inkling 2 with experts in block types (also the i-quants, Nano's
   F16, ggml MXFP4 and NVFP4 blocks); NVFP4 checkpoints of the Qwen models and Inkling 2; Mistral's MXFP4 checkpoint
   of Nano. Also with `--expert-compute cpu`.
-- Refused: GGUF float experts that load converted (F32, BF16; Qwen, MiniCPM5 and Inkling 2 also F16), NVFP4
-  checkpoints with CSF-coded scales.
+- Refused: GGUF float experts that load converted (F32, BF16; Qwen, MiniCPM5 and Inkling 2 also F16), NVFP4 experts
+  of Qwen GGUF builds (their gate and up tensors load as one NVFP4 stack), NVFP4 checkpoints with CSF-coded scales.
 - One V100, `--expert-offload 0.5`, tokens/s in host memory / `--expert-disk 0.5` / `1`: Inkling 2 Mini NVFP4
   22.2 / 2.6 / 1.4; Mistral 5 Nano UD-IQ2_XXS 36.8 / 3.4 / 1.15 (an SSD mirror that reads 0.6 to 0.75 GB/s).
 - The replies are the same; decoding is as fast as the disk reads (`seventy:expert_disk_read_bytes_total`).
