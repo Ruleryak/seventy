@@ -2,8 +2,14 @@
 of its window, and the KV rows of its tokens) equals the state of a cold prefill of the same tokens in the same steps,
 for a branch entry, and for the prompt snapshot of a request that resumed from a branch entry or from a final entry;
 the greedy tokens and log probabilities of a resumed request equal those of a cold request in the same steps; against
-an engine without a prefix cache (other step sizes) the first token has the same log probabilities, and greedy tokens
-differ only after a near tie.
+an engine without a prefix cache (other step sizes) the greedy tokens differ only after a near tie.
+
+Against other step sizes the log probabilities are not compared: another step shape (other prefill chunks, the last
+prompt token in a decode row instead of the prefill's last row) moves the first token's log probabilities by 0.1 to
+1.2 on Qwen4-35B-A3B NVFP4 with or without the prefix cache, and 0.2 on MiniCPM5 with its DSpark drafter. A forward
+pass in FP32 whose blocks only read and write FP16 values is already 1.06 from the FP32 pass on a 3,041-token code
+prompt (Qwen4-35B-A3B), so no FP16 engine meets a tighter bound there on any layout. Such a bound measures the FP16
+numerics of the step shape, not the cache; decode accuracy is measured against FP32 references instead.
 
 The engine runs in this process (tensor parallel ranks as worker processes); the checks read rank 0. It starts with
 REQUEST_STEPS, so that the decode steps of a request (plain or verify, and the verify rows) depend on the requests
@@ -50,9 +56,6 @@ SAME_STEPS_TOLERANCE = 0.0
 """Largest error of an entry's tensors against a cold prefill in the same steps: the same steps give the same sums, so
 the tensors are equal bit for bit."""
 OUT = 16
-LOGPROB_TOLERANCE = 0.15
-"""Largest difference of the first token's top log probabilities against other step sizes (the exact checks are those
-against the same steps)."""
 NEAR_TIE = 1.0
 """The greedy token may differ from the uncached one when the uncached top two candidates are this close (log
 probability)."""
@@ -144,13 +147,10 @@ def chunks_of(eng, tokens: int):
         eng.scheduler.prefill_budget = keep
 
 
-def same_first_token(got, want) -> None:
-    """The log probabilities of the first token's top candidates agree, and the greedy tokens are equal up to the end or
-    up to a near tie of the uncached top two."""
+def same_greedy_tokens(got, want) -> None:
+    """The greedy tokens are equal up to the end or up to a near tie of the uncached top two (other step sizes: the log
+    probabilities are not compared, see the module text)."""
     (got_tokens, got_lp), (want_tokens, want_lp) = got, want
-    top = dict(want_lp[0].top)
-    diffs = [abs(lp - top[t]) for t, lp in got_lp[0].top if t in top]
-    assert diffs and max(diffs) <= LOGPROB_TOLERANCE, (got_lp[0].top[:5], want_lp[0].top[:5])
     n = next((i for i, (a, b) in enumerate(zip(got_tokens, want_tokens)) if a != b), None)
     if n is not None:
         gap = want_lp[n].top[0][1] - want_lp[n].top[1][1]
@@ -242,7 +242,7 @@ def test_a_resumed_request_equals_a_cold_one_in_the_same_steps(engine, through):
     decode step. A cold request with prefill steps of len(doc) - 1 tokens runs the same steps as one that resumed at
     len(doc) - 1: the same prompt snapshot and the same greedy output, bit for bit (two cold runs in the same steps are
     equal too); after a final entry the KV rows before len(doc) - 1 are the same. An engine without a prefix cache
-    (other steps) gives the first token's log probabilities and the same greedy tokens up to a near tie."""
+    (other steps) gives the same greedy tokens up to a near tie."""
     doc = tokens({"branch": 10, "snapshot": 11, "final": 12}[through], DOC)
     prompt = doc + [30003] + tokens(4, 40)
     upto = DOC - 1 if through == "final" else None
@@ -271,7 +271,7 @@ def test_a_resumed_request_equals_a_cold_one_in_the_same_steps(engine, through):
     assert max(err.values()) <= SAME_STEPS_TOLERANCE, {k: v for k, v in err.items() if v}
     if through != "final":
         assert got == same_steps
-    same_first_token(got, want)
+    same_greedy_tokens(got, want)
 
 
 def test_a_prompt_with_the_prefix_cache_on_gives_the_uncached_output(engine):
@@ -281,4 +281,4 @@ def test_a_prompt_with_the_prefix_cache_on_gives_the_uncached_output(engine):
     prompt = tokens(20, DOC) + [30004] + tokens(21, 40)
     want = uncached(engine, prompt, 8, 20)
     got = cold(engine, prompt, 8, 20)
-    same_first_token(got, want)
+    same_greedy_tokens(got, want)
