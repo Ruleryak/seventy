@@ -1833,6 +1833,44 @@ def test_a_plan_without_the_mtp_drafter_leaves_out_the_mtp_layer(cache):
     assert own > 0 and with_mtp["weights"] - plain["weights"] == layer // 4 + own
 
 
+def test_the_engine_check_counts_the_weights_of_the_plan(cache, monkeypatch):
+    """The engine's weights check (engine._check_weights_fit) counts the weights of a start by the rule of the panel's
+    first plan (memory.start_weights): without the MTP drafter it leaves out the MTP layer (1.75 GiB in Mistral's
+    checkpoint of Nano), with it the drafter's own copies are added, and --no-vision leaves out the vision tower. On
+    one V100 with --expert-offload 0.6 --expert-compute cpu, the check counted the MTP layer: 32.4 GiB of weights
+    instead of the plan's 30.6 GiB."""
+    import torch
+    from types import SimpleNamespace
+
+    from seventy.engine import distributed, engine
+
+    nano = skeleton(NANO, cache)
+    cfg = load_config(nano)
+    inv = hardware.Inventory(**{**fake_inventory().__dict__, "cpu_experts": True})
+    seen = []
+    monkeypatch.setattr(memory, "available_host_memory", lambda: 1 << 40)
+    monkeypatch.setattr(distributed, "memory_cap", lambda i, utilization, limit: 1 << 30)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda i: SimpleNamespace(total_memory=1 << 30))
+    monkeypatch.setattr(memory, "weights_shortage", lambda per_gpu, *a, **k: seen.append(per_gpu) or "short")
+    cases = (([0], 0.6, "cpu", None, True), ([0], 0.6, "cpu", None, False), ([0], 0.6, "cpu", "mtp", True),
+             ([0, 1, 2, 3], 0.0, "gpu", None, True), ([0, 1, 2, 3], 0.0, "gpu", "mtp", True))
+    weights = []
+    for gpus, offload, compute, drafter, vision in cases:
+        s = Settings(model=str(nano), gpus=gpus, expert_offload=offload, expert_compute=compute, draft_model=drafter,
+                     vision=vision)
+        config = SimpleNamespace(model=str(nano), draft_model=drafter, expert_offload=offload,
+                                 expert_compute=compute, vision=vision)
+        with pytest.raises(RuntimeError, match="short"):
+            engine._check_weights_fit(config, gpus, cfg)
+        weights.append(planner.plan(s, inv)["weights"])
+        assert seen[-1] == weights[-1], (gpus, offload, drafter, vision)
+    layer = memory.mtp_layer_bytes(cfg, nano)
+    own = families.of(cfg).weight_growth(cfg, nano, 1, True) - families.of(cfg).weight_growth(cfg, nano, 1, False)
+    assert layer > 1.7 * 2**30 and weights[2] - weights[0] == layer + own
+    assert weights[0] - weights[1] == memory.vision_bytes(nano, families.of(cfg).vision_prefixes)
+    assert 30.5 * 2**30 < weights[0] < 30.8 * 2**30
+
+
 def test_the_overhead_before_a_start_is_the_most_of_the_measured_starts_with_nanos_workspace(cache):
     """Before a start measures it, the plan's memory outside the weights is the most that measured starts of the family
     on as many GPUs with the same drafter class left (memory.start_overhead: Mistral 5 Nano with its MTP layer on 4 GPUs

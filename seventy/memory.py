@@ -2341,6 +2341,27 @@ def weights_per_gpu(cfg: ModelConfig, total: int, tp: int, path: str | Path | No
     return total // tp + tied_head_bytes(cfg, tp) + families.of(cfg).weight_growth(cfg, path, tp, mtp, routed)
 
 
+def start_weights(cfg: ModelConfig, total: int, tp: int, path: str | Path, mtp: bool = False,
+                  vision: bool = True) -> int:
+    """GPU bytes of the weights that a start loads on each of tp GPUs from the model folder path, before the weight
+    options and a DFlash2 or DSpark drafter: total (the bytes of all GPUs together of offload_split) by
+    weights_per_gpu, less the tensors that the engine does not load: those of unloaded_bytes, the vision tower
+    without vision (vision_bytes) and the MTP layer without the MTP drafter (mtp_layer_bytes: 1.75 GiB in Mistral's
+    checkpoint of Mistral 5 Nano). With the MTP drafter (mtp) the drafter in the model's own drafter file
+    (own_drafter_bytes, Family.own_drafter_growth) and in a separate GGUF file (Family.gguf_mtp_bytes) are added. The
+    rule of the engine's weights check (engine._check_weights_fit) and of the panel's first plan (panel.planner)."""
+    from . import families
+
+    fam = families.of(cfg)
+    weights = weights_per_gpu(cfg, total, tp, path, mtp) - unloaded_bytes(cfg, path) // tp
+    if not vision and cfg.vision is not None:
+        weights -= vision_bytes(path, fam.vision_prefixes) // tp
+    if not mtp:
+        return weights - mtp_layer_bytes(cfg, path) // tp
+    return (weights + own_drafter_bytes(path) // (1 if fam.own_drafter_whole else tp)
+            + fam.own_drafter_growth(cfg, path) + fam.gguf_mtp_bytes(path) // tp)
+
+
 CAP_NOTE = " that the memory cap allows (--gpu-memory, --gpu-memory-utilization)"
 """The words that a shortage message adds to the GPU's memory when a cap sets it."""
 

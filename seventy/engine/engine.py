@@ -283,9 +283,11 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
     outside the weights of measured starts and the least activation reserve, or the reserve set by hand), are larger
     than the memory cap of the smallest GPU (distributed.memory_cap: its memory, at most --gpu-memory, times
     --gpu-memory-utilization): the load or the first prompt step would end in a CUDA out-of-memory error. The weights
-    take about the size of the checkpoint files, less the experts kept in host memory (--expert-offload), plus the copy
-    of the output head of a model with tied embeddings and the parts that every GPU holds (memory.weights_per_gpu, the
-    rule of the panel's first plan); a DFlash2 or DSpark drafter takes memory.drafter_gpu_bytes on each GPU. With
+    take about the size of the checkpoint files, less the experts kept in host memory (--expert-offload) and the
+    tensors that the start does not load (the MTP layer without the MTP drafter, the vision tower with --no-vision),
+    plus the copy of the output head of a model with tied embeddings and the parts that every GPU holds
+    (memory.start_weights, the rule of the panel's first plan) and a loop adapter (memory.loop_adapter_bytes); a
+    DFlash2 or DSpark drafter takes memory.drafter_gpu_bytes on each GPU. With
     offload, host memory holds the offloaded experts and the ones that take turns in the GPU slots
     (memory.expert_host_share; in the layers that the CPU computes, memory.cpu_expert_layers, those of their GPU
     expert pool), and each GPU keeps two banks of its host experts for prefill (moe.PrefillStage). The host-memory
@@ -305,9 +307,8 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
     pool_layers = layers.pool if layers and not getattr(config, "expert_disk", 0.0) else frozenset()
     need, host = memory.offload_split(config.model, cfg, len(devices), offload,
                                       cpu_layers=layers.cpu if layers else frozenset(), pool_layers=pool_layers)
-    if not getattr(config, "vision", True):
-        need -= memory.vision_bytes(config.model, families.of(cfg).vision_prefixes)
-    elif getattr(config, "vision_precision", "fp16") == "fp32":
+    vision = getattr(config, "vision", True)
+    if vision and getattr(config, "vision_precision", "fp16") == "fp32":
         fam = families.of(cfg)
         need += memory.vision_fp32_growth(config.model, fam.vision_prefixes, len(devices), fam.vision_whole)
     disk = getattr(config, "expert_disk", 0.0)
@@ -346,10 +347,10 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
     if drafter:
         head = memory.head_in_fp16(cfg, config.model, os.environ.get("SEVENTY_DENSE_Q8") == "1")
         own = memory.drafter_gpu_bytes(memory.drafter_config(config.draft_model), cfg, len(devices), head)
-    mtp_file = families.of(cfg).gguf_mtp_bytes(config.model) if config.draft_model == "mtp" else 0
-    need += mtp_file
-    drafter = drafter or mtp_file > 0
-    per_gpu = memory.weights_per_gpu(cfg, need, len(devices), config.model, config.draft_model == "mtp") + own
+    mtp = config.draft_model == "mtp"
+    drafter = drafter or (mtp and families.of(cfg).gguf_mtp_bytes(config.model) > 0)
+    per_gpu = (memory.start_weights(cfg, need, len(devices), config.model, mtp, vision)
+               + memory.loop_adapter_bytes(cfg) + own)
     utilization = getattr(config, "gpu_memory_utilization", 1.0)
     limit = getattr(config, "gpu_memory_limit", None)
     total = min(distributed.memory_cap(i, utilization, limit) for i in devices)

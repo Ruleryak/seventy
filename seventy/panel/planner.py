@@ -599,16 +599,7 @@ def _plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes:
                                                          cpu_layers=on_cpu, pool_layers=on_pool)
         else:
             gpu_total, host_experts = memory.offload_split(s.model, cfg, tp, offload, pool, on_cpu, on_pool)
-            weights = (memory.weights_per_gpu(cfg, gpu_total, tp, s.model, mtp)
-                       - memory.unloaded_bytes(cfg, s.model) // tp)
-            if not s.vision and cfg.vision is not None:
-                weights -= memory.vision_bytes(s.model, families.of(cfg).vision_prefixes) // tp
-            if mtp:
-                weights += (memory.own_drafter_bytes(s.model) // (1 if families.of(cfg).own_drafter_whole else tp)
-                            + families.of(cfg).own_drafter_growth(cfg, s.model))
-                weights += families.of(cfg).gguf_mtp_bytes(s.model) // tp
-            else:
-                weights -= memory.mtp_layer_bytes(cfg, s.model) // tp
+            weights = memory.start_weights(cfg, gpu_total, tp, s.model, mtp, s.vision)
         if s.draft_model and not mtp:
             weights += memory.drafter_gpu_bytes(memory.drafter_config(s.draft_model), cfg, tp,
                                                 memory.head_in_fp16(cfg, s.model, s.dense_q8))
