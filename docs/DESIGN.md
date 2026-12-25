@@ -312,8 +312,11 @@ The planner and the engine use one memory model. Per GPU:
   in the forms of the exact GPU kernels, split over two NUMA nodes. In decode steps a CUDA host function (captured in
   the graphs) runs the CPU layer on a side stream while the GPU computes its own picks; `moe_finish` adds all picks in
   the GPU's order. The CPU decodes each run of 32 values to the GPU's FP32 weights and rounds to FP16 where the GPU
-  does; only the order of FP32 sums and `expf`/`tanhf` differ. One worker per physical core of the first two NUMA
-  nodes. On several GPUs, each rank keeps its own experts and cores.
+  does; only the order of FP32 sums and the exp of the activations (`csrc/cpu/act_math.h`, which the GPU expert cache
+  compiles too) differ. Each row kernel is one function per type with its decoding inlined; in mode 0 the hidden
+  values come from a table of the FP16 up products. The libraries keep jumps inside 32-byte blocks (the JCC erratum
+  of Skylake to Cascade Lake). One worker per physical core of the first two NUMA nodes. On several GPUs, each rank
+  keeps its own experts and cores.
 - GPU expert cache of the CPU experts (`--expert-cache`; `seventy/ops/expert_pool.py`): the GPU share of a CPU layer
   is an LRU pool. A host thread fills slots on a copy stream, and the pool kernels compute with the CPU's numerics,
   so the output does not depend on which experts the pool holds. The store keeps a copy of each expert of the pool
