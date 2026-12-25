@@ -569,8 +569,9 @@ def test_the_cpu_computes_the_host_experts_of_gguf_builds_and_fp4_checkpoints(ca
     with it, host memory keeps no copies for the GPU slots in the layers that the CPU computes (the CPU path has none;
     memory.cpu_expert_layers, all or some of them), except in Nano's layers with a GPU expert pool, where it keeps
     every expert (the pool takes the whole GPU share and caches them; SEVENTY_CPU_EXPERT_POOL=off: only the offloaded
-    ones; a number of slots: those too), the GPU memory stays the same, and the measured profile is a profile of its
-    own."""
+    ones; a number of slots: those too); the GPU memory stays the same, except that a pool with slots in a layer of
+    NVFP4 experts keeps a second copy of the layer's row factors (memory.pool_factor_bytes: of all its experts); and the
+    measured profile is a profile of its own."""
     nano, inkling = skeleton(NANO, cache), skeleton(INKLING, cache)
     cfg = load_config(nano)
     assert models.check(nano).details["cpu_experts_family"] is True
@@ -603,17 +604,23 @@ def test_the_cpu_computes_the_host_experts_of_gguf_builds_and_fp4_checkpoints(ca
                             lambda path, cfg=None, cache=None: memory.CpuExpertLayers(cpu, moe, ("Q4_K",), cpu))
         cpu_path = planner.plan(one, inv)
         on_cpu = memory.routed_expert_bytes(nano, only=cpu)
-        assert cpu_path["errors"] == [] and cpu_path["weights"] == gpu_path["weights"] and 0 < on_cpu <= routed
+        factors = memory.pool_factor_bytes(nano, cpu)
+        assert factors == 512 * (4096 + 768) * 4 * len(cpu)
+        assert cpu_path["errors"] == [] and cpu_path["weights"] == gpu_path["weights"] + factors
+        assert 0 < on_cpu <= routed
         assert cpu_path["host_experts"] == int((routed - on_cpu) * (hosted + 16) / per_gpu + on_cpu)
         for pool, slots in (("off", 0), ("20", 20)):
             monkeypatch.setattr(memory, "CPU_EXPERT_POOL", pool)
-            assert planner.plan(one, inv)["host_experts"] == int((routed - on_cpu) * (hosted + 16) / per_gpu
-                                                                 + on_cpu * (hosted + slots) / per_gpu)
+            p = planner.plan(one, inv)
+            assert p["host_experts"] == int((routed - on_cpu) * (hosted + 16) / per_gpu + on_cpu * (hosted + slots)
+                                            / per_gpu)
+            assert p["weights"] == gpu_path["weights"] + (factors if slots else 0)
         monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "all")
         monkeypatch.setattr(memory, "cpu_expert_layers",
                             lambda path, cfg=None, cache=None: memory.CpuExpertLayers(cpu, moe, ("Q4_K",)))
-        assert planner.plan(one, inv)["host_experts"] == int((routed - on_cpu) * (hosted + 16) / per_gpu
-                                                             + on_cpu * hosted / per_gpu)
+        p = planner.plan(one, inv)
+        assert p["host_experts"] == int((routed - on_cpu) * (hosted + 16) / per_gpu + on_cpu * hosted / per_gpu)
+        assert p["weights"] == gpu_path["weights"]
     two = Settings(model=str(nano), gpus=[0, 1], expert_offload=0.5, expert_compute="cpu")
     assert planner.plan(two, inv)["errors"] == [] and "--expert-compute cpu" in " ".join(two.command())
     inv.cpu_experts = False
@@ -1838,7 +1845,7 @@ def test_the_engine_check_counts_the_weights_of_the_plan(cache, monkeypatch):
     first plan (memory.start_weights): without the MTP drafter it leaves out the MTP layer (1.75 GiB in Mistral's
     checkpoint of Nano), with it the drafter's own copies are added, and --no-vision leaves out the vision tower. On
     one V100 with --expert-offload 0.6 --expert-compute cpu, the check counted the MTP layer: 32.4 GiB of weights
-    instead of the plan's 30.6 GiB."""
+    instead of the plan's 30.6 GiB (and the GPU expert pool's copy of the row factors, memory.pool_factor_bytes)."""
     import torch
     from types import SimpleNamespace
 
@@ -1868,7 +1875,8 @@ def test_the_engine_check_counts_the_weights_of_the_plan(cache, monkeypatch):
     own = families.of(cfg).weight_growth(cfg, nano, 1, True) - families.of(cfg).weight_growth(cfg, nano, 1, False)
     assert layer > 1.7 * 2**30 and weights[2] - weights[0] == layer + own
     assert weights[0] - weights[1] == memory.vision_bytes(nano, families.of(cfg).vision_prefixes)
-    assert 30.5 * 2**30 < weights[0] < 30.8 * 2**30
+    pool = memory.pool_factor_bytes(nano, memory.cpu_expert_layers(nano, cfg).pool)
+    assert pool == 278_921_216 and 30.5 * 2**30 < weights[0] - pool < 30.8 * 2**30
 
 
 def test_the_overhead_before_a_start_is_the_most_of_the_measured_starts_with_nanos_workspace(cache):

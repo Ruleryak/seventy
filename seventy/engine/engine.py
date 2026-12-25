@@ -290,12 +290,13 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
     DFlash2 or DSpark drafter takes memory.drafter_gpu_bytes on each GPU. With
     offload, host memory holds the offloaded experts and the ones that take turns in the GPU slots
     (memory.expert_host_share; in the layers that the CPU computes, memory.cpu_expert_layers, those of their GPU
-    expert pool), and each GPU keeps two banks of its host experts for prefill (moe.PrefillStage). The host-memory
+    expert pool, which keeps a second copy of the row factors of NVFP4 experts on the GPU: memory.pool_factor_bytes),
+    and each GPU keeps two banks of its host experts for prefill (moe.PrefillStage). The host-memory
     check counts these experts, the n-gram tables, a GGUF embedding table and the logits buffer in page-locked memory
     (memory.host_memory, the rule of the panel's figure). When the copies of the GPU expert pool's experts make the
     host memory short (the available memory less memory.CPU_POOL_SPARE) and the start fits without them, the pool
-    turns off (memory.cpu_pool_off) with a note. An MTP drafter in a separate GGUF file (Family.gguf_mtp_bytes) counts
-    as a drafter."""
+    turns off (memory.cpu_pool_off) with a note, and the weights are those without the pool. An MTP drafter in a
+    separate GGUF file (Family.gguf_mtp_bytes) counts as a drafter."""
     offload = getattr(config, "expert_offload", 0.0)
     if not 0.0 <= offload <= 1.0:
         raise RuntimeError(f"--expert-offload is a share of the experts from 0 to 1, not {offload}")
@@ -324,7 +325,8 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
         free = memory.available_host_memory()
         if (pool_layers and free is not None
                 and pinned.total + table > free - memory.CPU_POOL_SPARE):
-            _, host_alone = memory.offload_split(config.model, cfg, len(devices), offload, cpu_layers=layers.cpu)
+            need_alone, host_alone = memory.offload_split(config.model, cfg, len(devices), offload,
+                                                          cpu_layers=layers.cpu)
             ram_alone, _, files_alone = memory.expert_disk_split(config.model, cfg, len(devices), offload, disk,
                                                                  host=host_alone)
             pinned_alone = memory.host_memory(config.model, cfg, ram_alone, streams, drafts)
@@ -335,6 +337,7 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
                                  f"experts with its own kernels (as with --expert-cache off)")
                 memory.cpu_pool_off()
                 ram, in_files, pinned = ram_alone, files_alone, pinned_alone
+                need = need_alone
         if free is not None and pinned.total + table > free:
             files = f", {in_files / 2**30:.1f} GiB stay in the model files" if disk else ""
             raise RuntimeError(f"--expert-offload {offload} keeps about {ram / 2**30:.1f} GiB of "
