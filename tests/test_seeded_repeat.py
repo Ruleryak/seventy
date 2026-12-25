@@ -1,6 +1,6 @@
 """Gate: under strict seeded conditions a reply repeats. The same chat request with an image, greedy or with the same
 seed, on the same number of GPUs (1 to 4), gives the same tokens in two requests of one engine start and in a second
-engine start, with the FP16 vision tower and, for Mistral 5 Nano, the FP32 one (SEVENTY_VISION_FP32=1). No drafter;
+engine start, with the FP16 vision tower and, for Mistral 5 Nano, the FP32 one (vision_precision fp32). No drafter;
 the engine's defaults otherwise (prefix cache on). Models: SEVENTY_TEST_INKLING_MODEL, SEVENTY_TEST_NANO_MODEL,
 SEVENTY_TEST_QWEN4_MODEL (no defaults: a missing variable skips its cases). A model that does not fit on a number of
 GPUs skips that number with the engine's reason. SEVENTY_TEST_REPEAT_OUT (a folder) keeps the tokens of each case
@@ -8,6 +8,7 @@ as JSON. Identity across GPU counts is a separate property and not part of this 
 
 import io
 import os
+import re
 import signal
 from queue import Empty
 
@@ -23,7 +24,11 @@ pytestmark = [pytest.mark.gpu, pytest.mark.model, pytest.mark.slow,
 MODELS = {"inkling": "SEVENTY_TEST_INKLING_MODEL", "nano": "SEVENTY_TEST_NANO_MODEL",
           "qwen4": "SEVENTY_TEST_QWEN4_MODEL"}
 FP32_VISION = {"nano"}
-"""Models whose vision tower has an FP32 path (SEVENTY_VISION_FP32, seventy/model/pixtral.py)."""
+"""Models whose vision tower has an FP32 path (--vision-precision fp32: the family's vision_precisions)."""
+NO_FIT = re.compile(r"^(the model and the drafter do|the model does) not fit on \d+ GPUs?: |"
+                    r"^not enough GPU memory for the activations: ")
+"""The engine's refusals of a start that needs more GPU memory than the GPUs have (RuntimeError of
+seventy.memory.weights_shortage, load_shortage and activation_shortage)."""
 TOKENS = 128
 TEXT = "Describe this picture: the shapes, their colors and where they are. Then count the bars."
 CASES = {"greedy": dict(temperature=0.0), "seeded": dict(temperature=1.0, top_k=0, seed=1234)}
@@ -76,23 +81,16 @@ def image_prompt(path: str):
 def engine_start(path: str, gpus: int, fp32: bool, queue) -> None:
     """One engine start in this process: each case twice, one request after the other. Puts {case: [tokens, tokens]}
     on the queue, or ("skip", reason) when the model does not fit on the GPUs."""
-    if fp32:
-        os.environ["SEVENTY_VISION_FP32"] = "1"
     os.environ.pop("SEVENTY_SPEC_PLAIN", None)
     from seventy.engine.engine import Engine, EngineConfig
     from seventy.engine.sampling import SamplingParams
 
     try:
-        if fp32:
-            from seventy.model import pixtral
-
-            if not getattr(pixtral, "VISION_FP32", False):
-                queue.put(("skip", "this build has no FP32 vision tower (SEVENTY_VISION_FP32)"))
-                return
         try:
-            eng = Engine(EngineConfig(model=str(path), max_num_seqs=2, max_model_len=8192, tensor_parallel=gpus))
-        except ValueError as e:
-            if "fit" in str(e) or "memory" in str(e):
+            eng = Engine(EngineConfig(model=str(path), max_num_seqs=2, max_model_len=8192, tensor_parallel=gpus,
+                                      vision_precision="fp32" if fp32 else "fp16"))
+        except (ValueError, RuntimeError) as e:
+            if NO_FIT.match(str(e)):
                 queue.put(("skip", f"does not fit on {gpus} GPUs: {e}"))
                 return
             raise
