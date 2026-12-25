@@ -14,6 +14,8 @@ from seventy.model.moe import Inkling2MoE
 
 HIDDEN, WIDTH, EXPERTS, TOP_K = 128, 64, 4, 2
 PREFIX = "model.llm.layers.0.mlp"
+EXPERT_TYPES = [kind for kind in gguf.BLOCKS if kind not in gguf.TABLE_TYPES]
+"""The GGUF types that routed experts can have (gguf.TABLE_TYPES are only tables)."""
 
 
 def _cfg():
@@ -220,17 +222,17 @@ def test_int8_products_take_the_decode_steps(monkeypatch, gate_up, down, scaled)
 def test_the_offload_rule_takes_the_types_of_the_gguf_kernels():
     """Every GGUF type that families.inkling2.gguf_expert_offloads keeps in blocks, other than NVFP4 (an NVFP4 stack),
     is a type of the GGUF kernels (kernels.GGUF_TYPE_IDS): the loader keeps those experts in their blocks. Float types
-    load as FP16 stacks."""
+    load as FP16 stacks. The types of gguf.TABLE_TYPES are not expert types (the reader refuses them as experts)."""
     from seventy.families.inkling2 import gguf_expert_offloads
     from seventy.ops import kernels
 
-    moved = [kind for kind in gguf.BLOCKS if gguf_expert_offloads(kind)]
-    assert set(gguf.BLOCKS) - set(moved) == {"F32", "F16", "BF16"}
+    moved = [kind for kind in EXPERT_TYPES if gguf_expert_offloads(kind)]
+    assert set(EXPERT_TYPES) - set(moved) == {"F32", "F16", "BF16"}
     assert all(kind in kernels.GGUF_TYPE_IDS for kind in moved if kind != "NVFP4")
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("kind", sorted(gguf.BLOCKS))
+@pytest.mark.parametrize("kind", sorted(EXPERT_TYPES))
 def test_the_loader_offloads_what_the_estimate_offloads(kind):
     """For each GGUF type that seventy reads, an Inkling 2 MoE layer on the GPU can keep its experts in host memory
     (Inkling2MoE.offloadable), as the memory estimate before a start moves them (no layer stays:

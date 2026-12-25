@@ -2239,15 +2239,16 @@ def gguf_gpu_bytes(tensors, fp16_tables: bool = False, fp16_names: tuple[str, ..
     second copy of the embedding table. fp16_tables (gguf_tables_on_gpu): the embedding table and the head are FP16 on
     the GPUs. fp16_names (gguf_fp16_names): tensors with one of these parts in their names are FP16 on the GPUs, except
     those of a type in fp16_keep (gguf_fp16_keep: Q8_0, kept as Q8_0P rows of k + k / 16 bytes padded to 16).
-    float_layers_whole (gguf_float_layers_whole): all routed experts of a layer with a float-type expert tensor are
-    FP16, also those of a block type."""
+    float_layers_whole (gguf_float_layers_whole): all routed experts of a layer with a float-type expert weight are
+    FP16, also those of a block type (not for the F32 factors of NVFP4 experts, *_exps.scale)."""
     from .gguf import BLOCKS, FLOAT_TYPES
 
     gpu = host = 0
     names = set()
     tables = ("token_embd.weight", "output.weight")
     layer = lambda name: name.split(".")[1] if name.startswith("blk.") else None
-    whole = {layer(n) for n, _, k in tensors if "_exps" in n and k in FLOAT_TYPES} if float_layers_whole else set()
+    whole = ({layer(n) for n, _, k in tensors if n.endswith("_exps.weight") and k in FLOAT_TYPES} if float_layers_whole
+             else set())
     for name, dims, kind in tensors:
         names.add(name)
         values = 1

@@ -912,6 +912,14 @@ _LAYER.update({
     "ffn_down.weight": "mlp.down_proj.weight",
 })
 _EXPERTS = {"ffn_gate_exps.weight": "gate", "ffn_up_exps.weight": "up", "ffn_down_exps.weight": "down"}
+_EXPERT_SCALES = {"ffn_gate_exps.scale": "gate", "ffn_up_exps.scale": "up", "ffn_down_exps.scale": "down"}
+"""The F32 factor of each routed expert of a projection (one value per expert): llama.cpp's converter writes the
+ModelOpt weight_scale_2 of NVFP4 experts there, and llama.cpp multiplies the expert's product by it."""
+_INPUT_SCALES = ("ffn_gate_exps.input_scale", "ffn_up_exps.input_scale", "ffn_down_exps.input_scale")
+"""The ModelOpt input scales of NVFP4 experts (one value per expert). ggml defines the input scale of a product
+(ggml_mul_mat_id_ext) as a divisor of the input before the input is quantized and a factor of the product after it: the
+two cancel for the FP16 input of seventy's weight-only products. ggml's CPU and CUDA products do not read it. The loader
+does not read it either."""
 _VISION_BLOCK = {"ln1": "norm1", "ln2": "norm2", "attn_qkv": "attn.qkv", "attn_out": "attn.proj",
                  "ffn_up": "mlp.linear_fc1", "ffn_down": "mlp.linear_fc2"}
 """A vision projector block's tensors (v.blk.N.<key>) by their checkpoint names (model.visual.blocks.N.<value>)."""
@@ -992,6 +1000,8 @@ class GGUFCheckpoint:
         self._cache: dict[str, np.ndarray] = {}
         self.names_map: dict[str, tuple] = {}
         self.expert_map: dict[str, dict[str, Tensor]] = {}
+        self.expert_scale_map: dict[str, dict[str, Tensor]] = {}
+        unread: set[str] = set()
         self.slices: dict[str, tuple[str, int, int, int]] = {}
         self.row_views: dict[str, tuple[str, int, int]] = {}
         rank = int(m.get(a + "hyper_connection.low_rank", 0) or 0)
@@ -1019,6 +1029,10 @@ class GGUFCheckpoint:
                 self.names_map[base + _LAYER[suffix]] = (raw,)
             elif suffix in _EXPERTS:
                 self.expert_map.setdefault(base + "mlp.experts", {})[_EXPERTS[suffix]] = self.raw[raw]
+            elif suffix in _EXPERT_SCALES:
+                self.expert_scale_map.setdefault(base + "mlp.experts", {})[_EXPERT_SCALES[suffix]] = self.raw[raw]
+            elif suffix in _INPUT_SCALES:
+                unread.add(raw)
             elif suffix in ("indexer.q_proj.weight", "indexer.k_proj.weight"):
                 q, k = f"blk.{block}.indexer.q_proj.weight", f"blk.{block}.indexer.k_proj.weight"
                 self.names_map[base + "self_attn.indexer.index_qk_proj.weight"] = (q, k)
@@ -1052,8 +1066,8 @@ class GGUFCheckpoint:
         known = {r for v in self.names_map.values() for r in v} | {r for r, *_ in self.slices.values()} | {
             r for r, *_ in self.row_views.values()} | {
             r for v in self.stacks.values() for r in v} | {"per_layer_token_embd.weight"} | {
-            "per_layer_token_embd.scale"} | self._skipped
-        experts = {id(t) for e in self.expert_map.values() for t in e.values()}
+            "per_layer_token_embd.scale"} | self._skipped | unread
+        experts = {id(t) for m in (self.expert_map, self.expert_scale_map) for e in m.values() for t in e.values()}
         unknown = sorted(r for r, t in self.raw.items() if r not in known and id(t) not in experts)
         if unknown:
             raise ValueError(f"GGUF tensors that seventy does not map: {unknown[:8]}")
@@ -1384,6 +1398,11 @@ class GGUFCheckpoint:
         """The routed experts of a MoE module ("...layers.N.mlp.experts"): {"gate", "up", "down": Tensor} with dims
         [k, n, experts] (ggml order), each expert's rows in their GGUF blocks."""
         return self.expert_map[module]
+
+    def expert_scales(self, module: str) -> dict[str, np.ndarray]:
+        """The factor of each routed expert of a MoE module's projections ({"gate", "up", "down": FP32 [experts]},
+        _EXPERT_SCALES), for the projections that have one."""
+        return {w: dequantize(t.data, t.type).reshape(-1) for w, t in self.expert_scale_map.get(module, {}).items()}
 
     def ple_table(self) -> Tensor:
         """The PLE n-gram table [rows, dim] in its GGUF blocks."""
