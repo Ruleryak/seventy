@@ -64,7 +64,7 @@ def engine(n: int, shared: bool) -> tuple[Engine, list[Request]]:
     eng.drafter = None
     eng.stats = defaultdict(int)
     eng.runner = Runner(reqs, shared)
-    eng.scheduler = SimpleNamespace(finish=lambda r, reason: None)
+    eng.scheduler = SimpleNamespace(finish=lambda r, reason: None, capacity=1 << 40)
     return eng, reqs
 
 

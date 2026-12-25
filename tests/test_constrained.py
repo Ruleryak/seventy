@@ -132,7 +132,7 @@ def stand_in(s, model: Adversary, k: int = 3) -> Engine:
     def finish(r, reason):
         r.status, r.finish_reason = Status.FINISHED, reason
 
-    eng.scheduler = SimpleNamespace(finish=finish)
+    eng.scheduler = SimpleNamespace(finish=finish, capacity=1 << 40)
     return eng
 
 
