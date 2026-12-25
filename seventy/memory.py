@@ -1892,18 +1892,32 @@ def _bank_arrays(path: str | Path, cfg: ModelConfig, padding: bool = False) -> d
 def gguf_bank_arrays(tensors, cfg: ModelConfig, kept: frozenset[int] = frozenset(),
                      padding: bool = False) -> dict[tuple[int, str], int]:
     """_bank_arrays of the tensors (name, dims, type, bytes) of a GGUF model's files; kept: the layers whose experts
-    stay on the GPUs."""
+    stay on the GPUs. In a family with Family.gguf_float_layers_whole, all projections of a layer with a float-type
+    expert tensor count as FP16 stacks (two bytes a value), as moe.MoE._load_gguf_float loads them."""
+    from . import families
+    from .gguf import FLOAT_TYPES
+
     out: dict[tuple[int, str], int] = {}
 
     def add(layer: int, array: str, nbytes: int) -> None:
         if layer < cfg.text.num_layers and layer not in kept:
             out[layer, array] = out.get((layer, array), 0) + nbytes
 
-    for name, dims, kind, nbytes in tensors:
+    def expert_parts(name: str) -> list[str] | None:
         parts = name.split(".")
-        if not (len(parts) == 4 and parts[0] == "blk" and parts[2].endswith("_exps") and parts[3] == "weight"):
+        ok = len(parts) == 4 and parts[0] == "blk" and parts[2].endswith("_exps") and parts[3] == "weight"
+        return parts if ok else None
+
+    whole: set[int] = set()
+    if families.of(cfg).gguf_float_layers_whole:
+        whole = {int(name.split(".")[1]) for name, _, kind, _ in tensors if expert_parts(name) and kind in FLOAT_TYPES}
+    for name, dims, kind, nbytes in tensors:
+        parts = expert_parts(name)
+        if parts is None:
             continue
         layer = int(parts[1])
+        if layer in whole:
+            kind = "F16"
         if padding:
             add(layer, parts[2], gguf_gpu_stack_bytes(kind, dims) - nbytes if kind != "NVFP4" else 0)
         elif kind == "NVFP4":

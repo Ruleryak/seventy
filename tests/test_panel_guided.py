@@ -133,9 +133,10 @@ def test_the_guided_api_answers_for_a_model_of_the_scan(cache, tmp_path, monkeyp
 
 def test_guided_takes_the_share_of_experts_in_host_memory_that_the_models_page_shows(cache, monkeypatch):
     """A GPU count that holds the model only with experts in host memory ("ram" on the Models page) gets the same share
-    in Guided (planner.offload_share, one rule for both pages), so "Start with this" lands on a plan that starts; the
-    8-bit GGUF products of "speed" stay on with it (the int8 kernels read experts in host memory too). A count that
-    holds the model without it gets no share."""
+    in Guided (planner.offload_share, one rule for both pages), so "Start with this" lands on a plan that starts; for a
+    family of guided.GGUF_INT8_FAMILIES the 8-bit GGUF products of "speed" stay on with it (the int8 kernels read
+    experts in host memory too), and MiniCPM5, which is not one of them, keeps the exact products. A count that holds
+    the model without it gets no share."""
     from seventy.panel import planner
 
     cpm = skeleton(MINICPM5, cache)
@@ -154,6 +155,10 @@ def test_guided_takes_the_share_of_experts_in_host_memory_that_the_models_page_s
     inv = fake_inventory()
     row = planner.count_plans(str(cpm), None, inv)[0]
     assert row["state"] == "ram" and row["offload"] == planner.OFFLOAD_SHARES[0]
+    one = guided.derive(profile(cpm, gpus=1, priority="fast"), {**d, "weights": "gguf"}, inv)
+    assert d["family"] not in guided.GGUF_INT8_FAMILIES
+    assert one["expert_offload"] == row["offload"] and one["gguf_int8"] is False
+    monkeypatch.setattr(guided, "GGUF_INT8_FAMILIES", (d["family"],))
     one = guided.derive(profile(cpm, gpus=1, priority="fast"), {**d, "weights": "gguf"}, inv)
     assert one["expert_offload"] == row["offload"] and one["gguf_int8"] is True
     assert guided.derive(profile(cpm, gpus=4), d, inv)["expert_offload"] == 0.0

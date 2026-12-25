@@ -785,8 +785,9 @@ def test_inkling_gguf_experts_in_blocks_leave_the_gpu_and_fit_a_16_gb_gpu(cache,
     the check of host memory sees the experts there (Q8_0 rows padded to 16 bytes, as the loader pins them; the GPU
     keeps them so too, and the moved bytes are the padded ones). The two prefill banks are as large as the largest
     layer's host arrays (moe.PrefillStage; Q8_0 rows padded to 16 bytes, as the GPU keeps them), not the average
-    layer's, with the pointer tables of each layer (under a MiB). Float experts (FP16 on the GPU) move as well, at two
-    bytes a value, and their layer's extra loop slots count them."""
+    layer's, with the pointer tables of each layer (under a MiB); the GPU keeps the offload tables of each of the 24
+    layers too (memory.OFFLOAD_TABLE_BYTES). Float experts (FP16 on the GPU) move as well, at two bytes a value, and
+    their layer's extra loop slots count them."""
     from types import SimpleNamespace
 
     import torch
@@ -812,7 +813,7 @@ def test_inkling_gguf_experts_in_blocks_leave_the_gpu_and_fit_a_16_gb_gpu(cache,
         padded = routed + 12 * (q8_rows - sizes["Q8_0"])
         moved = int(padded * round(cfg.text.num_experts * offload) / cfg.text.num_experts)
         assert total == (memory.checkpoint_bytes(folder) - moved + banks
-                         + memory.loop_pool_bytes(folder, cfg, 1, offload))
+                         + memory.loop_pool_bytes(folder, cfg, 1, offload) + 24 * memory.OFFLOAD_TABLE_BYTES)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda index: SimpleNamespace(total_memory=V100_16))
     monkeypatch.setattr(memory, "available_host_memory", lambda: 64 << 30)
     start = lambda offload: SimpleNamespace(model=str(folder), draft_model=None, expert_offload=offload, vision=True)
@@ -841,7 +842,8 @@ def test_inkling_gguf_experts_in_blocks_leave_the_gpu_and_fit_a_16_gb_gpu(cache,
 def test_minicpm5_counts_its_prefill_banks(cache, tmp_path):
     """MiniCPM5's model links the prefill stage of Qwen35TextModel (moe.link_prefill_stage), so with
     --expert-offload the estimate counts its two banks: each as large as the largest layer's host arrays of each
-    projection (openbmb's Q4_K_M: Q6_K down projections in some layers, Q4_K in the others)."""
+    projection (openbmb's Q4_K_M: Q6_K down projections in some layers, Q4_K in the others), and the offload tables of
+    each layer (memory.OFFLOAD_TABLE_BYTES)."""
     from seventy import gguf
 
     assert families.of(load_config(skeleton(MINICPM5, cache))).prefill_banks
@@ -862,14 +864,16 @@ def test_minicpm5_counts_its_prefill_banks(cache, tmp_path):
     banks = memory.prefill_bank_bytes(folder, cfg, 1, 0.5)
     assert 0 <= banks - 2 * share * (2 * q4 + q6 + 3 * memory.BANK_PLACEHOLDER * cfg.text.num_experts) < 1 << 20
     total, _ = memory.offload_split(folder, cfg, 1, 0.5)
-    assert total == memory.checkpoint_bytes(folder) - int(memory.routed_expert_bytes(folder) * 0.5) + banks
+    tables = cfg.text.num_layers * memory.OFFLOAD_TABLE_BYTES
+    assert total == memory.checkpoint_bytes(folder) - int(memory.routed_expert_bytes(folder) * 0.5) + banks + tables
 
 
 def test_float_gguf_experts_move_at_two_bytes_a_value(tmp_path):
     """GGUF experts of a float type (openbmb's BF16 GGUF of MiniCPM5-15B-A2.5B) load as FP16 values, which
     --expert-offload moves as the experts of a BF16 checkpoint (moe.MoE._load_gguf_float): the estimate counts them
-    at two bytes a value, F32 too (memory.gguf_gpu_stack_bytes), on the GPUs and in host memory. In a folder with
-    float experts in one layer, the experts of every layer move."""
+    at two bytes a value, F32 too (memory.gguf_gpu_stack_bytes), on the GPUs and in host memory, with the offload
+    tables of each layer (memory.OFFLOAD_TABLE_BYTES). In a folder with float experts in one layer, the experts of
+    every layer move."""
     from seventy import gguf
 
     hidden, width, experts = 2048, 768, 160
@@ -895,7 +899,8 @@ def test_float_gguf_experts_move_at_two_bytes_a_value(tmp_path):
     share = memory.expert_host_share(cfg, 1, 0.5)
     total, host = memory.offload_split(bf16, cfg, 1, 0.5)
     banks = memory.prefill_bank_bytes(bf16, cfg, 1, 0.5)
-    assert host == int(gpu * share) and total == memory.checkpoint_bytes(bf16) - gpu // 2 + banks
+    tables = cfg.text.num_layers * memory.OFFLOAD_TABLE_BYTES
+    assert host == int(gpu * share) and total == memory.checkpoint_bytes(bf16) - gpu // 2 + banks + tables
     assert 0 <= banks - 2 * share * (3 * 2 * values + 3 * memory.BANK_PLACEHOLDER * experts) < 1 << 20
     mixed = folder("mixed", {i: "BF16" if i == 3 else "Q4_K" for i in range(1, 12)})
     assert families.of(cfg).gpu_expert_layers(mixed) == frozenset()
@@ -908,8 +913,9 @@ def test_a_layer_with_one_float_expert_projection_counts_all_its_experts_in_fp16
     """moe.MoE (the Qwen and MiniCPM5 families) loads a GGUF layer whose routed experts have one projection of a float
     type as FP16 stacks, its block-type projections dequantized (_load_gguf_float): the estimate counts all of that
     layer's experts at two bytes a value (Family.gguf_float_layers_whole), not the block projections at their block
-    size. A build whose routed experts are all of a float type has no expert that --expert-offload can move: the
-    model check, the plan and the start do not offer it (memory.can_offload)."""
+    size, on the GPUs and, with --expert-offload, in the moved bytes, in host memory and in the prefill banks (the
+    layer moves its FP16 stacks: moe.MoE._place_dense). A build whose routed experts are all of a float type moves
+    them too: the model check, the plan and the start offer --expert-offload for it (memory.can_offload)."""
     from seventy import gguf
 
     hidden, width, experts = 2048, 768, 160
@@ -936,10 +942,18 @@ def test_a_layer_with_one_float_expert_projection_counts_all_its_experts_in_fp16
     assert memory.gguf_gpu_bytes(layer)[0] == 2 * q4 + 2 * values
     cfg = load_config(mixed)
     assert memory.can_offload(cfg, mixed) and memory.can_offload(cfg, blocks)
+    share = memory.expert_host_share(cfg, 1, 0.5)
+    moved = 10 * 3 * q4 + 3 * 2 * values
+    total, host = memory.offload_split(mixed, cfg, 1, 0.5)
+    banks = memory.prefill_bank_bytes(mixed, cfg, 1, 0.5)
+    tables = cfg.text.num_layers * memory.OFFLOAD_TABLE_BYTES
+    assert host == int(moved * share) and total == memory.checkpoint_bytes(mixed) - moved // 2 + banks + tables
+    assert 0 <= banks - 2 * share * (3 * 2 * values + 3 * memory.BANK_PLACEHOLDER * experts) < 1 << 20
     floats = folder("floats", {i: ("BF16", "BF16") for i in range(1, 12)})
-    assert not memory.can_offload(cfg, floats)
+    assert memory.can_offload(cfg, floats)
     plan = planner.plan(Settings(model=str(floats), gpus=[0], expert_offload=0.5), fake_inventory())
-    assert any(e.startswith("only the NVFP4, MXFP4 or GGUF routed experts") for e in plan["errors"])
+    plain = planner.plan(Settings(model=str(floats), gpus=[0]), fake_inventory())
+    assert plan["errors"] == [] == plain["errors"] and plan["kv_tokens"] > plain["kv_tokens"]
 
 
 def test_dense_q8_has_a_probe_and_a_profile_of_its_own(cache, tmp_path, monkeypatch):
@@ -2093,7 +2107,7 @@ def test_eight_gpu_plans_say_that_8_gpus_are_not_tested(cache):
     assert eight["errors"] == [] and any("8 GPUs in tensor parallel are not tested" in w for w in eight["warnings"])
     four = planner.plan(Settings(model=str(ink), gpus=[0, 1, 2, 3]), fake_inventory(8))
     assert not any("not tested" in w for w in four["warnings"])
-    text = (Path(models.__file__).parents[2] / "docs" / "ADVANCED.md").read_text()
+    text = (Path(__file__).resolve().parents[1] / "docs" / "ADVANCED.md").read_text()
     assert "8 GPUs: only Inkling 2 Mini splits over 8 GPUs" in text
 
 
