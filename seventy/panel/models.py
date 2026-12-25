@@ -913,7 +913,7 @@ def gguf_twin(repo: str) -> str | None:
 MTP_FROM_GGML_ORG = ("qwen4exp", "nemochonk")
 """GGUF architectures whose builds without an MTP layer take the MTP file of ggml-org's GGUF repository of the base
 model (AtomicChat's Nano builds, for example, have none)."""
-INKLING_GGUF = ("inkling2_loop",)
+INKLING_GGUF = ("inkling2_loop", "inkling2")
 """GGUF architectures whose DSpark drafter file sits beside the model (gguf_drafter.InklingDraftGGUF)."""
 
 
@@ -964,6 +964,20 @@ def ggml_org_mtp(base: str, endpoint: str | None = None, token: str | None = Non
     return {"repo": guess, "file": next((n for n in found if "Q8_0" in n), found[0])} if found else None
 
 
+def gguf_header_reasons(meta: dict) -> list[str]:
+    """Why seventy cannot read a GGUF model file by the metadata of its header (the Hub check of a variant): an
+    architecture that no family reads, or the reason of the family of the architecture (Family.gguf_problem, which the
+    engine's check before loading gives too); empty when seventy reads it."""
+    from ..gguf import ARCHITECTURES
+
+    arch = meta.get("general.architecture")
+    if arch not in ARCHITECTURES:
+        return [f"GGUF architecture {arch!r}: seventy reads {', '.join(ARCHITECTURES)}"]
+    family = families.for_architecture(ARCHITECTURES[arch])
+    problem = family.gguf_problem(meta) if family is not None else None
+    return [problem] if problem else []
+
+
 def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, gpu_bytes: int = 0,
                       gpu_count: int = 0, tell=None, only: str | None = None) -> ModelInfo:
     """A GGUF repository (llama.cpp files, no config.json) before its download: its variants with their files and
@@ -974,7 +988,8 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
     for the configuration and the tokenizer (when that model has no config.json, as a GGUF repository, its own base
     model, and so on; then the base of the repository's RECOMMENDED entry; last, the repository of the same name
     without the GGUF ending, gguf_twin), and for Flash-Next a separate MTP file (in the repository, or ggml-org's of
-    the base model). seventy reads the GGUF architectures of gguf.ARCHITECTURES."""
+    the base model). seventy reads the GGUF architectures of gguf.ARCHITECTURES (gguf_header_reasons). With only, the
+    reasons of that variant are the check's reasons: the check refuses a variant that the engine cannot load."""
     from ..gguf import ARCHITECTURES
 
     from huggingface_hub import HfApi, HfFileSystem
@@ -1039,8 +1054,7 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
                 meta = meta or m
                 tensors += t
             arch = meta.get("general.architecture")
-            if arch not in ARCHITECTURES:
-                v["reasons"].append(f"GGUF architecture {arch!r}: seventy reads {', '.join(ARCHITECTURES)}")
+            v["reasons"] += gguf_header_reasons(meta)
             v["arch"] = arch
             v["gpu_bytes"], v["host_bytes"], unknown = _gguf_gpu_bytes(tensors, arch)
             if unknown:
@@ -1097,6 +1111,9 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
                         f"the Installed tab plans it with its drafter"))
         except UnsupportedModel as e:
             reasons += [r for r in e.reasons if r not in reasons]
+    asked = next((v for v in variants if v["name"] == only), None) if only is not None else None
+    if asked is not None:
+        reasons += [f"variant {asked['name']}: {r}" for r in asked["reasons"]]
     ok = not reasons and any(not v["reasons"] for v in variants)
     if not any(not v["reasons"] for v in variants) and variants:
         reasons.append("no variant of this repository can be read")

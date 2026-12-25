@@ -365,6 +365,17 @@ class Family:
         """The drafter of the model's own MTP layer (tokens drafts per step)."""
         raise ValueError(f"{self.name} models have no MTP drafter in seventy")
 
+    def gguf_problem(self, metadata: dict) -> str | None:
+        """Why the family's reader (gguf_checkpoint) cannot read a GGUF model file by the metadata of its header, or
+        None: an architecture that is not one of gguf_architectures. The engine's check before loading
+        (config.load_config) and the panel's Hub check of a GGUF variant (panel.models.gguf_header_reasons) give this
+        reason, so that both refuse the same files."""
+        arch = metadata.get("general.architecture")
+        if arch in self.gguf_architectures:
+            return None
+        return (f"the GGUF file's architecture {arch!r} is not one that seventy reads for {self.display_name} models "
+                f"({', '.join(self.gguf_architectures) or 'none'})")
+
     def gguf_checkpoint(self, path: Path):
         """The reader of a GGUF folder of one of the family's gguf_architectures (the methods of
         gguf.GGUFCheckpoint)."""

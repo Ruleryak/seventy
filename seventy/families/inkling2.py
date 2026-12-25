@@ -379,8 +379,13 @@ class Inkling2Family(Family):
 
     architectures = ("Inkling2LoopForConditionalGeneration", "Inkling2LoopForCausalLM")
     model_types = ("inkling2_loop", "inkling2_loop_text")
-    gguf_architectures = {"inkling2_loop": "Inkling2LoopForConditionalGeneration"}
+    gguf_architectures = {"inkling2_loop": "Inkling2LoopForConditionalGeneration",
+                          "inkling2": "Inkling2LoopForConditionalGeneration"}
+    """llama.cpp's inkling2_loop and the early inkling2 layout of Inkling 2 Mini (gguf_inkling2.EARLY_ARCHITECTURE)."""
     gguf_tables_on_gpu = True
+    gguf_fp16_names = tuple(f"loop_{m}_" for m in ("attn", "k", "v", "mlp"))
+    """The message controllers of an early inkling2 file, which can be in GGUF blocks: they load as FP32 values, as
+    the F32 controllers of inkling2_loop files (weight_growth counts them from 2 bytes per value)."""
     expert_disk = True
     disk_nvfp4 = True
     """The NVFP4 checkpoints keep offloaded experts in their stacked tensors, the MXFP8 layers too (read as FP16
@@ -724,8 +729,15 @@ class Inkling2Family(Family):
         visits = len(cfg.text.family_config.visits())
         return visits, visits
 
+    def gguf_problem(self, metadata: dict) -> str | None:
+        """Family.gguf_problem, and an inkling2 file without a looped core that its visits hold
+        (gguf_inkling2.early_problem)."""
+        from ..gguf_inkling2 import early_problem
+
+        return super().gguf_problem(metadata) or early_problem(metadata)
+
     def gguf_checkpoint(self, path: Path):
-        """gguf_inkling2.Inkling2GGUFCheckpoint (llama.cpp's inkling2_loop)."""
+        """gguf_inkling2.Inkling2GGUFCheckpoint (llama.cpp's inkling2_loop and the early inkling2 layout)."""
         from ..gguf_inkling2 import Inkling2GGUFCheckpoint
 
         return Inkling2GGUFCheckpoint(path)

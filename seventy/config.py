@@ -448,9 +448,9 @@ def load_config(path: str | Path, yarn_factor: float | None = None,
     (GGUF files and no safetensors) the config.json comes from the Hugging Face model, so its quantization_config
     (of that model's files) does not apply, the GGUF metadata sets the expert counts (gguf.config_overrides), and the
     vision tower comes from the folder's vision projector file (mmproj-*.gguf; without one, the model has none). A
-    GGUF architecture that the config.json's family does not read (the early "inkling2" files) raises
-    UnsupportedModel, and so do packed integer weights in the safetensors index (folder_packed_integer_reason),
-    whatever the configuration says.
+    GGUF model file that the config.json's family does not read (Family.gguf_problem: another architecture, or
+    llama.cpp's inkling2 architecture without a looped core) raises UnsupportedModel, and so do packed integer weights
+    in the safetensors index (folder_packed_integer_reason), whatever the configuration says.
     loop: (loop adapter file or folder, passes) for recurrent depth (loop_spec)."""
     from . import families
 
@@ -462,17 +462,17 @@ def load_config(path: str | Path, yarn_factor: float | None = None,
                 "Hugging Face Hub with them)" if is_gguf_folder(path) else "")
         raise UnsupportedModel([f"no config.json in {path}{hint}"])
     if is_gguf_folder(path):
-        from .gguf import config_overrides, model_architecture, vision_file
+        from .gguf import config_overrides, model_metadata, vision_file
 
         family = families.for_raw(raw)
         try:
-            arch = model_architecture(path)
+            meta = model_metadata(path)
             overrides = config_overrides(path)
         except (OSError, ValueError) as e:
             raise UnsupportedModel([f"the GGUF model file of {path} cannot be read: {e}"]) from None
-        if family is not None and arch is not None and arch not in family.gguf_architectures:
-            raise UnsupportedModel([f"the GGUF file's architecture {arch!r} is not one that seventy reads for "
-                                    f"{family.display_name} models ({', '.join(family.gguf_architectures) or 'none'})"])
+        problem = family.gguf_problem(meta) if family is not None and meta is not None else None
+        if problem is not None:
+            raise UnsupportedModel([problem])
         raw.pop("quantization_config", None)
         if vision_file(path) is None:
             raw["language_model_only"] = True

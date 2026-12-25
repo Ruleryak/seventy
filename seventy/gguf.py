@@ -294,11 +294,18 @@ def model_files(path: str | Path) -> tuple[list[Path], list[Path]]:
     return first + [f for f in main if f not in first], mtp
 
 
+def model_metadata(path: str | Path) -> dict | None:
+    """The metadata of the first model file of a GGUF folder (model_files), or None without one. A file that cannot
+    be read raises (OSError, ValueError)."""
+    main, _ = model_files(path)
+    return header(main[0]).metadata if main else None
+
+
 def model_architecture(path: str | Path) -> str | None:
     """The general.architecture of the first model file of a GGUF folder (model_files), or None without one. A
     file that cannot be read raises (OSError, ValueError)."""
-    main, _ = model_files(path)
-    return header(main[0]).metadata.get("general.architecture") if main else None
+    meta = model_metadata(path)
+    return meta.get("general.architecture") if meta is not None else None
 
 
 def config_overrides(path: str | Path) -> dict:

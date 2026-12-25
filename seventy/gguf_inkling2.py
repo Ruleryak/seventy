@@ -11,6 +11,15 @@ This undoes:
 - the cross-pass message queries, stored per core layer as blk.N.loop_msg_query [4, H] (query, key, value, MLP),
   where the checkpoint has two [2 x core, H] tensors (query and MLP queries; key and value queries).
 
+The early files of general.architecture inkling2 (EARLY_ARCHITECTURE: AtomicChat's Inkling-2-Mini Q4_K_M and Q5_K_M)
+come from the converter of llama.cpp pull request 32695 (https://github.com/ggml-org/llama.cpp/pull/32695, MIT
+License, conversion/inkling2.py and gguf-py/gguf/tensor_mapping.py at 6196d98). They hold the same checkpoint tensors
+in another layout (EARLY_LOOP, EARLY_CONTROLLERS): the metadata counts one block per layer visit (block_count 48 for
+the 24 layers: early_layers), the loop keys are num_loops, loop.core_start and loop.core_end (early_problem), the
+message controllers keep the checkpoint's module names (loop_attn_*, loop_k_*, loop_v_*, loop_mlp_*), and the two
+cross-pass query tensors are stored as the checkpoint has them (loop_res_query, loop_kv_res_query). The controllers
+can be in GGUF blocks; they load dequantized, as the F32 ones.
+
 The routed experts stay in their GGUF blocks (experts()): ffn_gate_up_exps (each expert's gate rows, then its up
 rows: the order that seventy uses) and ffn_down_exps, with the F32 companions ffn_*_exps.scale (one factor per expert)
 of the NVFP4 tensors. Norm weights are stored as they are (no 1 + w offset).
@@ -31,6 +40,13 @@ from .gguf import GGUFCheckpoint, GGUFFile, header, model_files, open_model, vis
 
 PREFIX = "model.llm."
 ARCHITECTURE = "inkling2_loop"
+EARLY_ARCHITECTURE = "inkling2"
+ARCHITECTURES = (ARCHITECTURE, EARLY_ARCHITECTURE)
+EARLY_LOOP = {"loop_res_query.weight": "middle_cycle_cross_pass_queries",
+              "loop_kv_res_query.weight": "middle_cycle_cross_pass_kv_queries"}
+"""The cross-pass query tensors of an early file by their checkpoint names (after model.llm.), stored as they are."""
+EARLY_CONTROLLERS = ("attn", "k", "v", "mlp")
+"""The checkpoint modules of the message controllers that an early file stores as blk.N.loop_<module>_<part>."""
 _LAYER = {
     "attn_q.weight": "attn.wq_du.weight", "attn_k.weight": "attn.wk_dv.weight", "attn_v.weight": "attn.wv_dv.weight",
     "attn_output.weight": "attn.wo_ud.weight", "attn_gate.weight": "attn.gate_attn.weight",
@@ -65,6 +81,43 @@ VISION_TOP = {"v.class_embd": "backbone.embeddings.class_embedding",
 """The projector's other tensors by their checkpoint names (after model.visual.)."""
 
 
+def early_problem(metadata: dict) -> str | None:
+    """Why seventy cannot read a GGUF file of the early inkling2 architecture (module docstring) by its metadata, or
+    None (also for every other architecture): llama.cpp's inkling2 architecture without the keys of a looped core is an
+    Inkling 2 model without the loop of Inkling 2 Mini, and a core that the layer visits do not hold (the check of the
+    loader of the pull request) is not a layout that seventy can map."""
+    if metadata.get("general.architecture") != EARLY_ARCHITECTURE:
+        return None
+    a = EARLY_ARCHITECTURE + "."
+    keys = ("block_count", "num_loops", "loop.core_start", "loop.core_end")
+    if any(a + k not in metadata for k in keys):
+        return (f"the GGUF file is of llama.cpp's {EARLY_ARCHITECTURE} architecture without a looped core (an Inkling "
+                f"2 model without the loop of Inkling 2 Mini), which seventy does not read")
+    visits, passes, start, end = (int(metadata[a + k]) for k in keys)
+    if passes < 2 or not 0 < start < end or end + (passes - 1) * (end - start) > visits:
+        return (f"the GGUF file of llama.cpp's {EARLY_ARCHITECTURE} architecture has a looped core of layers "
+                f"[{start}, {end}) x {passes} passes that its {visits} layer visits do not hold")
+    return None
+
+
+def early_layers(metadata: dict) -> int:
+    """The layers of an early inkling2 file (block_count counts each visit of the looped core)."""
+    a = EARLY_ARCHITECTURE + "."
+    start, end = int(metadata[a + "loop.core_start"]), int(metadata[a + "loop.core_end"])
+    return int(metadata[a + "block_count"]) - (int(metadata[a + "num_loops"]) - 1) * (end - start)
+
+
+def _early_controller(suffix: str) -> str | None:
+    """The checkpoint name (after model.llm.layers.N.) of a message controller tensor of an early file
+    (loop_<module>_<part>.weight, EARLY_CONTROLLERS), or None for another tensor."""
+    if not (suffix.startswith("loop_") and suffix.endswith(".weight")):
+        return None
+    module, _, part = suffix[len("loop_") : -len(".weight")].rpartition("_")
+    if module not in EARLY_CONTROLLERS or part not in _CONTROL_PARTS:
+        return None
+    return f"controllers.{module}.{_CONTROL_PARTS[part]}"
+
+
 def vision_projector(path) -> Path | None:
     """The folder's Inkling vision projector file (vision_file, of projector type inkling2v), or None."""
     f = vision_file(path)
@@ -92,8 +145,9 @@ def vision_names(tensors) -> dict[str, str]:
 
 
 class Inkling2GGUFCheckpoint(GGUFCheckpoint):
-    """An inkling2_loop GGUF model under the checkpoint's tensor names (module docstring), with the reading methods of
-    GGUFCheckpoint (block-quantized projections stay in their blocks: gguf_part)."""
+    """An inkling2_loop GGUF model, or one of the early inkling2 layout, under the checkpoint's tensor names (module
+    docstring), with the reading methods of GGUFCheckpoint (block-quantized projections stay in their blocks:
+    gguf_part)."""
 
     def __init__(self, path, text_prefix: str | None = None):
         main, _ = model_files(path)
@@ -101,12 +155,16 @@ class Inkling2GGUFCheckpoint(GGUFCheckpoint):
             raise ValueError(f"no GGUF model file in {path}")
         self.metadata, self.raw = open_model(main[0])
         arch = self.metadata.get("general.architecture")
-        if arch != ARCHITECTURE:
-            raise ValueError(f"{main[0]}: GGUF architecture {arch!r} is not {ARCHITECTURE}")
+        if arch not in ARCHITECTURES:
+            raise ValueError(f"{main[0]}: GGUF architecture {arch!r} is not {' or '.join(ARCHITECTURES)}")
+        problem = early_problem(self.metadata)
+        if problem is not None:
+            raise ValueError(f"{main[0]}: {problem}")
+        early = arch == EARLY_ARCHITECTURE
         self.arch = arch
         self.prefix = PREFIX
         self.key_heads = self.value_heads = self.key_dim = self.value_dim = 1
-        self.layers = int(self.metadata[f"{arch}.block_count"])
+        self.layers = early_layers(self.metadata) if early else int(self.metadata[f"{arch}.block_count"])
         self._cache: dict[str, np.ndarray] = {}
         self.names_map: dict[str, tuple] = {}
         self.expert_map: dict[str, dict] = {}
@@ -116,6 +174,8 @@ class Inkling2GGUFCheckpoint(GGUFCheckpoint):
         fixed = {"token_embd.weight": "embed.weight", "token_embd_norm.weight": "embed_norm.weight",
                  "output.weight": "unembed.weight", "output_norm.weight": "norm.weight",
                  "output_res_query.weight": "attn_res.output_query"}
+        if early:
+            fixed.update(EARLY_LOOP)
         for raw, name in fixed.items():
             if raw in self.raw:
                 self.names_map[p + name] = (raw,)
@@ -126,15 +186,19 @@ class Inkling2GGUFCheckpoint(GGUFCheckpoint):
             _, block, suffix = raw.split(".", 2)
             i = int(block)
             base = f"{p}layers.{i}."
+            if early and i >= self.layers:
+                raise ValueError(f"GGUF tensor of a layer that the model does not have ({self.layers} layers): {raw}")
             if suffix in _EXPERTS:
                 self.expert_map.setdefault(base + "mlp.experts", {})[_EXPERTS[suffix]] = t
             elif suffix == "attn_res_query.weight":
                 self.names_map[f"{p}attn_res.attn_queries.{i - 1}"] = (raw,)
             elif suffix == "ffn_res_query.weight":
                 self.names_map[f"{p}attn_res.mlp_queries.{i}"] = (raw,)
-            elif suffix == "loop_msg_query.weight":
+            elif not early and suffix == "loop_msg_query.weight":
                 self.message_layers.append(i)
-            elif suffix.startswith("loop_") and "_ctrl_" in suffix:
+            elif early and (controller := _early_controller(suffix)) is not None:
+                self.names_map[base + controller] = (raw,)
+            elif not early and suffix.startswith("loop_") and "_ctrl_" in suffix:
                 ctrl, part = suffix[len("loop_") : -len(".weight")].split("_ctrl_")
                 self.names_map[f"{base}controllers.{_CONTROLLERS[ctrl]}.{_CONTROL_PARTS[part]}"] = (raw,)
             elif suffix in ("attn_k_conv.weight", "attn_v_conv.weight"):

@@ -63,7 +63,7 @@ engine, the memory model, the API process, the panel and the GGUF reader ask the
 |---|---|---|---|
 | `qwen` | `Qwen3_5ForConditionalGeneration`, `Qwen4ExpForConditionalGeneration`, `Qwen4MoeForConditionalGeneration` | `qwen35`, `qwen4exp` | `model/qwen3_5.py`, `model/qwen4_exp.py` |
 | `nemochonk` | `NemoChonkForCausalLM` (`params.json`) | `nemochonk`, `mistral5` | `model/nemochonk.py` |
-| `inkling2` | `Inkling2LoopForConditionalGeneration` | `inkling2_loop` | `model/inkling2.py` |
+| `inkling2` | `Inkling2LoopForConditionalGeneration` | `inkling2_loop`, `inkling2` | `model/inkling2.py` |
 | `minicpm5` | `MiniCPM5MoEForCausalLM` | `minicpm5_moe` | `model/minicpm5.py` |
 | `llama` | `LlamaForCausalLM` with heads of 128 | `llama` | `model/minicpm5.py` |
 

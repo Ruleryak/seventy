@@ -133,6 +133,15 @@ def mix(blocks: BlockStates, cur: torch.Tensor, query: torch.Tensor) -> torch.Te
     return torch.einsum("tqs,tsh->tqh", torch.softmax(scores, dim=-1), states)
 
 
+def message_queries(ckpt: Checkpoint, core: int) -> torch.Tensor:
+    """The cross-pass message queries of the loop core, FP32 [core, 4, H] in the order of the messages (query, key,
+    value, MLP): rows 2i and 2i + 1 of the checkpoint's middle_cycle_cross_pass_queries are core layer i's query and
+    MLP queries, those of middle_cycle_cross_pass_kv_queries its key and value queries."""
+    qs = ckpt.tensor(f"{PREFIX}middle_cycle_cross_pass_queries").float().view(core, 2, -1)
+    kvs = ckpt.tensor(f"{PREFIX}middle_cycle_cross_pass_kv_queries").float().view(core, 2, -1)
+    return torch.stack((qs[:, 0], kvs[:, 0], kvs[:, 1], qs[:, 1]), dim=1).contiguous()
+
+
 class MessageGate:
     """(1 - tanh(F u)) x + tanh(G u) m with u = D [rmsnorm(x); rmsnorm(m)], all FP32."""
 
@@ -463,10 +472,7 @@ class Inkling2TextModel(Qwen35TextModel):
         core = ic.loop_end - ic.loop_start
         self.message_queries = None
         if ic.loop_passes > 1 and n > ic.loop_start:
-            qs = ckpt.tensor(f"{PREFIX}middle_cycle_cross_pass_queries").float().view(core, 2, -1)
-            kvs = ckpt.tensor(f"{PREFIX}middle_cycle_cross_pass_kv_queries").float().view(core, 2, -1)
-            merged = torch.stack((qs[:, 0], kvs[:, 0], kvs[:, 1], qs[:, 1]), dim=1)
-            self.message_queries = to_device(merged.contiguous(), device)
+            self.message_queries = to_device(message_queries(ckpt, core), device)
         self.lm_head = to_device(_to_dtype(ckpt.linear_part(f"{PREFIX}unembed", rows=self.vocab_span), dtype), device)
         self.lm_head_packed = None
         if self.device.type == "cuda" and dtype == torch.float16:
