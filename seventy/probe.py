@@ -55,26 +55,61 @@ def alone():
         Parallel.all_gather, Parallel.all_reduce = kept
 
 
-def _cuda_bytes(obj, seen: set) -> int:
-    """Bytes of the GPU storages reachable from obj (attributes, lists, tuples, dicts), each storage counted once."""
+def _tensors(obj, seen: set, device_type: str = "cuda"):
+    """The tensors on devices of device_type reachable from obj (attributes, lists, tuples, dicts), each object once."""
     if id(obj) in seen:
-        return 0
+        return
     seen.add(id(obj))
     if isinstance(obj, torch.Tensor):
-        if not obj.is_cuda:
-            return 0
-        key = ("storage", obj.untyped_storage().data_ptr())
-        if key in seen:
-            return 0
-        seen.add(key)
-        return obj.untyped_storage().nbytes()
+        if obj.device.type == device_type:
+            yield obj
+        return
     if isinstance(obj, (list, tuple)):
-        return sum(_cuda_bytes(x, seen) for x in obj)
-    if isinstance(obj, dict):
-        return sum(_cuda_bytes(x, seen) for x in obj.values())
-    if hasattr(obj, "__dict__") and not isinstance(obj, type):
-        return sum(_cuda_bytes(v, seen) for v in vars(obj).values())
-    return 0
+        items = obj
+    elif isinstance(obj, dict):
+        items = obj.values()
+    elif hasattr(obj, "__dict__") and not isinstance(obj, type):
+        items = vars(obj).values()
+    else:
+        return
+    for x in items:
+        yield from _tensors(x, seen, device_type)
+
+
+def _device_bytes(obj, seen: set, device_type: str = "cuda") -> int:
+    """Bytes of the storages on devices of device_type reachable from obj (_tensors), each storage counted once:
+    a storage whose key ("storage", its address) is in seen counts 0."""
+    total = 0
+    for t in _tensors(obj, seen, device_type):
+        key = ("storage", t.untyped_storage().data_ptr())
+        if key not in seen:
+            seen.add(key)
+            total += t.untyped_storage().nbytes()
+    return total
+
+
+def _allocated(dev: torch.device) -> int:
+    """The bytes that the caching allocator gives out on dev, after the work queued there."""
+    torch.cuda.synchronize(dev)
+    return torch.cuda.memory_allocated(dev)
+
+
+def _kept_storages(obj, device_type: str):
+    """A function that gives the storage keys (_device_bytes) of the tensors reachable from obj (and of the tensors
+    that their views come from) that are still alive when it is called: after obj is deleted, the buffers that
+    outlive the model, such as the workspaces that the kernels keep for each device (kernels.hc_split_work)."""
+    import weakref
+
+    refs = []
+    for t in _tensors(obj, set(), device_type):
+        refs.append(weakref.ref(t))
+        if t._base is not None:
+            refs.append(weakref.ref(t._base))
+
+    def alive() -> set:
+        return {("storage", t.untyped_storage().data_ptr()) for t in (r() for r in refs) if t is not None}
+
+    return alive
 
 
 def layer_kind(cfg, i: int) -> str:
@@ -120,8 +155,11 @@ def probe(model_path: str, tp: int, vision: bool = True, mtp: bool = False, devi
     """Rank 0's GPU bytes of model_path split over tp GPUs, measured by building the first k layers, up to one of each
     kind (layer_kind), with the engine's loader, without experts in host memory. A layer's bytes are what the
     allocator gives for it, which is more than its tensors (a large block whose rest is under 1 MiB is not split):
-    a second build of 2k layers gives the allocated bytes of k layers, which the tensors of each kind divide. Returns
-    base (embeddings, head and the other model parts), vision, mtp (the MTP layer as a drafter, when asked and
+    a second build of 2k layers gives the allocated bytes of k layers, which the tensors of each kind divide. The
+    buffers that stay allocated after the 2k-layer model is deleted (the workspaces that the kernels keep for a
+    device, which all layers share, such as kernels.hc_split_work; the k-layer build does not allocate them again)
+    count once, in base: not in the bytes of the layer that refers to them first, and not in the bytes of k layers.
+    Returns base (embeddings, head and the other model parts), vision, mtp (the MTP layer as a drafter, when asked and
     present; for GGUF models also mtp_q2_0, with its experts in Q2_0 as --mtp-experts q2_0 stores them), per layer
     kind its bytes, its routed experts' bytes (0 when the layer's experts cannot leave the GPU: an MLP whose
     offloadable is False) and the routed experts per rank, and the count of each kind in the model. For a GGUF model
@@ -141,40 +179,47 @@ def probe(model_path: str, tp: int, vision: bool = True, mtp: bool = False, devi
     dev = torch.device(device)
     more = min(count, 2 * layers)
     total_more = None
+    kept: set = set()
+    persistent = 0
     if more > layers:
+        gc.collect()
+        before = _allocated(dev)
         model, total_more = build_rank0(model_path, tp, more, vision, 0.0, device)
         seen: set = set()
-        walked = [_cuda_bytes(layer, seen) for layer in model.layers]
+        walked = [_device_bytes(layer, seen, dev.type) for layer in model.layers]
+        alive = _kept_storages(model, dev.type)
         del model
         gc.collect()
         torch.cuda.empty_cache()
+        persistent = _allocated(dev) - before
+        kept = alive()
     model, total = build_rank0(model_path, tp, layers, vision, 0.0, device)
-    seen = set()
-    vision_bytes = _cuda_bytes(model.vision, seen) if model.vision is not None else 0
+    seen = set(kept)
+    vision_bytes = _device_bytes(model.vision, seen, dev.type) if model.vision is not None else 0
     per_kind, experts, alpha, per_rank = {}, {}, {}, 0
     for i, layer in enumerate(model.layers):
-        per_kind.setdefault(kinds[i], _cuda_bytes(layer, seen))
+        per_kind.setdefault(kinds[i], _device_bytes(layer, seen, dev.type))
     for k, i in first.items():
         mlp = getattr(model.layers[i], "mlp", None)
         stacks = 0
         movable = mlp is not None and getattr(mlp, "e1", None) is not None and getattr(mlp, "offloadable", True)
         if movable and getattr(mlp, "gguf", None):
-            stacks = _cuda_bytes([w for w, *_ in mlp.gguf.values()], set())
-            stacks += _cuda_bytes([s for w, s in (("gate_up", mlp.gate_up), ("down", mlp.down)) if w not in mlp.gguf],
-                                  set())
+            stacks = _device_bytes([w for w, *_ in mlp.gguf.values()], set(), dev.type)
+            stacks += _device_bytes([s for w, s in (("gate_up", mlp.gate_up), ("down", mlp.down))
+                                     if w not in mlp.gguf], set(), dev.type)
             per_rank = mlp.e1 - mlp.e0
         elif movable and getattr(mlp, "gate_up", None) is not None:
-            stacks = _cuda_bytes((mlp.gate_up, mlp.down), set())
+            stacks = _device_bytes((mlp.gate_up, mlp.down), set(), dev.type)
             per_rank = mlp.e1 - mlp.e0
         experts[k] = stacks
         alpha[k] = sum(s.gemm.alpha.nbytes for w, s in (("gate_up", mlp.gate_up), ("down", mlp.down))
                        if getattr(s, "gemm", None) is not None and w not in (getattr(mlp, "gguf", None) or {})) \
             if stacks else 0
     if total_more is not None and sum(walked[layers:]):
-        scale = (total_more - total) / sum(walked[layers:])
+        scale = (total_more - persistent - total) / sum(walked[layers:])
         per_kind = {k: int(v * scale) for k, v in per_kind.items()}
     built = sum(per_kind[kinds[i]] for i in range(layers))
-    base = total - vision_bytes - built
+    base = total + persistent - vision_bytes - built
     mtp_bytes = mtp_q2_0 = 0
     if mtp and has_mtp(model_path):
         torch.cuda.synchronize(dev)

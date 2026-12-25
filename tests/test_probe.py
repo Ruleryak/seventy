@@ -96,6 +96,77 @@ def test_gpu_path_layers_beside_cpu_layers_keep_their_slots_on_the_gpu():
     assert memory.extra_pool_slots(64, 1.0, 3, 16) == 0 and memory.extra_pool_slots(64, 1.0, 3, 16, True) == 32
 
 
+class _Device:
+    """CPU tensors that count as allocated bytes while they are alive (the caching allocator of the probe's GPU), the
+    workspace that a kernel module keeps for the device (made by the first layer that asks for it, kept after the
+    model is deleted), and a model of Flash-Next's layer pattern built from them (probe.build_rank0)."""
+
+    def __init__(self, kinds: list[str], sizes: dict[str, int], base: int, workspace: int):
+        self.kinds, self.sizes, self.base, self.workspace = kinds, sizes, base, workspace
+        self.live = 0
+        self.kept: dict = {}
+
+    def tensor(self, nbytes: int) -> torch.Tensor:
+        """A new tensor of nbytes bytes, counted until it is freed."""
+        import weakref
+
+        t = torch.empty(nbytes, dtype=torch.uint8)
+        self.live += nbytes
+        weakref.finalize(t, self._free, nbytes)
+        return t
+
+    def _free(self, nbytes: int) -> None:
+        self.live -= nbytes
+
+    def work(self) -> torch.Tensor:
+        """The device's workspace, as kernels.hc_split_work gives it to each hyper-connection."""
+        if "work" not in self.kept:
+            self.kept["work"] = self.tensor(self.workspace)
+        return self.kept["work"]
+
+    def build_rank0(self, model_path, tp, layers=None, vision=True, offload=0.0, device="cpu"):
+        """(model, bytes it allocated) as probe.build_rank0 gives them."""
+        start = self.live
+        count = len(self.kinds) if layers is None else layers
+        model = SimpleNamespace(embed=self.tensor(self.base), vision=None, layers=[
+            SimpleNamespace(weights=self.tensor(self.sizes[k]), attn_hc=SimpleNamespace(work=(self.work(),)),
+                            mlp_hc=SimpleNamespace(work=(self.work(),))) for k in self.kinds[:count]])
+        model.mixer = SimpleNamespace(work=(self.work(),))
+        return model, self.live - start
+
+
+@pytest.mark.parametrize("kept_before", [False, True])
+def test_a_workspace_that_the_layers_share_counts_once(monkeypatch, tmp_path, kept_before):
+    """Flash-Next FP4 on 4 GPUs (rank 0, without offload): each hyper-connection refers to the device's workspace of
+    kernels.hc_split_work (3,604,752 bytes for 324 rows of 10240 values), which the first build of the probe
+    allocates and keeps. The probe counted it in the bytes of the first layer (scaled to 35 layers) and in the bytes
+    of the k layers that scale the walked bytes: the estimate was 20,741,108,254 bytes for a shard of 20,583,095,808
+    (+0.77 %). Here the layers of the model (48: 35 linear, 1 linear with the n-gram embedding, 12 full attention) at
+    1/1024 of their measured bytes: the estimate is the bytes of the whole shard with the workspace once, when the
+    probe makes the workspace and when it was there before (the shard then does not allocate it)."""
+    from seventy import config
+
+    kinds = ["full_attention" if i % 4 == 3 else "linear_attention+ple" if i == 1 else "linear_attention"
+             for i in range(48)]
+    sizes = {k: v // 1024 for k, v in FLASH_NEXT_TP4["layer"].items()}
+    dev = _Device(kinds, sizes, FLASH_NEXT_TP4["base"] // 1024, 3604752 // 1024)
+    cfg = SimpleNamespace(text=SimpleNamespace(layer_types=kinds, is_moe=False))
+    monkeypatch.setattr(config, "load_config", lambda path: cfg)
+    monkeypatch.setattr(probe, "layer_kind", lambda cfg, i: kinds[i])
+    monkeypatch.setattr(probe, "build_rank0", dev.build_rank0)
+    monkeypatch.setattr(probe, "_allocated", lambda device: dev.live)
+    if kept_before:
+        dev.work()
+    measured = probe.probe(str(tmp_path), 4, device="cpu")
+    est, host = memory.probe_weights(measured, pool=16)
+    if not kept_before:
+        dev.kept.clear()
+    gc.collect()
+    model, used = dev.build_rank0(str(tmp_path), 4)
+    assert measured["layers_built"] == 4 and host == 0
+    assert est == used == sum(sizes[k] for k in kinds) + dev.base + (0 if kept_before else dev.workspace)
+
+
 @pytest.mark.gpu
 @pytest.mark.model
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")

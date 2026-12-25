@@ -1582,7 +1582,9 @@ def _probe_data(name: str) -> dict:
     """A probe of tests/data (seventy.probe of 2026-12-22, probe version 2) with the current memory.PROBE_VERSION
     and the version of the seventy package. Probe version 3 changed only the experts of the FP8 and MXFP8 layers,
     which it counts as movable. These probes have no FP8 layers; Inkling's MXFP8 layers count no movable experts
-    here, which plans without experts in host memory do not read. The tests that use these probes compare the plan
+    here, which plans without experts in host memory do not read. Probe version 4 counts the workspaces that the
+    kernels keep for a device once, in base (the hyper-connections of Qwen4-Exp models; for these models the 5.5 KiB
+    of kernels.gguf_row_plan at most, which no layer refers to). The tests that use these probes compare the plan
     with starts of the current engine, so the probes stand for the current loader and a version change does not make
     them stale."""
     return {**json.loads((DATA / name).read_text()), "version": memory.PROBE_VERSION, "seventy": seventy.__version__}

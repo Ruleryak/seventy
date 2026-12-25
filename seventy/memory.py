@@ -2097,9 +2097,10 @@ def loop_pool_bytes(path: str | Path, cfg: ModelConfig, tp: int, offload: float,
     return total
 
 
-PROBE_VERSION = 3
+PROBE_VERSION = 4
 """The format of seventy.probe's measurement; the panel measures again when its stored one has another version (3:
-FP8 routed experts measured in FP8, and the experts of every format counted as movable)."""
+FP8 routed experts measured in FP8, and the experts of every format counted as movable; 4: the workspaces that the
+kernels keep for a device count once, in base, not in the bytes of each layer)."""
 
 
 def probe_weights(probe: dict, offload: float = 0.0, vision: bool = True, mtp: bool = False,
