@@ -1254,7 +1254,7 @@ RECOMMENDED_DRAFTERS = (
      "needs": "about 0.5 GB of GPU memory on one GPU with a GGUF build (0.8 GB with the BF16 checkpoint), split "
               "over the GPUs",
      "about": "drafts 7 tokens per step, each with a confidence; the engine checks only as many as pay off (one "
-              "stream on 2 GPUs: 1.25 times the tokens per second)"},
+              "stream on 2 GPUs: about 1.7 times the tokens per second)"},
     {"key": "dspark-minicpm5-2b", "tab": "minicpm5", "model": "MiniCPM5-2B", "label": "DSpark drafter",
      "flavor": "DSpark drafter", "kind": "for MiniCPM5-2B",
      "repo": "openbmb/MiniCPM5-2B-DSpark", "variant": None, "size": 0.65e9,

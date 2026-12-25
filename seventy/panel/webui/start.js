@@ -186,7 +186,7 @@ function visionPrecisionBlock(s, d) {
 }
 TIPS.cpuexperts = ["CPU computes the host experts",
   "With experts in host memory, the GPU copies each expert that a token needs from RAM over PCIe. With this switch on, the CPU computes those experts in RAM while the GPU computes the experts in its own memory. Only in decoding steps: prompt steps still read the experts over PCIe. The CPU uses the weights and number formats of the GPU's kernels; only the order of the sums differs, which can change a reply where two tokens are almost tied.",
-  "Measured on one V100 and two 8-core Xeon Gold 6244 (28 GB/s of memory bandwidth), one stream, all experts in host memory (100 %, --expert-offload 1): Mistral 5 Nano UD-IQ2_XXS 30 to 31 tok/s with the switch on, 21 with it off. With a smaller share, the experts on the GPU of a Nano GGUF build are a cache of the experts that the last tokens used. Other programs that use the CPU make decoding slower. GGUF builds of Mistral 5 Nano, Qwen4-35B-A3B, MiniCPM5 and Inkling 2, NVFP4 checkpoints of Qwen4-35B-A3B and Inkling 2, and Mistral's checkpoint of Mistral 5 Nano. On several GPUs the engine of each GPU computes its own experts on its own share of the CPU cores.",
+  "Measured on one V100 and two 8-core Xeon Gold 6244 (28 GB/s of memory bandwidth), one stream, all experts in host memory (100 %, --expert-offload 1): Mistral 5 Nano UD-IQ2_XXS 32 to 33 tok/s with the switch on, 21 with it off. With a smaller share, the experts on the GPU of a Nano GGUF build are a cache of the experts that the last tokens used. Other programs that use the CPU make decoding slower. GGUF builds of Mistral 5 Nano, Qwen4-35B-A3B, MiniCPM5 and Inkling 2, NVFP4 checkpoints of Qwen4-35B-A3B and Inkling 2, and Mistral's checkpoint of Mistral 5 Nano. On several GPUs the engine of each GPU computes its own experts on its own share of the CPU cores.",
   "The CPU takes a layer only when the CPU kernels have its expert types and the GPU reads them as stored. Layers with other types stay on the GPU path; the note under the switch names the types of the selected build. A build with no such layer cannot use the switch."];
 TIP_MAKERS.maxlen = () => {
   const m = curModel(), d = (m && m.details) || {};
@@ -225,8 +225,8 @@ function cpuExpertsBlock(s, d) {
    by hand and its base; byCpu, whether the switch set the drafter override that is there now. Returns "none" (the
    drafter becomes None), "auto" (the override goes: the automatic drafter again) or null (no change). On: None when
    the drafter is the automatic one, because a verify step makes the CPU read about 2.3 times the experts of a plain
-   step (docs/MOE.md). Off: the automatic drafter again when the switch set None. Another drafter set by hand
-   stays. */
+   step (docs/MOE.md: Mistral 5 Nano UD-IQ2_XXS with its MTP layer decodes 7 to 35 % slower on one V100). Off: the
+   automatic drafter again when the switch set None. Another drafter set by hand stays. */
 function cpuSwitchDrafter(on, over, base, byCpu) {
   if (on) return !("draft_model" in over) && base.draft_model ? "none" : null;
   return byCpu && over.draft_model === null ? "auto" : null;
@@ -682,7 +682,8 @@ const FIELDS = [
     const why = cpuExpertsBlock(s, d), layers = d.cpu_expert_layers;
     const part = layers && layers.cpu < layers.moe ? ` It takes ${layers.cpu} of the ${layers.moe} expert layers of this build: the ${listJoin(layers.refused)} experts of the others stay on the GPU path.` : "";
     const drafter = START.base && START.base.draft_model ? " Turning it on sets the automatic drafter to None: a verify"
-      + " step makes the CPU read about 2.3 times the experts of a plain step." : "";
+      + " step makes the CPU read about 2.3 times the experts of a plain step (Mistral 5 Nano with its MTP layer: 7"
+      + " to 35 % slower on one V100)." : "";
     const ok = "In decoding steps the CPU computes the experts in host memory; prompt steps still read them over"
       + " PCIe." + part + drafter;
     const alts = [ok, ...[0, 0.5].map((x) => cpuExpertsBlock({ ...s, expert_offload: x }, d))];
@@ -1130,7 +1131,8 @@ function sideFacts(s, p) {
     const name = s.draft_model === "mtp" ? d.mtp_name || "MTP layer" : drafterLabel(dr && dr.details);
     out.push(s.expert_compute === "cpu" && !cpuExpertsBlock(s, d)
       ? `${name} on with CPU computes the host experts: a verify step makes the CPU read about 2.3 times the experts`
-        + " of a plain step, so replies can be slower than without a drafter."
+        + " of a plain step, so replies are slower than without a drafter (Mistral 5 Nano with its MTP layer: 7 to 35 %"
+        + " on one V100)."
       : `${name} on: faster replies, the same answers.`);
   }
   const host = (p.host_table || 0) + (p.host_experts || 0) + (p.host_buffers || 0) + (p.host_cache || 0);

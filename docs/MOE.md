@@ -239,7 +239,7 @@ and Mistral's Nano checkpoint, on one or more GPUs.
 
 Do one of these:
 
-- Mistral 5 Nano GGUF, 1 GPU, all experts in host memory (~31 tokens/s instead of ~21 without the option):
+- Mistral 5 Nano GGUF, 1 GPU, all experts in host memory (~32 tokens/s instead of ~21 without the option):
 
   ```bash
   ~/seventy-env/bin/seventy engine --model unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-IQ2_XXS --gpus 0 \
@@ -278,7 +278,8 @@ Limits:
 
 - An x86-64 CPU with AVX2, FMA, F16C and BMI2. AVX-512 is faster.
 - The speed depends on the CPU's memory bandwidth and free cores.
-- A drafter's verify step makes the CPU read ~2.3 times the experts of a plain step, so decoding can be slower.
+- A drafter's verify step makes the CPU read ~2.3 times the experts of a plain step: Mistral 5 Nano UD-IQ2_XXS with
+  its MTP layer decodes 7 to 35 % slower than without a drafter on one V100.
 - The replies repeat from run to run at one setting. Against the GPU path they can differ where two tokens are
   almost tied.
 - Layers with expert types that the CPU does not compute (F16, BF16 and F32 experts) stay on the GPU path; the log

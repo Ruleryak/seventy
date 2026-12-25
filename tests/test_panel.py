@@ -1283,12 +1283,12 @@ def test_the_cpu_experts_switch_keeps_its_place_and_says_why_it_is_off():
 
 
 def test_the_cpu_experts_switch_turns_the_automatic_drafter_off():
-    """The automatic drafter is not part of a start with "CPU computes the host experts" on: a verify step makes the
-    CPU read about 2.3 times the experts of a plain step (docs/MOE.md; Mistral 5 Nano UD-IQ2_XXS on one V100, all
-    experts on the CPU: 17.4 tok/s with MTP on a prose prompt, ~31 without). Turning the switch on sets the drafter to
-    None when it is the automatic one; turning it off gives the automatic drafter again. A drafter set by hand that
-    is not the automatic one, and None set by hand, stay. A model without a drafter does not change. The switch's
-    note and the plan's facts say so."""
+    """The automatic drafter is not part of a start with "CPU computes the host experts" on: a verify step makes the CPU
+    read about 2.3 times the experts of a plain step (docs/MOE.md; Mistral 5 Nano UD-IQ2_XXS on one V100, all experts
+    on the CPU, 4 chat prompts: 21 to 30 tok/s with the MTP layer, 32 to 33 without). Turning the switch on sets the
+    drafter to None when it is the automatic one; turning it off gives the automatic drafter again. A drafter set by
+    hand that is not the automatic one, and None set by hand, stay. A model without a drafter does not change. The
+    switch's note and the plan's facts say so."""
     import re
     import shutil
     import subprocess
@@ -1297,7 +1297,7 @@ def test_the_cpu_experts_switch_turns_the_automatic_drafter_off():
     block = re.search(r'\{ id: "expert_compute".*?\n  \} \},', js, re.S).group(0)
     assert "(v) => setCpuExperts(v, set)" in block and "sets the automatic drafter to None" in block
     facts = re.search(r"function sideFacts\(s, p\) \{.*?\n\}", js, re.S).group(0)
-    assert "replies can be slower than without a drafter" in facts
+    assert "replies are slower than without a drafter (Mistral 5 Nano with its MTP layer: 7 to 35 %" in facts
     node = shutil.which("node")
     if node is None:
         pytest.skip("no node to run the page's rule")
