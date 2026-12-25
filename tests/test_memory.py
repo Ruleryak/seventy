@@ -4,8 +4,8 @@
 def test_capacity_is_the_streams_and_the_kv_target():
     """capacity: the streams of engine_streams and the first auto_streams target that their KV cache holds; a budget
     that holds the same gives the same capacity (Engine._narrow_set keeps the speculative graphs' second set only
-    then). Flash-Next on three 32 GB GPUs with MTP (7,020 + 584 bytes per token, 42 MiB per state slot, context
-    262,144): 278 MiB less budget changed 8 streams at the full context to 2."""
+    then). Flash-Next on three 32 GB GPUs with MTP and an int8 KV cache (7,020 + 584 bytes per token, 42 MiB per state
+    slot, context 262,144): 278 MiB less budget changed 8 streams at the full context to 2."""
     from seventy import memory
 
     per_slot, per_block, ctx = 42 << 20, (7020 + 584) * 16, 262144

@@ -2584,7 +2584,8 @@ def entry_floor(budget: int, streams: int, per_slot: int, per_block: int, max_mo
     blocks of one request at max_model_len when the state slots of the streams, the scratch slot and one entry (with
     the prefix cache) leave them, else the engine's smallest KV cache (64 blocks, or max_model_len when shorter). So
     the default entries never take the memory of one request at the full context: on Flash-Next with its MTP drafter
-    on three 32 GB GPUs, 2 streams with 4 entries left 246,160 KV tokens, with 1 entry 263,600 (context 262,144)."""
+    and an int8 KV cache on three 32 GB GPUs, 2 streams with 4 entries left 246,160 KV tokens, with 1 entry 263,600
+    (context 262,144)."""
     need = -(-max_model_len // block_size)
     if budget - (streams + 1 + int(prefix_cache)) * per_slot >= need * per_block:
         return need * per_block

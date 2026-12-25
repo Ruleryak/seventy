@@ -1,7 +1,7 @@
 """Without --max-num-seqs, a start keeps one request at the model's full context in its KV cache when two or more
 streams can: memory.auto_streams takes the most such streams (up to 8), and the 32,768-token rule only when even two
-streams cannot hold the full context. Flash-Next on three 32 GB GPUs (42 MiB of state per stream, 7,020 bytes of KV
-per token) is the case: 8 streams left less than its 262,144 tokens."""
+streams cannot hold the full context. Flash-Next on three 32 GB GPUs with an int8 KV cache (42 MiB of state per stream,
+7,020 bytes of KV per token) is the case: 8 streams left less than its 262,144 tokens."""
 
 from seventy import memory
 
@@ -34,8 +34,8 @@ def test_eight_streams_when_they_hold_the_full_context():
 MTP_SLOT = 44_186_005
 MTP_BLOCK = 121_664
 MTP_BUDGET = 2_181_217_280
-"""Flash-Next FP4-Local with its MTP drafter on three 32 GB GPUs (the start's /info: one GPU's KV budget, state slot
-and 16-token KV block with the MTP layer): 8 streams with 8 entries left 188,064 KV tokens."""
+"""Flash-Next FP4-Local with its MTP drafter and an int8 KV cache on three 32 GB GPUs (the start's /info: one GPU's KV
+budget, state slot and 16-token KV block with the MTP layer): 8 streams with 8 entries left 188,064 KV tokens."""
 
 
 def test_prefix_entries_do_not_take_the_memory_of_one_full_context_request():
