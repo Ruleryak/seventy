@@ -157,7 +157,7 @@ Object.assign(TIPS, {
     "The model's own MTP layer needs no download. A DFlash2 or DSpark drafter is a small model of its own (Models page). None: each step makes one token for each stream."],
   gpus: ["GPUs", "The GPUs that the model is split over (tensor parallel). More GPUs give more memory for conversations and faster replies.",
     "A model runs only on the GPU counts that its layers split over evenly; the note under the GPUs lists them."],
-  host: ["Listen on", "Who can reach the API port. This machine only: programs on this machine. The network: every machine that reaches this one; set an API key then."],
+  host: ["Listen on", "Who can reach the API port. This machine only: programs on this machine. The network: every machine that reaches this one; set an API key then. In a container, the port that docker run -p publishes decides it."],
   port: ["API port", "The port of the OpenAI-compatible API (for example http://this-machine:8000/v1)."],
   apikey: ["API key", "With a key, only programs that send it (Authorization: Bearer KEY) can use the API. The panel passes the key to the engine in its environment, never on the command line."],
   sampmode: ["Sampling values", "How the engine picks each token of a reply. The model's values come from its generation_config.json or its model card. My values: the sliders below, for every request that does not send its own."],

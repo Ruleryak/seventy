@@ -75,18 +75,6 @@ CHANGING_METHODS = ("POST", "PUT", "PATCH", "DELETE")
 """HTTP methods of requests that change something: the panel refuses them from other web sites."""
 
 
-def is_loopback(host: str) -> bool:
-    """Whether host (a name or an IP address, IPv6 with or without brackets) is this machine's loopback address:
-    localhost, a name that ends in .localhost, 127.0.0.0/8 or ::1."""
-    h = host.strip("[]").lower().rstrip(".")
-    if h == "localhost" or h.endswith(".localhost"):
-        return True
-    try:
-        return ipaddress.ip_address(h).is_loopback
-    except ValueError:
-        return False
-
-
 def _host_name(header: str) -> str:
     """The host of a Host header value (without the port; IPv6 without brackets), in lower case."""
     h = header.strip().lower()
@@ -383,7 +371,7 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
                 "auto_restart": sup.auto_restart, "autostart": p["autostart"],
                 "last_good": good.public() if good else None, "last_settings": p["last_settings"],
                 "engine": dict(engine_info) if st.state == "ready" else None, "token_required": need_token,
-                "network": not is_loopback(host), "problems": problems.items(),
+                "network": not hardware.is_loopback(host), "problems": problems.items(),
                 "hf_endpoint_env": os.environ.get("HF_ENDPOINT") or None,
                 "download_source": download_source(p)[0], "download_endpoint": download_endpoint(p)}
 
@@ -957,16 +945,6 @@ def run(host: str, port: int, home: Path | None = None, require_token: bool = Fa
     uvicorn.run(app, host=host, port=port, log_level="warning", timeout_graceful_shutdown=10)
 
 
-CONTAINER_MARKERS = ("/.dockerenv", "/run/.containerenv")
-"""Files that Docker and Podman put in a container."""
-
-
-def in_container() -> bool:
-    """Whether the panel runs in a container (CONTAINER_MARKERS): its own addresses are then not those of the
-    machine, and its port may be published as another one."""
-    return any(Path(m).exists() for m in CONTAINER_MARKERS)
-
-
 def panel_address(host: str, port: int, query: str = "") -> str:
     """What the panel prints at start: the URL to open. On one address, that address. On every address
     (WILDCARD_HOSTS): in a container, the way to the published port (the container's own address does not open from
@@ -975,7 +953,7 @@ def panel_address(host: str, port: int, query: str = "") -> str:
     if host not in WILDCARD_HOSTS:
         shown = f"[{host}]" if ":" in host and not host.startswith("[") else host
         return f"http://{shown}:{port}/{query}"
-    if in_container():
+    if hardware.in_container():
         return (f"listening on port {port} in a container: open the port that `docker run -p` publishes for it; "
                 f"with -p {port}:{port}, http://127.0.0.1:{port}/{query} on the machine that runs the container, or "
                 f"http://ADDRESS:{port}/{query} with that machine's address from other computers")

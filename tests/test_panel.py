@@ -1939,7 +1939,7 @@ def test_the_printed_address_opens_from_where_the_user_is(tmp_path, monkeypatch,
 
     monkeypatch.setattr(uvicorn, "run", lambda *a, **k: None)
     monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
-    monkeypatch.setattr(panel, "CONTAINER_MARKERS", (str(tmp_path / "none"),), raising=False)
+    monkeypatch.setattr(hardware, "CONTAINER_MARKERS", (str(tmp_path / "none"),))
 
     class Route:
         def __init__(self, address):
@@ -1971,6 +1971,25 @@ def test_the_printed_address_opens_from_where_the_user_is(tmp_path, monkeypatch,
     unknown = printed("0.0.0.0", None)
     assert "not known" in unknown and "http://ADDRESS:8270/" in unknown
     (tmp_path / "dockerenv").touch()
-    monkeypatch.setattr(panel, "CONTAINER_MARKERS", (str(tmp_path / "dockerenv"),), raising=False)
+    monkeypatch.setattr(hardware, "CONTAINER_MARKERS", (str(tmp_path / "dockerenv"),))
     docker = printed("0.0.0.0", "198.51.100.7")
     assert "198.51.100.7" not in docker and "in a container" in docker and "docker run -p" in docker
+
+
+def test_in_a_container_the_engine_listens_where_the_published_port_reaches_it(tmp_path, monkeypatch):
+    """Docker and Podman forward a published port (docker run -p 127.0.0.1:8000:8000, README.md) to the container's
+    network address, not to its loopback address: an engine that the panel starts on 127.0.0.1 in a container answers
+    nothing through the published API port. In a container the panel starts it on 0.0.0.0, and the publish flags
+    decide who reaches it; outside one the setting stays as it is. The panel's own checks keep 127.0.0.1."""
+    monkeypatch.setattr(hardware, "CONTAINER_MARKERS", (str(tmp_path / "none"),))
+
+    def host(**kw):
+        cmd = Settings(model="/m", gpus=[0], **kw).command()
+        return cmd[cmd.index("--host") + 1]
+
+    assert host() == "127.0.0.1" and host(host="0.0.0.0") == "0.0.0.0" and host(host="192.0.2.4") == "192.0.2.4"
+    (tmp_path / "dockerenv").touch()
+    monkeypatch.setattr(hardware, "CONTAINER_MARKERS", (str(tmp_path / "dockerenv"),))
+    assert host() == "0.0.0.0" and host(host="localhost") == "0.0.0.0" and host(host="0.0.0.0") == "0.0.0.0"
+    assert host(host="192.0.2.4") == "192.0.2.4"
+    assert Settings(model="/m", gpus=[0]).url == "http://127.0.0.1:8000"

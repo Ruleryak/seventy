@@ -6,6 +6,7 @@ id in the panel is the id the engine gets in CUDA_VISIBLE_DEVICES.
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import shutil
 import threading
@@ -208,6 +209,28 @@ def busy_gpus() -> set[int] | str:
 def driver_version() -> str:
     """The version of the NVIDIA driver, for example 580.178.04 (raises an exception when NVML is missing)."""
     return _text(_nvml().nvmlSystemGetDriverVersion())
+
+
+CONTAINER_MARKERS = ("/.dockerenv", "/run/.containerenv")
+"""Files that Docker and Podman put in a container."""
+
+
+def in_container() -> bool:
+    """Whether this process runs in a container (CONTAINER_MARKERS): its own addresses are then not those of the
+    machine, and its ports may be published as others."""
+    return any(Path(m).exists() for m in CONTAINER_MARKERS)
+
+
+def is_loopback(host: str) -> bool:
+    """Whether host (a name or an IP address, IPv6 with or without brackets) is this machine's loopback address:
+    localhost, a name that ends in .localhost, 127.0.0.0/8 or ::1."""
+    h = host.strip("[]").lower().rstrip(".")
+    if h == "localhost" or h.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
 
 
 CAP_HIDDEN = 288 << 20

@@ -30,9 +30,17 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 from ..config import ENGINE_SAMPLING_KEYS, SAMPLING_KEYS
-from . import store
+from . import hardware, store
 
 STAGES = ("process", "workers", "weights", "drafter", "cache", "graphs", "server", "ready")
+
+
+def engine_host(host: str) -> str:
+    """The address that an engine of the setting host (Listen on) listens on: host, except a loopback address in a
+    container (hardware.in_container), which becomes 0.0.0.0. Docker and Podman forward a published port (docker run
+    -p 127.0.0.1:8000:8000) to the container's network address, never to its loopback address: there the publish
+    flags decide who reaches the API."""
+    return "0.0.0.0" if hardware.is_loopback(host) and hardware.in_container() else host
 
 
 @dataclass
@@ -113,7 +121,7 @@ class Settings:
 
     def command(self) -> list[str]:
         cmd = [sys.executable, "-m", "seventy", "engine", "--model", self.model,
-               "--gpus", ",".join(map(str, self.gpus)), "--host", self.host, "--port", str(self.port),
+               "--gpus", ",".join(map(str, self.gpus)), "--host", engine_host(self.host), "--port", str(self.port),
                "--gpu-memory-utilization", str(self.gpu_memory_utilization),
                "--prefill-budget", str(self.prefill_budget),
                "--max-images-per-request", str(self.max_images_per_request),

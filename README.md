@@ -83,7 +83,7 @@ To update, run step 2 with the URL of the new release.
    - Docker, browser on another computer (then open port 8270 of the GPU machine):
 
      ```bash
-     docker run -d --name seventy --gpus all --ipc host -p 8270:8270 -p 8000:8000 \
+     docker run -d --name seventy --gpus all --ipc host -p 8270:8270 -p 127.0.0.1:8000:8000 \
        -v ~/.cache/huggingface:/root/.cache/huggingface -v seventy-state:/state cr.hf.co/ruleryak/seventy:2.1.0
      ```
 
