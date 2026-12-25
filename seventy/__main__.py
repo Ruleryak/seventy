@@ -132,6 +132,27 @@ def _vision_precision_problem(args: argparse.Namespace, cfg, model) -> str | Non
     return None
 
 
+def _mtp_experts_problem(args: argparse.Namespace, cfg, model, draft_model: str | None) -> str | None:
+    """Why --mtp-experts q2_0 cannot apply to this model (resolved path model, drafter draft_model; the end of a
+    sentence), or None (also for model, the default). moe.MoE requantizes the routed experts of the MTP layer of a
+    GGUF build of a Qwen mixture-of-experts model (panel.models.MTP_Q2_FAMILIES); the MTP layers of the other
+    families and of safetensors checkpoints load their experts as stored."""
+    if args.mtp_experts == "model":
+        return None
+    from . import config, families
+    from .panel.models import MTP_Q2_FAMILIES
+
+    family = families.of(cfg)
+    if family.name not in MTP_Q2_FAMILIES or not cfg.text.is_moe:
+        return (f"is not available for {family.display_name}: its MTP layer loads its experts as stored (the GGUF "
+                f"builds of the Qwen mixture-of-experts models have it)")
+    if not config.is_gguf_folder(model):
+        return "applies to the MTP layer of a GGUF build: this checkpoint loads its MTP experts as stored"
+    if draft_model != "mtp":
+        return "sets the experts of the MTP drafter: give --draft-model mtp with it"
+    return None
+
+
 def _cpu_experts_problem(args: argparse.Namespace, tp: int, cfg, model) -> str | None:
     """Why --expert-compute cpu cannot run with these options and this model (resolved path model; the end of a
     sentence), or None."""
@@ -285,6 +306,10 @@ def cmd_engine(args: argparse.Namespace) -> int:
     problem = _vision_precision_problem(args, cfg, model)
     if problem:
         print(f"seventy: --vision-precision {args.vision_precision} {problem}", file=sys.stderr)
+        return 1
+    problem = _mtp_experts_problem(args, cfg, model, draft_model)
+    if problem:
+        print(f"seventy: --mtp-experts {args.mtp_experts} {problem}", file=sys.stderr)
         return 1
     problem = memory.disk_problem(cfg, model, args.expert_offload, args.expert_disk, args.expert_compute)
     if problem:
@@ -452,8 +477,9 @@ def build_parser() -> argparse.ArgumentParser:
                      help="tokens that the MTP drafter drafts per step, 1 to 7 (default: 3 for Qwen4 MoE and Mistral 5 "
                           "Nano models, 2 for Inkling 2 models, else 4)")
     eng.add_argument("--mtp-experts", choices=("model", "q2_0"), default="model",
-                     help="GGUF models: q2_0 stores the MTP drafter's experts in 2 bits (about a quarter of the memory "
-                          "of 8 bits). The output does not change; fewer drafts may be accepted")
+                     help="GGUF builds of the Qwen mixture-of-experts models: q2_0 stores the MTP drafter's experts in "
+                          "2 bits (about a quarter of the memory of 8 bits). The output does not change; fewer drafts "
+                          "may be accepted")
     eng.add_argument("--served-model-name", help="the model name in the API (default: the name part of the model ID, "
                      "or the folder name)")
     eng.add_argument("--host", default="127.0.0.1")

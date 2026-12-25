@@ -74,7 +74,7 @@ Tested on four Tesla V100-PCIE-16GB GPUs (no NVLink):
 | `--no-cuda-graphs` | | Runs without CUDA graphs (slower; to find problems). |
 | `--draft-model` | none | A DFlash2 or DSpark drafter, or `mtp`: the model's MTP layer (Inkling 2: its DSpark drafter). |
 | `--mtp-tokens` | `4` (`3` Qwen4 MoE and Mistral 5 Nano, `2` Inkling 2) | Drafts per step of the MTP drafter, 1 to 7. |
-| `--mtp-experts` | `model` | GGUF MoE models: `q2_0` keeps the MTP layer's experts in 2 bits (~a quarter of the memory). |
+| `--mtp-experts` | `model` | GGUF builds of Qwen4-35B-A3B and Flash-Next: `q2_0` keeps the MTP layer's experts in 2 bits (~a quarter of the memory). |
 | `--expert-offload` | `0` | MoE models: the share of routed experts in host memory ([MOE.md](MOE.md#experts-in-host-memory)). |
 | `--expert-compute` | `gpu` | `cpu`: the CPU computes the experts in host memory in decode steps. |
 | `--expert-cache` | `auto` | With `--expert-compute cpu`: the GPU's share of the experts is a cache of the last used ones (faster decoding, a copy of each in RAM). `auto`: on for Mistral 5 Nano and Inkling 2 GGUF builds, else off ([MOE.md](MOE.md#the-gpu-expert-cache)). |
