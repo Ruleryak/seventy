@@ -567,43 +567,118 @@ def test_a_plan_names_the_requests_it_preempted():
     assert named and set(named) == {"b"} and len(named) == b.preemptions
 
 
-def test_a_request_that_resumes_inside_an_image_does_not_stop_the_holder():
-    """A request that was stopped inside its image left a cache entry there (an abort; also a preemption with the
-    host tier), and the same prompt comes again: it resumes inside its image, without the image's embeddings (the
-    engine encodes an image when a chunk first reaches its rows). It must not count as the sequence that holds an
-    image across steps: a's chunks end inside its own image and b's next chunk would too, so b waits for a, and both
-    go on beside a decoding request c (before, each stopped the other for as long as c ran)."""
+def _image_request(rid: str, lead: int, images: list[tuple[int, int]], tail: int, params: SamplingParams) -> Request:
+    """A request whose prompt holds images of the given (tag, tokens): 9 text tokens, then each image between a start
+    and an end token with 8 text tokens after it, then `tail` text tokens. Its cache key gives each image's tokens a
+    negative tag (as PromptImages.cache_key: the same tag is the same image)."""
     from types import SimpleNamespace
 
-    s = Scheduler(num_blocks=2048, block_size=16, num_slots=8, max_model_len=16384, prefill_budget=2048,
-                  cache_entries=4)
-    image = [(100, 5000)]
-    prompt = list(range(20000, 26000))
-    x = Request("x", prompt, SamplingParams(max_tokens=4))
-    x.images = SimpleNamespace(spans=image, delta=0)
-    s.add(x)
-    run_step(s, s.schedule())
-    assert 100 < x.computed < 5100
-    s.abort("x")
-    c = Request("c", list(range(90000, 90010)), SamplingParams(max_tokens=60))
-    a = Request("a", list(range(40000, 46000)), SamplingParams(max_tokens=4, prompt_logprobs=1))
-    a.images = SimpleNamespace(spans=image, delta=0)
-    s.add(c)
-    s.add(a)
-    run_step(s, s.schedule())
-    b = Request("b", prompt, SamplingParams(max_tokens=4))
-    b.images = SimpleNamespace(spans=image, delta=0)
-    s.add(b)
-    plan = s.schedule()
-    assert b.computed == x.computed and [w.request.id for w in plan.prefill] == ["a"]
-    held = {"a"}
-    for _ in range(40):
-        run_step(s, plan)
-        plan = s.schedule()
+    ids, key, spans = [], [], []
+    ids += [lead + i for i in range(9)]
+    for j, (tag, n) in enumerate(images):
+        ids.append(900)
+        spans.append((len(ids), n))
+        ids += [901] * n
+        ids += [902] + [lead + 20 + 8 * j + i for i in range(8)]
+    ids += [lead + 90 + i for i in range(tail)]
+    key = list(ids)
+    for (off, n), (tag, _) in zip(spans, images):
+        key[off : off + n] = [tag] * n
+    r = Request(rid, ids, params, images=SimpleNamespace(spans=spans, delta=0), cache_key=key)
+    return r
+
+
+class _ImageLedger:
+    """The engine's image embeddings (Engine._encode_images, _release_images) beside a scheduler: a step encodes each
+    image that its chunks reach and keeps it until the request's computed tokens pass it; an abort, a preemption and
+    a finish give a request's images back. most: the most image tokens held at one step's forward."""
+
+    def __init__(self):
+        self.held: dict[tuple[str, int], int] = {}
+        self.most = 0
+
+    def step(self, s: Scheduler, plan) -> None:
+        for r in plan.preempted:
+            self.drop(r)
         for w in plan.prefill:
-            inside = any(off < w.start + w.count < off + n for off, n in w.request.images.spans)
-            (held.add if inside else held.discard)(w.request.id)
-        assert len(held) <= 1
-        mine = [w for w in plan.prefill + plan.decode if w.request is a or w.request is b]
-        assert mine or not any(r is a or r is b for r in s.running), "a and b stopped each other"
-    assert a.status is Status.FINISHED and b.status is Status.FINISHED and c.status is Status.RUNNING
+            r = w.request
+            for i, (off, n) in enumerate(r.images.spans if r.images is not None else []):
+                if off < w.start + w.count and w.start < off + n:
+                    self.held[r.id, i] = n
+        self.most = max(self.most, sum(self.held.values()))
+        run_step(s, plan)
+        for w in plan.prefill:
+            r = w.request
+            for i, (off, n) in enumerate(r.images.spans if r.images is not None else []):
+                if r.status is Status.FINISHED or r.computed >= off + n:
+                    self.held.pop((r.id, i), None)
+
+    def drop(self, r: Request) -> None:
+        for k in [k for k in self.held if k[0] == r.id]:
+            del self.held[k]
+
+
+def test_a_step_holds_no_more_image_tokens_than_the_reserve_counts():
+    """The activation reserve counts a prompt step's image embeddings as prefill_budget + 2 x image_rows tokens
+    (memory.pending_image_bytes). x stops inside its image (an abort) and the same prompt comes again three times,
+    in the step where the holder a's 512-row chunk goes from its first image into its second, beside a text prompt c.
+    A request that resumed inside its image would encode the whole image for its last rows: five images in that step
+    (on Qwen4-35B-A3B NVFP4: 167 MiB above the reserve's activation term). No cache entry ends inside an image, so the
+    step holds at most the counted images, and every request finishes."""
+    budget, n = 2048, 4096
+    s = Scheduler(num_blocks=4096, block_size=16, num_slots=8, max_model_len=32768, prefill_budget=budget,
+                  cache_entries=8)
+    ledger = _ImageLedger()
+
+    def go(plan):
+        ledger.step(s, plan)
+
+    x = _image_request("x", 1000, [(-5, n)], 30, SamplingParams(max_tokens=2))
+    s.add(x)
+    go(s.schedule())
+    go(s.schedule())
+    assert 10 < x.computed < 10 + n
+    s.abort("x")
+    ledger.drop(x)
+    a = _image_request("a", 2000, [(-6, n), (-7, n)], 20, SamplingParams(max_tokens=2, prompt_logprobs=1))
+    s.add(a)
+    while a.computed + 512 <= 10 + n:
+        go(s.schedule())
+    assert a.computed < 10 + n < a.computed + 512
+    again = [_image_request(f"r{i}", 1000, [(-5, n)], 30, SamplingParams(max_tokens=2)) for i in range(3)]
+    for r in again:
+        r.prompt = list(x.prompt)
+        s.add(r)
+    s.add(Request("c", [5] * 2000, SamplingParams(max_tokens=2)))
+    for _ in range(200):
+        if not s.has_work():
+            break
+        go(s.schedule())
+    assert not s.has_work() and ledger.most <= budget + 2 * n, ledger.most
+    for e in s.cache.entries:
+        for r in (x, a, *again):
+            if r.key_tokens[: len(e.tokens)] == e.tokens:
+                assert not any(off < len(e.tokens) < off + k for off, k in r.images.spans), (r.id, len(e.tokens))
+
+
+def test_snapshots_and_preemptions_inside_an_image_keep_no_entry():
+    """A grid snapshot of the row-invariant mode (exact_reuse: the prompt's last grid point, 1,024) inside an image
+    and a preemption inside an image (with the host tier) make no cache entry: the request goes on, or starts again
+    from its prompt."""
+    s = Scheduler(num_blocks=512, block_size=16, num_slots=4, max_model_len=4096, prefill_budget=512,
+                  cache_entries=4, single_prefill=True, exact_reuse=True)
+    r = _image_request("g", 3000, [(-8, 1100)], 300, SamplingParams(max_tokens=1))
+    s.add(r)
+    finish_all(s, steps=20)
+    assert r.status is Status.FINISHED and 10 < 1024 < 1110
+    assert all(not 10 < len(e.tokens) < 1110 for e in s.cache.entries), [len(e.tokens) for e in s.cache.entries]
+    s = Scheduler(num_blocks=512, block_size=16, num_slots=4, max_model_len=4096, prefill_budget=512,
+                  cache_entries=4, host_blocks=512, host_slots=4)
+    p = _image_request("p", 4000, [(-9, 1000)], 300, SamplingParams(max_tokens=1))
+    s.add(p)
+    run_step(s, s.schedule())
+    assert 10 < p.computed < 1010
+    s._preempt(p)
+    assert p.computed == 0 and not s.cache.entries and not s.cache.host.entries
+    finish_all(s, steps=20)
+    assert p.status is Status.FINISHED

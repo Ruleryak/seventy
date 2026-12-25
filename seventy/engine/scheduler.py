@@ -113,8 +113,7 @@ class Request:
     image_held: bool = False
     """Whether the last prompt chunk that the scheduler gave this sequence ends inside one of its images: the engine
     then keeps that image's embeddings until a later chunk passes it (Scheduler._image_cut). False again when the
-    sequence is preempted (the engine gives its images back). A sequence that resumes inside an image from a cache
-    entry holds no embeddings until a chunk of its own ends inside an image."""
+    sequence is preempted (the engine gives its images back)."""
 
     def __setattr__(self, name, value):
         """A new blocks list (not an append to the current one) bumps blocks_epoch, so that the spec graphs know
@@ -1084,9 +1083,10 @@ class Scheduler:
 
     def _keep_as_entry(self, r: Request) -> bool:
         """Make a preempted request's computed tokens a prefix-cache entry (when there is a host tier to move it
-        to), so that it goes on from there instead of from its prompt."""
+        to), so that it goes on from there instead of from its prompt. Not when they end inside an image
+        (_ends_in_image)."""
         if (self.cache.host is None or not r.cacheable or r.slot is None or r.computed < SNAPSHOT_MIN
-                or not self.cache.room()):
+                or not self.cache.room() or self._ends_in_image(r)):
             return False
         keep = -(-r.computed // self.block_size)
         self.blocks.give(r.blocks[keep:])
@@ -1266,6 +1266,8 @@ class Scheduler:
             r.grid_point, branch = None, True
         elif not branch:
             r.snapshot_done = True
+        if self._ends_in_image(r):
+            return
         key = r.key_tokens[: r.computed]
         same = self.cache.find(key)
         if same is not None:
@@ -1318,14 +1320,24 @@ class Scheduler:
             return None
         return next(((off, n) for off, n in r.images.spans if off < end < off + n), None)
 
+    def _ends_in_image(self, r: Request) -> bool:
+        """Whether r's computed tokens end inside one of its images. Such tokens make no prefix-cache entry (finish,
+        _keep_as_entry, _take_snapshot): a request that resumed from it would start a step inside the image without
+        its embeddings, and the engine would encode the whole image for its last rows, beside the images of the
+        sequence that holds one and of the step's chunks, more than the activation reserve counts
+        (memory.pending_image_bytes). Measured on Qwen4-35B-A3B NVFP4 (one GPU, 16,384-row images, prefill budget
+        8,192): the step's peak was 36 MiB above the reserve's activation term with one such request beside the
+        holder, 167 MiB with three."""
+        return self._held_image(r, r.computed) is not None
+
     def _image_cut(self, r: Request, count: int) -> int:
         """count, or fewer tokens so that at most one sequence holds an image across steps: a chunk that would end
         inside an image while another running sequence holds one (Request.image_held, after its chunk of this pass)
         stops before that image (with exact_reuse, whose chunks keep their grid, the request waits instead). The
         images of a prompt step are then those inside its chunks (at most prefill_budget rows), the one held from the
         step before and the one held after it, as the activation reserve counts them (memory.pending_image_bytes).
-        A sequence that resumed inside an image from a cache entry holds no embeddings: it does not stop the holder,
-        and it waits while the holder holds its image."""
+        A sequence starts a chunk inside an image only when it holds that image: no cache entry ends inside an image
+        (_ends_in_image)."""
         span = self._held_image(r, r.computed + count)
         if span is None:
             return count
@@ -1334,7 +1346,10 @@ class Scheduler:
         return count
 
     def finish(self, r: Request, reason: str) -> None:
-        if self.cache.max_entries and r.slot is not None and r.computed > 0 and r.cacheable:
+        """End r with reason. Its computed tokens become a prefix-cache entry when the cache keeps entries, unless they
+        end inside one of its images (an abort inside a prompt: _ends_in_image)."""
+        if (self.cache.max_entries and r.slot is not None and r.computed > 0 and r.cacheable
+                and not self._ends_in_image(r)):
             keep = -(-r.computed // self.block_size)
             self.blocks.give(r.blocks[keep:])
             self.cache.add(r.key_tokens[: r.computed], r.blocks[:keep], r.slot)

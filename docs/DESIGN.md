@@ -273,8 +273,10 @@ shape, and rows that other steps computed (the prefix cache).
   splits over the ranks. Rank 0 broadcasts the pixels.
 - At most one sequence keeps an image's embeddings from one step to the next: a chunk that would end inside an image
   while another sequence keeps one stops before that image (`Scheduler._image_cut`), and a preempted request gives
-  its embeddings back. A prompt step then holds the images inside its chunks and two more, as the activation reserve
-  counts them (`memory.pending_image_bytes`).
+  its embeddings back. No prefix-cache entry ends inside an image (an abort, a preemption or a snapshot there keeps
+  none: `Scheduler._ends_in_image`), so no request starts a step inside an image that it does not hold. A prompt step
+  then holds the images inside its chunks and two more, as the activation reserve counts them
+  (`memory.pending_image_bytes`).
 - The towers of Mistral 5 Nano and Inkling 2 attend with `csrc/dense_attention.cu` (block-diagonal, FP16 operands,
   FP32 sums); `SEVENTY_VISION_ATTN=sdpa` selects PyTorch's SDPA.
 - `Family.vision_probes` gives the largest image; the engine keeps its peak memory free.
