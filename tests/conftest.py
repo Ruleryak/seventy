@@ -95,6 +95,15 @@ def _release_gpu_memory_per_module():
     release_gpu_memory()
 
 
+@pytest.fixture(autouse=True)
+def _release_gpu_memory_per_test():
+    """After each test: release_gpu_memory. A loaded model's modules refer to each other, so its GPU memory stays
+    until a garbage collection: in one module, Inkling 2 Mini's 24-layer offload test ran out of GPU memory in its
+    GGUF case with the checkpoint case's 30 GiB still allocated, and passed after a collection."""
+    yield
+    release_gpu_memory()
+
+
 def from_ranks(queue, procs, timeout: float):
     """The next result that a rank process puts on queue. Fails at once when every process has exited without one
     (an exception in a rank shows in the captured stderr), else after timeout seconds."""
