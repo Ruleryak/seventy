@@ -27,7 +27,7 @@ Object.assign(TIPS, {
     "It does not reserve memory: all requests share one KV cache. Keep the model's limit unless you want to stop very long requests."],
   seqs: ["Concurrent streams",
     "How many requests the engine works on at the same time. Other requests wait in a queue. More streams give more tokens per second in total, but each one gets a little slower.",
-    "Automatic: when it starts, the engine measures its memory and takes the most streams, up to 8, that leave a KV cache of at least 32,768 tokens on each GPU (or one request at the context limit, when that is shorter). The plan shows the count. Set by hand to choose the count yourself.",
+    "Automatic: when it starts, the engine measures its memory and takes the most streams, up to 8, that keep one request at the context limit in the KV cache, when 2 or more streams do; else the most that leave a KV cache of at least 32,768 tokens on each GPU (or the context limit, when that is shorter). The plan shows the count. Set by hand to choose the count yourself.",
     "Each stream keeps a state in GPU memory, so more streams leave a smaller KV cache. Use 1 or 2 for one person, 8 for several users or agents. The slider ends at the most streams that these settings can start.",
     "Above 64 streams, each decode step runs 64 of them in turn on the CUDA graphs, without drafts, so the total speed stays at that of 64 streams: MiniCPM5-15B Q4_K_M on one V100, greedy decode, 2,326 tokens per second with 64 streams, 2,311 with 100 and 2,315 with 128 (Repeatable replies: 2,248, 2,239 and 2,250; with DSpark 2,264, 2,252 and 2,270)."],
   util: ["GPU memory budget",
@@ -780,7 +780,7 @@ const FIELDS = [
     const most = Math.max(1, fits, now);
     const extra = sliderEl({ key: "seqs", label: "Concurrent streams", min: 1, max: most, values: streamSteps(most),
       value: now, disabled: !hand, onInput: (v, live) => set("max_num_seqs", Math.round(v), live) });
-    const auto = (n) => `The engine starts the most streams, up to ${AUTO_STREAMS}, that leave a KV cache of at least ${fmt.int(AUTO_KV_TOKENS)} tokens on each GPU${n ? `: ${n} with these settings` : ""}.`;
+    const auto = (n) => `The engine starts the most streams, up to ${AUTO_STREAMS}, that keep one request at the full context (when 2 or more do), else that leave a KV cache of at least ${fmt.int(AUTO_KV_TOKENS)} tokens on each GPU${n ? `: ${n} with these settings` : ""}.`;
     const notes = ["Each stream keeps a state in GPU memory: more streams leave a smaller KV cache.", auto(planned)];
     return [el("div", { class: "stack tight" }, ctl, extra), notes[hand ? 0 : 1], { alts: [notes[0], auto(AUTO_STREAMS)] }];
   } },

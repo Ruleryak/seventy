@@ -474,8 +474,9 @@ def build_parser() -> argparse.ArgumentParser:
                      help="passes of the core layers with --loop-adapter (default: the adapter's own, 3 for "
                           "Looped-Qwen3.8-27B and 2 for Looped-Qwen3.8-Flash-Next; 1: the model as it is)")
     eng.add_argument("--max-num-seqs", type=int, default=None,
-                     help="requests that run at once (default: up to 8, the most whose state leaves a KV cache of at "
-                          "least 32,768 tokens per GPU, as the engine measures it at start)")
+                     help="requests that run at once (default: up to 8, the most whose state leaves a KV cache that "
+                          "holds one request at --max-model-len, when 2 or more streams do; else the most that leave "
+                          "at least 32,768 tokens per GPU; as the engine measures it at start)")
     eng.add_argument("--expert-offload", type=float, default=0.0,
                      help="share (0 to 1) of each GPU's routed experts (mixture-of-experts models; NVFP4, MXFP4, "
                           "FP8, BF16, FP16 or GGUF experts) kept in pinned host memory: frees GPU memory for the KV "
