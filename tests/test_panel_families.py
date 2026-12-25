@@ -1840,16 +1840,18 @@ def test_the_overhead_before_a_start_is_the_most_of_the_measured_starts_with_nan
     workspace, sized like ops.dsa.SelectWorkspace (0.32 GB at a context of 1,048,576 tokens, less with a shorter
     --max-model-len). A key without starts takes the family's other GPU counts (when a larger count was measured), else
     the other families on as many GPUs, else all starts (8 GPUs); the basis says which. The MTP drafter adds no bytes
-    per KV token, and Nano's reserve estimate is the measured 2.2 to 2.3 GiB (prompt step 1.35 GiB, CUDA graphs 0.37 to
-    0.41 GiB, margin 0.5 GiB) on 2, 3 and 4 GPUs."""
+    per KV token, and Nano's reserve estimate with its MTP layer holds the reserves that seventy 2.1.0 starts of
+    unsloth's UD-Q3_K_XL with its MTP layer measured on 2, 3 and 4 GPUs (2.01 GiB each: the engine's reserve leaves out
+    the selection workspace, which stays allocated), and at most 0.2 GiB more. Before, the starts measured 2.2 to 2.3
+    GiB with the workspace in their CUDA graphs."""
     from seventy.model.nemochonk import SELECT_ROWS
     from seventy.ops.dsa import SelectWorkspace
 
     nano, cpm = skeleton(NANO, cache), skeleton(MINICPM5, cache)
     cfg = load_config(nano)
     family = families.of(cfg)
-    for tp in (2, 3, 4):
-        assert 2.2 * 2**30 < memory.activation_estimate(cfg, tp) < 2.3 * 2**30
+    for tp, reserve in ((2, 2_158_546_432), (3, 2_160_643_584), (4, 2_162_739_200)):
+        assert reserve <= memory.activation_estimate(cfg, tp, gguf=True, drafter="MTP") <= reserve + 0.2 * 2**30
     for tokens in (1000, 100_000):
         assert family.workspace_bytes(cfg, tokens) == SelectWorkspace(SELECT_ROWS, tokens + SELECT_ROWS, "cpu").nbytes()
     assert family.workspace_bytes(cfg, 1_048_576) == 319_309_824
@@ -1950,8 +1952,9 @@ def test_the_model_check_tells_the_start_page_which_options_the_engine_takes(cac
     """The check gives the Start page the engine's own rules. YaRN: the family's reason when the engine refuses it
     (Mistral 5 Nano, Inkling 2), else None. Experts of the MTP layer in 2 bits: only GGUF mixture-of-experts models of
     the qwen family (moe.MoE requantizes the "mtp." layer; Nano's MTP layer is a LatentMoE, Inkling's a dense drafter).
-    CPU experts: the layers whose GGUF expert types the CPU path takes (memory.cpu_expert_layers), and the plan refuses
-    the switch when it takes none (memory.cpu_experts_type_problem, the CLI's sentence)."""
+    CPU experts: the layers whose GGUF expert types the CPU path takes (memory.cpu_expert_layers; Inkling 2 Mini's
+    checkpoint: the 20 NVFP4 layers, its MXFP8 layers 20 to 23 stay on the GPU path), and the plan refuses the switch
+    when it takes none (memory.cpu_experts_type_problem, the CLI's sentence)."""
     import types
 
     nano, inkling, cpm = skeleton(NANO, cache), skeleton(INKLING, cache), skeleton(MINICPM5, cache)
@@ -1963,7 +1966,7 @@ def test_the_model_check_tells_the_start_page_which_options_the_engine_takes(cac
              if 'MoE(t, ckpt, "mtp.' in f.read_text()}
     assert built == {"mtp.py"}
     assert n["cpu_expert_layers"]["cpu"] == n["cpu_expert_layers"]["moe"] > 0
-    assert i["cpu_expert_layers"]["cpu"] == i["cpu_expert_layers"]["moe"] > 0
+    assert (i["cpu_expert_layers"]["cpu"], i["cpu_expert_layers"]["moe"]) == (20, 24)
     q2 = planner.plan(Settings(model=str(inkling), gpus=[0], draft_model="mtp", mtp_experts="q2_0"), fake_inventory())
     assert any("Qwen GGUF" in w for w in q2["warnings"])
     layers = {c: types.SimpleNamespace(cpu=frozenset({1, 2}), moe=frozenset({1, 2, 3}), refused=("Q4_K",),
@@ -2032,12 +2035,13 @@ def test_a_given_stream_count_is_exact_and_none_is_automatic(cache):
 def test_the_start_page_leaves_the_stream_count_to_the_engine(cache):
     """The Start page sets no stream count by default (Settings.max_num_seqs None, the pill Automatic): the engine
     then takes memory.auto_streams of its measured budget (its command line has no --max-num-seqs), and the plan shows
-    the count that the same rule gives for the plan's budget. With Inkling 2 Mini on two GPUs of 17 GiB, 8 streams
-    leave fewer than 32,768 KV tokens: the automatic count is the most that leave at least that many, and the plan of
-    that count set by hand is the same; one stream more leaves fewer. On 16 GiB no count leaves 32,768 tokens and 8
-    streams leave none: the automatic count is the most that leave a cache. On 32 GiB it is 8. A count set by hand
-    goes to the engine and to the plan as it is. The slider of "Set by hand" shows the plan's count, and the Start
-    page's limits are those of the engine."""
+    the count that the same rule gives for the plan's budget. With Inkling 2 Mini on two GPUs of 15 to 17 GiB (steps
+    of 1/8 GiB), at each size: the automatic count is the most streams up to 8 that leave at least 32,768 KV tokens;
+    when no count does, the most that leave a cache; when none does, 1 and the plan fails (the engine refuses the
+    start). The plan of that count set by hand is the same. The sizes hold counts between 1 and 8 and counts that
+    leave a cache of fewer than 32,768 tokens. On 32 GiB the count is 8. A count set by hand goes to the engine and to
+    the plan as it is. The slider of "Set by hand" shows the plan's count, and the Start page's limits are those of
+    the engine."""
     import re
 
     assert Settings(model="m", gpus=[0]).max_num_seqs is None
@@ -2050,15 +2054,24 @@ def test_the_start_page_leaves_the_stream_count_to_the_engine(cache):
     def plans(gib: float, n=None) -> dict:
         return planner.plan(Settings(model=str(ink), gpus=[0, 1], max_num_seqs=n), fake_inventory(2, int(gib * 2**30)))
 
-    for gib in (16.5, 17):
-        auto, eight = plans(gib), plans(gib, 8)
+    between, short = set(), 0
+    for gib in [15 + k / 8 for k in range(17)]:
+        auto = plans(gib)
         n = auto["streams"]
-        assert auto["streams_auto"] and auto["ok"] and 1 < n < memory.AUTO_STREAMS and auto["kv_tokens"] >= least
-        assert not eight["streams_auto"] and eight["streams"] == 8 and eight["kv_tokens"] < least
-        assert plans(gib, n)["kv_tokens"] == auto["kv_tokens"] and plans(gib, n + 1)["kv_tokens"] < least
-    small, small8 = plans(16), plans(16, 8)
-    assert small["ok"] and small["streams"] >= 1 and 0 < small["kv_tokens"] < least and not small8["ok"]
-    assert plans(16, small["streams"] + 1)["kv_tokens"] == 0
+        by_hand = [plans(gib, m) for m in range(1, memory.AUTO_STREAMS + 1)]
+        assert auto["streams_auto"] and not any(p["streams_auto"] for p in by_hand)
+        assert [p["streams"] for p in by_hand] == list(range(1, memory.AUTO_STREAMS + 1))
+        assert by_hand[n - 1]["kv_tokens"] == auto["kv_tokens"]
+        more = [p["kv_tokens"] for p in by_hand[n:]]
+        if auto["kv_tokens"] >= least:
+            assert auto["ok"] and all(tokens < least for tokens in more), gib
+            between |= {n} if n < memory.AUTO_STREAMS else set()
+        elif auto["kv_tokens"] > 0:
+            assert auto["ok"] and all(p["kv_tokens"] < least for p in by_hand) and not any(more), gib
+            short += 1
+        else:
+            assert n == 1 and not auto["ok"] and not any(p["kv_tokens"] for p in by_hand), gib
+    assert between - {1} and short
     full = plans(V100 / 2**30)
     assert full["streams"] == memory.AUTO_STREAMS and full["kv_tokens"] == plans(V100 / 2**30, 8)["kv_tokens"]
     js = (Path(planner.__file__).parent / "webui" / "start.js").read_text()
