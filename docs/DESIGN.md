@@ -316,7 +316,9 @@ The planner and the engine use one memory model. Per GPU:
 - Memory cap (`--gpu-memory`, `--gpu-memory-utilization`): `distributed.hold_cap` sets PyTorch's allocator limit to
   the cap less the memory in use outside its pool, at each start stage and again while the engine serves. A start
   above the cap stops. With expandable segments the limit is 18 MiB lower: PyTorch maps 20 MiB pages but checks
-  its fraction against the requested size.
+  its fraction against the requested size. While the engine serves, the limit (also at a cap of the whole GPU) keeps
+  `memory.SERVE_KEEP` free for allocations outside the pool (kernel code that CUDA loads at a first run, library
+  buffers): the pool gives its cached blocks back only to its own allocations. The activation reserve counts it.
 
 ## Mixture-of-experts models
 
