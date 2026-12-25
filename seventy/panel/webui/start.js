@@ -206,7 +206,7 @@ TIP_MAKERS.offload = () => {
     : "Only mixture-of-experts models have experts. This model is dense, so this option does nothing."];
   return ["Experts in host memory",
     "A mixture-of-experts model uses only a few of its experts for each token. This keeps that share of each GPU's experts in the computer's RAM instead of GPU memory: the least used ones by the model's expert profile, or the ones with the highest numbers for a model without one. The GPU memory it frees goes to the KV cache, or lets the model run on GPUs that are too small for it. It works for experts in every format: NVFP4, MXFP4, FP8, BF16, FP16 and GGUF (also with GGUF products with 8-bit activations); the answers are the same as with all experts on the GPU.",
-    "When a token needs an expert that is in RAM, the GPU copies it first, so decoding gets slower as the share grows (Flash-Next on 4 GPUs with MTP: about 131 tok/s at 0 %, 120 at 10 %, 95 at 25 %). Use the smallest share that fits."];
+    "When a token needs an expert that is in RAM, the GPU copies it first, so decoding gets slower as the share grows (Flash-Next on 4 GPUs with MTP: about 141 tok/s at 0 %, 128 at 10 %, 110 at 25 %). Use the smallest share that fits."];
 };
 
 /* Why the CPU cannot compute the experts in host memory with settings s of the model with details d (--expert-compute
