@@ -268,6 +268,10 @@ shape, and rows that other steps computed (the prefix cache).
   tokens by a digest of the pixels.
 - The engine encodes an image on every rank before the first prefill chunk that reaches its tokens; the vision tower
   splits over the ranks. Rank 0 broadcasts the pixels.
+- At most one sequence keeps an image's embeddings from one step to the next: a chunk that would end inside an image
+  while another sequence keeps one stops before that image (`Scheduler._image_cut`), and a preempted request gives
+  its embeddings back. A prompt step then holds the images inside its chunks and two more, as the activation reserve
+  counts them (`memory.pending_image_bytes`).
 - The towers of Mistral 5 Nano and Inkling 2 attend with `csrc/dense_attention.cu` (block-diagonal, FP16 operands,
   FP32 sums); `SEVENTY_VISION_ATTN=sdpa` selects PyTorch's SDPA.
 - `Family.vision_probes` gives the largest image; the engine keeps its peak memory free.
@@ -303,6 +307,10 @@ The planner and the engine use one memory model. Per GPU:
 - Prefix-cache entries (`memory.prefix_entries`): 3 states per stream, fewer when memory is tight, never so many
   that one request at the full context does not fit (`memory.entry_floor`).
 - Host tier: `--host-cache-gib` of page-locked memory; each rank keeps its share in its GPU layout.
+- KV pressure (`Scheduler`): a step with no work while requests run (every prompt inside its chunk, the KV cache full
+  of partial prompts) preempts the newest request; a request stops with `length` before it outgrows the whole KV
+  cache (a cache shorter than the context limit); a new prefix-cache entry is skipped when the cache is full of
+  entries that the current step made.
 - Prefix lookup (`PrefixCache`, `PrefixIndex`): a scan, or a radix tree of the entries when scans would read much
   more than the request. The trees grow a part at a time in each indexed call, so no admission pays the whole build.
 - Memory cap (`--gpu-memory`, `--gpu-memory-utilization`): `distributed.hold_cap` sets PyTorch's allocator limit to
