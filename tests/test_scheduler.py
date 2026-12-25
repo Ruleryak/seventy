@@ -518,3 +518,50 @@ def test_a_sequence_stops_before_it_outgrows_the_kv_cache():
     assert Engine._stop_reason(engine, r, 7) is None
     r.output.append(7)
     assert Engine._stop_reason(engine, r, 7) == "length"
+
+
+def _holders(s: Scheduler) -> list[str]:
+    """The running requests whose computed tokens end inside one of their images (the engine keeps its embeddings)."""
+    return [r.id for r in s.running if r.images is not None
+            and any(off < r.computed < off + n for off, n in r.images.spans)]
+
+
+def test_at_most_one_sequence_holds_an_image_across_steps():
+    """The activation reserve counts the images inside a prompt step's chunks, one held from the step before and one
+    held after it (memory.pending_image_bytes). a's chunk ends inside its image (prompt log probabilities: 512 rows
+    a step) and b would end inside its own with the rest of the budget: b's chunk stops before its image instead,
+    in every step, and both prompts finish."""
+    from types import SimpleNamespace
+
+    s = Scheduler(num_blocks=512, block_size=16, num_slots=4, max_model_len=8192, prefill_budget=2048)
+    a = Request("a", list(range(1500)), SamplingParams(max_tokens=2, prompt_logprobs=1))
+    b = Request("b", list(range(5000, 8000)), SamplingParams(max_tokens=2))
+    a.images = SimpleNamespace(spans=[(300, 400)], delta=0)
+    b.images = SimpleNamespace(spans=[(1000, 1000)], delta=0)
+    s.add(a)
+    s.add(b)
+    plan = s.schedule()
+    assert [(w.request.id, w.start, w.count) for w in plan.prefill] == [("a", 0, 512), ("b", 0, 1000)]
+    for _ in range(40):
+        run_step(s, plan)
+        assert len(_holders(s)) <= 1
+        if not s.has_work():
+            break
+        plan = s.schedule()
+    assert a.status is Status.FINISHED and b.status is Status.FINISHED
+
+
+def test_a_plan_names_the_requests_it_preempted():
+    """The engine gives back the image embeddings of preempted requests (Plan.preempted): they start again."""
+    s = Scheduler(num_blocks=6, block_size=16, num_slots=4, max_model_len=4096, prefill_budget=4096)
+    a = Request("a", list(range(40)), SamplingParams(max_tokens=100))
+    b = Request("b", list(range(40)), SamplingParams(max_tokens=100))
+    s.add(a)
+    s.add(b)
+    run_step(s, s.schedule())
+    named = []
+    for _ in range(10):
+        plan = s.schedule()
+        named += [r.id for r in plan.preempted]
+        run_step(s, plan)
+    assert named and set(named) == {"b"} and len(named) == b.preemptions

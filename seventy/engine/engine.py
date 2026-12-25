@@ -1068,6 +1068,8 @@ class Engine:
     def _step(self) -> list[RequestOutput]:
         plan: Plan = self.scheduler.schedule()
         outputs: dict[str, RequestOutput] = {}
+        for r in plan.preempted:
+            self._release_images(r, everything=True)
         if plan.copies:
             self.runner.copy(plan.copies)
         on_graphs = self.runner.graphs is not None or self.runner.spec_graphs is not None

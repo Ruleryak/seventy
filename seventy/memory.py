@@ -797,9 +797,11 @@ def pending_image_bytes(row_bytes: int, image_rows: int, prefill_budget: int) ->
     """(embeddings that a prompt step can hold, embeddings that can wait while an image is encoded) in bytes, for
     images of at most image_rows tokens of row_bytes each: the engine encodes an image whole when a prompt step
     first reaches its rows and keeps it until the request has passed it (Engine._encode_images, _release_images).
-    The scheduler cuts at most one prompt per step, so the images that overlap a step of prefill_budget rows are the
-    ones inside it, one that began in the step before and one that goes on in the next: at most prefill_budget + 2 x
-    image_rows rows; while one of them is encoded, the others: at most prefill_budget + image_rows rows."""
+    A step can hold the chunks of several prompts, but at most one sequence holds an image across steps (the
+    scheduler stops other chunks before an image that they would not finish: Scheduler._image_cut; a preempted
+    request gives its images back), so the images that overlap a step of prefill_budget rows are the ones inside its
+    chunks, the one held from the step before and the one held after it: at most prefill_budget + 2 x image_rows
+    rows; while one of them is encoded, the others: at most prefill_budget + image_rows rows."""
     return row_bytes * (prefill_budget + 2 * image_rows), row_bytes * (prefill_budget + image_rows)
 
 

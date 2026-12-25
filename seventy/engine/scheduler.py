@@ -915,6 +915,9 @@ class Plan:
     """exact_reuse: rows of preempted requests' output positions, computed again as decode rows (no new token)."""
     finished: list[Request] = field(default_factory=list)
     copies: list[tuple[str, int, int]] = field(default_factory=list)
+    preempted: list[Request] = field(default_factory=list)
+    """The requests that this pass preempted: the engine gives back their image embeddings (they start again from
+    their prompt or a cache entry and encode the images that they need again)."""
 
     def empty(self) -> bool:
         return not self.decode and not self.prefill and not self.replay
@@ -954,6 +957,7 @@ class Scheduler:
         host = HostTier(host_blocks, host_slots, block_size) if cache_entries and host_blocks and host_slots else None
         self.cache = PrefixCache(self.blocks, self.slots, cache_entries, host)
         self.preempted = 0
+        self._preempted: list[Request] = []
         self.waiting: deque[Request] = deque()
         self.running: list[Request] = []
         self._arrivals = itertools.count()
@@ -1094,6 +1098,7 @@ class Scheduler:
         r.status = Status.WAITING
         r.preemptions += 1
         self.preempted += 1
+        self._preempted.append(r)
         self._queue(r)
 
     def schedule(self) -> Plan:
@@ -1180,11 +1185,12 @@ class Scheduler:
             if self.exact_reuse and r.computed == r.length - 1:
                 continue
             budget = self._plan_prefill(plan, r, budget)
-        if self.running and not (plan.decode or plan.prefill or plan.replay):
+        if self.running and plan.empty():
             self._unblock(plan, budget)
         if self.cache.host is not None:
             plan.copies = self.cache.host.take_spills() + plan.copies
         self.cache.fresh.clear()
+        plan.preempted, self._preempted = self._preempted, []
         return plan
 
     @property
@@ -1289,12 +1295,36 @@ class Scheduler:
         count = min(remaining, budget)
         if r.params.prompt_logprobs is not None:
             count = min(count, PROMPT_LOGPROBS_CHUNK - sum(w.count for w in plan.prefill if w.logits == "all"))
+        count = self._image_cut(plan, r, count)
         if count <= 0 or not self._grow(r, r.computed + count):
             return budget
         last = r.computed + count == r.length
         want = "all" if r.params.prompt_logprobs is not None else ("last" if last else "none")
         plan.prefill.append(Work(r, r.computed, count, want))
         return budget - count
+
+    @staticmethod
+    def _held_image(r: Request, end: int) -> tuple[int, int] | None:
+        """The image span (first token, tokens) of r that ends after token position end and starts before it: the
+        engine keeps the image's embeddings while r's computed tokens end there (Engine._release_images)."""
+        if r.images is None:
+            return None
+        return next(((off, n) for off, n in r.images.spans if off < end < off + n), None)
+
+    def _image_cut(self, plan: Plan, r: Request, count: int) -> int:
+        """count, or fewer tokens so that at most one sequence holds an image across steps: a chunk that would end
+        inside an image while another running sequence holds one (after its chunk of this plan) stops before that
+        image (with exact_reuse, whose chunks keep their grid, the request waits instead). The images of a prompt
+        step are then those inside its chunks (at most prefill_budget rows), the one held from the step before and
+        the one held after it, as the activation reserve counts them (memory.pending_image_bytes)."""
+        span = self._held_image(r, r.computed + count)
+        if span is None:
+            return count
+        ends = {id(w.request): w.start + w.count for w in plan.prefill}
+        for x in self.running:
+            if x is not r and self._held_image(x, ends.get(id(x), x.computed)) is not None:
+                return 0 if self.exact_reuse else max(0, span[0] - r.computed)
+        return count
 
     def finish(self, r: Request, reason: str) -> None:
         if self.cache.max_entries and r.slot is not None and r.computed > 0 and r.cacheable:
