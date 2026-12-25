@@ -59,29 +59,38 @@ GGUF_BLOCK = (64, 36)
 """(values, bytes) of a GGUF NVFP4 block: 4 scale bytes (one per 16 values), then 32 bytes of E2M1 codes."""
 
 
-def from_gguf_blocks(blocks: torch.Tensor, global_scale: float = 1.0) -> Nvfp4Weight:
-    """The Nvfp4Weight of GGUF NVFP4 rows blocks (uint8 [rows, k / 64 * 36], on any device; the result is on the same
-    device). In a block, byte 4 + 8 s + j holds value j of sub-block s in its low half and value j + 8 in its high
-    half; here byte i of a row holds values 2 i and 2 i + 1. ggml reads the scale bytes as UE4M3 (ggml_ue4m3_to_fp32,
-    halved: the sign bit is ignored, 0 and 0x7F give 0), and its E2M1 table (kvalues_mxfp4) is doubled, so e2m1(code)
-    * e4m3(byte) is ggml's value for every byte from 0 to 0x7E, which are the bytes that llama.cpp writes. Other bytes
-    become the E4M3 byte of ggml's value: 0x7F becomes 0, a byte with the sign bit loses it. 0xFF (480 for ggml, not an
-    E4M3 value) raises ValueError. Exact: only bits move. global_scale: 1 / the tensor's scale factor (1 without
-    one)."""
-    rows, width = blocks.shape
+def from_gguf_blocks(blocks: torch.Tensor, global_scale: float = 1.0, device=None, rows: int = 4096) -> Nvfp4Weight:
+    """The Nvfp4Weight of GGUF NVFP4 rows blocks (uint8 [n, k / 64 * 36]) on device (default: the device of blocks),
+    rows at a time (each part moves to device, then becomes its rows of the result: the temporary memory stays small).
+    In a block, byte 4 + 8 s + j holds value j of sub-block s in its low half and value j + 8 in its high half; here
+    byte i of a row holds values 2 i and 2 i + 1. ggml reads the scale bytes as UE4M3 (ggml_ue4m3_to_fp32, halved: the
+    sign bit is ignored, 0 and 0x7F give 0), and its E2M1 table (kvalues_mxfp4) is doubled, so e2m1(code) * e4m3(byte)
+    is ggml's value for every byte from 0 to 0x7E, which are the bytes that llama.cpp writes. Other bytes become the
+    E4M3 byte of ggml's value: 0x7F becomes 0, a byte with the sign bit loses it. 0xFF (480 for ggml, not an E4M3
+    value) raises ValueError. Exact: only bits move. global_scale: 1 / the tensor's scale factor (1 without one)."""
+    n, width = blocks.shape
     size = GGUF_BLOCK[1]
     if blocks.dtype != torch.uint8 or width % size:
         raise ValueError(f"GGUF NVFP4 rows must be uint8 with whole blocks of {size} bytes, not {width} bytes")
-    b = blocks.reshape(rows, width // size, size)
-    scales = b[:, :, :4].reshape(rows, -1)
-    if scales.numel() and int(scales.max()) >= 0x7F:
-        if bool((scales == 0xFF).any()):
-            raise ValueError("a GGUF NVFP4 scale byte is 0xFF: ggml reads it as 480, which E4M3 does not hold")
-        scales = torch.where(scales == 0x7F, torch.zeros_like(scales), scales & 0x7F)
-    q = b[:, :, 4:].reshape(rows, -1, 4, 8)
-    codes = torch.cat((q & 0x0F, q >> 4), dim=3).reshape(rows, -1)
-    packed = codes[:, 0::2] | (codes[:, 1::2] << 4)
-    return Nvfp4Weight(packed.contiguous(), scales.contiguous(), global_scale)
+    device = blocks.device if device is None else torch.device(device)
+    nb = width // size
+    packed = torch.empty(n, nb * 32, dtype=torch.uint8, device=device)
+    scales = torch.empty(n, nb * 4, dtype=torch.uint8, device=device)
+    for r0 in range(0, n, rows):
+        b = to_device(blocks[r0 : r0 + rows], device).reshape(-1, nb, size)
+        m = b.shape[0]
+        sc = b[:, :, :4].reshape(m, -1)
+        if int(sc.max()) >= 0x7F:
+            if bool((sc == 0xFF).any()):
+                raise ValueError("a GGUF NVFP4 scale byte is 0xFF: ggml reads it as 480, which E4M3 does not hold")
+            sc = torch.where(sc == 0x7F, torch.zeros_like(sc), sc & 0x7F)
+        scales[r0 : r0 + m] = sc
+        q = b[:, :, 4:].reshape(m, nb, 4, 8)
+        even, odd = q[..., 0::2], q[..., 1::2]
+        out = packed[r0 : r0 + m].view(m, nb, 4, 2, 4)
+        out[:, :, :, 0] = (even & 0x0F) | ((odd & 0x0F) << 4)
+        out[:, :, :, 1] = (even >> 4) | (odd & 0xF0)
+    return Nvfp4Weight(packed, scales, global_scale)
 
 
 def unpack(packed: torch.Tensor) -> torch.Tensor:

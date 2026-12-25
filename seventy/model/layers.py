@@ -145,7 +145,7 @@ class Linear:
                     continue
                 part = ckpt.gguf_part(s.module, rows=r, cols=cols) if stored else None
                 if part is not None and part[1] == "NVFP4":
-                    pieces.append(nvfp4.from_gguf_blocks(to_device(torch.from_numpy(part[0]), device)))
+                    pieces.append(nvfp4.from_gguf_blocks(torch.from_numpy(part[0]), device=device))
                     self.gguf_native = True
                 else:
                     pieces.append(ckpt.linear_part(s.module, rows=r, cols=cols))
@@ -223,7 +223,7 @@ class Linear:
                     w = kernels.DenseWeight(w)
                 self.gguf.append((w, kind, w.k if isinstance(w, kernels.DenseWeight) else w.shape[1]))
             elif kind == "NVFP4":
-                self.gguf.append((nvfp4.pack_for_gemm([nvfp4.from_gguf_blocks(to_device(torch.from_numpy(x), device))
+                self.gguf.append((nvfp4.pack_for_gemm([nvfp4.from_gguf_blocks(torch.from_numpy(x), device=device)
                                                        for x in d]), kind, k))
             else:
                 w = to_device(torch.from_numpy(np.concatenate(d) if len(d) > 1 else d[0]), device)
