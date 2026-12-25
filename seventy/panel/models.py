@@ -1203,8 +1203,7 @@ RECOMMENDED = (
      "flavor": "MiniCPM5-15B-A2.5B", "kind": "mixture of experts, 2.5B active",
      "repo": "openbmb/MiniCPM5-15B-A2.5B-GGUF", "variant": "Q8_0", "size": 15.97e9,
      "needs": "1 GPU of 32 GB (tested)",
-     "about": "OpenBMB's own GGUF Q8_0 (8-bit weights, close to BF16), text; the DSpark drafter is tested with "
-              "Q4_K_M"},
+     "about": "OpenBMB's own GGUF Q8_0 (8-bit weights, close to BF16), text; with the DSpark drafter"},
     {"key": "minicpm5-15b-q4", "tab": "minicpm5", "model": "MiniCPM5-15B-A2.5B", "label": "GGUF Q4_K_M", "first": True,
      "flavor": "MiniCPM5-15B-A2.5B", "kind": "mixture of experts, 2.5B active",
      "repo": "openbmb/MiniCPM5-15B-A2.5B-GGUF", "variant": "Q4_K_M", "size": 9.1e9,
@@ -1231,7 +1230,7 @@ RECOMMENDED_DRAFTERS = (
     {"key": "dflash2-qwen4-35b-a3b", "tab": "qwen", "model": "Qwen4-35B-A3B", "label": "DFlash2 drafter",
      "flavor": "DFlash2 drafter", "kind": "for Qwen4-35B-A3B",
      "repo": "RadixArk/Qwen4-35B-A3B-Dflash2", "variant": None, "size": 0.79e9,
-     "needs": "its 0.8 GB of weights are split over the GPUs",
+     "needs": "about 1.1 GB of GPU memory on one GPU, split over the GPUs",
      "about": "drafts 7 tokens per step (a block of 8) for RadixArk/Qwen4-35B-A3B-NVFP4 (the target its card names): "
               "faster than the MTP layer for code and math, slower for chat, tool calls and other languages",
      "default_with": ("RadixArk/Qwen4-35B-A3B-NVFP4",),
@@ -1239,25 +1238,26 @@ RECOMMENDED_DRAFTERS = (
              "languages."},
     {"key": "dflash2-27b", "tab": "qwen", "model": "Qwen3.8-27B", "label": "DFlash2 drafter",
      "flavor": "DFlash2 drafter", "kind": "for Qwen3.8-27B", "repo": "incoai/Qwen3.8-27B-DFlash2",
-     "variant": None, "size": 3.8e9, "needs": "its 3.8 GB of weights are split over the GPUs",
+     "variant": None, "size": 3.8e9, "needs": "about 3.8 GB of GPU memory on one GPU, split over the GPUs",
      "about": "drafts a block of tokens at a time; on 4 GPUs about as fast as the MTP layer of the model"},
     {"key": "dflash2-inkling-2-mini", "tab": "inkling", "model": "Inkling 2 Mini", "label": "DFlash2 drafter",
      "flavor": "DFlash2 drafter", "kind": "for Inkling 2 Mini",
      "repo": "incoai/Inkling-2-Mini-DFlash2", "variant": None, "size": 0.99e9,
-     "needs": "its 1.0 GB of weights are split over the GPUs",
+     "needs": "about 1.2 GB of GPU memory on one GPU, split over the GPUs",
      "about": "drafts 7 tokens per step (a block of 8); the default drafter of Inkling 2 Mini: 1 stream on 1 GPU "
               "1.37 times the tokens per second of no drafter (the model's own DSpark drafter: 1.2 times), on 2 or 4 "
               "GPUs about 1.6 times; with 4 or 8 streams on 1 GPU, about the speed of no drafter"},
     {"key": "dspark-minicpm5-15b", "tab": "minicpm5", "model": "MiniCPM5-15B-A2.5B", "label": "DSpark drafter",
      "flavor": "DSpark drafter", "kind": "for MiniCPM5-15B-A2.5B",
      "repo": "openbmb/MiniCPM5-15B-A2.5B-DSpark", "variant": None, "size": 0.86e9,
-     "needs": "its 0.9 GB of weights are split over the GPUs",
+     "needs": "about 0.5 GB of GPU memory on one GPU with a GGUF build (0.8 GB with the BF16 checkpoint), split "
+              "over the GPUs",
      "about": "drafts 7 tokens per step, each with a confidence; the engine checks only as many as pay off (one "
               "stream on 2 GPUs: 1.25 times the tokens per second)"},
     {"key": "dspark-minicpm5-2b", "tab": "minicpm5", "model": "MiniCPM5-2B", "label": "DSpark drafter",
      "flavor": "DSpark drafter", "kind": "for MiniCPM5-2B",
      "repo": "openbmb/MiniCPM5-2B-DSpark", "variant": None, "size": 0.65e9,
-     "needs": "its 0.65 GB of weights stay beside the model",
+     "needs": "about 0.4 GB of GPU memory beside the model",
      "about": "drafts 7 tokens per step, each with a confidence; the engine checks only as many as pay off"},
 )
 """DFlash2 and DSpark drafters of the Models page, with their family tab and model (CATALOG_TABS). default_with: the
@@ -1278,7 +1278,7 @@ RECOMMENDED_ADAPTERS = (
      "flavor": "Loop adapter", "kind": "for Qwen3.8 Flash-Next",
      "repo": "sliderforthewin/Looped-Qwen3.8-Flash-Next", "variant": None, "size": 0.27e9,
      "needs": "about 0.2 GB on each GPU; each extra pass adds KV cache and state",
-     "about": "recurrent depth: the core layers 16 to 31 run 2 to 4 times for each token (Looped-Qwen3.8-Flash-Next, "
+     "about": "recurrent depth: the core layers 16 to 31 run 2 to 9 times for each token (Looped-Qwen3.8-Flash-Next, "
               "the merged adapter): slower tokens, fewer of them for hard tasks",
      "fits": {"layers": 48, "hidden": 2560, "experts": 512, "streams": 4}, "passes": 2, "max_passes": 9,
      "base": "Flash-Next"},

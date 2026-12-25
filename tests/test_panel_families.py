@@ -173,7 +173,18 @@ def test_the_catalog_says_that_nano_and_inkling_read_images():
         assert "text and images" in r["about"] and "does not read" not in r["about"], r["key"]
         assert ("vision projector file" in r["about"]) == bool(r["variant"]), r["key"]
     drafter = next(r for r in models.RECOMMENDED_DRAFTERS if r["repo"] == INKLING_DFLASH2)
-    assert drafter["needs"] == "its 1.0 GB of weights are split over the GPUs"
+    assert drafter["needs"].endswith("split over the GPUs")
+
+
+def test_each_drafter_states_the_gpu_memory_that_engine_starts_measured():
+    """The Models page's needs text of each recommended drafter gives the GPU memory that engine starts measured on
+    one GPU (the catalog fact gpu_size, in GB to 0.1), not the size of its files: the engine keeps the projections in
+    FP8 and adds a copy of the target's head and the context rings (memory.drafter_gpu_bytes), so RadixArk's Qwen4
+    DFlash2 drafter takes 1.06 GB for 0.79 GB of files and the MiniCPM5-2B DSpark drafter 0.44 GB for 0.65 GB."""
+    facts = models.catalog_facts()["entries"]
+    for d in models.RECOMMENDED_DRAFTERS:
+        measured = facts[d["key"]]["gpu_size"]
+        assert f"{measured / 1e9:.1f} GB" in d["needs"], (d["key"], d["needs"], measured)
 
 
 def test_scan_shows_every_family_with_its_details(cache):
