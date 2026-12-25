@@ -438,10 +438,6 @@ class Supervisor:
                     with self.lock:
                         if self.status.state == "starting":
                             self.status.stage, self.status.detail = stage, detail.strip()
-            elif "Uvicorn running on" in line:
-                with self.lock:
-                    if self.status.state == "starting":
-                        self.status.stage = "server"
         return offset + len(text[: end + 1].encode())
 
     def _crash(self, folder: Path, reason: str) -> None:

@@ -446,6 +446,9 @@ def create_app(config: ServerConfig) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app):
         await client.start()
+        address = getattr(app.state, "address", None)
+        print("seventy-stage: server the engine is ready; the API server starts"
+              + (f" on {address}" if address else ""), flush=True)
         yield
         await client.shutdown()
 
@@ -1366,6 +1369,10 @@ def create_app(config: ServerConfig) -> FastAPI:
 
 
 def run(config: ServerConfig, host: str, port: int) -> None:
+    """Serve the API of config on host:port. The start of the app gives the "server" stage line with this address
+    when the engine is ready (uvicorn prints no start line at the "warning" log level)."""
     import uvicorn
 
-    uvicorn.run(create_app(config), host=host, port=port, log_level="warning", timeout_graceful_shutdown=10)
+    app = create_app(config)
+    app.state.address = f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}"
+    uvicorn.run(app, host=host, port=port, log_level="warning", timeout_graceful_shutdown=10)
