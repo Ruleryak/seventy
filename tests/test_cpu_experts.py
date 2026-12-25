@@ -7,6 +7,10 @@ Mistral 5 Nano GGUF build, as for tests/test_nemochonk_gguf.py) adds a check on 
 
 import ctypes
 import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -475,6 +479,43 @@ def test_cpu_expert_types_are_the_cpu_kernel_types():
     assert exact <= set(memory.CPU_EXPERT_TYPES)
     assert memory.cpu_expert_types_ok("IQ2_XXS", "IQ1_S") and memory.cpu_expert_types_ok("Q3_K", "Q4_K")
     assert memory.cpu_expert_types_ok("Q4_KT", "Q8_0P", "NVFP4G") and not memory.cpu_expert_types_ok("F16", "Q8_0")
+
+
+def _row_kernel_decoder_calls(path: Path) -> dict[str, list[str]] | None:
+    """The calls of the row kernels (the functions dot_rows and dot_n) of a CPU library to a block decoder (T::decode
+    or Weights<T>::get), from objdump: {kernel: [decoders]}. None without objdump or without row kernel symbols (a
+    stripped library)."""
+    objdump = shutil.which("objdump")
+    if objdump is None:
+        return None
+    text = subprocess.run([objdump, "-d", "-C", "--no-show-raw-insn", str(path)], capture_output=True, text=True,
+                          check=True).stdout
+    calls, kernels = {}, 0
+    for function in re.split(r"\n(?=[0-9a-f]+ <)", text):
+        head = function.split("\n", 1)[0]
+        if "::dot_rows<" not in head and "::dot_n<" not in head:
+            continue
+        kernels += 1
+        targets = re.findall(r"\tcall\s+\S+\s+<([^>]*)>", function)
+        decoders = sorted({t for t in targets if "::decode(" in t or "Weights<" in t})
+        if decoders:
+            calls[head] = decoders
+    return calls if kernels else None
+
+
+@pytest.mark.parametrize("name", ["libseventy_cpu.so", "libseventy_cpu_avx2.so"])
+def test_row_kernels_inline_the_block_decoders(name):
+    """The row kernel of each type holds its whole block decoding: no row kernel calls a decoder. With the decoders
+    of IQ2_XXS, IQ1_S, IQ3_XXS and IQ3_S as calls, their rows took 1.5 to 1.8 times as long, and Mistral 5 Nano
+    UD-IQ2_XXS with all experts on the CPU decoded 24 instead of 30 tokens per second on one V100. Needs objdump
+    and a library with its symbol table (the wheel's libraries are stripped)."""
+    path = Path(cpu_experts.library_path()).parent / name
+    if not path.is_file():
+        pytest.skip(f"no {name} beside the CPU library in use")
+    calls = _row_kernel_decoder_calls(path)
+    if calls is None:
+        pytest.skip("needs objdump and a CPU library with its symbol table")
+    assert calls == {}
 
 
 def _nano_gguf(path, layers: dict[int, tuple[str, str]]) -> None:

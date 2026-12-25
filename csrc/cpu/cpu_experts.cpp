@@ -110,8 +110,12 @@ inline void block_fma(const uint8_t *blk, int b, const float *const *x, V16 *acc
     }
 }
 
+/* The row kernel: one row times N activation vectors. It is one function per type and N with the whole decoding
+   inlined (flatten). GCC otherwise inlines the decoders by its own limits, which change with the number of kernels
+   in the library: the decoders of IQ2_XXS, IQ1_S, IQ3_XXS and IQ3_S then stayed calls, and their rows took 1.5 to
+   1.8 times as long. */
 template <class T, int N>
-void dot_n(const uint8_t *row, int k, const float *const *x, float *out) {
+__attribute__((flatten, noinline)) void dot_n(const uint8_t *row, int k, const float *const *x, float *out) {
     V16 acc[N];
     for (int t = 0; t < N; ++t) acc[t] = v16_zero();
     const int blocks = k / T::kValues;
