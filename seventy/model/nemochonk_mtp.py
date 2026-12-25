@@ -39,10 +39,11 @@ SEVENTY_NANO_MTP_OVERLAP=0: after the attention."""
 
 def draft_head(target, dtype, device: torch.device):
     """The drafts' copy of the target's LM head shard: NVFP4 (seventy.model.mtp._nvfp4_head, a quarter of the FP16
-    head's bytes) when the head is an FP16 DenseWeight, 8-bit blocks (--dense-q8) or GGUF blocks on a GPU, else None
-    (the drafts use the target's head). The
-    drafts only propose tokens: the target's own head verifies them, so the output does not change.
+    head's bytes) when the head is an FP16 DenseWeight, 8-bit blocks (--dense-q8) or GGUF blocks on a GPU, the head
+    itself when it is NVFP4 already (a GemmWeight: GGUF NVFP4 blocks), else None (the drafts use the target's head).
+    The drafts only propose tokens: the target's own head verifies them, so the output does not change.
     SEVENTY_MTP_HEAD=fp16 keeps the FP16 head for the drafts."""
+    from ..nvfp4 import GemmWeight
     from ..ops.kernels import DenseWeight
     from ..ops.latent_moe import Fp8BlockWeight
     from .mtp import _nvfp4_head
@@ -50,6 +51,8 @@ def draft_head(target, dtype, device: torch.device):
     packed = getattr(target, "lm_head_packed", None)
     if device.type != "cuda" or dtype != torch.float16 or os.environ.get("SEVENTY_MTP_HEAD", "nvfp4") == "fp16":
         return None
+    if isinstance(packed, GemmWeight):
+        return packed
     if isinstance(packed, DenseWeight):
         return _nvfp4_head(packed)
     if isinstance(packed, Fp8BlockWeight):
