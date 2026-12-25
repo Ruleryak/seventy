@@ -9,6 +9,7 @@ import torch
 
 from seventy import ops
 from seventy.ops import kernels_available
+from seventy.ops import reference as R
 
 pytestmark = pytest.mark.gpu
 if not (torch.cuda.is_available() and kernels_available()):
@@ -16,6 +17,26 @@ if not (torch.cuda.is_available() and kernels_available()):
 
 BS, C, TOP, HEADS, DIM = 16, 4, 8, 4, 128
 HQ, HKV, D = 8, 2, 256
+FORMATS = ["fp16", "int8", "int8g32"]
+
+
+def _caches(fmt: str, nblk: int, hkv: int, g: torch.Generator, dev: str):
+    """Random key and value caches [nblk, BS, hkv, D] of a KV format: (k, v, k_scale, v_scale, k FP32, v FP32).
+    int8: one FP32 scale per token and head; int8g32: one BF16 scale per 32 values, spread over a factor of 30 so
+    that a scale of another group shows."""
+    if fmt == "fp16":
+        k = torch.randn(nblk, BS, hkv, D, generator=g).half().to(dev)
+        v = torch.randn(nblk, BS, hkv, D, generator=g).half().to(dev)
+        return k, v, None, None, k.float(), v.float()
+    k = torch.randint(-127, 128, (nblk, BS, hkv, D), generator=g, dtype=torch.int8).to(dev)
+    v = torch.randint(-127, 128, (nblk, BS, hkv, D), generator=g, dtype=torch.int8).to(dev)
+    shape = (nblk, BS, hkv) if fmt == "int8" else (nblk, BS, hkv, D // 32)
+    ks = torch.rand(shape, generator=g) * 0.029 + 0.001
+    vs = torch.rand(shape, generator=g) * 0.029 + 0.001
+    if fmt == "int8g32":
+        ks, vs = ks.bfloat16(), vs.bfloat16()
+    ks, vs = ks.to(dev), vs.to(dev)
+    return k, v, ks, vs, R.dequantize_kv(k, ks), R.dequantize_kv(v, vs)
 
 
 @pytest.mark.parametrize("ctx,new", [(20, 4), (37, 1), (90, 3), (200, 5)])
@@ -90,15 +111,16 @@ def test_qsa_kernels_match_reference(ctx, new):
         torch.testing.assert_close(out[i].float(), want, rtol=5e-3, atol=5e-3)
 
 
-@pytest.mark.parametrize("int8", [False, True])
+@pytest.mark.parametrize("fmt", FORMATS)
 @pytest.mark.parametrize("hq,hkv", [(4, 1), (6, 1), (12, 1), (24, 2), (24, 1)])
 @pytest.mark.parametrize("splits", [None, 1, 5])
-def test_qsa_attention_over_any_selection(int8, hq, hkv, splits):
-    """seventy_qsa_attention for any group size up to 32, split count and selection with holes (-1), on FP16 and
-    INT8 caches (per token and KV head scales), against PyTorch."""
+def test_qsa_attention_over_any_selection(fmt, hq, hkv, splits):
+    """seventy_qsa_attention for any group size up to 32 (up to 16: the tensor-core kernel for INT8 caches), split
+    count and selection with holes (-1), on FP16 caches and INT8 caches with one scale per token and KV head or per 32
+    values (seventy_qsa_attention_grouped), against PyTorch."""
     from seventy.ops import kernels
 
-    g = torch.Generator().manual_seed(hq * 7 + hkv + (splits or 0) + int8)
+    g = torch.Generator().manual_seed(hq * 7 + hkv + (splits or 0) + FORMATS.index(fmt))
     dev = "cuda"
     rows, width, total = 3, 2051, 2400
     blocks = -(-total // BS)
@@ -111,18 +133,7 @@ def test_qsa_attention_over_any_selection(int8, hq, hkv, splits):
         at = torch.randperm(width, generator=g)[:n].sort().values
         sel[i, at] = pick
     sel = sel.to(dev)
-    if int8:
-        k_cache = torch.randint(-127, 128, (nblk, BS, hkv, D), generator=g, dtype=torch.int8).to(dev)
-        v_cache = torch.randint(-127, 128, (nblk, BS, hkv, D), generator=g, dtype=torch.int8).to(dev)
-        k_scale = (torch.rand(nblk, BS, hkv, generator=g) * 0.02 + 0.005).to(dev)
-        v_scale = (torch.rand(nblk, BS, hkv, generator=g) * 0.02 + 0.005).to(dev)
-        kf = k_cache.float() * k_scale[..., None]
-        vf = v_cache.float() * v_scale[..., None]
-    else:
-        k_cache = torch.randn(nblk, BS, hkv, D, generator=g).half().to(dev)
-        v_cache = torch.randn(nblk, BS, hkv, D, generator=g).half().to(dev)
-        k_scale = v_scale = None
-        kf, vf = k_cache.float(), v_cache.float()
+    k_cache, v_cache, k_scale, v_scale, kf, vf = _caches(fmt, nblk, hkv, g, dev)
     qa = torch.randn(rows, hq, D, generator=g).half().to(dev)
     qkv = torch.randn(rows, hq * 2 * D, generator=g).half().to(dev)
     qs_t = torch.tensor([0, rows], dtype=torch.int32, device=dev)
@@ -249,31 +260,24 @@ def _block_selection(rows, width, total, gen):
     return sel
 
 
-@pytest.mark.parametrize("int8", [False, True])
+@pytest.mark.parametrize("fmt", FORMATS)
 @pytest.mark.parametrize("rows", [1, 3, 90])
-def test_split_kv_halves_merge_to_the_whole(int8, rows):
+def test_split_kv_halves_merge_to_the_whole(fmt, rows):
     """Two ranks that share a KV head, each with the keys and values of one parity of the slots (seventy_attn_prep
     split rows), attend over their entries for all 12 query heads; their parts merge (seventy_attention_partial,
     seventy_attention_merge) to the attention over the whole cache for each rank's 6 own heads. Also: the split
     prep writes each slot of its parity at row slot // 2 with the whole prep's values."""
     from seventy.ops import kernels
 
-    g = torch.Generator().manual_seed(rows * 3 + int8)
+    g = torch.Generator().manual_seed(rows * 3 + FORMATS.index(fmt))
     dev = "cuda"
     hq, width, total = 12, 2051, 2400
     blocks = -(-total // BS)
     table = torch.randperm(blocks + 5, generator=g)[:blocks].int().to(dev)
     nblk = blocks + 6
     sel = _block_selection(rows, width, total, g).to(dev)
-    if int8:
-        k_cache = torch.randint(-127, 128, (nblk, BS, 1, D), generator=g, dtype=torch.int8).to(dev)
-        v_cache = torch.randint(-127, 128, (nblk, BS, 1, D), generator=g, dtype=torch.int8).to(dev)
-        k_scale = (torch.rand(nblk, BS, 1, generator=g) * 0.02 + 0.005).to(dev)
-        v_scale = (torch.rand(nblk, BS, 1, generator=g) * 0.02 + 0.005).to(dev)
-    else:
-        k_cache = torch.randn(nblk, BS, 1, D, generator=g).half().to(dev)
-        v_cache = torch.randn(nblk, BS, 1, D, generator=g).half().to(dev)
-        k_scale = v_scale = None
+    int8 = fmt != "fp16"
+    k_cache, v_cache, k_scale, v_scale, _, _ = _caches(fmt, nblk, 1, g, dev)
     qa = torch.randn(rows, hq, D, generator=g).half().to(dev)
     qkv = torch.randn(rows, hq * 2 * D, generator=g).half().to(dev)
     qs_t = torch.tensor([0, rows], dtype=torch.int32, device=dev)
@@ -357,28 +361,20 @@ def test_rope_cos_sin_matches_torch_bitwise():
     assert torch.equal(cos, torch.cos(angles)) and torch.equal(sin, torch.sin(angles))
 
 
-@pytest.mark.parametrize("int8", [False, True])
-def test_qsa_attention_rows_do_not_depend_on_the_step(int8):
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_qsa_attention_rows_do_not_depend_on_the_step(fmt):
     """In steps of up to QSA_STEP_ROWS rows, each row's attention is the same bit for bit whether it runs alone or
     with other rows (its selection splits the same way): a speculative verify gives the plain greedy tokens."""
     from seventy.ops import kernels
 
-    g = torch.Generator().manual_seed(int(int8))
+    g = torch.Generator().manual_seed(FORMATS.index(fmt))
     dev = "cuda"
     rows, width, total, hq, hkv = 6, 2051, 2400, 24, 2
     blocks = -(-total // BS)
     table = torch.randperm(blocks + 5, generator=g)[:blocks].int().to(dev)
     nblk = blocks + 6
     sel = torch.stack([torch.randperm(total, generator=g)[:width].sort().values.int() for _ in range(rows)]).to(dev)
-    if int8:
-        k_cache = torch.randint(-127, 128, (nblk, BS, hkv, D), generator=g, dtype=torch.int8).to(dev)
-        v_cache = torch.randint(-127, 128, (nblk, BS, hkv, D), generator=g, dtype=torch.int8).to(dev)
-        k_scale = (torch.rand(nblk, BS, hkv, generator=g) * 0.02 + 0.005).to(dev)
-        v_scale = (torch.rand(nblk, BS, hkv, generator=g) * 0.02 + 0.005).to(dev)
-    else:
-        k_cache = torch.randn(nblk, BS, hkv, D, generator=g).half().to(dev)
-        v_cache = torch.randn(nblk, BS, hkv, D, generator=g).half().to(dev)
-        k_scale = v_scale = None
+    k_cache, v_cache, k_scale, v_scale, _, _ = _caches(fmt, nblk, hkv, g, dev)
     qa = torch.randn(rows, hq, D, generator=g).half().to(dev)
     qkv = torch.randn(rows, hq * 2 * D, generator=g).half().to(dev)
     qs_all = torch.tensor([0, rows], dtype=torch.int32, device=dev)

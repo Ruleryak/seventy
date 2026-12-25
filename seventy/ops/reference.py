@@ -95,15 +95,43 @@ def quantize_int8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return q.clamp(-127, 127).to(torch.int8), scale
 
 
+def quantize_int8_groups(x: torch.Tensor, group: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """int8 values and BF16 scales [..., D / group] of the groups of `group` values in the last dimension (the
+    int8g32 KV format, seventy_attn_prep_grouped): scale = max |x| / 127 rounded to BF16, q = round(x / scale) with
+    the rounded scale (half to even), clamped to [-127, 127]."""
+    f = x.float().reshape(*x.shape[:-1], x.shape[-1] // group, group)
+    scale = (f.abs().amax(-1) / 127.0).to(torch.bfloat16)
+    s = scale.float()[..., None]
+    q = torch.where(s > 0, torch.round(f / torch.where(s > 0, s, torch.ones_like(s))), torch.zeros_like(f))
+    return q.clamp(-127, 127).to(torch.int8).reshape(x.shape), scale
+
+
+def dequantize_kv(values: torch.Tensor, scales: torch.Tensor | None) -> torch.Tensor:
+    """FP32 values of INT8 cache rows [..., D] and their scales: [...] (one per row, int8) or [..., D / group] (BF16,
+    int8g32); FP16 rows (scales None) as they are, in FP32."""
+    if scales is None:
+        return values.float()
+    if scales.dim() == values.dim():
+        groups = scales.shape[-1]
+        f = values.float().reshape(*values.shape[:-1], groups, values.shape[-1] // groups)
+        return (f * scales.float()[..., None]).reshape(values.shape)
+    return values.float() * scales.float()[..., None]
+
+
 def write_kv(k_cache: torch.Tensor, v_cache: torch.Tensor, k: torch.Tensor, v: torch.Tensor, slots: torch.Tensor,
              k_scale: torch.Tensor | None = None, v_scale: torch.Tensor | None = None):
     """Store k and v [T, Hkv, D] in the paged caches [blocks, block_size, Hkv, D]. int8 caches also take the
-    scales [blocks, block_size, Hkv]."""
+    scales [blocks, block_size, Hkv] (one per token and head), or BF16 [blocks, block_size, Hkv, D / group] (int8g32:
+    quantize_int8_groups)."""
     if k_cache.dtype == torch.int8:
         for cache, scales, x in ((k_cache, k_scale, k), (v_cache, v_scale, v)):
-            q, s = quantize_int8(x)
+            if scales.dim() == cache.dim():
+                q, s = quantize_int8_groups(x, cache.shape[-1] // scales.shape[-1])
+                scales.view(-1, *scales.shape[2:])[slots] = s
+            else:
+                q, s = quantize_int8(x)
+                scales.view(-1, scales.shape[-1])[slots] = s
             cache.view(-1, *cache.shape[2:])[slots] = q
-            scales.view(-1, scales.shape[-1])[slots] = s
         return
     k_cache.view(-1, *k_cache.shape[2:])[slots] = k.to(k_cache.dtype)
     v_cache.view(-1, *v_cache.shape[2:])[slots] = v.to(v_cache.dtype)
@@ -132,11 +160,12 @@ def paged_attention(
         total = context_lens[b] + n
         pos = torch.arange(total, device=q.device)
         slots = block_tables[b, pos // block_size].long() * block_size + pos % block_size
-        k = k_cache.view(-1, hkv, k_cache.shape[-1])[slots].float()
-        v = v_cache.view(-1, hkv, v_cache.shape[-1])[slots].float()
+        k = k_cache.view(-1, hkv, k_cache.shape[-1])[slots]
+        v = v_cache.view(-1, hkv, v_cache.shape[-1])[slots]
         if k_cache.dtype == torch.int8:
-            k = k * k_scale.view(-1, hkv)[slots][..., None]
-            v = v * v_scale.view(-1, hkv)[slots][..., None]
+            k = dequantize_kv(k, k_scale.view(-1, *k_scale.shape[2:])[slots])
+            v = dequantize_kv(v, v_scale.view(-1, *v_scale.shape[2:])[slots])
+        k, v = k.float(), v.float()
         k = k.repeat_interleave(hq // hkv, dim=1)
         v = v.repeat_interleave(hq // hkv, dim=1)
         scores = torch.einsum("thd,shd->hts", q[s:e].float(), k) * scale

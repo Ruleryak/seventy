@@ -299,11 +299,11 @@ __global__ void __launch_bounds__(kIdx) qsa_index_prep_kernel(half *q_out, half 
 constexpr int kAttnThreads = 128;
 constexpr int kKStride = kHeadD + 2;
 
-template <typename T>
+template <typename T, bool kGrouped = false>
 struct ChunkLoad;
 
 template <>
-struct ChunkLoad<int8_t> {
+struct ChunkLoad<int8_t, false> {
   static constexpr int kParts = kHeadD / 16;
 
   template <int kChunk>
@@ -315,7 +315,7 @@ struct ChunkLoad<int8_t> {
 
   template <int kChunk>
   static __device__ __forceinline__ void fetch(Regs<kChunk> &r, const int8_t *k_cache, const int8_t *v_cache,
-                                               const float *k_scale, const float *v_scale, const int64_t *slots,
+                                               const void *k_scale, const void *v_scale, const int64_t *slots,
                                                int hkv, int kh) {
 #pragma unroll
     for (int i = 0; i < Regs<kChunk>::kIter; ++i) {
@@ -327,8 +327,8 @@ struct ChunkLoad<int8_t> {
         const int64_t vec = slot * hkv + kh;
         r.kr[i] = *reinterpret_cast<const uint4 *>(k_cache + vec * kHeadD + (e % kParts) * 16);
         r.vr[i] = *reinterpret_cast<const uint4 *>(v_cache + vec * kHeadD + (e % kParts) * 16);
-        r.ks[i] = k_scale[vec];
-        r.vs[i] = v_scale[vec];
+        r.ks[i] = static_cast<const float *>(k_scale)[vec];
+        r.vs[i] = static_cast<const float *>(v_scale)[vec];
       }
     }
   }
@@ -356,8 +356,36 @@ struct ChunkLoad<int8_t> {
   }
 };
 
+/*
+ * INT8 caches with one BF16 scale per group of kKvGroup values: each thread's 16 values lie in one group.
+ */
 template <>
-struct ChunkLoad<half> {
+struct ChunkLoad<int8_t, true> : ChunkLoad<int8_t, false> {
+  template <int kChunk>
+  static __device__ __forceinline__ void fetch(Regs<kChunk> &r, const int8_t *k_cache, const int8_t *v_cache,
+                                               const void *k_scale, const void *v_scale, const int64_t *slots,
+                                               int hkv, int kh) {
+    constexpr int kGroups = kHeadD / kKvGroup;
+#pragma unroll
+    for (int i = 0; i < Regs<kChunk>::kIter; ++i) {
+      const int e = threadIdx.x + i * kAttnThreads;
+      const int64_t slot = slots[e / kParts];
+      r.kr[i] = r.vr[i] = make_uint4(0, 0, 0, 0);
+      r.ks[i] = r.vs[i] = 0.0f;
+      if (slot >= 0) {
+        const int64_t vec = slot * hkv + kh;
+        const int group = (e % kParts) * 16 / kKvGroup;
+        r.kr[i] = *reinterpret_cast<const uint4 *>(k_cache + vec * kHeadD + (e % kParts) * 16);
+        r.vr[i] = *reinterpret_cast<const uint4 *>(v_cache + vec * kHeadD + (e % kParts) * 16);
+        r.ks[i] = bf16_to_float(static_cast<const uint16_t *>(k_scale)[vec * kGroups + group]);
+        r.vs[i] = bf16_to_float(static_cast<const uint16_t *>(v_scale)[vec * kGroups + group]);
+      }
+    }
+  }
+};
+
+template <>
+struct ChunkLoad<half, false> {
   static constexpr int kParts = kHeadD / 8;
 
   template <int kChunk>
@@ -368,7 +396,7 @@ struct ChunkLoad<half> {
 
   template <int kChunk>
   static __device__ __forceinline__ void fetch(Regs<kChunk> &r, const half *k_cache, const half *v_cache,
-                                               const float *, const float *, const int64_t *slots, int hkv,
+                                               const void *, const void *, const int64_t *slots, int hkv,
                                                int kh) {
 #pragma unroll
     for (int i = 0; i < Regs<kChunk>::kIter; ++i) {
@@ -401,10 +429,10 @@ struct ChunkLoad<half> {
   }
 };
 
-template <typename T, int kRows, int kChunk>
+template <typename T, int kRows, int kChunk, bool kGrouped = false>
 __global__ void __launch_bounds__(kAttnThreads) qsa_attention_kernel(
-    float *partial_o, float *partial_ml, const half *q, const T *k_cache, const T *v_cache, const float *k_scale,
-    const float *v_scale, const int *sel, int width, const int *block_tables, int table_width,
+    float *partial_o, float *partial_ml, const half *q, const T *k_cache, const T *v_cache, const void *k_scale,
+    const void *v_scale, const int *sel, int width, const int *block_tables, int table_width,
     const int *query_start, int num_seqs, int block_size, int hq, int hkv, int splits, float scale, int row0,
     int kv_split, int kv_part) {
   __shared__ __align__(16) half qs[kRows][kHeadD];
@@ -445,19 +473,20 @@ __global__ void __launch_bounds__(kAttnThreads) qsa_attention_kernel(
                   : (static_cast<int64_t>(table[pos / block_size]) * block_size + pos % block_size) / kv_split;
     }
   };
-  typename ChunkLoad<T>::template Regs<kChunk> regs;
+  using Load = ChunkLoad<T, kGrouped>;
+  typename Load::template Regs<kChunk> regs;
   prepare(first, 0);
   __syncthreads();
   if (first < last)
-    ChunkLoad<T>::template fetch<kChunk>(regs, k_cache, v_cache, k_scale, v_scale, slot_list[0], hkv, kh);
+    Load::template fetch<kChunk>(regs, k_cache, v_cache, k_scale, v_scale, slot_list[0], hkv, kh);
   int buf = 0;
   for (int c0 = first; c0 < last; c0 += kChunk, buf ^= 1) {
     const int n = min(kChunk, last - c0);
-    ChunkLoad<T>::template store<kChunk>(regs, ks, vs);
+    Load::template store<kChunk>(regs, ks, vs);
     prepare(c0 + kChunk, buf ^ 1);
     __syncthreads();
     if (c0 + kChunk < last)
-      ChunkLoad<T>::template fetch<kChunk>(regs, k_cache, v_cache, k_scale, v_scale, slot_list[buf ^ 1], hkv, kh);
+      Load::template fetch<kChunk>(regs, k_cache, v_cache, k_scale, v_scale, slot_list[buf ^ 1], hkv, kh);
     const int *pos_now = pos_list[buf];
     for (int j = lane; j < kChunk; j += 32) {
       float dot[kRows / 4 > 0 ? kRows / 4 : 1];
@@ -572,19 +601,21 @@ __device__ __forceinline__ void i8x4_to_half2x2(uint32_t w, uint32_t &lo, uint32
   hi = *reinterpret_cast<uint32_t *>(&hb);
 }
 
-template <int kMT>
+template <int kMT, bool kGrouped = false>
 __global__ void __launch_bounds__(kAttnThreads) qsa_attention_mma_kernel(
     float *partial_o, float *partial_ml, const half *q, const int8_t *k_cache, const int8_t *v_cache,
-    const float *k_scale, const float *v_scale, const int *sel, int width, const int *block_tables, int table_width,
+    const void *k_scale, const void *v_scale, const int *sel, int width, const int *block_tables, int table_width,
     const int *query_start, int num_seqs, int block_size, int hq, int hkv, int splits, float scale, int row0,
     int kv_split, int kv_part) {
   constexpr int kR = kMT * 8;
+  constexpr int kG = kGrouped ? kHeadD / kKvGroup : 1;
+  static_assert(!kGrouped || kKvGroup == 32, "a warp's 64 key dims are two groups; an output tile is one group");
   __shared__ __align__(16) half qs[kR][kMmaQStride];
   __shared__ __align__(16) int8_t ks[kMmaChunk][kMmaKStride];
   __shared__ __align__(16) int8_t vt[kHeadD][kMmaVStride];
   __shared__ float spart[4][kR][kMmaChunk + 1];
-  __shared__ __align__(16) half p16[kR][kMmaPStride];
-  __shared__ float kscl[kMmaChunk], vscl[kMmaChunk];
+  __shared__ __align__(16) half p16[kG][kR][kMmaPStride];
+  __shared__ float kscl[kG][kMmaChunk], vscl[kG][kMmaChunk];
   __shared__ float row_m[kR], row_l[kR], row_scale[kR];
   __shared__ int pos_list[2][kMmaChunk];
   __shared__ int64_t slot_list[2][kMmaChunk];
@@ -626,6 +657,7 @@ __global__ void __launch_bounds__(kAttnThreads) qsa_attention_mma_kernel(
   constexpr int kIter = kMmaChunk * 16 / kAttnThreads;
   uint4 kr[kIter], vr[kIter];
   float ksr = 0.0f, vsr = 0.0f;
+  uint4 gsr = make_uint4(0, 0, 0, 0);
   auto fetch = [&](int buf) {
 #pragma unroll
     for (int i = 0; i < kIter; ++i) {
@@ -638,10 +670,16 @@ __global__ void __launch_bounds__(kAttnThreads) qsa_attention_mma_kernel(
                   ? *reinterpret_cast<const uint4 *>(v_cache + (vs_slot * hkv + kh) * kHeadD + (e / kMmaChunk) * 16)
                   : make_uint4(0, 0, 0, 0);
     }
-    if (tid < kMmaChunk) {
+    if constexpr (kGrouped) {
+      if (tid < 2 * kMmaChunk) {
+        const int64_t slot = slot_list[buf][tid % kMmaChunk];
+        const uint16_t *src = static_cast<const uint16_t *>(tid < kMmaChunk ? k_scale : v_scale);
+        gsr = slot >= 0 ? *reinterpret_cast<const uint4 *>(src + (slot * hkv + kh) * kG) : make_uint4(0, 0, 0, 0);
+      }
+    } else if (tid < kMmaChunk) {
       const int64_t slot = slot_list[buf][tid];
-      ksr = slot >= 0 ? k_scale[slot * hkv + kh] : 0.0f;
-      vsr = slot >= 0 ? v_scale[slot * hkv + kh] : 0.0f;
+      ksr = slot >= 0 ? static_cast<const float *>(k_scale)[slot * hkv + kh] : 0.0f;
+      vsr = slot >= 0 ? static_cast<const float *>(v_scale)[slot * hkv + kh] : 0.0f;
     }
   };
   float acc[kMT][2][8];
@@ -669,29 +707,42 @@ __global__ void __launch_bounds__(kAttnThreads) qsa_attention_mma_kernel(
 #pragma unroll
       for (int q4 = 0; q4 < 16; ++q4) vt[d0 + q4][pos] = static_cast<int8_t>((w[q4 >> 2] >> (8 * (q4 & 3))) & 0xff);
     }
-    if (tid < kMmaChunk) {
-      kscl[tid] = ksr;
-      vscl[tid] = vsr;
+    if constexpr (kGrouped) {
+      if (tid < 2 * kMmaChunk) {
+        float(*dst)[kMmaChunk] = tid < kMmaChunk ? kscl : vscl;
+        const uint32_t w[4] = {gsr.x, gsr.y, gsr.z, gsr.w};
+#pragma unroll
+        for (int g = 0; g < kG; ++g) dst[g][tid % kMmaChunk] = bf16_to_float((w[g >> 1] >> (16 * (g & 1))) & 0xffffu);
+      }
+    } else if (tid < kMmaChunk) {
+      kscl[0][tid] = ksr;
+      vscl[0][tid] = vsr;
     }
     prepare(c0 + kMmaChunk, buf ^ 1);
     __syncthreads();
     if (c0 + kMmaChunk < last) fetch(buf ^ 1);
     {
-      float sc[kMT][8];
+      constexpr int kHalves = kGrouped ? 2 : 1;
+      float sc[kHalves][kMT][8];
 #pragma unroll
-      for (int m = 0; m < kMT; ++m)
+      for (int h = 0; h < kHalves; ++h)
 #pragma unroll
-        for (int j = 0; j < 8; ++j) sc[m][j] = 0.0f;
+        for (int m = 0; m < kMT; ++m)
+#pragma unroll
+          for (int j = 0; j < 8; ++j) sc[h][m][j] = 0.0f;
       const int pos = 4 * idx + qp;
-#pragma unroll 4
-      for (int s4 = 0; s4 < 16; ++s4) {
-        const int d0 = warp * 64 + s4 * 4;
-        uint32_t b0, b1;
-        i8x4_to_half2x2(*reinterpret_cast<const uint32_t *>(&ks[pos][d0]), b0, b1);
 #pragma unroll
-        for (int m = 0; m < kMT; ++m) {
-          const uint2 a = *reinterpret_cast<const uint2 *>(&qs[m * 8 + idx][d0]);
-          mma_m8n8k4(sc[m], a.x, a.y, b0, b1);
+      for (int h = 0; h < kHalves; ++h) {
+#pragma unroll 4
+        for (int s = 0; s < 16 / kHalves; ++s) {
+          const int d0 = warp * 64 + (h * 16 / kHalves + s) * 4;
+          uint32_t b0, b1;
+          i8x4_to_half2x2(*reinterpret_cast<const uint32_t *>(&ks[pos][d0]), b0, b1);
+#pragma unroll
+          for (int m = 0; m < kMT; ++m) {
+            const uint2 a = *reinterpret_cast<const uint2 *>(&qs[m * 8 + idx][d0]);
+            mma_m8n8k4(sc[h][m], a.x, a.y, b0, b1);
+          }
         }
       }
 #pragma unroll
@@ -700,7 +751,11 @@ __global__ void __launch_bounds__(kAttnThreads) qsa_attention_mma_kernel(
         for (int j = 0; j < 8; ++j) {
           const int r = m * 8 + (idx & 1) + 2 * ((j >> 1) & 1) + 4 * (idx >> 2);
           const int col = (j & 1) + 2 * ((idx >> 1) & 1) + 4 * (j >> 2);
-          spart[warp][r][4 * col + qp] = sc[m][j];
+          if constexpr (kGrouped)
+            spart[warp][r][4 * col + qp] =
+                sc[0][m][j] * kscl[2 * warp][4 * col + qp] + sc[1][m][j] * kscl[2 * warp + 1][4 * col + qp];
+          else
+            spart[warp][r][4 * col + qp] = sc[0][m][j];
         }
     }
     __syncthreads();
@@ -708,7 +763,7 @@ __global__ void __launch_bounds__(kAttnThreads) qsa_attention_mma_kernel(
     for (int r = warp; r < rows; r += 4) {
       const float raw = spart[0][r][lane] + spart[1][r][lane] + spart[2][r][lane] + spart[3][r][lane];
       const bool ok = pos_now[lane] >= 0;
-      const float sv = ok ? raw * kscl[lane] * scale : -FLT_MAX;
+      const float sv = ok ? (kGrouped ? raw : raw * kscl[0][lane]) * scale : -FLT_MAX;
       float m = sv;
 #pragma unroll
       for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
@@ -718,7 +773,8 @@ __global__ void __launch_bounds__(kAttnThreads) qsa_attention_mma_kernel(
       float l = e;
 #pragma unroll
       for (int o = 16; o > 0; o >>= 1) l += __shfl_xor_sync(0xffffffffu, l, o);
-      p16[r][lane] = __float2half_rn(e * vscl[lane]);
+#pragma unroll
+      for (int g = 0; g < kG; ++g) p16[g][r][lane] = __float2half_rn(e * vscl[g][lane]);
       if (lane == 0) {
         const float corr = m_old == -FLT_MAX ? 0.0f : expf(m_old - m_new);
         row_scale[r] = corr;
@@ -727,7 +783,8 @@ __global__ void __launch_bounds__(kAttnThreads) qsa_attention_mma_kernel(
       }
     }
     for (int r = rows + warp; r < kR; r += 4) {
-      p16[r][lane] = __float2half_rn(0.0f);
+#pragma unroll
+      for (int g = 0; g < kG; ++g) p16[g][r][lane] = __float2half_rn(0.0f);
       if (lane == 0) row_scale[r] = 0.0f;
     }
     __syncthreads();
@@ -748,7 +805,7 @@ __global__ void __launch_bounds__(kAttnThreads) qsa_attention_mma_kernel(
         i8x4_to_half2x2(*reinterpret_cast<const uint32_t *>(&vt[dim][s4 * 4]), b0, b1);
 #pragma unroll
         for (int m = 0; m < kMT; ++m) {
-          const uint2 a = *reinterpret_cast<const uint2 *>(&p16[m * 8 + idx][s4 * 4]);
+          const uint2 a = *reinterpret_cast<const uint2 *>(&p16[kGrouped ? 2 * warp + nt : 0][m * 8 + idx][s4 * 4]);
           mma_m8n8k4(acc[m][nt], a.x, a.y, b0, b1);
         }
       }
@@ -985,54 +1042,103 @@ SEVENTY_API int seventy_qsa_select(int *sel, int width, float *scores, int ld, c
   return launch_status();
 }
 
+namespace seventy {
+namespace {
+
+/*
+ * kv: 0 FP16 caches, 1 INT8 with FP32 scales per token and KV head, 2 INT8 with BF16 scales per group of kKvGroup.
+ */
+int qsa_attention_launch(float *partial_o, float *partial_ml, const void *q, const void *k_cache, const void *v_cache,
+                         const void *k_scale, const void *v_scale, int kv, const int *sel, int width,
+                         const int *block_tables, int table_width, const int *query_start, int num_seqs, int row0,
+                         int tokens, int block_size, int hq, int hkv, int splits, float scale, int kv_split,
+                         int kv_part, cudaStream_t stream) {
+  if (partial_o == nullptr || partial_ml == nullptr || q == nullptr || sel == nullptr || tokens < 0 || hkv < 1 ||
+      hq % hkv || hq / hkv > 32 || splits < 1 || kv_split < 1 || kv_part < 0 || kv_part >= kv_split ||
+      block_size % kv_split || (kv != 0 && (k_scale == nullptr || v_scale == nullptr)))
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  if (tokens == 0) return SEVENTY_OK;
+  const dim3 grid(splits, tokens, hkv);
+  const int rows = hq / hkv;
+#define SEVENTY_QSA_ATTN(T, R, C, G, KS, VS)                                                                        \
+  qsa_attention_kernel<T, R, C, G><<<grid, kAttnThreads, 0, stream>>>(                                             \
+      partial_o, partial_ml, static_cast<const half *>(q), static_cast<const T *>(k_cache),                         \
+      static_cast<const T *>(v_cache), KS, VS, sel, width, block_tables, table_width, query_start, num_seqs,         \
+      block_size, hq, hkv, splits, scale, row0, kv_split, kv_part)
+#define SEVENTY_QSA_MMA(MT, G)                                                                                      \
+  qsa_attention_mma_kernel<MT, G><<<grid, kAttnThreads, 0, stream>>>(                                             \
+      partial_o, partial_ml, static_cast<const half *>(q), static_cast<const int8_t *>(k_cache),                    \
+      static_cast<const int8_t *>(v_cache), k_scale, v_scale, sel, width, block_tables, table_width, query_start,   \
+      num_seqs, block_size, hq, hkv, splits, scale, row0, kv_split, kv_part)
+  static const bool mma = getenv("SEVENTY_QSA_MMA") == nullptr || strcmp(getenv("SEVENTY_QSA_MMA"), "0") != 0;
+  if (kv != 0 && mma && rows <= 16) {
+    if (kv == 2) {
+      if (rows <= 8)
+        SEVENTY_QSA_MMA(1, true);
+      else
+        SEVENTY_QSA_MMA(2, true);
+    } else {
+      if (rows <= 8)
+        SEVENTY_QSA_MMA(1, false);
+      else
+        SEVENTY_QSA_MMA(2, false);
+    }
+    return launch_status();
+  }
+  if (kv == 2) {
+    if (rows <= 8)
+      SEVENTY_QSA_ATTN(int8_t, 8, 32, true, k_scale, v_scale);
+    else if (rows <= 16)
+      SEVENTY_QSA_ATTN(int8_t, 16, 32, true, k_scale, v_scale);
+    else
+      SEVENTY_QSA_ATTN(int8_t, 32, 16, true, k_scale, v_scale);
+  } else if (kv == 1) {
+    if (rows <= 8)
+      SEVENTY_QSA_ATTN(int8_t, 8, 32, false, k_scale, v_scale);
+    else if (rows <= 16)
+      SEVENTY_QSA_ATTN(int8_t, 16, 32, false, k_scale, v_scale);
+    else
+      SEVENTY_QSA_ATTN(int8_t, 32, 16, false, k_scale, v_scale);
+  } else {
+    if (rows <= 8)
+      SEVENTY_QSA_ATTN(half, 8, 32, false, nullptr, nullptr);
+    else if (rows <= 16)
+      SEVENTY_QSA_ATTN(half, 16, 32, false, nullptr, nullptr);
+    else
+      SEVENTY_QSA_ATTN(half, 32, 16, false, nullptr, nullptr);
+  }
+#undef SEVENTY_QSA_ATTN
+#undef SEVENTY_QSA_MMA
+  return launch_status();
+}
+
+}  // namespace
+}  // namespace seventy
+
 SEVENTY_API int seventy_qsa_attention(float *partial_o, float *partial_ml, const void *q, const void *k_cache,
                                       const void *v_cache, const float *k_scale, const float *v_scale,
                                       const int *sel, int width, const int *block_tables, int table_width,
                                       const int *query_start, int num_seqs, int row0, int tokens, int block_size,
                                       int hq, int hkv, int splits, float scale, int kv_split, int kv_part,
                                       cudaStream_t stream) {
-  using namespace seventy;
-  if (partial_o == nullptr || partial_ml == nullptr || q == nullptr || sel == nullptr || tokens < 0 || hkv < 1 ||
-      hq % hkv || hq / hkv > 32 || splits < 1 || kv_split < 1 || kv_part < 0 || kv_part >= kv_split ||
-      block_size % kv_split)
-    return SEVENTY_ERR_INVALID_ARGUMENT;
-  if (tokens == 0) return SEVENTY_OK;
-  const dim3 grid(splits, tokens, hkv);
-  const int rows = hq / hkv;
-#define SEVENTY_QSA_ATTN(T, R, C, K, V, KS, VS)                                                                    \
-  qsa_attention_kernel<T, R, C><<<grid, kAttnThreads, 0, stream>>>(                                                \
-      partial_o, partial_ml, static_cast<const half *>(q), static_cast<const T *>(K), static_cast<const T *>(V), KS, \
-      VS, sel, width, block_tables, table_width, query_start, num_seqs, block_size, hq, hkv, splits, scale, row0,   \
-      kv_split, kv_part)
-  static const bool mma = getenv("SEVENTY_QSA_MMA") == nullptr || strcmp(getenv("SEVENTY_QSA_MMA"), "0") != 0;
-  if (k_scale != nullptr && mma && rows <= 16) {
-    if (rows <= 8)
-      qsa_attention_mma_kernel<1><<<grid, kAttnThreads, 0, stream>>>(
-          partial_o, partial_ml, static_cast<const half *>(q), static_cast<const int8_t *>(k_cache),
-          static_cast<const int8_t *>(v_cache), k_scale, v_scale, sel, width, block_tables, table_width, query_start,
-          num_seqs, block_size, hq, hkv, splits, scale, row0, kv_split, kv_part);
-    else
-      qsa_attention_mma_kernel<2><<<grid, kAttnThreads, 0, stream>>>(
-          partial_o, partial_ml, static_cast<const half *>(q), static_cast<const int8_t *>(k_cache),
-          static_cast<const int8_t *>(v_cache), k_scale, v_scale, sel, width, block_tables, table_width, query_start,
-          num_seqs, block_size, hq, hkv, splits, scale, row0, kv_split, kv_part);
-    return launch_status();
-  }
-  if (k_scale != nullptr) {
-    if (rows <= 8)
-      SEVENTY_QSA_ATTN(int8_t, 8, 32, k_cache, v_cache, k_scale, v_scale);
-    else if (rows <= 16)
-      SEVENTY_QSA_ATTN(int8_t, 16, 32, k_cache, v_cache, k_scale, v_scale);
-    else
-      SEVENTY_QSA_ATTN(int8_t, 32, 16, k_cache, v_cache, k_scale, v_scale);
-  } else {
-    if (rows <= 8)
-      SEVENTY_QSA_ATTN(half, 8, 32, k_cache, v_cache, nullptr, nullptr);
-    else if (rows <= 16)
-      SEVENTY_QSA_ATTN(half, 16, 32, k_cache, v_cache, nullptr, nullptr);
-    else
-      SEVENTY_QSA_ATTN(half, 32, 16, k_cache, v_cache, nullptr, nullptr);
-  }
-#undef SEVENTY_QSA_ATTN
-  return launch_status();
+  return seventy::qsa_attention_launch(partial_o, partial_ml, q, k_cache, v_cache, k_scale, v_scale,
+                                       k_scale != nullptr ? 1 : 0, sel, width, block_tables, table_width, query_start,
+                                       num_seqs, row0, tokens, block_size, hq, hkv, splits, scale, kv_split, kv_part,
+                                       stream);
+}
+
+/*
+ * seventy_qsa_attention over INT8 caches with BF16 scales per group of `group` values (32) of each head
+ * (seventy_attn_prep_grouped).
+ */
+SEVENTY_API int seventy_qsa_attention_grouped(float *partial_o, float *partial_ml, const void *q, const void *k_cache,
+                                              const void *v_cache, const void *k_scale, const void *v_scale,
+                                              int group, const int *sel, int width, const int *block_tables,
+                                              int table_width, const int *query_start, int num_seqs, int row0,
+                                              int tokens, int block_size, int hq, int hkv, int splits, float scale,
+                                              int kv_split, int kv_part, cudaStream_t stream) {
+  if (group != seventy::kKvGroup) return SEVENTY_ERR_INVALID_ARGUMENT;
+  return seventy::qsa_attention_launch(partial_o, partial_ml, q, k_cache, v_cache, k_scale, v_scale, 2, sel, width,
+                                       block_tables, table_width, query_start, num_seqs, row0, tokens, block_size,
+                                       hq, hkv, splits, scale, kv_split, kv_part, stream);
 }

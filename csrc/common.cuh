@@ -31,6 +31,20 @@ __device__ __forceinline__ void mma_m8n8k4(float (&c)[8], uint32_t a0, uint32_t 
 }
 
 /*
+ * BF16 bits of an FP32 value, rounded to nearest even (as PyTorch's conversion; NaN stays NaN), and the FP32 value
+ * of BF16 bits (exact). The INT8 KV cache in groups of 32 keeps its scales as BF16.
+ */
+__device__ __forceinline__ uint16_t bf16_bits_rn(float x) {
+  const uint32_t u = __float_as_uint(x);
+  if ((u & 0x7fffffffu) > 0x7f800000u) return static_cast<uint16_t>((u >> 16) | 0x40u);
+  return static_cast<uint16_t>((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+
+__device__ __forceinline__ float bf16_to_float(uint32_t bits) { return __uint_as_float(bits << 16); }
+
+constexpr int kKvGroup = 32;
+
+/*
  * Sum of v over the block. Every thread gets the result. scratch needs 32 floats of shared memory.
  */
 __device__ __forceinline__ float block_sum(float v, float *scratch) {

@@ -286,10 +286,29 @@ def gdn_commit_layers(
     check("gdn_commit_layers", code)
 
 
+KV_GROUP = 32
+"""Values per scale of the grouped INT8 KV cache (KV format int8g32; kKvGroup of csrc/common.cuh)."""
+
+
+def grouped_kv(k_cache: torch.Tensor, k_scale: torch.Tensor | None, v_scale: torch.Tensor | None) -> bool:
+    """Whether the caches are INT8 with one BF16 scale per KV_GROUP values of each head (scales [..., hkv, D /
+    KV_GROUP]); raises for scales of no known layout."""
+    if k_cache.dtype != torch.int8 or k_scale is None or k_scale.dtype != torch.bfloat16:
+        return False
+    want = tuple(k_cache.shape[:-1]) + (k_cache.shape[-1] // KV_GROUP,)
+    for name, sc in (("k_scale", k_scale), ("v_scale", v_scale)):
+        if sc is None or sc.dtype != torch.bfloat16 or tuple(sc.shape) != want or not sc.is_contiguous():
+            raise ValueError(f"grouped INT8 KV caches need contiguous BF16 {name} {list(want)}")
+    return True
+
+
 def _kv_args(k_cache, v_cache, k_scale, v_scale):
     if k_cache.dtype == torch.int8:
         if k_scale is None or v_scale is None:
             raise ValueError("int8 KV caches need their scales")
+        if grouped_kv(k_cache, k_scale, v_scale):
+            raise ValueError("this attention kernel reads INT8 KV caches with one scale per token and head, not the "
+                             "grouped format (int8g32)")
         return k_scale.data_ptr(), v_scale.data_ptr(), 1
     if k_cache.dtype != torch.float16:
         raise ValueError(f"KV caches must be float16 or int8, not {k_cache.dtype}")
@@ -301,16 +320,21 @@ def attn_prep(qkv: torch.Tensor, q_norm: torch.Tensor, k_norm: torch.Tensor, pos
               v_cache: torch.Tensor, hq: int, hkv: int, eps: float, k_scale: torch.Tensor | None = None,
               v_scale: torch.Tensor | None = None, rope_scale: float = 1.0, kv_split: int = 1,
               kv_part: int = 0) -> torch.Tensor:
-    """Normed, rotated queries [T, hq, 256]; keys and values written to the caches at `slots` (int32 [T]).
-    rope_scale multiplies cos and sin (YaRN's attention factor). With kv_split > 1, only the slots s with
-    s % kv_split == kv_part, at row s // kv_split (seventy_attn_prep_split)."""
+    """Normed, rotated queries [T, hq, 256]; keys and values written to the caches at `slots` (int32 [T]): FP16, INT8
+    with FP32 scales per token and KV head, or INT8 with BF16 scales per KV_GROUP values (grouped_kv;
+    seventy_attn_prep_grouped). rope_scale multiplies cos and sin (YaRN's attention factor). With kv_split > 1, only
+    the slots s with s % kv_split == kv_part, at row s // kv_split (seventy_attn_prep_split)."""
     _expect(qkv, "qkv", torch.float16)
     _expect(positions, "positions", torch.int64)
     _expect(slots, "slots", torch.int32)
     t = qkv.shape[0]
     q = torch.empty(t, hq, 256, dtype=torch.float16, device=qkv.device)
-    ks, vs, kind = _kv_args(k_cache, v_cache, k_scale, v_scale)
-    code = lib().seventy_attn_prep_split(
+    if grouped_kv(k_cache, k_scale, v_scale):
+        fn, ks, vs, kind = lib().seventy_attn_prep_grouped, k_scale.data_ptr(), v_scale.data_ptr(), KV_GROUP
+    else:
+        fn = lib().seventy_attn_prep_split
+        ks, vs, kind = _kv_args(k_cache, v_cache, k_scale, v_scale)
+    code = fn(
         q.data_ptr(), k_cache.data_ptr(), v_cache.data_ptr(), ks, vs, kind, qkv.data_ptr(), qkv.shape[1],
         q_norm.data_ptr(), k_norm.data_ptr(), positions.data_ptr(), positions.shape[1], inv_freq.data_ptr(), rope_scale,
         section[1], section[2], 2 * inv_freq.numel(), slots.data_ptr(), t, hq, hkv, 256, eps, kv_split, kv_part,
@@ -799,7 +823,8 @@ def grouped_attention(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor,
     ws = torch.empty(t * hq * splits * 258 + 1, dtype=torch.float32, device=q.device)
     out = torch.empty(t, hq * 256, dtype=torch.float16, device=q.device)
     code = lib().seventy_grouped_attention(
-        out.data_ptr(), q.data_ptr(), k_cache.data_ptr(), v_cache.data_ptr(), k_scale.data_ptr(), v_scale.data_ptr(),
+        out.data_ptr(), q.data_ptr(), k_cache.data_ptr(), v_cache.data_ptr(),
+        *_kv_args(k_cache, v_cache, k_scale, v_scale)[:2],
         qkv.data_ptr(), qkv.shape[1], block_tables.data_ptr(), block_tables.shape[1], groups[0].data_ptr(),
         groups[1].data_ptr(), groups[2].data_ptr(), n, t, size, block_size, hq, hkv, 256, splits,
         VERIFY_MIN_SPLIT_KEYS, scale, ws.data_ptr(), ws.numel() * 4, _stream(q),
@@ -876,7 +901,8 @@ def prefill_attention(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor,
     ws = torch.empty(t * hq * splits * 258 if splits > 1 else 1, dtype=torch.float32, device=q.device)
     out = torch.empty(t, hq * 256, dtype=torch.float16, device=q.device)
     code = lib().seventy_prefill_attention(
-        out.data_ptr(), q.data_ptr(), k_cache.data_ptr(), v_cache.data_ptr(), k_scale.data_ptr(), v_scale.data_ptr(),
+        out.data_ptr(), q.data_ptr(), k_cache.data_ptr(), v_cache.data_ptr(),
+        *_kv_args(k_cache, v_cache, k_scale, v_scale)[:2],
         qkv.data_ptr(), qkv.shape[1], tiles.data_ptr(), n, block_tables.data_ptr(), block_tables.shape[1],
         query_start_t.data_ptr(), context_lens_t.data_ptr(), t, block_size, hq, hkv, 256, splits, 1, 0, 64, scale,
         ws.data_ptr() if splits > 1 else None, ws.numel() * 4 if splits > 1 else 0, _stream(q),
@@ -920,7 +946,8 @@ def verify_attention(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, 
     ws = torch.empty(t * hq * splits * 258, dtype=torch.float32, device=q.device)
     out = torch.empty(t, hq * 256, dtype=torch.float16, device=q.device)
     code = lib().seventy_verify_attention_hybrid(
-        out.data_ptr(), q.data_ptr(), k_cache.data_ptr(), v_cache.data_ptr(), k_scale.data_ptr(), v_scale.data_ptr(),
+        out.data_ptr(), q.data_ptr(), k_cache.data_ptr(), v_cache.data_ptr(),
+        *_kv_args(k_cache, v_cache, k_scale, v_scale)[:2],
         qkv.data_ptr(), qkv.shape[1], tiles.data_ptr(), n, block_tables.data_ptr(), block_tables.shape[1],
         query_start_t.data_ptr(), context_lens_t.data_ptr(), seqs, t, tokens, block_size, hq, hkv, splits,
         VERIFY_MIN_SPLIT_TILES, 2 if splits >= 40 else 0, VERIFY_MIN_SPLIT_KEYS, split_context, scale,
@@ -964,7 +991,8 @@ def canon_attention(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v
     ws = torch.empty(t * hq * VERIFY_CANON * 258, dtype=torch.float32, device=q.device)
     out = torch.empty(t, hq * 256, dtype=torch.float16, device=q.device)
     code = lib().seventy_verify_attention_canon(
-        out.data_ptr(), q.data_ptr(), k_cache.data_ptr(), v_cache.data_ptr(), k_scale.data_ptr(), v_scale.data_ptr(),
+        out.data_ptr(), q.data_ptr(), k_cache.data_ptr(), v_cache.data_ptr(),
+        *_kv_args(k_cache, v_cache, k_scale, v_scale)[:2],
         qkv.data_ptr(), qkv.shape[1], block_tables.data_ptr(), block_tables.shape[1],
         table_rows.data_ptr() if table_rows is not None else None, query_start.data_ptr(), context.data_ptr(), num,
         t, longest, block_size, hq, hkv, VERIFY_CANON, scale, ws.data_ptr(), ws.numel() * 4, _stream(q),
@@ -3045,7 +3073,8 @@ def qsa_attention(q: torch.Tensor, qkv: torch.Tensor, k_cache, v_cache, k_scale,
                   splits: int | None = None, row0: int = 0, kv_split: int = 1, kv_part: int = 0,
                   merge=None) -> torch.Tensor:
     """Attention of each query row of q FP16 [rows, hq, 256] over its selected positions sel, times sigmoid of the
-    gate in qkv: FP16 [rows, hq * 256] (seventy_qsa_attention, then seventy_attention_combine). By default a row's
+    gate in qkv: FP16 [rows, hq * 256] (seventy_qsa_attention, or seventy_qsa_attention_grouped for grouped INT8
+    caches (grouped_kv), then seventy_attention_combine). By default a row's
     selection splits into parts of QSA_STEP_POSITIONS entries in steps of up to QSA_STEP_ROWS rows, else of
     QSA_SPLIT_POSITIONS entries while the launch has fewer than QSA_BLOCKS blocks.
     With a split KV cache (kv_split > 1): attention over the rank's share of the positions only, and the result is
@@ -3064,11 +3093,16 @@ def qsa_attention(q: torch.Tensor, qkv: torch.Tensor, k_cache, v_cache, k_scale,
     pml = ws[rows * hq * splits * d :]
     bt = block_tables.contiguous()
     int8 = k_cache.dtype == torch.int8
-    check("qsa_attention", lib().seventy_qsa_attention(
-        po.data_ptr(), pml.data_ptr(), q.contiguous().data_ptr(), k_cache.data_ptr(), v_cache.data_ptr(),
-        k_scale.data_ptr() if int8 else None, v_scale.data_ptr() if int8 else None, sel.data_ptr(), sel.shape[1],
-        bt.data_ptr(), bt.shape[1], query_start_t.data_ptr(), query_start_t.numel() - 1, row0, rows,
-        k_cache.shape[1] * kv_split, hq, hkv, splits, scale, kv_split, kv_part, _stream(q)))
+    common = (sel.data_ptr(), sel.shape[1], bt.data_ptr(), bt.shape[1], query_start_t.data_ptr(),
+              query_start_t.numel() - 1, row0, rows, k_cache.shape[1] * kv_split, hq, hkv, splits, scale, kv_split,
+              kv_part, _stream(q))
+    head = (po.data_ptr(), pml.data_ptr(), q.contiguous().data_ptr(), k_cache.data_ptr(), v_cache.data_ptr())
+    if grouped_kv(k_cache, k_scale, v_scale):
+        code = lib().seventy_qsa_attention_grouped(*head, k_scale.data_ptr(), v_scale.data_ptr(), KV_GROUP, *common)
+    else:
+        ks, vs, _ = _kv_args(k_cache, v_cache, k_scale, v_scale) if int8 else (None, None, 0)
+        code = lib().seventy_qsa_attention(*head, ks, vs, *common)
+    check("qsa_attention", code)
     if merge is not None:
         return merge(ws, qkv, rows, hq, splits)
     out = torch.empty(rows, hq * d, dtype=torch.float16, device=q.device)

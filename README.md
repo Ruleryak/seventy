@@ -180,10 +180,10 @@ curl --fail-with-body -sS http://127.0.0.1:8000/v1/chat/completions \
 
 ## Speed
 
-4 Tesla V100-SXM2-32GB GPUs, NVLink, 250 W, the model's default KV cache (FP16 for Qwen4, INT8 for the others). Each
-request makes 1,024 tokens with thinking on and the model's sampling settings. Each point is the mean of 4 runs (an
-explanation, prose, code and a calculation); the bar shows their range. Decode tests read the prompt from the prefix
-cache. To measure your own GPUs, see "Speed charts" in [docs/DEVELOPING.md](docs/DEVELOPING.md).
+4 Tesla V100-SXM2-32GB GPUs, NVLink, 250 W, the model's default KV cache (`int8g32` for Qwen4, `int8` for the others).
+Each request makes 1,024 tokens with thinking on and the model's sampling settings. Each point is the mean of 4 runs
+(an explanation, prose, code and a calculation); the bar shows their range. Decode tests read the prompt from the
+prefix cache. To measure your own GPUs, see "Speed charts" in [docs/DEVELOPING.md](docs/DEVELOPING.md).
 
 <details>
 <summary><b>Qwen4-35B-A3B</b> (NVFP4, DFlash2)</summary>

@@ -56,9 +56,25 @@ __device__ __forceinline__ void store_kv<int8_t>(int8_t *cache, float *scales, i
   if (threadIdx.x == 0) scales[vec] = scale;
 }
 
-template <typename T>
-__global__ void __launch_bounds__(kHead) attn_prep_kernel(half *q_out, T *k_cache, T *v_cache, float *k_scale,
-                                                          float *v_scale, const half *qkv, int ld,
+/*
+ * The INT8 cache in groups of kKvGroup values (one warp): scale = max |x| / 127 over the group, rounded to BF16, and
+ * value = round(x / scale) with the rounded scale, clamped to [-127, 127]; scales [.., hkv, 256 / kKvGroup] BF16.
+ */
+__device__ __forceinline__ void store_kv_grouped(int8_t *cache, uint16_t *scales, int64_t vec, float x) {
+  static_assert(kKvGroup == 32, "one warp per group");
+  float amax = fabsf(x);
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+  const uint16_t bits = bf16_bits_rn(amax / 127.0f);
+  const float scale = bf16_to_float(bits);
+  const float q = scale > 0.0f ? fminf(fmaxf(rintf(x / scale), -127.0f), 127.0f) : 0.0f;
+  cache[vec * kHead + threadIdx.x] = static_cast<int8_t>(q);
+  if ((threadIdx.x & 31) == 0) scales[vec * (kHead / kKvGroup) + threadIdx.x / kKvGroup] = bits;
+}
+
+template <typename T, bool kGrouped = false>
+__global__ void __launch_bounds__(kHead) attn_prep_kernel(half *q_out, T *k_cache, T *v_cache, void *k_scale,
+                                                          void *v_scale, const half *qkv, int ld,
                                                           const float *q_norm, const float *k_norm,
                                                           const int64_t *positions, int64_t pos_stride,
                                                           const float *inv_freq, float rope_scale, int s1, int s2,
@@ -101,8 +117,14 @@ __global__ void __launch_bounds__(kHead) attn_prep_kernel(half *q_out, T *k_cach
     q_out[(static_cast<int64_t>(t) * hq + head) * kHead + d] = out;
   } else {
     const int64_t vec = slot * hkv + kv;
-    store_kv<T>(k_cache, k_scale, vec, __half2float(out), scratch);
-    store_kv<T>(v_cache, v_scale, vec, __half2float(row[2 * hq * kHead + hkv * kHead + kv * kHead + d]), scratch);
+    const float raw_v = __half2float(row[2 * hq * kHead + hkv * kHead + kv * kHead + d]);
+    if constexpr (kGrouped) {
+      store_kv_grouped(k_cache, static_cast<uint16_t *>(k_scale), vec, __half2float(out));
+      store_kv_grouped(v_cache, static_cast<uint16_t *>(v_scale), vec, raw_v);
+    } else {
+      store_kv<T>(k_cache, static_cast<float *>(k_scale), vec, __half2float(out), scratch);
+      store_kv<T>(v_cache, static_cast<float *>(v_scale), vec, raw_v, scratch);
+    }
   }
 }
 
@@ -369,34 +391,69 @@ SEVENTY_API int seventy_attn_prep(void *q_out, void *k_cache, void *v_cache, flo
                                  tokens, hq, hkv, head_dim, eps, 1, 0, stream);
 }
 
+namespace seventy {
+namespace {
+
+int attn_prep_launch(void *q_out, void *k_cache, void *v_cache, void *k_scale, void *v_scale, int kv_type,
+                     const void *qkv, int ld, const float *q_norm, const float *k_norm, const int64_t *positions,
+                     int64_t pos_stride, const float *inv_freq, float rope_scale, int section1, int section2,
+                     int rotary_dim, const int *slots, int tokens, int hq, int hkv, int head_dim, float eps,
+                     int kv_split, int kv_part, cudaStream_t stream) {
+  if (q_out == nullptr || k_cache == nullptr || v_cache == nullptr || qkv == nullptr || q_norm == nullptr ||
+      k_norm == nullptr || positions == nullptr || inv_freq == nullptr || slots == nullptr || kv_split < 1 ||
+      kv_part < 0 || kv_part >= kv_split)
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  if (kv_type < 0 || kv_type > 2 || (kv_type != 0 && (k_scale == nullptr || v_scale == nullptr)))
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  if (head_dim != kHead || rotary_dim <= 0 || rotary_dim > kHead || rotary_dim % 2 || hq <= 0 || hkv <= 0 ||
+      tokens < 0)
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  if (tokens == 0) return SEVENTY_OK;
+  const dim3 grid(tokens, hq + hkv);
+  if (kv_type == 2) {
+    attn_prep_kernel<int8_t, true><<<grid, kHead, 0, stream>>>(
+        static_cast<half *>(q_out), static_cast<int8_t *>(k_cache), static_cast<int8_t *>(v_cache), k_scale, v_scale,
+        static_cast<const half *>(qkv), ld, q_norm, k_norm, positions, pos_stride, inv_freq, rope_scale, section1,
+        section2, rotary_dim, slots, hq, hkv, eps, kv_split, kv_part);
+  } else if (kv_type == 1) {
+    attn_prep_kernel<int8_t><<<grid, kHead, 0, stream>>>(
+        static_cast<half *>(q_out), static_cast<int8_t *>(k_cache), static_cast<int8_t *>(v_cache), k_scale, v_scale,
+        static_cast<const half *>(qkv), ld, q_norm, k_norm, positions, pos_stride, inv_freq, rope_scale, section1,
+        section2, rotary_dim, slots, hq, hkv, eps, kv_split, kv_part);
+  } else {
+    attn_prep_kernel<half><<<grid, kHead, 0, stream>>>(
+        static_cast<half *>(q_out), static_cast<half *>(k_cache), static_cast<half *>(v_cache), nullptr, nullptr,
+        static_cast<const half *>(qkv), ld, q_norm, k_norm, positions, pos_stride, inv_freq, rope_scale, section1,
+        section2, rotary_dim, slots, hq, hkv, eps, kv_split, kv_part);
+  }
+  return launch_status();
+}
+
+}  // namespace
+}  // namespace seventy
+
 SEVENTY_API int seventy_attn_prep_split(void *q_out, void *k_cache, void *v_cache, float *k_scale, float *v_scale,
                                         int kv_type, const void *qkv, int ld, const float *q_norm,
                                         const float *k_norm, const int64_t *positions, int64_t pos_stride,
                                         const float *inv_freq, float rope_scale, int section1, int section2,
                                         int rotary_dim, const int *slots, int tokens, int hq, int hkv, int head_dim,
                                         float eps, int kv_split, int kv_part, cudaStream_t stream) {
-  using namespace seventy;
-  if (q_out == nullptr || k_cache == nullptr || v_cache == nullptr || qkv == nullptr || q_norm == nullptr ||
-      k_norm == nullptr || positions == nullptr || inv_freq == nullptr || slots == nullptr || kv_split < 1 ||
-      kv_part < 0 || kv_part >= kv_split)
-    return SEVENTY_ERR_INVALID_ARGUMENT;
-  if (kv_type != 0 && (kv_type != 1 || k_scale == nullptr || v_scale == nullptr)) return SEVENTY_ERR_INVALID_ARGUMENT;
-  if (head_dim != kHead || rotary_dim <= 0 || rotary_dim > kHead || rotary_dim % 2 || hq <= 0 || hkv <= 0 ||
-      tokens < 0)
-    return SEVENTY_ERR_INVALID_ARGUMENT;
-  if (tokens == 0) return SEVENTY_OK;
-  if (kv_type == 1) {
-    attn_prep_kernel<int8_t><<<dim3(tokens, hq + hkv), kHead, 0, stream>>>(
-        static_cast<half *>(q_out), static_cast<int8_t *>(k_cache), static_cast<int8_t *>(v_cache), k_scale, v_scale,
-        static_cast<const half *>(qkv), ld, q_norm, k_norm, positions, pos_stride, inv_freq, rope_scale, section1,
-        section2, rotary_dim, slots, hq, hkv, eps, kv_split, kv_part);
-  } else {
-    attn_prep_kernel<half><<<dim3(tokens, hq + hkv), kHead, 0, stream>>>(
-        static_cast<half *>(q_out), static_cast<half *>(k_cache), static_cast<half *>(v_cache), nullptr, nullptr,
-        static_cast<const half *>(qkv), ld, q_norm, k_norm, positions, pos_stride, inv_freq, rope_scale, section1,
-        section2, rotary_dim, slots, hq, hkv, eps, kv_split, kv_part);
-  }
-  return launch_status();
+  if (kv_type == 2) return SEVENTY_ERR_INVALID_ARGUMENT;
+  return seventy::attn_prep_launch(q_out, k_cache, v_cache, k_scale, v_scale, kv_type, qkv, ld, q_norm, k_norm,
+                                   positions, pos_stride, inv_freq, rope_scale, section1, section2, rotary_dim, slots,
+                                   tokens, hq, hkv, head_dim, eps, kv_split, kv_part, stream);
+}
+
+SEVENTY_API int seventy_attn_prep_grouped(void *q_out, void *k_cache, void *v_cache, void *k_scale, void *v_scale,
+                                          int group, const void *qkv, int ld, const float *q_norm,
+                                          const float *k_norm, const int64_t *positions, int64_t pos_stride,
+                                          const float *inv_freq, float rope_scale, int section1, int section2,
+                                          int rotary_dim, const int *slots, int tokens, int hq, int hkv,
+                                          int head_dim, float eps, int kv_split, int kv_part, cudaStream_t stream) {
+  if (group != seventy::kKvGroup) return SEVENTY_ERR_INVALID_ARGUMENT;
+  return seventy::attn_prep_launch(q_out, k_cache, v_cache, k_scale, v_scale, 2, qkv, ld, q_norm, k_norm, positions,
+                                   pos_stride, inv_freq, rope_scale, section1, section2, rotary_dim, slots, tokens,
+                                   hq, hkv, head_dim, eps, kv_split, kv_part, stream);
 }
 
 SEVENTY_API int64_t seventy_decode_attention_workspace(int tokens, int hq, int splits) {

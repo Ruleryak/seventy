@@ -130,11 +130,12 @@ def fit_tokens(cfg, size: int, gpu_bytes: int, gpu_count: int, routed: int = 0, 
 
 def host_tier_floor(cfg, n: int, mtp: bool = False) -> int:
     """The smallest prefix cache in host memory (memory.host_tier_minimum) of a model on n GPUs with the default
-    settings; mtp: with the MTP drafter's attention layer in the KV cache."""
+    settings (the model's KV cache format); mtp: with the MTP drafter's attention layer in the KV cache."""
     from ..memory import host_tier_minimum
 
-    return host_tier_minimum(state_bytes_per_slot(cfg, n),
-                             kv_bytes_per_block(cfg, 16, "int8", n, int(mtp), kv_split(cfg, n, 16)), n)
+    kv = families.of(cfg).kv_dtype_default(cfg)
+    return host_tier_minimum(state_bytes_per_slot(cfg, n, kv_dtype=kv),
+                             kv_bytes_per_block(cfg, 16, kv, n, int(mtp), kv_split(cfg, n, 16)), n)
 
 
 def fits(cfg, size: int, gpu_bytes: int, gpu_count: int, gguf: bool = False) -> list[int]:
@@ -233,10 +234,10 @@ def classify(raw: dict, where: str, name: str, size: int, tokenizer: bool, mtp: 
         "family": t.family, "family_name": family.display_name, "streams": 1, "thinking": "switch",
         "preserve": True, "efforts": None, "mtp_name": "MTP layer", "mtp_tokens_fixed": False,
         **family.panel_details(cfg),
-        "repeatable": {kv: family.row_invariant_gap(cfg, kv) for kv in family.kv_dtypes},
+        "repeatable": {kv: family.row_invariant_gap(cfg, kv) for kv in family.kv_formats(cfg)},
         "repeatable_tokens": family.row_invariant_tokens(cfg),
         "drafter_order": list(DRAFTER_ORDER.get(t.family, DEFAULT_DRAFTER_ORDER)),
-        "kv_dtypes": list(family.kv_dtypes), "kv_default": family.kv_dtype_default(cfg),
+        "kv_dtypes": list(family.kv_formats(cfg)), "kv_default": family.kv_dtype_default(cfg),
         "vision_precisions": list(family.vision_precisions),
         "gpu_counts": [n for n in GPU_COUNTS if not split_problems(cfg, n)],
         "fits": [n for n, t in tokens.items() if t >= 1024] if tokens is not None else None,

@@ -85,7 +85,7 @@ class QwenFamily(Family):
     def row_invariant_gap(self, cfg, kv_dtype: str) -> str | None:
         """None: the Qwen3.5 family and Qwen4-Exp with an INT8 KV cache (kernels.canon_attention) or an FP16 KV cache
         (each new token as a plain decode row with the split count of one sequence: AttentionLayer._tokens_attention;
-        Qwen4-Exp's sparse attention in fixed parts)."""
+        Qwen4-Exp's sparse attention in fixed parts, for each of its KV formats)."""
         return None
 
     def row_invariant_tokens(self, cfg) -> int | None:
@@ -295,16 +295,18 @@ class QwenFamily(Family):
                          close_with=lambda text: closing_tokens(encoder, tokenizer, text))
 
     def kv_dtype_default(self, cfg) -> str:
-        """fp16 for the Qwen4 MoE models (model_type qwen4_moe: ExpConfig.mtp_full_norm), int8 for the others.
-        Qwen4-35B-A3B NVFP4 with int8: the attention output moves by 1.4 % from the fp16 one (median layer, 48
-        multiple-choice prompts; one FP16 rounding of the output: 0.02 %), mostly from the values. The log
-        probabilities of the answer letters are then 0.26 to 0.34 nats from an FP32 run of the same weights on 1, 2
-        and 4 GPUs (fp16: 0.18 to 0.26; median per letter), and two GPU counts differ by 0.29 (fp16: 0.21 to 0.23).
-        On 500 multiple-choice questions on 1 to 4 GPUs, fp16 gives the right letter 0.011 +- 0.010 nats more log
-        probability. Its KV cache takes 1.9 times the memory of int8 (21,132 against 11,052 bytes per token on one
-        GPU); the sparse attention reads at most indexer_budget tokens per query, so the bytes per decode step stay
-        small."""
-        return "fp16" if cfg.text.exp is not None and cfg.text.exp.mtp_full_norm else "int8"
+        """int8g32 for the Qwen4 MoE models (model_type qwen4_moe: ExpConfig.mtp_full_norm), int8 for the others.
+        Qwen4-35B-A3B NVFP4 with int8 (one scale per token and KV head): the attention output moves by 1.4 % from
+        the fp16 one (median layer, 48 multiple-choice prompts; one FP16 rounding of the output: 0.02 %), mostly
+        from a few large value channels that coarsen the steps of all the others; the log probabilities of the
+        answer letters are then 0.26 to 0.34 nats from an FP32 run of the same weights on 1, 2 and 4 GPUs (fp16:
+        0.18 to 0.26; median per letter). int8g32 gives each group of 32 values its own scale."""
+        return "int8g32" if cfg.text.exp is not None and cfg.text.exp.mtp_full_norm else "int8"
+
+    def kv_formats(self, cfg) -> tuple[str, ...]:
+        """int8, int8g32 and fp16 for the Qwen4-Exp models (their sparse attention kernels, csrc/qsa.cu, and the
+        reference path read the grouped format); int8 and fp16 for the others."""
+        return ("int8", "int8g32", "fp16") if cfg.text.exp is not None else self.kv_dtypes
 
     def panel_details(self, cfg) -> dict:
         """The residual streams of a Qwen4-Exp model (hyper-connections); thinking on or off and the thinking of

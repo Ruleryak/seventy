@@ -39,8 +39,8 @@ Object.assign(TIPS, {
   ngram: ["N-gram table (Qwen4)",
     "Qwen4 models look up rows of a large n-gram table (11 to 41 GB) for every token. The GPUs never hold it. Copy in host memory reads the table once when the model loads and keeps it in pinned memory: the fastest, but it needs that much free memory. Read from the file as used reads only the rows that requests need; the system keeps them in its cache while memory is free. Stream from the file reads the rows for each step and keeps almost nothing in memory: the slowest, for machines with little memory; a fast NVMe disk helps. Automatic copies the table when it takes at most half of the free memory, else reads it from the file as used."],
   kv: ["KV cache format",
-    "The KV cache is the model's memory of each conversation. INT8 stores it in half the memory of FP16, so it holds about twice as many tokens (longer contexts or more streams), with a very small effect on the answers of most models.",
-    "Qwen4 MoE models start with FP16: there INT8 moves the output of each attention layer by about 1.4 % (FP16: 0.02 %), and on 500 multiple-choice questions on 1 to 4 GPUs the right letter gets about 0.011 nats less log probability. The other models start with INT8: choose FP16 if you need the exact values and have memory to spare."],
+    "The KV cache is the model's memory of each conversation. The 8-bit formats store it in about half the memory of FP16, so it holds about twice as many tokens (longer contexts or more streams). INT8 keeps one scale per token and head; INT8 per 32 keeps one scale per 32 values (4 % more memory than INT8), so a few large values coarsen only their own group (Qwen4 and Flash-Next models).",
+    "Qwen4 MoE models start with INT8 per 32: with INT8 their attention output moves by about 1.4 % (FP16: 0.02 %). The other models start with INT8: choose FP16 if you need the exact values and have memory to spare."],
   think: ["Thinking by default",
     "When it is on, the model writes out its reasoning before the answer. This gives better answers to hard questions, but uses more tokens and time.",
     "Each request can still turn it on or off (chat_template_kwargs: enable_thinking)."],
@@ -284,10 +284,14 @@ const NANO_FP8_NA = "Only Mistral's checkpoint of Mistral 5 Nano has 16-bit weig
 function nanoFp8Block(s, d) { return d.fp8_masters ? null : NANO_FP8_NA; }
 const MXFP8_NA = "Only checkpoints with MXFP8 weights (for example Qwen3.8 Flash-Next) have this option.";
 function mxfp8Block(s, d) { return d.mxfp8_values ? null : MXFP8_NA; }
-/* The notes under the KV cache format: FP16; INT8; INT8 for a model whose default is FP16 (its measured effect). */
+/* The notes under the KV cache format: FP16; INT8; INT8 for a model whose default is INT8 per 32 (its measured
+   effect); INT8 per 32. */
 const KV_NOTES = ["The exact values; half the conversation memory of INT8.",
   "Twice the conversation memory of FP16; a very small effect on answers.",
-  "Twice the conversation memory of FP16; each attention layer's output moves by about 1.4 %."];
+  "Twice the conversation memory of FP16; each attention layer's output moves by about 1.4 %.",
+  "About twice the conversation memory of FP16 (4 % less than INT8); one scale per 32 values."];
+/* The pill labels of the KV cache formats. */
+const KV_LABELS = { int8: "INT8", int8g32: "INT8 per 32", fp16: "FP16" };
 
 /* Why Repeatable replies cannot be on: the model's family has no row-invariant kernels for the chosen KV cache format
    (details.repeatable, Family.row_invariant_gap). The streams and drafter limits are plan errors. */
@@ -295,7 +299,7 @@ function repeatableBlock(s, d) {
   const gaps = d.repeatable;
   if (!gaps || !(s.kv_cache_dtype in gaps)) return "This model has no repeatable mode.";
   const gap = gaps[s.kv_cache_dtype];
-  return gap ? `Not with the ${String(s.kv_cache_dtype).toUpperCase()} KV cache of this model: ${gap}.` : null;
+  return gap ? `Not with the ${KV_LABELS[s.kv_cache_dtype] || s.kv_cache_dtype} KV cache of this model: ${gap}.` : null;
 }
 /* Why Draft tokens per step does not apply to settings s of the model with details d, or null. */
 function mtpTokensBlock(s, d) {
@@ -663,9 +667,9 @@ const FIELDS = [
   } },
   { id: "kv_cache_dtype", g: "gpus", label: "KV cache format", tip: "kv", render(s, d, set) {
     const ok = d.kv_dtypes || ["int8", "fp16"];
-    const why = `${d.family_name || "This model"} runs only with the ${ok.map((x) => x.toUpperCase()).join(" or ")} KV cache.`;
-    return [pillsEl([["int8", "INT8"], ["fp16", "FP16"]].map(([v, t]) => [v, t, ok.includes(v) ? null : why]), s.kv_cache_dtype, (v) => set("kv_cache_dtype", v), "KV cache format", { "data-key": "kv_cache_dtype" }),
-      ok.length < 2 ? why : s.kv_cache_dtype === "fp16" ? KV_NOTES[0] : d.kv_default === "fp16" ? KV_NOTES[2] : KV_NOTES[1],
+    const why = `This model runs only with the ${ok.map((x) => KV_LABELS[x] || x).join(" or ")} KV cache.`;
+    return [pillsEl(Object.entries(KV_LABELS).map(([v, t]) => [v, t, ok.includes(v) ? null : why]), s.kv_cache_dtype, (v) => set("kv_cache_dtype", v), "KV cache format", { "data-key": "kv_cache_dtype" }),
+      ok.length < 2 ? why : s.kv_cache_dtype === "fp16" ? KV_NOTES[0] : s.kv_cache_dtype === "int8g32" ? KV_NOTES[3] : d.kv_default === "int8g32" ? KV_NOTES[2] : KV_NOTES[1],
       { alts: KV_NOTES }];
   } },
   { id: "expert_offload", g: "gpus", label: "Experts in host memory", tip: "offload", render(s, d, set) {
@@ -1411,7 +1415,7 @@ function valueText(id, s) {
     case "prefill_budget": return fmt.int(v);
     case "max_tokens_default": return v ? fmt.int(v) : "no limit";
     case "draft_model": { if (!v) return "none"; if (v === "mtp") return d.mtp_name || "MTP layer"; const dr = drafters().find((x) => x.path === v); return drafterLabel(dr && dr.details); }
-    case "kv_cache_dtype": return String(v).toUpperCase();
+    case "kv_cache_dtype": return KV_LABELS[v] || String(v).toUpperCase();
     case "dense_q8": return d.weights === "gguf" ? null : v ? "on" : "off";
     case "gguf_int8": return d.weights === "gguf" ? (v ? "on" : "off") : null;
     case "thinking": return thinkingMode() === "switch" ? (v ? "on" : "off") : null;

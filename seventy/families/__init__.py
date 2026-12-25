@@ -29,7 +29,13 @@ FAMILY_MODULES = ("qwen", "nemochonk", "minicpm5", "inkling2", "llama")
 """The modules of this package that hold a family, in lookup order."""
 
 KV_FORMAT = "kv"
-"""Data type name of a cache in the engine's KV format: INT8 with one FP32 scale per token and head, or FP16."""
+"""Data type name of a cache in the engine's KV format (KV_FORMATS)."""
+KV_FORMATS = ("int8", "int8g32", "fp16")
+"""The engine's KV cache formats (--kv-cache-dtype): int8, INT8 with one FP32 scale per token and head; int8g32, INT8
+with one BF16 scale per group of KV_GROUP values of each head; fp16. Family.kv_formats gives the ones that a model's
+attention kernels read."""
+KV_GROUP = 32
+"""Values per scale of the int8g32 format."""
 ACTIVATION = "act"
 """Data type name of a cache in the activation data type (FP16 on the GPU)."""
 WINDOW_SLACK = 64
@@ -125,10 +131,13 @@ class KVSpec:
         return block_size // self.split // self.pool
 
     def row_bytes(self, kv_dtype: str) -> int:
-        """Bytes of one row (keys and values, with their scales). kv_dtype: the engine's KV format, int8 or fp16."""
+        """Bytes of one row (keys and values, with their scales). kv_dtype: the engine's KV format (KV_FORMATS)."""
         count = (self.heads or 1) * self.head_dim
         if self.dtype == KV_FORMAT:
-            per = count + 4 * (self.heads or 1) if kv_dtype == "int8" else 2 * count
+            if kv_dtype not in KV_FORMATS:
+                raise ValueError(f"unknown KV cache format {kv_dtype!r}")
+            per = {"int8": count + 4 * (self.heads or 1), "int8g32": count + 2 * (count // KV_GROUP),
+                   "fp16": 2 * count}[kv_dtype]
         else:
             per = count * DTYPE_BYTES[self.dtype]
         return per * (2 if self.values else 1)
@@ -376,8 +385,12 @@ class Family:
         return {}
 
     def kv_dtype_default(self, cfg) -> str:
-        """The KV cache format (one of kv_dtypes) of a start that does not choose one (--kv-cache-dtype): int8."""
+        """The KV cache format (one of kv_formats) of a start that does not choose one (--kv-cache-dtype): int8."""
         return "int8"
+
+    def kv_formats(self, cfg) -> tuple[str, ...]:
+        """The KV cache formats (--kv-cache-dtype) that the model's attention kernels read: kv_dtypes."""
+        return self.kv_dtypes
 
     def split_problems(self, cfg, tp: int) -> list[str]:
         """Why the family's model code cannot split the model over tp GPUs, beyond the shared checks of
@@ -393,7 +406,8 @@ class Family:
     max_gpus: int | None = None
     """The most GPUs that the family's model code runs on (None: every count that the split checks allow)."""
     kv_dtypes: tuple[str, ...] = ("int8", "fp16")
-    """The KV cache formats (--kv-cache-dtype) that the family's attention kernels read."""
+    """The KV cache formats (--kv-cache-dtype) that the family's attention kernels read (kv_formats can add more for
+    some of its models)."""
     own_drafter_whole: bool = False
     """True when every GPU holds the whole drafter of the model's own drafter file (it does not split over GPUs)."""
 

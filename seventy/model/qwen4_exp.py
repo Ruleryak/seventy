@@ -1038,7 +1038,7 @@ def _read_cache(c: torch.Tensor, scale: torch.Tensor | None, flat: torch.Tensor)
     rows = c.view(-1, *c.shape[2:])[flat]
     if scale is None:
         return rows
-    return rows.float() * scale.view(-1, scale.shape[-1])[flat][..., None]
+    return ops.reference.dequantize_kv(rows, scale.view(-1, *scale.shape[2:])[flat])
 
 
 class ExpLayer:

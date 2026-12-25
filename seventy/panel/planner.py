@@ -523,9 +523,9 @@ def _plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes:
     errors.extend(memory.split_problems(cfg, tp, drafter))
     if s.kv_cache_dtype not in memory.KV_DTYPES:
         errors.append(f"KV cache format must be one of {', '.join(memory.KV_DTYPES)}")
-    elif s.kv_cache_dtype not in families.of(cfg).kv_dtypes:
-        errors.append(f"{families.of(cfg).display_name} models take only the KV cache format "
-                      f"{', '.join(families.of(cfg).kv_dtypes)}")
+    elif s.kv_cache_dtype not in families.of(cfg).kv_formats(cfg):
+        errors.append(f"this {families.of(cfg).display_name} model takes only the KV cache format "
+                      f"{', '.join(families.of(cfg).kv_formats(cfg))}")
     if s.ngram_table not in memory.NGRAM_MODES:
         errors.append(f"the n-gram table mode must be one of {', '.join(memory.NGRAM_MODES)}")
     if s.vision_precision not in ("fp16", "fp32"):

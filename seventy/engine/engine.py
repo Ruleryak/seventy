@@ -59,7 +59,8 @@ class EngineConfig:
     gpu_memory_limit: int | None = None
     prefill_budget: int = 8192
     kv_dtype: str | None = None
-    """int8 or fp16; None: the model's default (Family.kv_dtype_default). The engine sets the format it took here."""
+    """The KV cache format, one of the model's Family.kv_formats (int8, int8g32, fp16); None: the model's default
+    (Family.kv_dtype_default). The engine sets the format it took here."""
     activation_reserve_gib: float | None = None
     tensor_parallel: int = 1
     cuda_graphs: bool = True
@@ -409,9 +410,10 @@ class Engine:
         family = families.of(self.model_config)
         if config.kv_dtype is None:
             config.kv_dtype = family.kv_dtype_default(self.model_config)
-        if config.kv_dtype not in family.kv_dtypes:
-            raise ValueError(f"{family.display_name} models take only the KV cache format "
-                             f"{', '.join(family.kv_dtypes)}, not {config.kv_dtype}")
+        formats = family.kv_formats(self.model_config)
+        if config.kv_dtype not in formats:
+            raise ValueError(f"this {family.display_name} model takes only the KV cache format "
+                             f"{', '.join(formats)}, not {config.kv_dtype}")
         _check_expert_profile(config, self.model_config)
         if config.vision_precision not in family.vision_precisions:
             raise ValueError(f"the vision tower of {family.display_name} models runs in "
@@ -433,7 +435,7 @@ class Engine:
             self.device).total_memory
         self._cap_checked = time.monotonic()
         self._pool_peak = 0
-        kv_dtype = torch.int8 if config.kv_dtype == "int8" else torch.float16
+        kv_dtype = torch.float16 if config.kv_dtype == "fp16" else torch.int8
         self.workers, peers = [], []
         self._store = distributed.master_store(tp) if tp > 1 else None
         port = self._store.port if self._store is not None else 0
@@ -576,13 +578,13 @@ class Engine:
         back at its end (torch.cuda.empty_cache in graphs.py and spec_graphs.py), which hid the graphs' growth
         (Inkling 2 Mini with its DSpark drafter on one GPU: 0 bytes measured, 186 MiB built)."""
         config, tp = self.config, self.config.tensor_parallel
-        kv_name = "int8" if self._kv_dtype == torch.int8 else "float16"
         for conn in self._peers:
-            conn.send_bytes(pickle.dumps(("init", num_blocks, config.block_size, total_slots, kv_name, host,
+            conn.send_bytes(pickle.dumps(("init", num_blocks, config.block_size, total_slots, config.kv_dtype, host,
                                           config.max_model_len)))
         mtp = config.draft_model == "mtp"
         self.cache = ModelCache(self.model_config.text, num_blocks, config.block_size, total_slots, torch.float16,
                                 self.device, par=Parallel(0, tp), kv_dtype=self._kv_dtype,
+                                kv_group=families.KV_GROUP if config.kv_dtype == "int8g32" else 0,
                                 extra_attention_layers=(self.model_config.text.num_layers,) if mtp else (),
                                 kv_split=memory.kv_split(self.model_config, tp, config.block_size),
                                 max_context=config.max_model_len)

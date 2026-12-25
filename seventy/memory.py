@@ -19,10 +19,11 @@ from pathlib import Path
 from typing import NamedTuple
 
 from .config import ModelConfig
+from .families import KV_FORMATS
 
 from .split import MLP_ALIGN, VOCAB_ALIGN, balanced, kv_groups, max_head_split
 
-KV_DTYPES = ("int8", "fp16")
+KV_DTYPES = KV_FORMATS
 UNEVEN_MAX_GPUS = 4
 """Uneven splits (split.balanced, split.HeadSplit) are tested on up to 4 GPUs; with more GPUs, every count must
 split evenly."""

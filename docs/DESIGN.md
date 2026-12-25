@@ -153,9 +153,23 @@ API server process ──requests/tokens──────┘
 | BF16 weights | converted to FP16 at load |
 | Norm weights | FP32, the `1 + w` offset folded in at load |
 | Gated DeltaNet and Gated DeltaProduct states | FP32 |
-| KV cache | INT8, an FP32 scale per token and head (default), or FP16 (Qwen4 MoE default); Inkling 2 local rings FP16 |
+| KV cache | INT8 (`int8`, `int8g32`, below) or FP16; Inkling 2 local rings FP16 |
 | Indexer keys (Mistral 5 Nano) | FP8 E4M3 with a power-of-two scale per token |
 | Vision towers | FP16 weights and GEMM inputs, FP32 residual stream; `--vision-precision fp32` for Mistral 5 Nano |
+
+KV cache formats (`--kv-cache-dtype`, `Family.kv_formats`, `Family.kv_dtype_default`):
+
+- `int8` (the default of most models): one FP32 scale per token and KV head, `max |x| / 127`. A few large channels of a
+  head set the step for all of its values.
+- `int8g32` (Qwen4-Exp models; the default of the Qwen4 MoE models): one BF16 scale per 32 values of each head.
+  `scale = max |x| / 127` of the group, rounded to BF16 (nearest even); `value = round(x / scale)` with the rounded
+  scale, clamped to +-127 (`seventy_attn_prep_grouped`: one warp per group). The rounded scale is the one that the
+  values use, so its precision costs nothing; BF16 has no subnormal scales. Scales `[.., hkv, 256 / 32]` beside the
+  values: 544 instead of 520 bytes per token and KV head (keys and values, head 256). The sparse attention
+  (`csrc/qsa.cu`) keeps the keys and values INT8 in shared memory: the tensor-core kernel sums each warp's two
+  32-value key groups apart and scales them before the warps' sum, and gives the values of each 32-value output tile
+  their group's scale with the probabilities (one FP16 rounding).
+- `fp16`.
 
 ## Sampling in the graphs
 

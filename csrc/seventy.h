@@ -147,6 +147,18 @@ SEVENTY_API int seventy_attn_prep_split(void *q_out, void *k_cache, void *v_cach
                                         float eps, int kv_split, int kv_part, cudaStream_t stream);
 
 /*
+ * seventy_attn_prep_split into INT8 caches with one scale per group of `group` values (32) of each head: BF16 scales
+ * k_scale, v_scale [blocks, block_size / kv_split, hkv, 256 / group]; scale = max |x| / 127 over the group, rounded
+ * to BF16 (to nearest even), value = round(x / scale) with the rounded scale, clamped to [-127, 127].
+ */
+SEVENTY_API int seventy_attn_prep_grouped(void *q_out, void *k_cache, void *v_cache, void *k_scale, void *v_scale,
+                                          int group, const void *qkv, int ld, const float *q_norm,
+                                          const float *k_norm, const int64_t *positions, int64_t pos_stride,
+                                          const float *inv_freq, float rope_scale, int section1, int section2,
+                                          int rotary_dim, const int *slots, int tokens, int hq, int hkv,
+                                          int head_dim, float eps, int kv_split, int kv_part, cudaStream_t stream);
+
+/*
  * The split attention parts of a KV head shared by kv_split ranks (each attends over its share of the tokens).
  * seventy_attention_partial: from the split workspace of seventy_qsa_attention, one part per (row, head) of the
  * rank's computed heads: part FP32 [tokens, hq, 260] = the output sums over the rank's tokens (256 values, relative

@@ -194,9 +194,10 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
                 conn.send(("ok", None))
                 continue
             if msg[0] == "init":
-                _, num_blocks, block_size, slots, kv_name, host, max_context = msg
+                _, num_blocks, block_size, slots, kv_format, host, max_context = msg
                 cache = ModelCache(cfg.text, num_blocks, block_size, slots, dtype, device, par=Parallel(rank, size),
-                                   kv_dtype=getattr(torch, kv_name),
+                                   kv_dtype=torch.float16 if kv_format == "fp16" else torch.int8,
+                                   kv_group=families.KV_GROUP if kv_format == "int8g32" else 0,
                                    extra_attention_layers=(cfg.text.num_layers,) if mtp else (),
                                    kv_split=memory.kv_split(cfg, size, block_size), max_context=max_context)
                 if drafter is not None:
