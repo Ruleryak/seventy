@@ -142,7 +142,7 @@ Object.assign(TIPS, {
     "0 refuses requests with videos."],
   pixels: ["Largest image",
     "Larger images are made smaller to this number of pixels before the model sees them (1,000,000 pixels is about 1000 × 1000). Fewer pixels give fewer tokens and faster answers, but less detail.",
-    "The engine keeps memory free to read the largest image: about 0.06 GiB per million pixels on one GPU (about 1 GiB at the model limit of 16.8 million). A smaller limit, for example 4,000,000, gives that memory to the KV cache. Model limit (the right end) uses the model's own limit."],
+    "The engine keeps memory free to read the largest image: for Qwen models about 0.06 GiB per million pixels on one GPU (about 1 GiB at their limit of 16.8 million). A smaller limit, for example 4,000,000, gives that memory to the KV cache. Model limit (the right end) uses the model's own limit."],
   name: ["Served model name",
     "The name that programs put in the \"model\" field of their API requests. It starts as the name of the selected model; change it if your programs ask for another name.",
     "Set a short name if your apps expect one, for example qwen3.8-27b."],
@@ -156,7 +156,7 @@ Object.assign(TIPS, {
   draft: ["Drafter", "A drafter guesses several tokens ahead; the model checks all the guesses in one step and keeps the ones that it agrees with, so a step can make several tokens. It never changes the answers.",
     "The model's own MTP layer needs no download. A DFlash2 or DSpark drafter is a small model of its own (Models page). None: each step makes one token for each stream."],
   gpus: ["GPUs", "The GPUs that the model is split over (tensor parallel). More GPUs give more memory for conversations and faster replies.",
-    "A model runs only on the GPU counts that its layers split over evenly; the note under the GPUs lists them."],
+    "A model runs only on the GPU counts that its layers split over; the note under the GPUs lists them."],
   host: ["Listen on", "Who can reach the API port. This machine only: programs on this machine. The network: every machine that reaches this one; set an API key then. In a container, the port that docker run -p publishes decides it."],
   port: ["API port", "The port of the OpenAI-compatible API (for example http://this-machine:8000/v1)."],
   apikey: ["API key", "With a key, only programs that send it (Authorization: Bearer KEY) can use the API. The panel passes the key to the engine in its environment, never on the command line."],
@@ -186,7 +186,7 @@ function visionPrecisionBlock(s, d) {
 }
 TIPS.cpuexperts = ["CPU computes the host experts",
   "With experts in host memory, the GPU copies each expert that a token needs from RAM over PCIe. With this switch on, the CPU computes those experts in RAM while the GPU computes the experts in its own memory. Only in decoding steps: prompt steps still read the experts over PCIe. The CPU uses the weights and number formats of the GPU's kernels; only the order of the sums differs, which can change a reply where two tokens are almost tied.",
-  "Measured on one V100 and two 8-core Xeon Gold 6244 (28 GB/s of memory bandwidth), one stream, all experts in host memory (100 %, --expert-offload 1): Mistral 5 Nano UD-IQ2_XXS 30 to 31 tok/s with the switch on, 15 with it off; UD-Q3_K_XL 24 to 25 on. With a smaller share, the experts on the GPU of a Nano GGUF build are a cache of the experts that the last tokens used. Other programs that use the CPU make decoding slower. GGUF builds of Mistral 5 Nano, Qwen4-35B-A3B, MiniCPM5 and Inkling 2, NVFP4 checkpoints of Qwen4-35B-A3B and Inkling 2, and Mistral's checkpoint of Mistral 5 Nano. On several GPUs the engine of each GPU computes its own experts on its own share of the CPU cores.",
+  "Measured on one V100 and two 8-core Xeon Gold 6244 (28 GB/s of memory bandwidth), one stream, all experts in host memory (100 %, --expert-offload 1): Mistral 5 Nano UD-IQ2_XXS 30 to 31 tok/s with the switch on, 21 with it off. With a smaller share, the experts on the GPU of a Nano GGUF build are a cache of the experts that the last tokens used. Other programs that use the CPU make decoding slower. GGUF builds of Mistral 5 Nano, Qwen4-35B-A3B, MiniCPM5 and Inkling 2, NVFP4 checkpoints of Qwen4-35B-A3B and Inkling 2, and Mistral's checkpoint of Mistral 5 Nano. On several GPUs the engine of each GPU computes its own experts on its own share of the CPU cores.",
   "The CPU takes a layer only when the CPU kernels have its expert types and the GPU reads them as stored. Layers with other types stay on the GPU path; the note under the switch names the types of the selected build. A build with no such layer cannot use the switch."];
 TIP_MAKERS.maxlen = () => {
   const m = curModel(), d = (m && m.details) || {};

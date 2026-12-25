@@ -81,7 +81,7 @@ With `mapped` or `stream`, keep the model on a local disk.
 ## Mistral 5 Nano
 
 - 3 or 4 GPUs of 32 GB; 2 with `--expert-offload 0.25`; 1 with `--expert-offload 0.75` (Mistral's checkpoint,
-  ~250,000 KV tokens with MTP) or 0.25 (UD-IQ2_XXS, which also runs on 2 GPUs without offload).
+  ~290,000 KV tokens with MTP) or 0.25 (UD-IQ2_XXS, which also runs on 2 GPUs without offload).
 - The KV cache holds ~1.7M tokens per GPU on 3 GPUs and ~2.5M on 4 (with MTP). Tested contexts: up to ~917K tokens.
 - `--dense-q8`: ~0.9 GiB more KV cache per GPU on 3 GPUs, at the same speed with MTP.
 - `--no-vision`: 3.3 GB more for the KV cache.
@@ -124,9 +124,9 @@ experts in host memory and no drafter. The panel plans this start. Without the p
   --expert-offload 0.95 --max-num-seqs 4 --max-model-len 159744
 ```
 
-- KV cache ~300,000 tokens. One stream decodes ~29 tokens/s (~28 at ~32K tokens of context), 4 streams ~39
-  together; prompts run at ~620 to ~860 tokens/s.
-- `--expert-compute cpu` is slower here: ~24 tokens/s, prompts at less than half the speed.
+- KV cache ~300,000 tokens. One stream decodes ~26 tokens/s, 4 streams ~79 together; prompts run at ~610 to ~840
+  tokens/s.
+- `--expert-compute cpu` decodes faster here (one stream ~35 tokens/s), but prompts run at less than half the speed.
 
 Limits: the builds with MXFP4 or UD-Q3_K_XL experts do not fit. GPUs of other compute capabilities are refused.
 
@@ -152,7 +152,7 @@ Limits: the builds with MXFP4 or UD-Q3_K_XL experts do not fit. GPUs of other co
 
 - Tested contexts: up to ~128K tokens (GGUF Q4_K_M, 1 GPU) and ~500K (BF16, 4 GPUs). At ~500K the model does not
   find a fact at 10 % depth.
-- One GPU with DSpark and 8 streams: BF16 holds ~32K KV tokens, GGUF Q4_K_M ~1.4M.
+- One GPU with DSpark and 8 streams: BF16 holds ~35K KV tokens, GGUF Q4_K_M ~1.4M.
 - The DSpark drafter also serves the GGUF files. OpenBMB's DSpark GGUF files work as a `--draft-model` folder.
 
 Do one of these:
@@ -239,14 +239,14 @@ and Mistral's Nano checkpoint, on one or more GPUs.
 
 Do one of these:
 
-- Mistral 5 Nano GGUF, 1 GPU, all experts in host memory (~31 tokens/s instead of ~15 without the option):
+- Mistral 5 Nano GGUF, 1 GPU, all experts in host memory (~31 tokens/s instead of ~21 without the option):
 
   ```bash
   ~/seventy-env/bin/seventy engine --model unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-IQ2_XXS --gpus 0 \
     --expert-offload 1 --expert-compute cpu
   ```
 
-- The same in ~7.4 GB of the GPU:
+- The same in 30 % of the GPU's memory (9.5 GiB of a 32 GB V100):
 
   ```bash
   ~/seventy-env/bin/seventy engine --model unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-IQ2_XXS --gpus 0 \

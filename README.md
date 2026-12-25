@@ -27,7 +27,8 @@ More: [options and other setups](docs/ADVANCED.md), [mixture-of-experts models](
 
 - Qwen models read text, images and videos; Mistral 5 Nano and Inkling 2 Mini text and images; MiniCPM5 text.
 - A drafter makes decoding faster: DFlash2, DSpark or the MTP layer of the model. The panel selects one.
-- The panel's **Models** page lists every tested build with the GPU counts of your machine that it fits.
+- The panel's **Models** page lists recommended builds with the GPU counts of your machine that each fits; **Find and
+  import** checks other builds.
 - Mistral 5 Nano has the
   [Mistral 5 Ecosystem Open-Weight License](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md):
   a Model as a Service business and large companies need a commercial license from Mistral.
