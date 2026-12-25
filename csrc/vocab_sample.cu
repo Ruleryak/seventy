@@ -24,9 +24,13 @@
  *   full_vocab_finish  per sequence (one thread) with temp > 0: the drafts up to n, then the picked rank's token, cut
  *                      at the first stop token and at the token limit (cut_at_stops), written over the top-k
  *                      acceptance's accepted count and new tokens.
- *   keyed_vocab_best   per keyed row (one block): the largest x / temp + keyed_gumbel of the kept tokens of this
- *                      rank's span and its token. A token whose x / temp + kGumbelMax does not pass the thread's best
- *                      so far cannot win and skips its Gumbel number.
+ *   keyed_vocab_best   per keyed row: the largest x / temp + keyed_gumbel of the kept tokens of this rank's span
+ *                      and its token. One block per row and chunk of kKeyedChunk tokens (keyed_vocab_part); a token
+ *                      whose x / temp + kGumbelMax does not pass the thread's best so far cannot win and skips its
+ *                      Gumbel number. Each block puts its best into the row's 64-bit word with atomicMax: the order
+ *                      of the value (keyed_order) above, 2^32 - 1 - token below, so the word of the largest value and
+ *                      of the smallest token of equal values wins in any order of the blocks (keyed_better's rule,
+ *                      the same result as one block per row). keyed_vocab_unpack then writes the value and the token.
  */
 
 namespace seventy {
@@ -340,12 +344,24 @@ __global__ void full_vocab_finish_kernel(int64_t *n_io, int64_t *new_io, const i
   n_io[b] = n < cap ? n : cap;
 }
 
-__global__ void keyed_vocab_best_kernel(float *best_out, int64_t *best_id, const float *x, int64_t ld, int n,
-                                        int64_t lo, const float *top, const float *temp, const float *min_p,
+constexpr int kKeyedChunk = 4096;
+
+__device__ __forceinline__ uint32_t keyed_order(float v) {
+  const uint32_t u = __float_as_uint(v == 0.0f ? 0.0f : v);
+  return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+__device__ __forceinline__ float keyed_value(uint32_t k) {
+  return __uint_as_float((k & 0x80000000u) ? (k & 0x7FFFFFFFu) : ~k);
+}
+
+__global__ void keyed_vocab_part_kernel(unsigned long long *packed, const float *x, int64_t ld, int n, int64_t lo,
+                                        const float *top, const float *temp, const float *min_p,
                                         const int64_t *keys) {
   __shared__ float sv[32];
   __shared__ int64_t st[32];
   const int r = blockIdx.x, lane = threadIdx.x & 31, warp = threadIdx.x >> 5, warps = blockDim.x >> 5;
+  const int start = blockIdx.y * kKeyedChunk, stop = min(n, start + kKeyedChunk);
   float best = -INFINITY;
   int64_t tok = kNoToken;
   const float t = temp[r];
@@ -353,7 +369,7 @@ __global__ void keyed_vocab_best_kernel(float *best_out, int64_t *best_id, const
     const float hi = top[r], inv = 1.0f / t, floor_p = min_p[r];
     const int64_t key = keys[3 * r + 1], pos = keys[3 * r + 2];
     const float *row = x + static_cast<int64_t>(r) * ld;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+    for (int i = start + threadIdx.x; i < stop; i += blockDim.x) {
       const float xi = row[i];
       if (kept_weight(xi, hi, inv, floor_p) <= 0.0f) continue;
       const float scaled = xi / t;
@@ -372,11 +388,18 @@ __global__ void keyed_vocab_best_kernel(float *best_out, int64_t *best_id, const
     best = lane < warps ? sv[lane] : -INFINITY;
     tok = lane < warps ? st[lane] : kNoToken;
     keyed_warp_best(best, tok);
-    if (lane == 0) {
-      best_out[r] = best;
-      best_id[r] = best > -INFINITY ? tok : kNoToken;
-    }
+    if (lane == 0 && best > -INFINITY)
+      atomicMax(packed + r, (static_cast<unsigned long long>(keyed_order(best)) << 32) |
+                                (0xFFFFFFFFull - static_cast<uint32_t>(tok)));
   }
+}
+
+__global__ void keyed_vocab_unpack_kernel(float *best_out, int64_t *best_id, int rows) {
+  const int r = blockIdx.x * blockDim.x + threadIdx.x;
+  if (r >= rows) return;
+  const unsigned long long w = reinterpret_cast<const unsigned long long *>(best_id)[r];
+  best_out[r] = w ? keyed_value(static_cast<uint32_t>(w >> 32)) : -INFINITY;
+  best_id[r] = w ? static_cast<int64_t>(0xFFFFFFFFull - (w & 0xFFFFFFFFull)) : kNoToken;
 }
 
 }  // namespace
@@ -387,10 +410,16 @@ SEVENTY_API int seventy_keyed_vocab_best(float *best, int64_t *best_id, const fl
                                          const int64_t *keys, cudaStream_t stream) {
   using namespace seventy;
   if (best == nullptr || best_id == nullptr || x == nullptr || top == nullptr || temp == nullptr ||
-      min_p == nullptr || keys == nullptr || rows < 0 || n < 0)
+      min_p == nullptr || keys == nullptr || rows < 0 || n < 0 || lo < 0 || lo + n > 0x7FFFFFFF)
     return SEVENTY_ERR_INVALID_ARGUMENT;
   if (rows == 0) return SEVENTY_OK;
-  keyed_vocab_best_kernel<<<rows, kChunkThreads, 0, stream>>>(best, best_id, x, ld, n, lo, top, temp, min_p, keys);
+  const cudaError_t cleared = cudaMemsetAsync(best_id, 0, sizeof(int64_t) * static_cast<size_t>(rows), stream);
+  if (cleared != cudaSuccess) return static_cast<int>(cleared);
+  const int chunks = (n + kKeyedChunk - 1) / kKeyedChunk;
+  if (chunks > 0)
+    keyed_vocab_part_kernel<<<dim3(rows, chunks), kChunkThreads, 0, stream>>>(
+        reinterpret_cast<unsigned long long *>(best_id), x, ld, n, lo, top, temp, min_p, keys);
+  keyed_vocab_unpack_kernel<<<(rows + 255) / 256, 256, 0, stream>>>(best, best_id, rows);
   return launch_status();
 }
 

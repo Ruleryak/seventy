@@ -233,7 +233,9 @@ shape, and rows that other steps computed (the prefix cache).
 - Keyed sampling (`seventy/engine/noise.py`): a seeded row takes the argmax of logit / T + G(seed, position, token),
   with G a Gumbel number from a counter hash. Plain, verify, host and whole-vocabulary paths give the same token. A
   verify step accepts a draft only when it equals that token (drafter-invariant speculative decoding, Daliri, Musco
-  and Suresh, 2024).
+  and Suresh, 2024). Seeded rows without top_k, top_p or min_p get their tokens from one launch for all rows
+  (`csrc/vocab_sample.cu`: one block per row and chunk of 4,096 tokens; a 64-bit atomicMax of the value order and
+  the token keeps the largest value and the smallest token of equal values).
 - Row-invariant mode (`--repeatable`, `kernels.ROW_INVARIANT`) gives a row the same bits in
   any step of 1 to 64 rows, as a graph or a host step:
   - Attention splits a row's keys into aligned ranges sized by the row's own key count and merges them in order
