@@ -6,8 +6,15 @@ gguf._INPUT_SCALES):
 - GGUFCheckpoint maps the factors (expert_scales) and leaves the input scales;
 - moe._gguf_nvfp4_stacks gives the NVFP4 stacks of the checkpoint path (_stack_nvfp4 of the same values: gate rows,
   then up rows), with alpha = the expert's factor: the dequantized stack equals ggml's values times the factor;
-- the GPU memory count of the Hub check keeps such experts in their blocks (the F32 factors are not float experts)."""
+- the GPU memory count of the Hub check keeps such experts in their blocks (the F32 factors are not float experts);
+- the load hands PyTorch no read-only NumPy array (no "The given NumPy array is not writable" warning), and the file
+  stays mapped while its arrays live."""
+import subprocess
+import sys
+from pathlib import Path
+
 import numpy as np
+import pytest
 import torch
 
 from seventy import gguf, memory, nvfp4
@@ -97,3 +104,40 @@ def test_the_gpu_memory_count_keeps_nvfp4_experts_in_their_blocks():
     gpu, host = memory.gguf_gpu_bytes(listed, float_layers_whole=True)
     blocks = sum(len(raw) for name, _, kind, raw in tensors if kind == "NVFP4")
     assert host == 0 and gpu == blocks + 6 * 4 * E
+
+
+
+LOAD = """
+import sys
+import warnings
+from pathlib import Path
+
+import torch
+
+sys.path.insert(0, sys.argv[2])
+from test_gguf_nvfp4_experts import EP, model
+from seventy.model.moe import _gguf_nvfp4_stacks
+
+warnings.filterwarnings("error", category=UserWarning)
+ckpt, _ = model(Path(sys.argv[1]))
+gate_up, down = _gguf_nvfp4_stacks(ckpt.experts(EP), ckpt.expert_scales(EP), 0, 4, "cpu")
+for t in ckpt.raw.values():
+    torch.from_numpy(t.data)
+    torch.from_numpy(t.data[1:])
+print("loaded", gate_up.packed.shape[0], "experts")
+"""
+
+
+def test_a_gguf_load_gives_torch_no_read_only_array(tmp_path):
+    """In a new process (PyTorch warns once per process), with UserWarning as an error: the NVFP4 expert stacks and
+    torch.from_numpy of every tensor of a GGUF model (and of a slice) load. The tensors share the mapped bytes (no
+    copy), and the mapping stays open while an array over it lives (mmap.close fails, as with np.frombuffer)."""
+    tests = Path(__file__).parent
+    r = subprocess.run([sys.executable, "-c", LOAD, str(tmp_path), str(tests)], capture_output=True, text=True,
+                       cwd=tests.parent, timeout=300)
+    assert r.returncode == 0 and "loaded 4 experts" in r.stdout, r.stderr[-2000:]
+    f = gguf.GGUFFile(tmp_path / "m.gguf")
+    t = f.tensors["blk.0.ffn_gate_exps.weight"]
+    assert torch.from_numpy(t.data).data_ptr() == t.data.ctypes.data
+    with pytest.raises(BufferError):
+        f.map.close()

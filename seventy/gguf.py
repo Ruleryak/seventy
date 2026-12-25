@@ -94,7 +94,8 @@ def tensor_problems(tensors) -> list[str]:
 @dataclass(frozen=True)
 class Tensor:
     """One tensor of a GGUF file: dims with the fastest first (ggml ne), the type name, and its raw blocks as a
-    uint8 array [rows, bytes per row] (memory-mapped) where rows is the product of dims[1:]."""
+    uint8 array [rows, bytes per row] (memory-mapped, read-only pages: mapped.bytes_of) where rows is the product of
+    dims[1:]."""
 
     name: str
     dims: tuple[int, ...]
@@ -202,6 +203,7 @@ class GGUFFile:
         with open(self.path, "rb") as f:
             self.map = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
         mapped.register(self.map, self.path)
+        file_bytes = mapped.bytes_of(self.map)
         buf = memoryview(self.map)
         h = _Header(buf)
         magic = h.take("4s")
@@ -237,7 +239,7 @@ class GGUFFile:
             per_row = dims[0] // values * size
             if start + offset + rows * per_row > len(self.map):
                 raise ValueError(f"{self.path}: tensor {name} runs past the end of the file")
-            data = np.frombuffer(self.map, dtype=np.uint8, count=rows * per_row, offset=start + offset)
+            data = file_bytes[start + offset : start + offset + rows * per_row]
             self.tensors[name] = Tensor(name, dims, kind, data.reshape(rows, per_row))
 
 

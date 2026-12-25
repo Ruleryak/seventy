@@ -48,6 +48,21 @@ def register(buffer, path) -> None:
     weakref.finalize(buffer, _forget, base)
 
 
+def bytes_of(buffer) -> np.ndarray:
+    """All bytes of a read-only mapping (an mmap.mmap with ACCESS_READ) as a uint8 array that torch.from_numpy takes
+    without a warning. A NumPy array over such a mapping is not writable, and PyTorch, which has no read-only tensors,
+    warns for it ("The given NumPy array is not writable"). This array has the same addresses and is flagged
+    writable, but the pages stay read-only (PROT_READ): a write through it or through a tensor over it stops the
+    process with SIGSEGV and never changes the file. No byte is copied. Its base keeps an export of the mapping, so
+    the mapping stays open (mmap.close fails) while an array or tensor over it lives."""
+    import ctypes
+
+    exported = np.frombuffer(buffer, dtype=np.uint8)
+    raw = (ctypes.c_uint8 * exported.size).from_address(exported.ctypes.data)
+    raw.exported = exported
+    return np.frombuffer(raw, dtype=np.uint8)
+
+
 def _forget(base: int) -> None:
     with _lock:
         _maps.pop(base, None)
