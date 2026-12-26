@@ -511,21 +511,24 @@ async function removeFolder(path) {
 /* The facts of the GGUF files of a repository (a GGUF repository, or the GGUF files of a mixed one). */
 function ggufWhat(d) {
   const n = (d.variants || []).length;
-  return [d.architecture ? `GGUF files of ${d.architecture}` : "GGUF files", d.vision ? (d.video === false ? "images" : "images and video") : "text only",
+  return [d.base_model ? `GGUF files of ${d.base_model.split("/").pop()}` : "GGUF files", d.vision ? (d.video === false ? "images" : "images and video") : "text only",
     d.mtp_file ? `${d.mtp_file.kind || "MTP"} file added by Download` : d.mtp_problem || "", tablesText(d), `${n} variant${n === 1 ? "" : "s"}`].filter(Boolean).join(", ");
 }
-/* The n-gram table of a GGUF variant whose split model keeps its last file apart in the repository (ISTA-DASLab's
-   ngram/ files: one table serves every build): the chosen table file, its pills (the largest, most exact one first)
-   and the line that states what the other choice saves. */
+/* The n-gram table of the GGUF variants of a repository whose split models keep their last file apart (one shared
+   table serves every build): one choice for the repository (MODELS.tables[repo]), the largest, most exact table by
+   default. tableChoice gives a variant's table file and its size with it; tablePills the choice, shown once. */
 function tableKind(file) { return file.replace(/\.gguf$/i, "").split("-").pop(); }
-function tableChoice(key, v) {
-  if (!v.tables || !v.tables.length) return { pick: null, size: v.size, extra: [] };
-  const pick = v.tables.some((t) => t.file === MODELS.tables[key]) ? MODELS.tables[key] : v.table;
+function tableChoice(repo, v) {
+  if (!v.tables || !v.tables.length) return { pick: null, size: v.size };
+  const pick = v.tables.some((t) => t.file === MODELS.tables[repo]) ? MODELS.tables[repo] : v.table;
   const sizeOf = (f) => (v.tables.find((t) => t.file === f) || {}).size || 0;
-  const size = v.size - sizeOf(v.table) + sizeOf(pick);
-  const pills = pillsEl(v.tables.map((t) => [t.file, `${tableKind(t.file)} table · ${fmt.gb(t.size)}`]), pick,
-    (f) => { MODELS.tables[key] = f; renderModels(); }, "N-gram table");
-  return { pick, size, extra: v.tables.length > 1 ? [pills] : [] };
+  return { pick, size: v.size - sizeOf(v.table) + sizeOf(pick) };
+}
+function tablePills(repo, d) {
+  const v = (d.variants || []).find((x) => !x.reasons.length && x.tables && x.tables.length > 1);
+  if (!v) return [];
+  return [pillsEl(v.tables.map((t) => [t.file, `${tableKind(t.file)} table · ${fmt.gb(t.size)}`]), tableChoice(repo, v).pick,
+    (f) => { MODELS.tables[repo] = f; renderModels(); }, "N-gram table")];
 }
 /* Whether the builds of a repository take an n-gram table (once, in "What it is"). */
 function tablesText(d) {
@@ -540,11 +543,10 @@ function ggufVariantRows(repo, d) {
   for (const v of ok) {
     const tested = MODELS.catalog.entries.some((e) => e.repo === repo && e.variant === v.name);
     const key = `${repo}|${v.name}`;
-    const table = tableChoice(key, v);
+    const table = tableChoice(repo, v);
     rows.push(itemRow({ name: `GGUF ${v.name}`, tags: [tested ? el("span", { class: "badge acc" }, "Recommended") : "", v.mtp ? el("span", { class: "badge acc" }, "MTP layer") : ""],
       about: (v.gpu_bytes !== undefined ? `${fmt.gib(v.gpu_bytes)} on the GPUs${v.host_bytes ? `, ${fmt.gib(v.host_bytes)} in host memory` : ""}.`
         : "") + (MODELS.errors[key] ? ` ${MODELS.errors[key]}` : ""),
-      extra: table.extra,
       size: fmt.gb(table.size), rows: v.rows || undefined, span: v.rows ? undefined : "not known before Download",
       action: downloadAction(key, { repo, variant: v.name }, table.size, { repo, variant: v.name, mtp: true, ...(table.pick ? { table: table.pick } : {}) }) }));
   }
@@ -561,7 +563,7 @@ function checkRows(c) {
   rows.push(groupRow(c.name, "", badge));
   const installed = MODELS.list.find((m) => m.name === c.name);
   if (c.kind === "gguf") {
-    rows.push(itemRow({ sub: true, name: "What it is", about: sentence(ggufWhat(d)) + (c.reasons.length ? ` ${sentence(c.reasons.join(". "))}` : ""), span: "" }));
+    rows.push(itemRow({ sub: true, name: "What it is", about: sentence(ggufWhat(d)) + (c.reasons.length ? ` ${sentence(c.reasons.join(". "))}` : ""), extra: tablePills(c.name, d), span: "" }));
     rows.push(...ggufVariantRows(c.name, d));
     return rows;
   }
@@ -575,7 +577,7 @@ function checkRows(c) {
     size: c.size ? fmt.gb(c.size) : "", rows: c.kind === "target" && c.ok && d.rows ? d.rows : undefined,
     span: c.kind === "drafter" ? "with its model" : !c.ok ? "cannot start" : d.rows ? undefined : "not known before a check", action }));
   if (d.gguf && (d.gguf.variants || []).length) {
-    rows.push(itemRow({ sub: true, name: "Also GGUF files", about: sentence(ggufWhat(d.gguf)), span: "" }));
+    rows.push(itemRow({ sub: true, name: "Also GGUF files", about: sentence(ggufWhat(d.gguf)), extra: tablePills(c.name, d.gguf), span: "" }));
     rows.push(...ggufVariantRows(c.name, d.gguf));
   }
   return rows;
@@ -648,7 +650,9 @@ function findPage() {
       el("span", { class: "small muted" }, "Only the names and facts of the models come from huggingface.co; checks and downloads still use your download source.")))
   else if (f.view === "search" && f.search) body = modelsTable(searchRows(f.search), "Search results");
   else body = el("div", { class: "empty" }, el("p", {}, "No result yet"));
-  const out = [el("div", { class: "toolbar" }, el("span", { class: "grow" }), fitLegend()),
+  const legend = fitLegend();
+  if (!fitColumns) { legend.style.visibility = "hidden"; legend.setAttribute("aria-hidden", "true"); }
+  const out = [el("div", { class: "toolbar" }, el("span", { class: "grow" }), legend),
     boxes, sectionEl("f-result", "Result", body, { collapsible: false, flush: true })];
   const downs = MODELS.downloads.slice().reverse();
   if (downs.length) out.push(sectionEl("f-downloads", "Downloads", el("div", { class: "downloads" }, ...downs.map((d) => {
