@@ -1523,6 +1523,18 @@ def run_rules(script: str) -> list:
     return json.loads(subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout)
 
 
+def test_the_start_page_names_each_family_with_an_ngram_table_and_a_dense_model_has_no_expert_cache():
+    """The n-gram table field and its help name both families whose models have one (Qwen4 and Qwen3.8 Flash-Next:
+    the Qwen4-Exp models with hyper-connection streams); a dense model's GPU expert cache gives the dense reason, as
+    its other expert fields do, not the reason of the CPU switch."""
+    js = (Path(planner.__file__).parent / "webui" / "start.js").read_text()
+    assert 'ngram: ["N-gram table (Qwen4, Flash-Next)",' in js
+    assert '"Only Qwen4 and Qwen3.8 Flash-Next models have an n-gram table."' in js
+    assert "Only Qwen4 models" not in js
+    body = js[js.index("function expertCacheBlock(s, d) {"):].split("\n")
+    assert body[1].strip() == 'if (!d.moe) return "This model is dense: it has no experts.";'
+
+
 def test_start_page_fields_stay_in_place_and_say_why_they_are_off():
     """No field of the Start page hides itself (each one is always shown, disabled with the reason when it does not
     apply): Draft tokens per step, Experts of the MTP layer (Qwen GGUF MoE only), the n-gram table, the expert profile

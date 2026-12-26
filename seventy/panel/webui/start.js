@@ -36,8 +36,8 @@ Object.assign(TIPS, {
   prefill: ["Prompt tokens per step",
     "How much of a new prompt the engine reads in one step. Larger values read long prompts faster.",
     "The engine keeps memory free for one step of this size, so smaller values leave a bigger KV cache, and the replies of the other streams keep flowing more smoothly while a long prompt loads. The default suits most uses."],
-  ngram: ["N-gram table (Qwen4)",
-    "Qwen4 models look up rows of a large n-gram table (11 to 41 GB) for every token. The GPUs never hold it. Copy in host memory reads the table once when the model loads and keeps it in pinned memory: the fastest, but it needs that much free memory. Read from the file as used reads only the rows that requests need; the system keeps them in its cache while memory is free. Stream from the file reads the rows for each step and keeps almost nothing in memory: the slowest, for machines with little memory; a fast NVMe disk helps. Automatic copies the table when it takes at most half of the free memory and fits next to the experts in host memory, the engine's buffers and a prefix cache size set by hand, with 4 GiB left free; else it reads the table from the file as used."],
+  ngram: ["N-gram table (Qwen4, Flash-Next)",
+    "Qwen4 and Qwen3.8 Flash-Next models look up rows of a large n-gram table (11 to 41 GB) for every token. The GPUs never hold it. Copy in host memory reads the table once when the model loads and keeps it in pinned memory: the fastest, but it needs that much free memory. Read from the file as used reads only the rows that requests need; the system keeps them in its cache while memory is free. Stream from the file reads the rows for each step and keeps almost nothing in memory: the slowest, for machines with little memory; a fast NVMe disk helps. Automatic copies the table when it takes at most half of the free memory and fits next to the experts in host memory, the engine's buffers and a prefix cache size set by hand, with 4 GiB left free; else it reads the table from the file as used."],
   kv: ["KV cache format",
     "The KV cache is the model's memory of each conversation. The 8-bit formats store it in about half the memory of FP16, so it holds about twice as many tokens (longer contexts or more streams). INT8 keeps one scale per token and head; INT8 per 32 keeps one scale per 32 values (4 % more memory than INT8), so a few large values coarsen only their own group (Qwen4 and Flash-Next models).",
     "Qwen4 and Flash-Next models start with INT8 per 32: their attention output moves by about 0.6 % (Qwen4-35B-A3B) and 0.9 % (Flash-Next); INT8: 1.4 % and 1.7 %, FP16: 0.02 %. The other models start with INT8: choose FP16 if you need the exact values and have memory to spare."],
@@ -243,6 +243,7 @@ function setCpuExperts(on, set) {
 /* Why the GPU expert cache setting does not apply to settings s of the model with details d (--expert-cache), or
    null. */
 function expertCacheBlock(s, d) {
+  if (!d.moe) return "This model is dense: it has no experts.";
   if (s.expert_compute !== "cpu" || cpuExpertsBlock(s, d)) return "On with CPU computes the host experts (above).";
   const layers = d.cpu_expert_layers;
   if (layers && !layers.cache_on) return "The expert layers that the CPU computes in this build have no GPU expert cache.";
@@ -641,7 +642,7 @@ const FIELDS = [
   } },
   { id: "ngram_table", g: "model", label: "N-gram table", tip: "ngram", render(s, d, set) {
     const has = (d.streams || 1) > 1;
-    const why = has ? null : "Only Qwen4 models have an n-gram table.";
+    const why = has ? null : "Only Qwen4 and Qwen3.8 Flash-Next models have an n-gram table.";
     return [pillsEl([["auto", "Automatic"], ["preload", "Copy in host memory", why], ["mapped", "Read from the file as used", why], ["stream", "Stream from the file", why]], has ? s.ngram_table : "auto",
       (v) => set("ngram_table", v), "N-gram table", { "data-key": "ngram_table" }), why || "", { na: !has }];
   } },
