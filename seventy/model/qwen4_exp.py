@@ -1189,6 +1189,7 @@ class Qwen4ExpTextModel(Qwen35TextModel):
                 if i in capture and i not in self._tap_layers:
                     captured[i] = h.clone()
             self._tap_layers = ()
+            self._tap_into = None
         else:
             h = self._looped(h, run, capture, captured)
         if h.is_cuda:
@@ -1208,6 +1209,10 @@ class Qwen4ExpTextModel(Qwen35TextModel):
 
     tap = False
     _tap_layers = ()
+    _tap_into = None
+    """The captured tensors of the step that runs (forward): set for its layer loop only, so that no step's tensors
+    stay referenced by the model after it (one GPU, MTP drafter: the step's FP32 streams, 335,544,320 bytes for
+    Flash-Next at 8192 rows, stayed allocated until the next prompt step and through the MTP layer's pass)."""
 
     def _taps(self, captured: dict) -> None:
         """With tap (the features of a DFlash2 drafter, hidden_size values per layer, as RadixArk's drafters for
