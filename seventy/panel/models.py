@@ -1452,7 +1452,7 @@ base model (configs) and, per entry (entries), its base and the bytes that its w
 without it, the size of its files), for a build whose routed experts can stay in host memory the bytes of these
 experts (routed_size), for a build whose default drafter is its MTP layer (Mistral 5 Nano) the GPU bytes of that
 drafter on all GPUs together (mtp_size, measured in engine starts), the bytes of the n-gram tables that stay in host
-memory (host_table, Qwen4 builds), for a build with routed_size whose family keeps prefill banks the bytes of the
+memory (host_table, Qwen4-Exp builds), for a build with routed_size whose family keeps prefill banks the bytes of the
 largest layer of each bank array (bank_arrays: memory.bank_layer_bytes) and, when it is not 0, the bytes that the GPU
 layout adds to the GGUF blocks of those experts (routed_padding: memory.offload_terms; the GGUF builds of Inkling 2
 Mini), for a GGUF build the bytes of its embedding table in host memory (host_embed:
@@ -1625,9 +1625,10 @@ def catalog_rows(entry: dict, gpu_bytes: int, gpu_count: int, ram_available: int
     whose KV cache would be tiny when a share gives at least that many tokens. When no share fits with the drafter
     (on the GPUs and in host memory), share 0 and then the same search without it: the row has drafter_left_out and
     NO_DRAFTER_NOTE (share 0 keeps the state of a plain row). Each count that runs the build has host (bytes) and
-    host_parts: its n-gram tables, its experts in host memory, the engine's buffers in
-    host memory (memory.host_memory with the catalog fact host_embed) and the smallest prefix cache in host memory
-    (planner.host_fit). None when the entry has no facts (the page then offers Check)."""
+    host_parts: its n-gram tables when the start preloads them (memory.ngram_mode auto with the experts in host
+    memory and the buffers; else tables_in_files: their bytes, read from the model files), its experts in host memory,
+    the engine's buffers in host memory (memory.host_memory with the catalog fact host_embed) and the smallest prefix
+    cache in host memory (planner.host_fit). None when the entry has no facts (the page then offers Check)."""
     from ..memory import host_memory, ngram_mode
     from .planner import HOST_SPARE, NO_DRAFTER_NOTE, TINY_KV_TOKENS, smallest_share
 
@@ -1641,8 +1642,13 @@ def catalog_rows(entry: dict, gpu_bytes: int, gpu_count: int, ram_available: int
                       cfg.text.max_context, [], gpu_count)
     routed = int(facts.get("routed_size") or 0)
     table = int(facts.get("host_table") or 0)
-    in_ram = table if table and ngram_mode(None, table, ram_available or 2**62) == "preload" else 0
     buffers = host_memory(None, cfg, 0, 8, int(chosen.get("drafts") or 0), int(facts.get("host_embed") or 0)).buffers
+
+    def kept(experts: int) -> int:
+        """The bytes of the n-gram tables that a start with experts bytes of experts in host memory preloads."""
+        mode = ngram_mode(None, table, ram_available or 2**62, experts + buffers) if table else None
+        return table if mode == "preload" else 0
+
     for row in rows:
         n = row["gpus"]
         experts = 0
@@ -1668,12 +1674,12 @@ def catalog_rows(entry: dict, gpu_bytes: int, gpu_count: int, ram_available: int
                 if share is None:
                     continue
                 host = int(routed * expert_host_share(cfg, n, share))
-                if ram_available and in_ram + host + buffers > ram_available - HOST_SPARE:
+                if ram_available and kept(host) + host + buffers > ram_available - HOST_SPARE:
                     if not noted:
                         noted = True
                         row["note"] = (f"with {share:.0%} of the experts in host memory, these need "
-                                       f"{(in_ram + host + buffers) / 2**30:.0f} GiB of host memory, more than is "
-                                       f"free")
+                                       f"{(kept(host) + host + buffers) / 2**30:.0f} GiB of host memory, more than "
+                                       f"is free")
                     continue
                 experts = host
                 row.update(state="ram", tokens=got[share], offload=share,
@@ -1684,9 +1690,11 @@ def catalog_rows(entry: dict, gpu_bytes: int, gpu_count: int, ram_available: int
                     row["drafter_left_out"] = True
                 break
         if row["state"] in ("yes", "tight", "ram"):
-            row["host_parts"] = {"tables": table, "experts": experts, "buffers": buffers,
+            row["host_parts"] = {"tables": kept(experts), "experts": experts, "buffers": buffers,
                                  "prefix_cache": host_tier_floor(cfg, n, mtp > 0 or mtp_layer)}
             row["host"] = sum(row["host_parts"].values())
+            if table - kept(experts):
+                row["tables_in_files"] = table
         row["source"] = "catalog"
         row["drafter"] = None if row.get("drafter_left_out") else chosen.get("name")
     return rows

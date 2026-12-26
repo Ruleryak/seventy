@@ -53,9 +53,11 @@ The n-gram table stays in host memory. `--ngram-table` sets how the GPUs read it
 | `preload` | the whole table, pinned | The fastest. |
 | `mapped` | the rows in use, in the page cache | Each step reads its rows from the model file. |
 | `stream` | almost none | Each step reads its rows from the file. The slowest. |
-| `auto` (default) | | `preload` when the table takes at most half of the free host memory, else `mapped`. |
+| `auto` (default) | | `preload` when the table fits (below), else `mapped`. |
 
-With `mapped` or `stream`, keep the model on a local disk.
+`auto` preloads the table when it takes at most half of the free host memory and fits next to the experts in host
+memory, the engine's buffers and a `--host-cache-gib`, with 4 GiB left free. With `mapped` or `stream`, keep the model
+on a local disk.
 
 ## Qwen3.8 Flash-Next
 

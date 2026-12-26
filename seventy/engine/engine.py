@@ -299,7 +299,7 @@ def _check_expert_profile(config: EngineConfig, cfg) -> None:
                              f"path of a new file")
 
 
-def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
+def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> str | None:
     """Stop before loading when the checkpoint files divided over the GPUs, with memory.start_minimum (the least memory
     outside the weights of measured starts and the least activation reserve, or the reserve set by hand), are larger
     than the memory cap of the smallest GPU (distributed.memory_cap: its memory, at most --gpu-memory, times
@@ -313,11 +313,14 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
     (memory.expert_host_share; in the layers that the CPU computes, memory.cpu_expert_layers, those of their GPU
     expert pool, which keeps a second copy of the row factors of NVFP4 experts on the GPU: memory.pool_factor_bytes),
     and each GPU keeps two banks of its host experts for prefill (moe.PrefillStage). The host-memory
-    check counts these experts, the n-gram tables, a GGUF embedding table and the logits buffer in page-locked memory
-    (memory.host_memory, the rule of the panel's figure). When the copies of the GPU expert pool's experts make the
-    host memory short (the available memory less memory.CPU_POOL_SPARE) and the start fits without them, the pool
-    turns off (memory.cpu_pool_off) with a note, and the weights are those without the pool. An MTP drafter in a
-    separate GGUF file (Family.gguf_mtp_bytes) counts as a drafter."""
+    check counts these experts, a GGUF embedding table and the logits buffer in page-locked memory (memory.host_memory,
+    the rule of the panel's figure), and the n-gram tables when they are preloaded. When the copies of the GPU expert
+    pool's experts make the host memory short (the available memory less memory.CPU_POOL_SPARE) and the start fits
+    without them, the pool turns off (memory.cpu_pool_off) with a note, and the weights are those without the pool. An
+    MTP drafter in a separate GGUF file (Family.gguf_mtp_bytes) counts as a drafter.
+    Returns the n-gram table mode of the start (memory.ngram_mode of --ngram-table, SEVENTY_NGRAM_TABLE, with the
+    host memory of the start: the experts in host memory, the page-locked buffers and a host tier of the prefix cache
+    set by hand, as the panel's plan counts them), or None for a model without n-gram tables."""
     offload = getattr(config, "expert_offload", 0.0)
     if not 0.0 <= offload <= 1.0:
         raise RuntimeError(f"--expert-offload is a share of the experts from 0 to 1, not {offload}")
@@ -337,35 +340,52 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
     problem = memory.disk_problem(cfg, config.model, offload, disk, getattr(config, "expert_compute", None))
     if problem:
         raise RuntimeError(f"--expert-disk {problem}")
-    if offload > 0:
-        table = memory.host_table_bytes(config.model)
+    table = memory.host_table_bytes(config.model)
+    setting = os.environ.get("SEVENTY_NGRAM_TABLE")
+    gib = getattr(config, "host_cache_gib", None)
+    hand = int(gib * 2**30) if gib and getattr(config, "prefix_cache", True) else 0
+
+    def table_mode(pinned: memory.HostMemory, free: int | None) -> tuple[str | None, int]:
+        """The n-gram table mode with the page-locked memory pinned, and the table bytes that it keeps in host
+        memory."""
+        mode = memory.ngram_mode(setting, table, free, pinned.total + hand) if table else None
+        return mode, table if mode == "preload" else 0
+
+    mode = None
+    if offload > 0 or table:
         streams = start_streams(getattr(config, "max_num_seqs", None))
         drafts = memory.draft_tokens(cfg, config.draft_model, getattr(config, "mtp_tokens", None))
+    if offload > 0:
         ram, _, in_files = memory.expert_disk_split(config.model, cfg, len(devices), offload, disk, host=host)
         pinned = memory.host_memory(config.model, cfg, ram, streams, drafts)
         free = memory.available_host_memory()
+        mode, kept = table_mode(pinned, free)
         if (pool_layers and free is not None
-                and pinned.total + table > free - memory.CPU_POOL_SPARE):
+                and pinned.total + kept > free - memory.CPU_POOL_SPARE):
             need_alone, host_alone = memory.offload_split(config.model, cfg, len(devices), offload,
                                                           cpu_layers=layers.cpu)
             ram_alone, _, files_alone = memory.expert_disk_split(config.model, cfg, len(devices), offload, disk,
                                                                  host=host_alone)
             pinned_alone = memory.host_memory(config.model, cfg, ram_alone, streams, drafts)
-            if pinned_alone.total + table <= free:
+            mode_alone, kept_alone = table_mode(pinned_alone, free)
+            if pinned_alone.total + kept_alone <= free:
                 fallbacks.report(f"the GPU expert cache is off: with the copies of its experts, host memory needs "
-                                 f"{(pinned.total + table) / 2**30:.1f} GiB, and {free / 2**30:.1f} GiB is available "
+                                 f"{(pinned.total + kept) / 2**30:.1f} GiB, and {free / 2**30:.1f} GiB is available "
                                  f"({memory.CPU_POOL_SPARE >> 30} GiB stays free); decode steps compute the GPU's "
                                  f"experts with its own kernels (as with --expert-cache off)")
                 memory.cpu_pool_off()
                 ram, in_files, pinned = ram_alone, files_alone, pinned_alone
                 need = need_alone
-        if free is not None and pinned.total + table > free:
+                mode, kept = mode_alone, kept_alone
+        if free is not None and pinned.total + kept > free:
             files = f", {in_files / 2**30:.1f} GiB stay in the model files" if disk else ""
+            tables = f"the model's n-gram tables take {kept / 2**30:.1f} GiB, " if kept else ""
             raise RuntimeError(f"--expert-offload {offload} keeps about {ram / 2**30:.1f} GiB of "
-                               f"experts in host memory{files} (and the model's n-gram tables take "
-                               f"{table / 2**30:.1f} GiB, its embedding table and logits buffer "
+                               f"experts in host memory{files} (and {tables}its embedding table and logits buffer "
                                f"{pinned.buffers / 2**30:.1f} GiB), but {free / 2**30:.1f} GiB is available; use a "
                                f"smaller share{' or a larger --expert-disk' if disk < 1 else ''}")
+    elif table:
+        mode, _ = table_mode(memory.host_memory(config.model, cfg, 0, streams, drafts), memory.available_host_memory())
     drafter = bool(config.draft_model and config.draft_model != "mtp")
     own = 0
     if drafter:
@@ -385,6 +405,7 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
         capped = total < min(torch.cuda.get_device_properties(i).total_memory for i in devices)
         raise RuntimeError(memory.weights_shortage(per_gpu, total, len(devices), drafter, offloadable, reserve,
                                                    capped))
+    return mode
 
 
 class Engine:
@@ -441,10 +462,11 @@ class Engine:
         gap = family.row_invariant_gap(self.model_config, config.kv_dtype) if kernels.ROW_INVARIANT else None
         if gap is not None:
             raise ValueError(f"SEVENTY_ROW_INVARIANT=1 does not cover this model: {gap}. Unset it to run the model.")
+        ngram = None
         if self.device.type == "cuda":
             devices = [self.device.index] if tp == 1 else list(range(tp))
             _check_gpus(devices)
-            _check_weights_fit(config, devices, self.model_config)
+            ngram = _check_weights_fit(config, devices, self.model_config)
         if self.device.type == "cuda" and tp > 1 and not distributed.peer_access(tp):
             fallbacks.report("not every pair of these GPUs has peer-to-peer access (NVLink or PCIe P2P); every "
                              "all-reduce uses NCCL, which is slower")
@@ -473,7 +495,7 @@ class Engine:
                                 kwargs=dict(vision_precision=config.vision_precision,
                                             expert_compute=getattr(config, "expert_compute", None),
                                             expert_disk=config.expert_disk,
-                                            memory_limit=config.gpu_memory_limit))
+                                            memory_limit=config.gpu_memory_limit, ngram_mode=ngram))
                 p.start()
                 child.close()
                 self.workers.append(p)
@@ -493,7 +515,8 @@ class Engine:
             _, self.model = load_shard(str(path), 0, tp, self.device, torch.float16, yarn_factor=config.yarn_factor,
                                        expert_offload=config.expert_offload, expert_profile=config.expert_profile,
                                        vision=config.vision, loop=loop, expert_compute=compute,
-                                       vision_precision=config.vision_precision, expert_disk=config.expert_disk)
+                                       vision_precision=config.vision_precision, expert_disk=config.expert_disk,
+                                       ngram_mode=ngram)
         torch.cuda.synchronize()
         weights = torch.cuda.memory_allocated(self.device)
         if (compute or cpu_experts.COMPUTE) == "cpu":

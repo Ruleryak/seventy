@@ -54,7 +54,7 @@ function hostCell(h) {
   if (h === "loading") return MODELS.readErrors.plans ? el("span", { class: "cell no", title: `The plans cannot be read: ${MODELS.readErrors.plans}` }, "not read") : el("span", { class: "cell na" }, "…");
   if (!h) return el("span", { class: "cell na", title: "No GPU count of this machine runs the build." }, "–");
   const text = hostText(h);
-  const counts = h.rows.map((r) => `${r.gpus} GPU${r.gpus > 1 ? "s" : ""}: ${fmt.gib(r.host)} (${hostParts(r.host_parts)})`);
+  const counts = h.rows.map((r) => `${r.gpus} GPU${r.gpus > 1 ? "s" : ""}: ${fmt.gib(r.host)} (${hostParts(r.host_parts)})${r.tables_in_files ? `; n-gram tables ${fmt.gib(r.tables_in_files)} read from the model files` : ""}`);
   const head = h.state ? `${HOST_WORDS[h.state]}: ${fmt.gib(h.ram_available)} free` : "";
   return el("span", { class: `cell ${h.state || "na"}`, title: [head, ...counts].filter(Boolean).join(". ") }, text);
 }
@@ -66,7 +66,7 @@ function colClasses() { return ["col-name", "col-size", ...Array(gpuCount()).fil
 Object.assign(TIPS, {
   hostcol: ["Host memory",
     "What the build needs in the computer's RAM besides the GPUs: its n-gram tables (Qwen4 builds), the experts that stay in host memory when the GPUs do not hold them all, the engine's buffers (the logits of whole prompts, the embedding table of a GGUF build), and the smallest prefix cache in host memory. A range means that it depends on the GPU count; the cell's tooltip lists each count.",
-    "The color compares the least of these with the free RAM, as the GPU columns do: green, at most half of it; amber (tight), more than half, so the n-gram tables are read from their files and the prefix cache in host memory gets less room; grey, more than the free RAM less 4 GiB."],
+    "The color compares the least of these with the free RAM, as the GPU columns do: green, at most half of it; amber (tight), more than half, so the prefix cache in host memory gets less room; grey, more than the free RAM less 4 GiB. The n-gram tables count only when the start copies them into host memory; when the rest leaves no room for them, the start reads them from the model files."],
 });
 function modelsTable(rows, label) {
   const n = gpuCount();

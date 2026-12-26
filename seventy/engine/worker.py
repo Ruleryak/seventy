@@ -29,7 +29,7 @@ from .runner import ModelRunner
 def load_shard(model_path: str, rank: int, size: int, device, dtype, layers=None, yarn_factor: float | None = None,
                expert_offload: float = 0.0, expert_profile: str | None = None, vision: bool = True,
                loop: tuple[str, int] | None = None, expert_compute: str | None = None, vision_precision: str = "fp16",
-               expert_disk: float = 0.0):
+               expert_disk: float = 0.0, ngram_mode: str | None = None):
     """This rank's shard of the model, with the peer-to-peer all-reduce when the start check passes on every rank
     (peer_check, before the model loads).
     expert_offload: the share of each rank's routed experts kept in pinned host memory (moe.EXPERT_OFFLOAD),
@@ -39,7 +39,8 @@ def load_shard(model_path: str, rank: int, size: int, device, dtype, layers=None
     passes) for recurrent depth (config.loop_spec).
     expert_compute: "cpu" computes the experts in host memory on the CPU in decode steps, "gpu" reads them over PCIe
     (ops.cpu_experts.COMPUTE; None keeps SEVENTY_EXPERT_COMPUTE). expert_disk: the share of the offloaded experts
-    that stays in the model files (moe.EXPERT_DISK, the expert disk tier).
+    that stays in the model files (moe.EXPERT_DISK, the expert disk tier). ngram_mode: the n-gram table mode of the
+    start (qwen4_exp.NGRAM_MODE, from the engine's start check; None: the model chooses it when it loads the table).
     With tensor parallel, it ends with a first NCCL all-reduce (in the row-invariant mode also an all_to_all:
     parallel.ordered_all_reduce): NCCL then makes its communicator and its peer connections (and their buffers in GPU
     memory: the all_to_all's take 48, 96 and 144 MiB on each of 2, 3 and 4 V100s) before the caller measures the
@@ -49,6 +50,9 @@ def load_shard(model_path: str, rank: int, size: int, device, dtype, layers=None
     moe.EXPERT_OFFLOAD = expert_offload
     moe.EXPERT_DISK = expert_disk
     moe.DISK_TIERS = {}
+    from ..model import qwen4_exp
+
+    qwen4_exp.NGRAM_MODE = ngram_mode
     if expert_compute is not None:
         cpu_experts.COMPUTE = expert_compute
     moe.EXPERT_POOL = memory.expert_pool(cfg)
@@ -125,7 +129,7 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
                 yarn_factor: float | None = None, expert_offload: float = 0.0,
                 expert_profile: str | None = None, vision: bool = True, loop: tuple[str, int] | None = None, *,
                 vision_precision: str = "fp16", expert_compute: str | None = None, expert_disk: float = 0.0,
-                memory_limit: int | None = None) -> None:
+                memory_limit: int | None = None, ngram_mode: str | None = None) -> None:
     """A tensor-parallel worker: rank of size, on device_name. utilization and memory_limit
     (--gpu-memory-utilization, --gpu-memory) set the memory cap of its GPU (distributed.memory_cap), which it holds
     from the start (distributed.hold_cap) and again before the KV cache and after the CUDA graphs (the "budget" and
@@ -153,7 +157,7 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
         cfg, model = load_shard(model_path, rank, size, device, dtype, layers, yarn_factor=yarn_factor,
                                 expert_offload=expert_offload, expert_profile=expert_profile, vision=vision, loop=loop,
                                 vision_precision=vision_precision, expert_compute=expert_compute,
-                                expert_disk=expert_disk)
+                                expert_disk=expert_disk, ngram_mode=ngram_mode)
         drafter = None
         if draft_path:
             from .engine import make_drafter

@@ -1143,13 +1143,22 @@ NGRAM_MODES = ("auto", "preload", "mapped", "stream")
 """How the GPUs reach the n-gram table of a Qwen4-Exp model (--ngram-table): preload copies it into pinned host
 memory when the model loads; mapped reads the rows that a step needs from the mapped checkpoint file (the page
 cache keeps them while memory is free); stream reads them from the file for each step and keeps none of them in
-memory; auto preloads when the table takes at most NGRAM_PRELOAD_SHARE of the available host memory, else maps."""
+memory; auto preloads when the table takes at most NGRAM_PRELOAD_SHARE of the available host memory and the whole
+host memory of the start with it leaves HOST_SPARE free, else maps (ngram_mode)."""
 NGRAM_PRELOAD_SHARE = 0.5
+HOST_SPARE = 4 << 30
+"""Host memory that a start leaves free for the system and the engine's processes: the host-memory check of the
+control panel's plan (panel.planner) and the choice of the n-gram table mode (ngram_mode)."""
 
 
-def ngram_mode(setting: str | None, table_bytes: int, available: int | None = None) -> str:
+def ngram_mode(setting: str | None, table_bytes: int, available: int | None = None, rest: int = 0) -> str:
     """The n-gram table mode (preload, mapped or stream) of setting (one of NGRAM_MODES; None: auto) for a table of
-    table_bytes, with available bytes of host memory (default: available_host_bytes now)."""
+    table_bytes, with available bytes of host memory (default: available_host_bytes now). rest: the other host memory
+    of the start (the experts in host memory and the engine's page-locked buffers, host_memory, and a host tier of
+    the prefix cache set by hand). auto preloads when the table takes at most NGRAM_PRELOAD_SHARE of available and
+    table_bytes + rest leave HOST_SPARE of it free, else maps (a mapped table takes no page-locked memory). The one
+    rule of the engine's start check (engine._check_weights_fit), the plan of the control panel and its Models
+    page."""
     setting = setting or "auto"
     if setting not in NGRAM_MODES:
         raise ValueError(f"the n-gram table mode must be one of {', '.join(NGRAM_MODES)}, not {setting}")
@@ -1157,7 +1166,8 @@ def ngram_mode(setting: str | None, table_bytes: int, available: int | None = No
         return setting
     if available is None:
         available = available_host_bytes()
-    return "preload" if table_bytes <= available * NGRAM_PRELOAD_SHARE else "mapped"
+    fits = table_bytes + rest <= available - HOST_SPARE
+    return "preload" if fits and table_bytes <= available * NGRAM_PRELOAD_SHARE else "mapped"
 
 
 @per_folder_state

@@ -648,7 +648,7 @@ def _plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes:
         "max_model_len": max_len,
         "nvlink_full": nvlink_full(inv, s.gpus) if tp > 1 else None,
     })
-    table = memory.host_table_bytes(s.model)
+    whole = memory.host_table_bytes(s.model)
     if measured or not (probes and probes.get(s.model, tp, weight_options(s))):
         _, host_experts = memory.offload_split(s.model, cfg, tp, offload, pool, on_cpu, on_pool)
     copies = 0
@@ -661,26 +661,26 @@ def _plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes:
                                                                        host=host_experts)
     pinned = memory.host_memory(s.model, cfg, host_experts, s.max_num_seqs,
                                 memory.draft_tokens(cfg, s.draft_model, s.mtp_tokens))
-    host_cache = 0
+    hand = int(s.host_cache_gib * 2**30) if s.prefix_cache and s.host_cache_gib else 0
+    mode = (memory.ngram_mode(s.ngram_table, whole, inv.ram_available or None, pinned.total + hand)
+            if whole else None)
+    table = whole if mode == "preload" else 0
+    host_cache = hand
     if s.prefix_cache and s.host_cache_gib is None and inv.ram_available:
         host_cache = memory.default_host_cache(inv.ram_available, table + pinned.total)
-    elif s.prefix_cache and s.host_cache_gib:
-        host_cache = int(s.host_cache_gib * 2**30)
-    mode = memory.ngram_mode(s.ngram_table, table, inv.ram_available or None) if table else None
-    if mode not in (None, "preload"):
-        table = 0
     tier_min = memory.host_tier_minimum(per_slot, per_block, tp) if s.prefix_cache and s.host_cache_gib != 0 else 0
     out.update({"host_table": table, "host_experts": host_experts, "host_expert_cache": copies,
                 "host_need": table + pinned.total, "host_buffers": pinned.buffers,
                 "disk_experts": disk_experts, "host_staging": staging,
                 "host_cache": host_cache, "host_tier_min": tier_min, "ram_available": inv.ram_available,
-                "ngram_mode": mode, "host_short": False})
-    if inv.ram_available and table + pinned.total > inv.ram_available - (4 << 30):
+                "ngram_mode": mode, "ngram_bytes": whole, "host_short": False})
+    if inv.ram_available and table + pinned.total > inv.ram_available - HOST_SPARE:
         out["host_short"] = True
-        errors.append(f"host memory: the n-gram tables, the experts in host memory and the engine's buffers need "
-                      f"{(table + pinned.total) / 2**30:.1f} GiB, but {inv.ram_available / 2**30:.1f} GiB is free; "
-                      f"keep fewer experts in host memory, or read the n-gram table from its file")
-    elif inv.ram_available and table + pinned.total + host_cache > inv.ram_available - (4 << 30):
+        parts = "the n-gram tables, the experts in host memory" if table else "the experts in host memory"
+        other = ", or read the n-gram table from its file" if table else ""
+        errors.append(f"host memory: {parts} and the engine's buffers need {(table + pinned.total) / 2**30:.1f} GiB, "
+                      f"but {inv.ram_available / 2**30:.1f} GiB is free; keep fewer experts in host memory{other}")
+    elif inv.ram_available and table + pinned.total + host_cache > inv.ram_available - HOST_SPARE:
         out["host_short"] = True
         errors.append(f"host memory: the prefix cache in host memory ({host_cache / 2**30:.1f} GiB) and the rest "
                       f"need more than the {inv.ram_available / 2**30:.1f} GiB that is free; give it less")
@@ -922,31 +922,35 @@ def count_plans(model: str, draft_model: str | None, inv: Inventory, profiles: P
                            f"its n-gram tables take {host_table / 2**30:.0f} GiB of host memory")
         if row["state"] != "no":
             copies = int(p.get("host_expert_cache") or 0)
-            row["host_parts"] = {"tables": host_table, "experts": int(p.get("host_experts") or 0) - copies,
+            row["host_parts"] = {"tables": int(p.get("host_table") or 0),
+                                 "experts": int(p.get("host_experts") or 0) - copies,
                                  "expert_cache": copies,
                                  "buffers": int(p.get("host_buffers") or 0),
                                  "prefix_cache": int(p.get("host_tier_min") or 0)}
             row["host"] = sum(row["host_parts"].values())
+            if (p.get("ngram_bytes") or 0) > (p.get("host_table") or 0):
+                row["tables_in_files"] = p["ngram_bytes"]
         out.append(row)
     for row in out if drafter_error else ():
         row.update(drafter_error=drafter_error, note=drafter_error + (f"; {row['note']}" if row.get("note") else ""))
     return out
 
 
-HOST_SPARE = 4 << 30
+HOST_SPARE = memory.HOST_SPARE
 """Host memory that a plan leaves free for the system and the engine's processes (the plan's host-memory check)."""
 HOST_EASY_SHARE = 0.5
 """The share of the free host memory up to which the host-memory column of the Models page says fits (more: tight;
-more than the free memory less HOST_SPARE: no). Up to this share the n-gram tables load into memory
-(memory.NGRAM_PRELOAD_SHARE), and the prefix cache in host memory keeps room."""
+more than the free memory less HOST_SPARE: no). Up to this share the prefix cache in host memory keeps room."""
 
 
 def host_fit(rows: list[dict], ram_available: int) -> dict | None:
     """The host-memory column of the Models page for the rows of one build (count_plans or models.catalog_rows):
     least and most, the host memory that the GPU counts which run the build need (row host: n-gram tables, experts
     in host memory, the smallest host tier of the prefix cache), state ("yes", "tight" or "no") of the least against
-    ram_available, and the rows (gpus, host, host_parts). None when no count runs the build."""
-    runs = [{"gpus": r["gpus"], "host": r["host"], "host_parts": r.get("host_parts") or {}} for r in rows
+    ram_available, and the rows (gpus, host, host_parts, tables_in_files: the bytes of n-gram tables that the start
+    reads from the model files, not counted in host). None when no count runs the build."""
+    runs = [{"gpus": r["gpus"], "host": r["host"], "host_parts": r.get("host_parts") or {},
+             "tables_in_files": r.get("tables_in_files") or 0} for r in rows
             if r.get("state") in ("yes", "tight", "ram") and r.get("host") is not None]
     if not runs:
         return None

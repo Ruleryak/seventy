@@ -568,7 +568,8 @@ def build_parser() -> argparse.ArgumentParser:
                           "memory, fastest), mapped (rows read from the model file as used; the page cache keeps "
                           "them while memory is free), stream (rows read from the file for each step, almost no "
                           "memory); auto (default): preload when the table takes at most half of the free host "
-                          "memory, else mapped")
+                          "memory and fits next to the experts in host memory, the engine's buffers and a "
+                          "--host-cache-gib, with 4 GiB left free; else mapped")
     eng.add_argument("--gpu-memory-utilization", type=float, default=1.0,
                      help="share of each GPU's memory (of --gpu-memory, when given) that seventy may use (default "
                           "1.0: all of it; the engine keeps the activation memory it measured at start free). Lower "

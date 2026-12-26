@@ -371,6 +371,11 @@ class NGramTable:
         return (t.float() * self.scale).to(ids.device)
 
 
+NGRAM_MODE: str | None = None
+"""The n-gram table mode of this start (memory.NGRAM_MODES without auto), which the engine's start check chooses for
+all ranks (engine._check_weights_fit; worker.load_shard sets it). None: the table chooses it when it loads
+(memory.ngram_mode of SEVENTY_NGRAM_TABLE with the host memory that is available then)."""
+
 _NP_DTYPES = {"U8": np.uint8, "F8_E4M3": np.uint8, "BF16": np.uint16, "F16": np.uint16, "F32": np.float32}
 
 
@@ -455,7 +460,7 @@ class PLE:
                       sizes=self.vocab_sizes.to(device), offsets=self.offsets.to(device), head_dim=head_dim)
         from .. import memory
 
-        mode = memory.ngram_mode(os.environ.get("SEVENTY_NGRAM_TABLE"), self.table.nbytes)
+        mode = NGRAM_MODE or memory.ngram_mode(os.environ.get("SEVENTY_NGRAM_TABLE"), self.table.nbytes)
         if self.par.rank == 0:
             how = {"preload": "copied into pinned host memory", "mapped": "read from its mapped file as used",
                    "stream": "streamed from its file for each step"}[mode]

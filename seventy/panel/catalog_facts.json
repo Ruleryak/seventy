@@ -1476,6 +1476,7 @@
    "config": "nvidia/Qwen3.8-Flash-Next-FP4-Local",
    "gpu_size": 77932270780,
    "mtp": true,
+   "host_table": 28800138240,
    "routed_size": 67948314624,
    "head_fp16": true,
    "bank_arrays": {
@@ -1510,6 +1511,7 @@
     "ffn_up_exps": 222822400,
     "ffn_up_exps.placeholder": 8192
    },
+   "host_table": 28800138240,
    "config": "Qwen/Qwen3.8-Flash-Next",
    "gpu_size": 30427788512,
    "host_embed": 337715200,
