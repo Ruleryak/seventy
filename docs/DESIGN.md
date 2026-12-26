@@ -119,6 +119,11 @@ API server process ──requests/tokens──────┘
 - Plan: the planner predicts the KV cache with the engine's memory model. Before a first start, a probe
   (`seventy/probe.py`) loads the first layers of each kind, the embeddings, the head, the vision tower and the MTP
   layer on GPU 0 and measures them; the planner scales the result. After a start it uses the engine's measurement.
+- Plan speed: the byte counts that the planner takes from a checkpoint's file headers (`seventy/folder_cache.py`)
+  stay cached per state of the folder's files (name, size, time of change and inode of each file); a changed file
+  makes them read again. At its start the panel checks its model folders and plans each model in the background,
+  so the Start page gets the rows of every GPU count and the Guided choices in well under a second. The Start page
+  draws before they arrive and fills them in their places.
 - Models page: Recommended (`models.RECOMMENDED`; estimates from `catalog_facts.json` before a download), Find and
   import (Hub check, folder check, search), Installed (Remove, Check for updates). A host-memory column compares
   what a build needs in host memory with the free memory.
