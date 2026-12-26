@@ -363,9 +363,13 @@ class QwenFamily(Family):
     def activation_bytes(self, cfg, rows: int, tp: int = 1, gguf: bool = False) -> int:
         """The buffers of the tiled GGUF expert kernel of a mixture-of-experts model with GGUF experts
         (memory.moe_gguf_pair_bytes); 0 otherwise. Qwen4-35B-A3B UD-Q4_K_XL with its MTP file on one GPU measured a
-        prompt step of 1.73 GiB at 8192 rows, in the MTP layer's experts."""
+        prompt step of 1.73 GiB at 8192 rows, in the MTP layer's experts. A Qwen4-Exp model on more than one GPU: 0,
+        its prompt step is layer_peak_bytes and mtp_pass_bytes (with these terms the estimate of UD-Q4_K_XL with MTP
+        was 165 MB above its measured steps on 2 to 4 GPUs)."""
         from ..memory import moe_gguf_pair_bytes
 
+        if cfg.text.exp is not None and tp > 1:
+            return 0
         return moe_gguf_pair_bytes(cfg, rows, tp) if gguf else 0
 
     def graph_bytes(self, cfg, tp: int = 1, captures: bool = False, drafter: str | None = None) -> int:
@@ -376,10 +380,13 @@ class QwenFamily(Family):
         (the verify rows' logits and the drafter's work split over the GPUs), the most that starts on 2 to 4 GPUs took
         (Qwen4 NVFP4 with DFlash2 0.14 and 0.10 GiB on 2 and 4 GPUs; the 27B with DFlash2 0.121, 0.105 and 0.084 GiB
         on 2, 3 and 4 GPUs; half of it plus half over tp gave 0.07 GiB more on 4 GPUs); without, half of it plus half
-        over tp (UD-Q4_K_XL with MTP 0.074 GiB on 2 to 4 GPUs)."""
+        over tp (UD-Q4_K_XL with MTP 0.074 GiB on 2 to 4 GPUs); a Qwen4-Exp model without such a drafter
+        EXP_GRAPHS_BASE plus half of the eighth GiB over tp."""
         if captures:
             return self.graph_reserve // 4 + 3 * self.graph_reserve // (4 * tp)
         one = self.graph_reserve // 2
+        if cfg.text.exp is not None:
+            return EXP_GRAPHS_BASE + one // (2 * tp)
         return one // 2 + one // (2 * tp)
 
     def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False, routed: int | None = None) -> int:
@@ -413,7 +420,45 @@ class QwenFamily(Family):
             out += kept - (blocks * stored + mixers * 2 * e.hc_lowrank * width * fp16) // tp
             ple = (width * e.ple_embed_dim + e.ple_embed_dim ** 2) * fp16 * len(e.ple_layers)
             out += ple - ple // tp
+        if mtp and path is not None:
+            out += self.mtp_drafter_growth(cfg, path, tp)
         return out
+
+    def mtp_drafter_growth(self, cfg, path, tp: int = 1) -> int:
+        """What the MTP drafter keeps on the fullest of tp GPUs beyond an equal share of the MTP layer's file bytes:
+        an NVFP4 copy of the GPU's rows of an LM head that the model keeps in FP16 (memory.head_in_fp16; model.mtp
+        _nvfp4_head: half a byte per value and an E4M3 scale per 16 values, 9/16 bytes a value), and for the MTP
+        layer of a dense model (model.mtp.MtpDrafter: SEVENTY_MTP_NVFP4, on by default) its 16-bit projections in
+        NVFP4: the input projection whole on every GPU, the attention and MLP projections split by heads and columns.
+        Measured drafters (engine starts of the 2.1.0 code): Qwen3.8 27B QUASAR NVFP4 955,396,096 bytes on one GPU
+        and 261,091,840 on 4 (the file share: 849,398,784 and 212,349,696); Flash-Next FP4-Local on one GPU at
+        --expert-offload 0.8 1,969,731,072 (the allocations: its head copy 357,580,800; the file share
+        1,604,584,960). Without a folder (the catalog): 0 (the growth_bytes fact counts it)."""
+        from ..memory import VOCAB_ALIGN, _shard_files, _shard_meta, balanced, head_in_fp16
+        from ..config import is_gguf_folder
+
+        t = cfg.text
+        out = 0
+        if head_in_fp16(cfg, path):
+            v0, v1 = balanced(t.vocab_size, tp, 0, VOCAB_ALIGN)
+            out += (v1 - v0) * t.hidden_size // 2 + (v1 - v0) * t.hidden_size // 16
+        if t.exp is not None or is_gguf_folder(path) or os.environ.get("SEVENTY_MTP_NVFP4", "1") == "0":
+            return out
+        whole = split = 0
+        names = re.compile(r"^mtp\.(fc|layers\.0\.self_attn\.[qkvo]_proj|layers\.0\.mlp\.(gate|up|down)_proj)\.weight$")
+        for f in _shard_files(Path(path)):
+            st = f.stat()
+            for name, dtype, shape, _ in _shard_meta(str(f), st.st_size, st.st_mtime_ns):
+                m = names.match(name)
+                if m and dtype in ("BF16", "F16"):
+                    values = 1
+                    for d in shape:
+                        values *= d
+                    if m.group(1) == "fc":
+                        whole += values
+                    else:
+                        split += values
+        return out + whole * 9 // 16 - whole * 2 // tp + split * 9 // 16 // tp - split * 2 // tp
 
     def uneven_bytes(self, cfg, path, tp: int, mtp: bool = False, routed: int | None = None) -> int:
         """What the fullest of tp GPUs keeps beyond an equal share of the files' bytes (memory.counted_bytes: FP8
@@ -531,7 +576,10 @@ class QwenFamily(Family):
         RadixArk's DFlash2 drafter measured a prompt step of 1.443 GiB at 8192 rows in its first Gated DeltaNet
         layer (this model: 1.439 GiB); the shared terms of memory.activation_estimate give 1.21 GiB. On more GPUs
         the prompt step splits the streams by rows (Qwen4ExpTextModel._forward_sp) and peaks in the n-gram embedding
-        layer (ple_layer_peak_bytes)."""
+        layer (ple_layer_peak_bytes). On one GPU this count also has the gates g and beta (FP32), the step's small
+        buffers (STEP_ROW_BYTES a row) and the block tables of AUTO_STREAMS streams at the model's context: the
+        allocations at the peak of Qwen4-35B-A3B NVFP4 with its DFlash2 drafter (the first Gated DeltaNet layer,
+        1,549,244,928 bytes at 8192 rows, and 2,097,152 bytes of tables) were 6.8 MB above the count without them."""
         t = cfg.text
         if not t.gdn_v_heads:
             return 0
@@ -539,10 +587,19 @@ class QwenFamily(Family):
             return hybrid_layer_peak_bytes(cfg, rows, tp, captures)
         if tp > 1:
             return ple_layer_peak_bytes(cfg, rows, tp) if t.exp.ple_layers else 0
+        from ..memory import AUTO_STREAMS, table_bytes
+
         hidden, heads = t.hidden_size, t.gdn_v_heads
         streams = rows * hidden * (8 * t.exp.hc_count + 4 + 2)
         projections = rows * (t.conv_dim + t.gdn_value_size + 2 * heads) * 2 + rows * t.conv_dim * 2
-        return streams + projections + gdn_rule_bytes(cfg, rows, heads)
+        small = rows * heads * 8 + rows * STEP_ROW_BYTES + table_bytes(AUTO_STREAMS, t.max_context, 16)
+        return streams + projections + gdn_rule_bytes(cfg, rows, heads) + small
+
+    def mtp_pass_bytes(self, cfg, rows: int, tp: int = 1, gguf: bool = False, scaled: bool = False) -> int:
+        """Family.mtp_pass_bytes: a Qwen4-Exp model, exp_mtp_pass_bytes; 0 otherwise."""
+        if cfg.text.exp is None:
+            return 0
+        return exp_mtp_pass_bytes(cfg, rows, tp)
 
 
 def gdn_rule_bytes(cfg, rows: int, heads: int) -> int:
@@ -553,6 +610,54 @@ def gdn_rule_bytes(cfg, rows: int, heads: int) -> int:
     dk, dv = t.gdn_k_dim, t.gdn_v_dim
     chunks = -(-rows // GDN_CHUNK)
     return heads * (chunks * GDN_CHUNK * (4 * dk + 2 * dv + GDN_CHUNK) + chunks * dk * dv) * 2
+
+
+EXP_GRAPHS_BASE = 67 << 20
+"""The part of the CUDA graphs of a Qwen4-Exp model without a drafter that captures features that does not split over
+the GPUs: the most that starts measured less the split part, Flash-Next FP4-Local with its MTP layer on one GPU at
+--expert-offload 0.8 (130.6 MiB, with the step's captured tensors released after the step; before, the engine measured
+the graphs less those tensors) and the Coder build on 2 GPUs (96.6 MiB). Half of the eighth GiB gave 2.6 and 0.6 MiB
+less."""
+MTP_PAIR_SHARE = {2: 0.697, 3: 0.597, 4: 0.499}
+"""The share of the prompt step's (token, expert) pairs that the fullest of tp GPUs takes in the MTP layer's pass of a
+Qwen4-Exp model (exp_mtp_pass_bytes) on 2 to 4 GPUs: the most that a measured start took, nvidia's Flash-Next FP4-Local
+with its MTP layer (2.1.0 code, 2026-12-25): 57,045 of 81,920 pairs on 2 GPUs (40 % of the experts in host memory),
+48,864 on 3 (with none and with 25 % in host memory) and 40,838 on 4, as its measured prompt steps (1,916,252,672 /
+1,801,063,936 / 1,688,056,320 bytes) give with this count. The other measured starts took less (the profile's token
+puts fewer of its experts on one GPU): ISTA's Flash-Next GSQ-RCO 44,851 on 3 GPUs and 37,383 on 4, AtomicChat's 37,889
+on 4, ISTA's Coder 37,342 on 2 (its allocations); on 2 to 4 GPUs the steps of Qwen4-35B-A3B peak in the n-gram
+embedding layer. One GPU takes all pairs (81,920 on one GPU, the allocations of Flash-Next FP4-Local); more than 4 GPUs:
+the 4-GPU share (no start measured)."""
+
+
+def exp_mtp_pass_bytes(cfg, rows: int, tp: int) -> int:
+    """The MTP layer's prefill pass of a Qwen4-Exp model on one of tp GPUs (mtp_exp.MtpExpDrafter.run after the
+    prompt step: all rows on every GPU, the target's streams kept as the drafter's features), as the allocations at its
+    peaks showed: the larger of its MLP hyper-connection, with the FP32 features, its input streams and the streams
+    after the attention, their two FP16 normed copies, and five FP16 rows of the hidden size (the normed embedding,
+    its projection, the attention's input and output and the MLP input), and the small buffers of the
+    hyper-connection (pad8(hc_lowrank + hc_count) FP32 values, hc_lowrank FP16 values and hc_count FP32 values a
+    row), and of its mixture of experts, with the features, the input streams, one normed copy, four of the five
+    rows, the shared expert's output and the mixture's output (FP16) and the router logits (FP32), and for each (token,
+    expert) pair of the GPU's experts the FP32 down output, the gate and up values and their SwiGLU product (FP16;
+    memory.moe_gguf_pair_bytes' 4 and 6 bytes, also for NVFP4 experts: moe.MoE._large). The profile repeats one token,
+    so all of a row's pairs go to the experts of that token, and the GPUs that hold them take the pairs: the fullest
+    GPU's share is MTP_PAIR_SHARE. Plus the step's small buffers (STEP_ROW_BYTES a row) and the block tables of
+    AUTO_STREAMS streams at the model's context. Flash-Next Coder IQ1_M on 4 GPUs: the MLP hyper-connection
+    1,570,676,772 bytes (this count of its tensors 1,570,546,176); Flash-Next FP4-Local on one GPU at
+    --expert-offload 0.8: the mixture of experts, a prompt step of 2,265,284,608 bytes with the block tables (this
+    count 2,266,497,024)."""
+    from ..memory import AUTO_STREAMS, table_bytes
+
+    t, e = cfg.text, cfg.text.exp
+    width, hidden = t.hidden_size * e.hc_count, t.hidden_size
+    hc = -(-(e.hc_lowrank + e.hc_count) // 8) * 8 * 4 + e.hc_lowrank * 2 + e.hc_count * 4
+    mix = rows * (width * 4 * 3 + width * 2 * 2 + hidden * 2 * 5 + hc)
+    share = 1.0 if tp == 1 else MTP_PAIR_SHARE.get(tp, MTP_PAIR_SHARE[max(MTP_PAIR_SHARE)])
+    pairs = -(-rows * t.experts_per_token * int(share * 1000) // 1000)
+    pair = 4 * hidden + 6 * t.moe_intermediate_size
+    moe = rows * (width * 4 * 2 + width * 2 + hidden * 2 * 6 + t.num_experts * 4) + pairs * pair
+    return max(mix, moe) + rows * STEP_ROW_BYTES + table_bytes(AUTO_STREAMS, t.max_context, 16)
 
 
 DRAFTER_CAPTURES = 5
@@ -595,19 +700,31 @@ def hybrid_layer_peak_bytes(cfg, rows: int, tp: int, captures: bool) -> int:
 
 
 def ple_layer_peak_bytes(cfg, rows: int, tp: int) -> int:
-    """The prompt step of a Qwen4-Exp n-gram embedding layer on one of tp GPUs with the streams split by rows (S =
-    rows / tp per GPU, qwen4_exp.PLELayer._gpu_call with a shard): for all rows the FP32 normed, gated and convolution
-    outputs over the hc_count streams, the FP16 key projection, the FP16 value projection and two more FP16 rows of
-    the hidden size (the gathered block input), the FP32 embeddings and values, the FP16 n-gram embedding and the
-    GPU's part of it; for its S rows the FP32 query, streams, key rows and output streams, and the FP16 block input;
-    the step's small buffers (STEP_ROW_BYTES a row). Qwen4-35B-A3B NVFP4 with RadixArk's DFlash2 drafter at 8192 rows
-    (rank 0, the allocations of _gpu_call, grouped_rms_norm, ple_conv and _forward_sp, measured): 1.782 GB on 2
-    GPUs and 1.497 GB on 4 (this model: 1.783 and 1.498 GB)."""
+    """The prompt step of a Qwen4-Exp n-gram embedding layer on the fullest of tp GPUs with the streams split by rows
+    (S = rows / tp per GPU, qwen4_exp.PLELayer._gpu_call with a shard, the fused FP16 gate kernels), as the
+    allocations at its peak showed (rank 0, 8192 rows). For all rows: the FP32 token embeddings that the forward pass
+    keeps, the FP16 n-gram embedding and the GPU's heads of it (split.balanced of the (ngram_size - 1) x
+    heads_per_ngram heads), the FP16 key projection over the hc_count streams and the FP16 value projection, and the
+    FP32 gated, normed and convolution outputs over the streams. For its S rows: the FP32 streams and the layer's
+    output rows. When the layer is not the first: what the previous layer leaves bound in the loop, its gathered block
+    input and its mixer output for all rows (FP16) and its MLP input for the S rows (FP16). The step's small buffers
+    (STEP_ROW_BYTES a row: the rotary cos and sin, the n-gram ids, the step's tables and the gate scales, 3.7 MB at
+    8192 rows) and the block tables of AUTO_STREAMS streams at the model's context (memory.table_bytes). Flash-Next
+    Coder IQ1_M at 8192 rows: 1,807,264,256 / 1,683,151,872 / 1,618,422,272 bytes on 2 / 3 / 4 GPUs, this count
+    1.6 MB more on each (the small buffers); before, the count of the FP32 gate path gave 0.42 / 0.31 / 0.25 GB
+    more."""
+    from ..memory import AUTO_STREAMS, table_bytes
+    from ..split import balanced
+
     t, e = cfg.text, cfg.text.exp
     width, hidden, embed = t.hidden_size * e.hc_count, t.hidden_size, e.ple_embed_dim
+    heads = (e.ngram_size - 1) * e.heads_per_ngram
+    part = max(b - a for a, b in (balanced(heads, tp, r) for r in range(tp))) * (embed // heads)
     share = -(-rows // tp)
-    full = rows * (width * 4 * 3 + width * 2 + hidden * 2 * 3 + hidden * 4 * 2 + embed * 2) + rows * (embed // tp) * 2
-    return full + share * (width * 4 * 4 + hidden * 2) + rows * STEP_ROW_BYTES
+    full = rows * (hidden * 4 + embed * 2 + part * 2 + width * 2 + hidden * 2 + width * 4 * 3)
+    left = rows * hidden * 2 * 2 + share * hidden * 2 if min(e.ple_layers) > 0 else 0
+    small = rows * STEP_ROW_BYTES + table_bytes(AUTO_STREAMS, t.max_context, 16)
+    return full + share * width * 4 * 2 + left + small
 
 
 FAMILY = QwenFamily()

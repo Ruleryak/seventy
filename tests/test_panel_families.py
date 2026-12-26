@@ -1236,36 +1236,89 @@ def test_the_minicpm5_estimate_holds_its_measured_reserve(tp, gguf, measured, pi
     assert measured <= pinned <= measured + 0.3 * 2**30
 
 
-@pytest.mark.parametrize("key, dflash2, gguf, tp, prompt, reserve", [
-    ("qwen4-35b-a3b-nvfp4", True, False, 1, 1_549_244_928, 2_486_671_872),
-    ("qwen4-35b-a3b", False, True, 1, 1_857_612_288, 2_685_987_328),
-    ("qwen4-35b-a3b-nvfp4", True, False, 2, 1_782_097_920, 2_635_638_784),
-    ("qwen4-35b-a3b-nvfp4", True, False, 4, 1_496_852_480, 2_306_353_152),
-    ("qwen4-35b-a3b", False, True, 2, 1_782_098_432, 2_566_433_280),
-    ("qwen4-35b-a3b", False, True, 4, 1_496_852_992, 2_283_284_992)])
-def test_the_qwen4_estimate_holds_its_measured_reserve(key, dflash2, gguf, tp, prompt, reserve):
+QWEN4_EXP_STARTS = [
+    ("qwen4-35b-a3b-nvfp4", "DFlash2", False, 1, 1_549_244_928, kept(2_486_671_872)),
+    ("qwen4-35b-a3b-nvfp4", "DFlash2", False, 2, 1_448_650_752, 2_306_840_576),
+    ("qwen4-35b-a3b-nvfp4", "DFlash2", False, 3, 1_349_347_840, 2_186_566_144),
+    ("qwen4-35b-a3b-nvfp4", "DFlash2", False, 4, 1_297_557_504, 2_113_804_288),
+    ("qwen4-35b-a3b", "MTP", True, 1, 1_857_612_288, kept(2_685_987_328)),
+    ("qwen4-35b-a3b", "MTP", True, 2, 1_448_651_264, 2_252_482_560),
+    ("qwen4-35b-a3b", "MTP", True, 3, 1_349_348_352, 2_151_082_496),
+    ("qwen4-35b-a3b", "MTP", True, 4, 1_297_558_016, 2_099_292_160),
+]
+"""Starts of Qwen4-35B-A3B with the default settings on V100-SXM2 32 GB: (catalog key, drafter, GGUF, GPUs, the prompt
+step that the engine measured: activations_prompt, its reserve): RadixArk's NVFP4 build with its DFlash2 drafter and
+unsloth's UD-Q4_K_XL with the MTP layer in its own file. On 2 to 4 GPUs starts of the 2.1.0 code (2026-12-24 and
+2026-12-25); on one GPU starts of 2026-12-21, whose reserve took the CUDA graphs in full: the 2.1.0 starts on one GPU
+measured the graphs less the step's captured tensors that the model kept until the next step (155 to 173 MiB), which
+Qwen4ExpTextModel.forward no longer keeps."""
+
+
+@pytest.mark.parametrize("key, drafter, gguf, tp, prompt, reserve", QWEN4_EXP_STARTS)
+def test_the_qwen4_estimate_holds_its_measured_reserve(key, drafter, gguf, tp, prompt, reserve):
     """Before a first start, the activation reserve of Qwen4-35B-A3B holds what engine starts measured, and at most 0.1
-    GiB more: on one GPU (two series of starts measured the same prompt steps) RadixArk's NVFP4 build with its DFlash2
-    drafter peaks in the first Gated DeltaNet layer (Family.layer_peak_bytes: within 1 % of the measured prompt step),
-    and unsloth's UD-Q4_K_XL build with the MTP layer in the MTP layer's GGUF experts (memory.moe_gguf_pair_bytes: 512 +
-    128 + 64 MiB, as the allocations show); on 2 and 4 GPUs both peak in the n-gram embedding layer
-    (qwen.ple_layer_peak_bytes: within 1 % of rank 0's peak), and the CUDA graphs take less (Family.graph_bytes).
-    Before, the estimate on 2 and 4 GPUs was 0.3 GiB short (NVFP4: 2.03 GiB for 2.36 and 2.05 measured). With experts in
-    host memory, 16 expert cache slots per layer (Family.expert_pool): both builds decoded 5 to 21 % faster than with 8
-    at 0.5 on one GPU, with the same tokens. The reserves are those of the starts with the embeddings that a prompt
-    step can hold (memory.pending_image_bytes): 100,663,296 bytes more (8192 rows of 4,096 bytes and one more image
-    of 67,108,864 bytes, the embeddings that every start measured on 1, 2 and 4 GPUs)."""
+    GiB more. On one GPU RadixArk's NVFP4 build with its DFlash2 drafter peaks in the first Gated DeltaNet layer
+    (Family.layer_peak_bytes, the allocations at the peak and the block tables: 1,551,342,080 bytes; this count 2.7
+    MB more) and unsloth's UD-Q4_K_XL build with the MTP layer in the MTP layer's GGUF experts
+    (memory.moe_gguf_pair_bytes: 512 + 128 + 64 MiB, as the allocations show); on 2 to 4 GPUs both peak in the n-gram
+    embedding layer (qwen.ple_layer_peak_bytes, the allocations at the peak of rank 0 on 2, 3 and 4 GPUs: this count
+    is above them by the small buffers it counts, at most rows x STEP_ROW_BYTES and the block tables), the MTP
+    layer's pass with UD-Q4_K_XL (qwen.exp_mtp_pass_bytes) taking less. Before, the estimate on 2 to 4 GPUs was 0.20
+    to 0.35 GiB above these starts: it counted the n-gram embedding layer's FP32 gate path, which the fused FP16
+    kernels replaced, and the shared terms with the GGUF pair buffers. With experts in host memory, 16 expert cache
+    slots per layer (Family.expert_pool): both builds decoded 5 to 21 % faster than with 8 at 0.5 on one GPU, with
+    the same tokens."""
+    from seventy.families import qwen
+
     facts = models.catalog_facts()
     cfg = models.parse_config(facts["configs"][facts["entries"][key]["config"]])
     assert memory.expert_pool(cfg) == 16
-    peak = families.of(cfg).layer_peak_bytes(cfg, 8192, tp)
-    if tp > 1 or dflash2:
-        assert abs(peak - prompt) < 0.01 * prompt
+    family = families.of(cfg)
+    if tp > 1 or drafter == "DFlash2":
+        peak = family.layer_peak_bytes(cfg, 8192, tp, drafter == "DFlash2", gguf)
+        if drafter == "MTP":
+            assert family.mtp_pass_bytes(cfg, 8192, tp, gguf) <= peak
+        small = 8192 * qwen.STEP_ROW_BYTES + memory.table_bytes(memory.AUTO_STREAMS, cfg.text.max_context, 16)
+        assert prompt <= peak <= prompt + small
     else:
         assert memory.moe_gguf_pair_bytes(cfg, 8192, 1) == (512 + 128 + 64) << 20
-    estimate = memory.activation_estimate(cfg, tp, 8192, dflash2=dflash2, gguf=gguf)
-    reserve = kept(reserve)
+    estimate = memory.activation_estimate(cfg, tp, 8192, dflash2=drafter == "DFlash2", gguf=gguf, drafter=drafter)
     assert reserve <= estimate <= reserve + 0.1 * 2**30
+
+
+FLASH_NEXT_MTP_STARTS = [
+    ("nvidia/Qwen3.8-Flash-Next-FP4-Local", False, 2, 1_916_252_672, 2_780_893_696),
+    ("nvidia/Qwen3.8-Flash-Next-FP4-Local", False, 3, 1_801_063_936, 2_642_636_288),
+    ("nvidia/Qwen3.8-Flash-Next-FP4-Local", False, 4, 1_688_056_320, 2_510_754_304),
+    ("ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF", True, 3, 1_732_115_968, 2_584_173_568),
+    ("ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF", True, 4, 1_639_411_712, 2_472_594_944),
+    ("AtomicChat/Qwen3.8-Flash-Next-GGUF", True, 4, 1_646_536_192, 2_488_108_032),
+    ("ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF", True, 2, 1_807_788_544, 2_678_720_512),
+    ("ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF", True, 3, 1_683_676_160, 2_535_733_760),
+    ("ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF", True, 4, 1_618_946_560, 2_450_032_640),
+]
+"""Starts of Qwen3.8 Flash-Next builds with the MTP drafter on V100-SXM2 32 GB (2.1.0 code, 2026-12-24 and 2026-12-25,
+the default settings; FP4-Local on 2 GPUs with 40 % of the experts in host memory, the catalog's row): (build, GGUF,
+GPUs, the prompt step that the engine measured: activations_prompt, its reserve)."""
+
+
+@pytest.mark.parametrize("build, gguf, tp, prompt, reserve", FLASH_NEXT_MTP_STARTS)
+def test_the_flash_next_estimate_holds_its_measured_reserve(build, gguf, tp, prompt, reserve):
+    """Before a first start, the activation reserve of Flash-Next with its MTP layer holds what engine starts measured,
+    and at most 0.12 GiB more. The prompt step peaks in the n-gram embedding layer (qwen.ple_layer_peak_bytes) or in
+    the MTP layer's pass (qwen.exp_mtp_pass_bytes), whose mixture of experts takes the (token, expert) pairs of the
+    profile's token on the fullest GPU: the count takes the share of the build that put the most pairs on one GPU
+    (FP4-Local: its steps are this count less at most 0.8 MB), and the builds whose token puts fewer pairs on one GPU
+    keep the difference free: at most 0.12 GiB (the Coder on 3 GPUs). Before, the estimate counted the n-gram layer's
+    FP32 gate path and no MTP pass: 0.29 to 0.39 GiB above the Coder's starts and 0.09 GiB below FP4-Local's on 3
+    GPUs."""
+    facts = models.catalog_facts()
+    cfg = models.parse_config(facts["configs"][facts["entries"]["flash-next"]["config"]])
+    family = families.of(cfg)
+    step = max(family.layer_peak_bytes(cfg, 8192, tp, False, gguf), family.mtp_pass_bytes(cfg, 8192, tp, gguf))
+    assert prompt <= step
+    estimate = memory.activation_estimate(cfg, tp, 8192, gguf=gguf, drafter="MTP")
+    assert reserve <= estimate <= reserve + 0.12 * 2**30
 
 
 QWEN27_PROMPT_STEPS = [(1, True, 1_968_556_032), (2, True, 1_320_237_056), (3, True, 1_158_163_456),

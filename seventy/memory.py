@@ -772,7 +772,8 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
     step (12 bytes a value; Qwen4-Exp models also their hc_count residual streams in FP32, 3 copies) and, with
     DFlash2, the captured features of 5 layers, and the family's own buffers (Family.activation_bytes; gguf: a GGUF
     checkpoint), or the family's model of its largest layer when that is more (Family.layer_peak_bytes; scaled: GGUF
-    experts with .scale factors, Family.gguf_scaled_experts); a loop adapter adds what it keeps beside the layers
+    experts with .scale factors, Family.gguf_scaled_experts), or with the MTP drafter (drafter "MTP") its pass over
+    the step's rows when that is more (Family.mtp_pass_bytes); a loop adapter adds what it keeps beside the layers
     (loop_activation_bytes), or the memory of a LoopUS gate added to the step's memory outside the largest layer when
     that is more (loop_gate_bytes); the
     vision tower takes its peak on the largest image (Family.vision_peak_bytes, Family.largest_image; vision_fp32:
@@ -794,6 +795,8 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
 
     base = prompt + families.of(cfg).activation_bytes(cfg, prefill_budget, tp, gguf)
     prompt = max(base, families.of(cfg).layer_peak_bytes(cfg, prefill_budget, tp, dflash2, gguf, scaled))
+    if drafter == "MTP":
+        prompt = max(prompt, families.of(cfg).mtp_pass_bytes(cfg, prefill_budget, tp, gguf, scaled))
     prompt = max(prompt + loop_activation_bytes(cfg, prefill_budget), base + loop_gate_bytes(cfg, prefill_budget))
     image = 0
     if vision and cfg.vision is not None:

@@ -572,6 +572,11 @@ class Family:
         default."""
         return self.graph_reserve
 
+    def mtp_pass_bytes(self, cfg, rows: int, tp: int = 1, gguf: bool = False, scaled: bool = False) -> int:
+        """The memory of the MTP drafter's pass over the rows of a prompt step on one GPU of tp, where it is more than
+        the family's other counts: memory.activation_estimate keeps the larger with the MTP drafter. 0 by default."""
+        return 0
+
     def layer_peak_bytes(self, cfg, rows: int, tp: int = 1, captures: bool = False, gguf: bool = False,
                          scaled: bool = False) -> int:
         """The memory of the largest layer of a prompt step of rows tokens on one GPU of tp, all of its tensors
