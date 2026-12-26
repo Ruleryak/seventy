@@ -231,3 +231,31 @@ def test_without_nvlink_the_default_is_the_fewest_gpus_that_hold_a_full_request(
     assert planner.count_gpus(crossed, 2) == [0, 2] and planner.count_gpus(crossed, 4) == [0, 1, 2, 3]
     assert planner.count_gpus(full, 2) == [0, 1] and planner.count_gpus(pcie, 2) == [0, 1]
     assert planner.default_gpu_count(crossed, [1, 2, 3, 4], planned) == 2
+
+
+def test_a_new_model_keeps_the_guided_gpu_count_only_when_it_runs_on_it():
+    """A model change in Guided keeps the GPU count of the profile only when the new model runs on that count: a GGUF
+    build with a Hadamard rotation runs on 1 GPU only, so after a 4-GPU model Guided takes the build's own count (none
+    in the profile), not 4 GPUs that cannot start."""
+    import json
+    import re
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("no node to run the page's rule")
+    js = (Path(planner.__file__).parent / "webui" / "start.js").read_text()
+    rule = re.search(r"function defaultProfile\(m\) \{.*?\}\n", js).group(0)
+    rule += re.search(r"function profileForModel\(profile, m\) \{.*?\n\}\n", js, re.S).group(0)
+    four = {"model": "/a", "gpus": 4, "use": "chat", "priority": "fast", "think": "deep"}
+    cases = [(four, {"path": "/bonsai", "details": {"gpu_counts": [1]}}),
+             (four, {"path": "/b", "details": {"gpu_counts": [1, 2, 3, 4]}}),
+             (None, {"path": "/c", "details": {"gpu_counts": [1]}})]
+    calls = "".join(f"out.push(profileForModel({json.dumps(p)}, {json.dumps(m)}));\n" for p, m in cases)
+    script = rule + "const out = [];\n" + calls + "console.log(JSON.stringify(out));"
+    got = json.loads(subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout)
+    assert got[0] == {**four, "model": "/bonsai", "gpus": None}
+    assert got[1] == {**four, "model": "/b"}
+    assert got[2]["gpus"] is None and got[2]["model"] == "/c"

@@ -507,9 +507,10 @@ def drafter_problems(cfg: ModelConfig, path: str | Path) -> list[str]:
     return out
 
 
-HADAMARD_ONE_GPU = ("the GGUF weights hold a Hadamard rotation (prism.hadamard), which seventy applies on 1 GPU: the "
-                    "rotated inputs of the row-parallel projections do not split over GPUs")
-"""The reason of memory.split_problems for more than 1 GPU and a GGUF model with a Hadamard rotation."""
+HADAMARD_ONE_GPU = "this build runs on 1 GPU only"
+"""The reason of memory.split_problems for more than 1 GPU and a GGUF model with a Hadamard rotation (prism.hadamard):
+seventy applies the rotation on 1 GPU, because the rotated inputs of the row-parallel projections do not split over
+GPUs."""
 
 
 def split_problems(cfg: ModelConfig, tp: int, drafter: DrafterShape | None = None) -> list[str]:

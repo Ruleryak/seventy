@@ -1191,10 +1191,18 @@ function pickChoice(slot, key, blocked) {
   setProfile({ [slot]: key });
 }
 function clearSlot(slot) { for (const k of SLOT_KEYS[slot] || []) delete START.over[k]; }
+/* The Guided profile for a new model m: the choices of the profile before, with its GPU count only when m runs on
+   that count (details.gpu_counts), else none, so that Guided takes the model's own count. */
+function profileForModel(profile, m) {
+  const counts = (m.details || {}).gpu_counts || [];
+  const next = { ...(profile || defaultProfile(m)), model: m.path };
+  if (next.gpus && counts.length && !counts.includes(next.gpus)) next.gpus = null;
+  return next;
+}
 function guidedModelChanged() {
   const m = curModel();
   if (!m) return;
-  START.profile = { ...(START.profile || defaultProfile(m)), model: m.path };
+  START.profile = profileForModel(START.profile, m);
   START.blockedPick = null;
   renderStart();
   loadGuided().then(() => { if (guidedFresh()) { renderStart(); schedulePlan(); } });
@@ -1305,7 +1313,7 @@ function trayEl(slot) {
       list.append(optEl(match === r.key, choicePhrase(slot, r.key), get, trade, sets, () => pickChoice(slot, r.key, r.blocked), r.blocked));
     }
   }
-  const meta = common.length ? `Every choice here also sets: ${common.map(([k, v]) => `${k} ${v}`).join(", ")}.` : "Each choice says what you get, the trade-off and the settings it sets.";
+  const meta = common.length ? `Every choice here also sets: ${common.map(([k, v]) => `${k} ${v}`).join(", ")}.` : "";
   return sectionEl("tray", SLOT_TITLES[slot], list, { collapsible: false, meta, actions: el("span", { class: "row" }, recalcLabel(),
     el("button", { class: "btn small quiet", type: "button", onclick: () => { START.open = null; renderStart(); } }, "Close")) });
 }
