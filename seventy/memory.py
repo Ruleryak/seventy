@@ -770,9 +770,11 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
     logits of LOGIT_ROWS rows over the whole vocabulary (FP32, twice, on rank 0; prompt logprobs take them
     LOGIT_ROWS at a time), the hidden states of the
     step (12 bytes a value; Qwen4-Exp models also their hc_count residual streams in FP32, 3 copies) and, with
-    DFlash2, the captured features of 5 layers (with a loop adapter, loop_activation_bytes), and the family's own
-    buffers (Family.activation_bytes; gguf: a GGUF checkpoint), or the family's model of its largest layer when that
-    is more (Family.layer_peak_bytes; scaled: GGUF experts with .scale factors, Family.gguf_scaled_experts); the
+    DFlash2, the captured features of 5 layers, and the family's own buffers (Family.activation_bytes; gguf: a GGUF
+    checkpoint), or the family's model of its largest layer when that is more (Family.layer_peak_bytes; scaled: GGUF
+    experts with .scale factors, Family.gguf_scaled_experts); a loop adapter adds what it keeps beside the layers
+    (loop_activation_bytes), or the memory of a LoopUS gate added to the step's memory outside the largest layer when
+    that is more (loop_gate_bytes); the
     vision tower takes its peak on the largest image (Family.vision_peak_bytes, Family.largest_image; vision_fp32:
     the FP32 tower of --vision-precision fp32, which adds Family.vision_fp32_activation) beside the embeddings that
     wait meanwhile, or the prompt step with the embeddings that it can hold (pending_image_bytes), when that is
@@ -788,11 +790,11 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
         prompt += prefill_budget * t.hidden_size * t.exp.hc_count * 12
     if dflash2:
         prompt += prefill_budget * t.hidden_size * 5 * 2
-    prompt += loop_activation_bytes(cfg, prefill_budget)
     from . import families
 
-    prompt += families.of(cfg).activation_bytes(cfg, prefill_budget, tp, gguf)
-    prompt = max(prompt, families.of(cfg).layer_peak_bytes(cfg, prefill_budget, tp, dflash2, gguf, scaled))
+    base = prompt + families.of(cfg).activation_bytes(cfg, prefill_budget, tp, gguf)
+    prompt = max(base, families.of(cfg).layer_peak_bytes(cfg, prefill_budget, tp, dflash2, gguf, scaled))
+    prompt = max(prompt + loop_activation_bytes(cfg, prefill_budget), base + loop_gate_bytes(cfg, prefill_budget))
     image = 0
     if vision and cfg.vision is not None:
         pixels, tokens = families.of(cfg).largest_image(cfg, max_image_pixels)
@@ -923,40 +925,191 @@ def own_drafter_bytes(path: str | Path) -> int:
 
 
 def loop_activation_bytes(cfg: ModelConfig, rows: int) -> int:
-    """The extra memory of a prompt step of rows tokens with a loop adapter (seventy/model/loop.py): four FP16 copies
-    of the residual stream (the anchor, the last two passes' outputs and the stream), the FP32 product of the mixers
-    (their ranks from the adapter's header) and the FP32 temporaries of one piece of loop.CHUNK_ROWS rows."""
+    """The memory that a loop adapter (seventy/model/loop.py) keeps beside the layers in a prompt step of rows tokens,
+    which adds to the step's peak in a layer: the FP32 product of the mixers (their ranks from the adapter's tensors)
+    and, with the FP32 streams of a Qwen4-Exp model, two copies of the streams (the anchor and the previous pass's
+    output); with an FP16 hidden state, four copies (the anchor, the last two passes' outputs and the stream) and the
+    FP32 temporaries of one piece of loop.CHUNK_ROWS rows. Qwen4-35B-A3B NVFP4 on one GPU, 8192 rows, 3 passes: the
+    prompt step of Looped-Qwen4-35B-A3B took 553,648,128 bytes more than without it, as this rule gives; that of
+    Looped-Qwen3.8-27B (FP16) 0.53 GiB more."""
     lp = cfg.text.loop
     if lp is None:
         return 0
     from .model.loop import CHUNK_ROWS
 
-    hidden = cfg.text.hidden_size
-    sizes = shard_header(Path(lp.adapter))
-    mixer_row = sum(b for name, b in sizes if name.endswith(".mixer.mix_a")) // hidden
-    return rows * (hidden * 2 * 4 + mixer_row) + min(rows, CHUNK_ROWS) * hidden * 4 * 8
+    t = cfg.text
+    shapes = _adapter_shapes(Path(lp.adapter))
+    mixers = sum(s[0] for name, s in shapes.items() if name.endswith(".mixer.mix_a")) * 4
+    if getattr(t, "exp", None) is not None:
+        return rows * (2 * t.hidden_size * t.exp.hc_count * 4 + mixers)
+    return rows * (t.hidden_size * 2 * 4 + mixers) + min(rows, CHUNK_ROWS) * t.hidden_size * 4 * 8
+
+
+def loop_gate_bytes(cfg: ModelConfig, rows: int) -> int:
+    """The memory of the selective gates of a LoopUS adapter (model.loop.SelectiveGate) in a prompt step of rows
+    tokens, beside the step's memory between layers: the anchor and the previous pass's output (FP32 streams of a
+    Qwen4-Exp model, else the FP16 hidden state) and the FP32 values of one gate (the two normed inputs side by side,
+    the bottleneck after SiLU, the output of the second layer and its sigmoid); 0 for other adapters."""
+    lp = cfg.text.loop
+    if lp is None or Path(lp.adapter).name != "loopus_adapter.pt":
+        return 0
+    t = cfg.text
+    stream = t.hidden_size * t.exp.hc_count * 4 if getattr(t, "exp", None) is not None else t.hidden_size * 2
+    width, bottleneck = _adapter_shapes(Path(lp.adapter))["out_gate.fc2.weight"]
+    return rows * (2 * stream + (4 * width + bottleneck) * 4)
+
+
+@functools.lru_cache(maxsize=64)
+def _torch_shapes(path: str, size: int, mtime: int) -> tuple[tuple[str, tuple[int, ...]], ...]:
+    """(tensor name, shape) of the state_dict of a torch.save file (a LoopUS adapter), cached by path, size and time of
+    change. The file is read as the loader reads it, with torch.load and weights_only (no code of the file runs); its
+    tensors are mapped, not read."""
+    import pickle
+
+    import torch
+
+    try:
+        t = torch.load(path, map_location="cpu", weights_only=True, mmap=True)["state_dict"]
+    except (RuntimeError, pickle.UnpicklingError, EOFError) as e:
+        raise ValueError((str(e).splitlines() or [type(e).__name__])[0]) from e
+    return tuple((name, tuple(v.shape)) for name, v in t.items() if isinstance(v, torch.Tensor))
+
+
+def _adapter_shapes(f: Path) -> dict[str, tuple[int, ...]]:
+    """{tensor name: shape} of a loop adapter file: a safetensors file, or the torch.save file of a LoopUS adapter
+    (config.LOOP_ADAPTER_FILES). UnreadableFile when the file cannot be read."""
+    if f.name == "loopus_adapter.pt":
+        return dict(shard_header(f, _torch_shapes))
+    return {name: shape for name, _, shape, _ in shard_header(f, _shard_meta)}
+
+
+def _lora_a_bytes(ranks: list[int], cols: int) -> int:
+    """GPU bytes of the A of the low-rank terms of one Linear in one layer (model.loop.LoraGroup, one for all passes)
+    with these ranks on cols input columns: the joined A in FP16 and, when cols is a multiple of 64, its copy for the
+    dense GEMM (ops.kernels.DenseWeight: the ranks padded to a multiple of 32, an int32 counter for each 32)."""
+    rank = sum(ranks)
+    if cols % 64:
+        return cols * rank * 2
+    padded = -(-rank // 32) * 32
+    return cols * rank * 2 + padded * cols * 2 + padded // 32 * 4
+
+
+def _lora_layer_bytes(terms: dict[str, tuple[tuple[int, ...], tuple[int, ...]]], visits: int) -> int:
+    """GPU bytes of the low-rank terms of one layer for visits layer visits that share their A (model.loop
+    LoopAdapter._terms). terms: {module: (shape of A, shape of B)} with the module names of model.loop.LORA_TARGETS
+    and the router mlp.gate (the loader drops other modules). Each Linear's A once (_lora_a_bytes), each B in FP16 for
+    each visit, and the A and B of a router in FP32 for each visit (model.loop.RouterTerm). A term whose B is all
+    zeros (which the loader drops) counts too: the rule reads the shapes only."""
+    from .model.loop import LORA_TARGETS
+
+    total, linears = 0, {}
+    for module, (a, b) in terms.items():
+        if module == "mlp.gate":
+            total += (math.prod(a) + math.prod(b)) * 4 * visits
+        elif module in LORA_TARGETS:
+            linears.setdefault(LORA_TARGETS[module], []).append(a)
+            total += math.prod(b) * 2 * visits
+    return total + sum(_lora_a_bytes([a[0] for a in shapes], shapes[0][1]) for shapes in linears.values())
+
+
+def _lora_terms(shapes: dict, pattern: str) -> dict[int, dict[str, tuple[tuple[int, ...], tuple[int, ...]]]]:
+    """{layer: {module: (shape of A, shape of B)}} of the tensors whose names match pattern (groups: the layer, the
+    module and A or B, in either case); a term without its A or B is left out, as the loader cannot use it."""
+    found: dict = {}
+    for name, shape in shapes.items():
+        m = re.match(pattern, name)
+        if m is not None:
+            found.setdefault((int(m.group(1)), m.group(2)), {})[m.group(3).lower()] = shape
+    out: dict = {}
+    for (layer, module), ab in found.items():
+        if "a" in ab and "b" in ab:
+            out.setdefault(layer, {})[module] = (ab["a"], ab["b"])
+    return out
+
+
+LOOPUS_FP32 = ("step_embed.weight", *(f"{g}.{n}" for g in ("in_gate", "out_gate") for n in (
+    "norm_a.weight", "norm_b.weight", "fc1.weight", "fc1.bias", "fc2.weight", "fc2.bias")))
+"""The tensors of a LoopUS adapter that model.loop.LoopAdapter._loopus keeps in FP32 on every GPU: the step
+embeddings and the selective gates of the entry and the exit."""
+
+
+def _loopus_bytes(lp, shapes: dict) -> int:
+    """GPU bytes of a LoopUS adapter (model.loop.LoopAdapter._loopus): LOOPUS_FP32, and the low-rank terms of the core
+    layers once, as all passes use the same terms."""
+    terms = _lora_terms(shapes, r"(?:.*\.)?layers\.(\d+)\.(.+)\.lora_([AB])$")
+    return (sum(math.prod(shapes[n]) * 4 for n in LOOPUS_FP32 if n in shapes)
+            + sum(_lora_layer_bytes(t, 1) for i, t in terms.items() if lp.core_start <= i < lp.core_end))
+
+
+def _peft_loop_bytes(cfg: ModelConfig, shapes: dict, meta: dict) -> int:
+    """GPU bytes of a PEFT loop adapter (model.loop.LoopAdapter._peft): the low-rank terms of each layer of the model
+    once (the keys of the looped model's layers mapped to the model's layers; its routers replace the model's)."""
+    lp, lc = cfg.text.loop, meta["loop_config"]
+    band, trained = lp.core_end - lp.core_start, int(lc["num_passes"])
+
+    def layer_of(k: int) -> int:
+        if k < lp.core_end:
+            return k
+        return (lp.core_start + (k - lp.core_end) % band if k < lp.core_end + (trained - 1) * band
+                else k - (trained - 1) * band)
+
+    terms: dict = {}
+    for k, t in _lora_terms(shapes, r"(?:.*\.)?layers\.(\d+)\.(?:layer\.)?(.+)\.lora_([AB])\.weight$").items():
+        terms.setdefault(layer_of(k), {}).update(t)
+    return sum(_lora_layer_bytes(t, 1) for i, t in terms.items() if i < cfg.text.num_layers)
+
+
+def _workspace_loop_bytes(cfg: ModelConfig, shapes: dict, meta: dict) -> int:
+    """GPU bytes of a loop adapter with an entry and mixers (model.loop.LoopAdapter: the Looped-Qwen3.8 form), in FP32
+    unless named: the entry's matrices and norm weights once and its two gates for each extra pass (Entry); the joined
+    A and stacked B of the mixers once and their two gate rows for each extra pass (MixerPass); the low-rank terms of
+    the core layers for each extra pass with their A once (_lora_layer_bytes) and those of the coda layers once."""
+    lp, lc = cfg.text.loop, meta.get("loop_config", meta)
+    extra = lp.passes - 1
+    entry = ("workspace_entry.entry_a", "workspace_entry.entry_b", "workspace_entry.norm_s.weight",
+             "workspace_entry.norm_a.weight")
+    total = sum(math.prod(shapes[n]) for n in entry if n in shapes) * 4
+    if "workspace_entry.entry_b" in shapes:
+        total += extra * 2 * shapes["workspace_entry.entry_b"][0] * 4
+    mixers = [i for i in range(lp.core_end - lp.core_start) if f"core_steps.{i}.mixer.mix_a" in shapes]
+    for i in mixers:
+        a, b = shapes[f"core_steps.{i}.mixer.mix_a"], shapes[f"core_steps.{i}.mixer.mix_b"]
+        total += (math.prod(a) + math.prod(b) + extra * 2 * b[0]) * 4
+    core = _lora_terms(shapes, r"core_steps\.(\d+)\.layer\.(.+)\.lora_([ab])$")
+    total += sum(_lora_layer_bytes(t, extra) for i, t in core.items() if i < lp.core_end - lp.core_start)
+    coda = min(int(lc.get("coda_lora_layers", 0)), cfg.text.num_layers - lp.core_end)
+    return total + sum(_lora_layer_bytes(t, 1) for j, t in _lora_terms(shapes, r"coda\.(\d+)\.(.+)\.lora_([ab])$")
+                       .items() if j < coda)
+
+
+def _loop_visit_bytes(cfg: ModelConfig) -> int:
+    """GPU bytes of the Gated DeltaNet parameters of a looped model's layer visits (model.qwen3_5 _gdn_and_loop): with a
+    loop adapter, the convolution weights, A_log, dt_bias and norm weight (FP32) of every visit (each Gated DeltaNet
+    layer once and the core's in each extra pass) are stacked once more."""
+    t, lp = cfg.text, cfg.text.loop
+    visits = len(t.linear_layers) + (lp.passes - 1) * sum(lp.core_start <= i < lp.core_end for i in t.linear_layers)
+    return visits * (t.conv_dim * t.conv_kernel + 2 * t.gdn_v_heads + t.gdn_v_dim) * 4 if t.linear_layers else 0
 
 
 def loop_adapter_bytes(cfg: ModelConfig) -> int:
-    """GPU bytes of a model's loop adapter (config.LoopSpec) on each rank, from the header of its FP32 file: the entry,
-    the mixers and the routers' low-rank terms stay FP32, the other low-rank terms are FP16 (their A once, the B of
-    the core layers for each extra pass), counted whole on every rank. A PEFT adapter: its low-rank terms in FP16,
-    once for all passes (its routers replace the model's)."""
+    """GPU bytes that a model's loop adapter (config.LoopSpec) adds on each rank, as model/loop.py loads it from any of
+    its forms (config.LOOP_ADAPTER_FILES): the adapter (_loopus_bytes for a LoopUS adapter, _peft_loop_bytes for a
+    PEFT adapter, else _workspace_loop_bytes) and the stacked Gated DeltaNet parameters of the layer visits
+    (_loop_visit_bytes), from the shapes of its tensors (_adapter_shapes), counted whole on every rank."""
     lp = cfg.text.loop
     if lp is None:
         return 0
-    sizes = shard_header(Path(lp.adapter))
-    if Path(lp.adapter).name == "adapter_model.safetensors":
-        return sum(b for _, b in sizes) // 2
-    total = 0
-    for name, b in sizes:
-        if ".mixer.mix_" in name or name.startswith("workspace_entry.entry_") or ".mlp.gate.lora_" in name:
-            total += b
-        elif name.startswith("core_steps.") and name.endswith(".lora_b"):
-            total += b // 2 * (lp.passes - 1)
-        elif name.endswith((".lora_a", ".lora_b")):
-            total += b // 2
-    return total
+    from .config import loop_meta
+
+    f = Path(lp.adapter)
+    shapes = _adapter_shapes(f)
+    if f.name == "loopus_adapter.pt":
+        own = _loopus_bytes(lp, shapes)
+    elif f.name == "adapter_model.safetensors":
+        own = _peft_loop_bytes(cfg, shapes, loop_meta(f))
+    else:
+        own = _workspace_loop_bytes(cfg, shapes, loop_meta(f))
+    return own + _loop_visit_bytes(cfg)
 
 
 HOST_TABLE = ".ngram_embedding.shard_"

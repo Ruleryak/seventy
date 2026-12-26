@@ -314,36 +314,162 @@ def test_prompt_steps_run_the_loop_math_in_pieces(monkeypatch):
         torch.testing.assert_close(got, want, rtol=0, atol=0)
 
 
-def test_memory_counts_the_adapter_and_its_prompt_step(tmp_path):
-    """memory.loop_adapter_bytes (FP32 entry and mixers, FP16 low-rank terms with the core B for each extra pass) and
-    memory.loop_activation_bytes (four FP16 streams, the mixer product, one piece of FP32 temporaries) from the
-    adapter file's header."""
-    from types import SimpleNamespace
+def gdn_text(hidden: int, spec, **more) -> types.SimpleNamespace:
+    """The text configuration fields that memory's loop rules read, for a model of the 8 layers of TYPES (Gated
+    DeltaNet convolution of 96 channels and 4 taps, 2 value heads of 16)."""
+    linear = tuple(i for i, t in enumerate(TYPES) if t == "linear_attention")
+    return types.SimpleNamespace(hidden_size=hidden, loop=spec, num_layers=len(TYPES), linear_layers=linear,
+                                 conv_dim=96, conv_kernel=4, gdn_v_heads=2, gdn_v_dim=16, **more)
 
+
+def visit_bytes(core: tuple[int, int], passes: int) -> int:
+    """The stacked Gated DeltaNet parameters of the layer visits of gdn_text's model (FP32): convolution weights,
+    A_log, dt_bias and norm weight of each visit."""
+    linear = [i for i, t in enumerate(TYPES) if t == "linear_attention"]
+    visits = len(linear) + (passes - 1) * sum(core[0] <= i < core[1] for i in linear)
+    return visits * (96 * 4 + 2 + 2 + 16) * 4
+
+
+def test_memory_counts_the_adapter_and_its_prompt_step(tmp_path):
+    """memory.loop_adapter_bytes counts what model/loop.py keeps on the GPU, as starts of Qwen4-35B-A3B and
+    Qwen3.8-27B measured (within PyTorch's rounding of each allocation to 512 bytes): the entry's matrices and norm
+    weights once and its two gates for each extra pass, the mixers once and their two gate rows for each extra pass
+    (FP32); the low-rank terms in FP16 with the core B for each extra pass, the A once with its copy for the dense
+    GEMM (ranks padded to 32, a counter for each 32); the coda's terms of the coda_lora_layers that the JSON names;
+    and the Gated DeltaNet parameters of the layer visits stacked once more. Tensors that the loader does not read
+    (other names, pass deltas) count for nothing. memory.loop_activation_bytes: four FP16 streams, the mixer product,
+    one piece of FP32 temporaries."""
     from safetensors.torch import save_file
 
     from seventy import memory
 
-    hidden, rank = 64, 8
+    hidden, rank, core, passes = 64, 8, (2, 6), 3
     f = tmp_path / "ckpt.safetensors"
     save_file({"workspace_entry.entry_a": torch.zeros(rank, 2 * hidden),
                "workspace_entry.entry_b": torch.zeros(hidden, rank),
+               "workspace_entry.norm_s.weight": torch.zeros(hidden),
+               "workspace_entry.norm_a.weight": torch.zeros(hidden),
+               "workspace_entry.g_state_pass": torch.zeros(7, hidden),
                "core_steps.0.mixer.mix_a": torch.zeros(rank, hidden),
                "core_steps.0.mixer.mix_b": torch.zeros(hidden, rank),
                "core_steps.0.mixer.gamma": torch.zeros(hidden),
                "core_steps.0.layer.mlp.up_proj.lora_a": torch.zeros(4, hidden),
                "core_steps.0.layer.mlp.up_proj.lora_b": torch.zeros(3 * hidden, 4),
+               "core_steps.0.layer.mlp.up_proj.pass_delta": torch.zeros(7, 4),
+               "coda.0.mlp.up_proj.lora_a": torch.zeros(4, hidden),
+               "coda.0.mlp.up_proj.lora_b": torch.zeros(3 * hidden, 4),
+               "coda.1.mlp.up_proj.lora_a": torch.zeros(4, hidden),
+               "coda.1.mlp.up_proj.lora_b": torch.zeros(3 * hidden, 4),
                "coda_steps.0.layer.mlp.up_proj.lora_a": torch.zeros(4, hidden),
                "coda_steps.0.layer.mlp.up_proj.lora_b": torch.zeros(3 * hidden, 4)}, str(f))
-    cfg = SimpleNamespace(text=SimpleNamespace(hidden_size=hidden, loop=LoopSpec(2, 6, 3, str(f))))
-    fp32 = (3 * hidden * rank + 2 * hidden * rank) * 4
-    lora = 4 * hidden * 2 + 3 * hidden * 4 * 2 * 2 + (4 * hidden + 3 * hidden * 4) * 2
-    assert memory.loop_adapter_bytes(cfg) == fp32 + lora
+    f.with_suffix(".json").write_text(json.dumps({"T_max": 4, "loop_config": {
+        "core_start": core[0], "core_end": core[1], "coda_lora_layers": 1}}))
+    cfg = types.SimpleNamespace(text=gdn_text(hidden, LoopSpec(*core, passes, str(f))))
+    extra = passes - 1
+    entry = (rank * 2 * hidden + hidden * rank + 2 * hidden) * 4 + extra * 2 * hidden * 4
+    mixers = (2 * rank * hidden + extra * 2 * hidden) * 4
+    a = hidden * 4 * 2 + 32 * hidden * 2 + 4
+    b = 3 * hidden * 4 * 2
+    assert memory.loop_adapter_bytes(cfg) == (entry + mixers + (a + extra * b) + (a + b)
+                                              + visit_bytes(core, passes))
     rows = 3000
     want = rows * (hidden * 8 + rank * 4) + loop.CHUNK_ROWS * hidden * 32
-    assert memory.loop_activation_bytes(cfg, rows) == want
-    none = SimpleNamespace(text=SimpleNamespace(hidden_size=hidden, loop=None))
+    assert memory.loop_activation_bytes(cfg, rows) == want and memory.loop_gate_bytes(cfg, rows) == 0
+    none = types.SimpleNamespace(text=types.SimpleNamespace(hidden_size=hidden, loop=None))
     assert memory.loop_adapter_bytes(none) == 0 and memory.loop_activation_bytes(none, rows) == 0
+
+
+class _Opens:
+    """An object whose unpickling opens (and so makes) a file: a torch file with it must not run it."""
+
+    def __init__(self, path):
+        self.path = str(path)
+
+    def __reduce__(self):
+        return open, (self.path, "w")
+
+
+def loopus_adapter(folder, hidden=64, hc=4, bottleneck=16, rank=16, core=(2, 5), extra: dict | None = None):
+    """A small LoopUS adapter as the reference's training script saves it: adapter_config.json, and loopus_adapter.pt
+    with {"config", "state_dict", "meta"} (one gate weight in BF16). Core layers core[0] .. core[1] - 1; low-rank
+    terms on the core layers, and on layers 1 and 5 outside it, on a module that the loader does not use, and an A
+    without its B."""
+    from collections import OrderedDict
+
+    folder.mkdir(parents=True, exist_ok=True)
+    w = hidden * hc
+    sd = OrderedDict({"step_embed.weight": torch.zeros(4, w)})
+    for g in ("in_gate", "out_gate"):
+        sd.update({f"{g}.norm_a.weight": torch.ones(w), f"{g}.norm_b.weight": torch.ones(w),
+                   f"{g}.fc1.weight": torch.zeros(bottleneck, 2 * w, dtype=torch.bfloat16 if g == "in_gate" else None),
+                   f"{g}.fc1.bias": torch.zeros(bottleneck), f"{g}.fc2.weight": torch.zeros(w, bottleneck),
+                   f"{g}.fc2.bias": torch.zeros(w)})
+    for i in (1, 2, 3, 4, 5):
+        p = f"base.model.layers.{i}"
+        sd.update({f"{p}.self_attn.q_proj.lora_A": torch.ones(rank, hidden),
+                   f"{p}.self_attn.q_proj.lora_B": torch.ones(2 * hidden, rank),
+                   f"{p}.self_attn.k_proj.lora_A": torch.ones(rank, hidden),
+                   f"{p}.self_attn.k_proj.lora_B": torch.ones(hidden // 2, rank),
+                   f"{p}.linear_attn.out_proj.lora_A": torch.ones(rank, 96),
+                   f"{p}.linear_attn.out_proj.lora_B": torch.ones(hidden, rank),
+                   f"{p}.mlp.gate.lora_A": torch.ones(rank, hidden), f"{p}.mlp.gate.lora_B": torch.ones(8, rank),
+                   f"{p}.mlp.experts.gate_up_proj.lora_A": torch.ones(rank, hidden),
+                   f"{p}.mlp.experts.gate_up_proj.lora_B": torch.ones(hidden, rank),
+                   f"{p}.mlp.shared_expert.up_proj.lora_A": torch.ones(rank, hidden)})
+    (folder / "adapter_config.json").write_text(json.dumps({
+        "hidden_size": hidden, "hc_count": hc, "hc_hidden_size": w, "loop_start": core[0], "loop_end": core[1] - 1,
+        "recommended_k": 3, "max_loops": 4, "gate_bottleneck": bottleneck, "lora_r": rank, "lora_alpha": 32.0,
+        "share_lora_k1": True}))
+    f = folder / "loopus_adapter.pt"
+    torch.save({"config": {"lora_r": rank}, "state_dict": sd, "meta": {"step": 1}, **(extra or {})}, str(f))
+    return f
+
+
+def test_memory_counts_a_loopus_adapter_as_its_loader_holds_it(tmp_path):
+    """A LoopUS adapter (loopus_adapter.pt, a torch.save file) is sized from its tensors' shapes as
+    LoopAdapter._loopus loads it, whatever the dtype in the file: the step embeddings and both gates in FP32, the
+    low-rank terms of the core layers once for all passes (FP16; the A of each projection joined, with its copy for
+    the dense GEMM when its input columns are a multiple of 64), a router's terms in FP32; terms outside the core, on
+    other modules or without their B count for nothing. Qwen4-35B-A3B NVFP4 on one GPU with
+    yhfgyyf/loop-Qwen4-35B-A3B-FP8 (3 passes) held 132,920,320 bytes more than without it: this rule and the stacked
+    Gated DeltaNet visits give 132,887,312. Before, the weights check read the file as safetensors and every start
+    with a LoopUS adapter stopped. The prompt step: two FP32 copies of the streams beside the layers, and between
+    layers a gate's FP32 values (memory.loop_gate_bytes)."""
+    from seventy import memory
+
+    hidden, hc, bottleneck, rank, core, passes = 64, 4, 16, 16, (2, 5), 3
+    f = loopus_adapter(tmp_path / "loopus", hidden, hc, bottleneck, rank, core)
+    assert loop_adapter_file(f.parent) == f
+    w = hidden * hc
+    cfg = types.SimpleNamespace(text=gdn_text(hidden, LoopSpec(*core, passes, str(f)),
+                                              exp=types.SimpleNamespace(hc_count=hc)))
+    fp32 = (4 * w + 2 * (2 * w + bottleneck * 2 * w + bottleneck + w * bottleneck + w)) * 4
+    qkv = hidden * 2 * rank * 2 + 32 * hidden * 2 + 4 + (2 * hidden + hidden // 2) * rank * 2
+    out = 96 * rank * 2 + hidden * rank * 2
+    router = (rank * hidden + 8 * rank) * 4
+    layers = core[1] - core[0]
+    assert memory.loop_adapter_bytes(cfg) == fp32 + layers * (qkv + out + router) + visit_bytes(core, passes)
+    rows = 3000
+    assert memory.loop_activation_bytes(cfg, rows) == rows * 2 * w * 4
+    assert memory.loop_gate_bytes(cfg, rows) == rows * (2 * w * 4 + (4 * w + bottleneck) * 4)
+
+
+def test_a_loopus_adapter_that_cannot_be_read_names_the_file_and_runs_no_code(tmp_path):
+    """A loopus_adapter.pt that holds an object other than tensors and plain values (here one whose unpickling would
+    make a file), or that is no torch file, is an UnreadableFile that names the file; nothing in it runs."""
+    from seventy import memory
+
+    marker = tmp_path / "ran"
+    bad = loopus_adapter(tmp_path / "code", extra={"x": _Opens(marker)})
+    cfg = types.SimpleNamespace(text=gdn_text(64, LoopSpec(2, 5, 3, str(bad)), exp=types.SimpleNamespace(hc_count=4)))
+    for fn in (memory.loop_adapter_bytes, lambda c: memory.loop_activation_bytes(c, 16),
+               lambda c: memory.loop_gate_bytes(c, 16)):
+        with pytest.raises(memory.UnreadableFile, match="loopus_adapter.pt cannot be read"):
+            fn(cfg)
+    assert not marker.exists()
+    bad.write_bytes(b"\x10\x00\x00\x00\x00\x00\x00\x00{not a torch file}")
+    with pytest.raises(memory.UnreadableFile, match="loopus_adapter.pt cannot be read"):
+        memory.loop_adapter_bytes(cfg)
 
 
 def test_a_download_takes_one_adapter_file_with_its_json():
