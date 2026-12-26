@@ -135,6 +135,30 @@ def test_the_drafter_ring_gets_the_rows_before_the_branch_point():
     assert written == []
 
 
+def test_a_prefill_step_writes_the_same_drafter_rows_for_any_end_of_its_sequence():
+    """The rows of a prefill step's drafter context depend on the step alone: the step [0, 999) of a prompt of 1,000
+    tokens (prompt snapshot at 999), of 1,041 tokens and of a request with its branch point at 999 writes the same
+    rows, the step's last window rows, so that a request that resumes from the snapshot of one gets the bits of a cold
+    request of another (the drafter's products give a row other bits in a call of other rows). A grid point (exact
+    reuse) keeps the window before it like a branch point."""
+    from seventy.engine.engine import Engine
+
+    written = []
+    fake = types.SimpleNamespace(runner=types.SimpleNamespace(mtp=False, context=lambda rows, pos, slots:
+                                                              written.append(list(pos))),
+                                 drafter=types.SimpleNamespace(cfg=types.SimpleNamespace(window=100)))
+    for length, branch in ((1000, None), (1041, None), (1041, 999)):
+        r = Request("r", list(range(length)), SamplingParams(max_tokens=1))
+        r.slot, r.branch = 0, branch
+        Engine._prefill_context(fake, [Work(r, 0, 999, "none")])
+    assert written == [list(range(899, 999))] * 3
+    written.clear()
+    r = Request("g", list(range(5000)), SamplingParams(max_tokens=1))
+    r.slot, r.grid_point = 0, 3000
+    Engine._prefill_context(fake, [Work(r, 2000, 1000, "none")])
+    assert written == [list(range(2900, 3000))]
+
+
 def test_a_branch_entry_keeps_its_flag_in_the_host_tier():
     s = Scheduler(num_blocks=400, block_size=BS, num_slots=6, max_model_len=8192, prefill_budget=4096,
                   cache_entries=2, host_blocks=600, host_slots=8)

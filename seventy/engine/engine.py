@@ -93,6 +93,26 @@ class RequestOutput:
     output_tokens: int = 0
 
 
+def context_positions(start: int, count: int, marks: list[int], window: int) -> list[int]:
+    """The positions of a prefill step's rows [start, start + count) whose drafter context the step writes. The
+    drafter reads the window of positions before a mark: the end of the sequence, its branch point and its grid point
+    (the snapshots that the prefix cache keeps). A mark at or past the step's end takes the step's last window rows,
+    not only the rows within the window of the mark: so the rows that a step writes do not depend on where the
+    sequence ends, and two requests whose prefill steps end at the same token give their rows to the same products and
+    get the same bits (the drafter's product kernels and the tensor-parallel sums take their order from the rows of
+    the call). A mark inside the step (not made by the scheduler, which ends a prefill step at each snapshot point)
+    takes the rows within its window."""
+    end = start + count
+    keep = set()
+    for m in marks:
+        if m >= end:
+            if m - window < end:
+                keep.update(range(max(start, end - window), end))
+        else:
+            keep.update(range(max(start, m - window), m))
+    return sorted(keep)
+
+
 def step_parts(work: list, graphs: bool = True, rows: int = 0) -> list[list]:
     """The parts of a decode step's work that run in this engine step, one after the other (a sequence's rows are its
     new tokens, Work.count). A step of at most `rows` rows (default ROW_INVARIANT_ROWS) runs whole. A larger one runs
@@ -1183,10 +1203,11 @@ class Engine:
         self.stats["drafted_tokens"] += sum(len(t) for t in tokens)
 
     def _prefill_context(self, work: list[Work]) -> None:
-        """Drafter context for the prefill rows within the drafter's window of the sequence end, and of the
-        request's branch point (scheduler.Request.branch), whose snapshot keeps the drafter's ring. With the MTP
-        drafter: its keys and values of every prefill row (the token after each row; the last prompt row waits for
-        the first draft, unless the prefill stops before the prompt's last token: then this pass takes it)."""
+        """Drafter context for the prefill rows within the drafter's window of the sequence end, of the request's
+        branch point (scheduler.Request.branch) and of its grid point (Request.grid_point), whose snapshots keep the
+        drafter's ring; a step takes its last window rows for a point at or past its end (context_positions). With
+        the MTP drafter: its keys and values of every prefill row (the token after each row; the last prompt row waits
+        for the first draft, unless the prefill stops before the prompt's last token: then this pass takes it)."""
         if self.runner.mtp:
             tokens, self._mtp_ready = [], {}
             for w in work:
@@ -1200,13 +1221,12 @@ class Engine:
         window = self.drafter.cfg.window
         rows, positions, slots, row = [], [], [], 0
         for w in work:
-            first = max(w.start, w.request.length - window)
-            branch = w.request.branch
-            for i in range(w.count):
-                if w.start + i >= first or (branch is not None and branch - window <= w.start + i < branch):
-                    rows.append(row + i)
-                    positions.append(w.start + i)
-                    slots.append(w.request.slot)
+            r = w.request
+            marks = [m for m in (r.length, r.branch, r.grid_point) if m is not None]
+            mine = context_positions(w.start, w.count, marks, window)
+            rows += [row + p - w.start for p in mine]
+            positions += mine
+            slots += [r.slot] * len(mine)
             row += w.count
         self.runner.context(rows, positions, slots)
 
