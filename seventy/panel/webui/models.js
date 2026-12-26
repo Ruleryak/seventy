@@ -56,7 +56,7 @@ const hostColumn = true;
 function fitCount() { return gpuCount(); }
 function fitOffLink() {
   return el("button", { class: "btn link quiet", type: "button", "data-key": "header-reads-off", onclick: () => go("settings/headers") },
-    "Turn on header reads to see fit");
+    "Turn On header reads to see fit");
 }
 function colCount() { return fitCount() + 3 + (hostColumn ? 1 : 0); }
 function colClasses() { return ["col-name", "col-size", ...Array(fitCount()).fill("col-gpu"), ...(hostColumn ? ["col-host"] : []), "col-act"]; }
@@ -556,8 +556,7 @@ function ggufVariantRows(repo, d, off) {
     const key = `${repo}|${v.name}`;
     const table = tableChoice(repo, v);
     rows.push(itemRow({ name: `GGUF ${v.name}`, tags: [tested ? el("span", { class: "badge acc" }, "Recommended") : "", v.mtp ? el("span", { class: "badge acc" }, "MTP layer") : ""],
-      about: (v.gpu_bytes !== undefined ? `${fmt.gib(v.gpu_bytes)} on the GPUs${v.host_bytes ? `, ${fmt.gib(v.host_bytes)} in host memory` : ""}.`
-        : "") + (MODELS.errors[key] ? ` ${MODELS.errors[key]}` : ""),
+      about: MODELS.errors[key] || "",
       size: fmt.gb(table.size), rows: off ? undefined : v.rows || undefined, span: off ? "" : v.rows ? undefined : "not known before Download",
       host: off ? undefined : variantHost(v),
       action: downloadAction(key, { repo, variant: v.name }, table.size, { repo, variant: v.name, mtp: true, ...(table.pick ? { table: table.pick } : {}) }) }));
