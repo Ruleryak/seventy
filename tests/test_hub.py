@@ -358,6 +358,31 @@ def test_a_gguf_variant_becomes_one_model_folder(gguf_hub):
         hub.resolve("unsloth/Big-GGUF:BF16")
 
 
+def test_a_build_with_a_shared_ngram_table_becomes_one_model_folder(gguf_hub):
+    """ISTA-DASLab's layout: each build is file 1 of 2 of its split model, and file 2 (the n-gram table, the same for
+    every build) is in ngram/. --model owner/name:VARIANT downloads the build and the largest table and links the table
+    as the build's NAME-00002-of-00002.gguf (their README's layout): the engine reads one model of two files there."""
+    from seventy import gguf
+
+    qwen = {"general.architecture": "qwen4exp", "split.count": 2, "split.no": 0, "split.tensors.count": 2}
+    table = {"split.count": 2, "split.no": 1, "split.tensors.count": 2}
+    gguf_hub.repos["owner/Big"] = {"files": BASE}
+    gguf_hub.repos["ista/Big-GGUF"] = {"base": "owner/Big", "arch": "qwen4exp", "files": {
+        "Big-Q4_K_S-00001-of-00002.gguf": qwen, "Big-IQ2_S-00001-of-00002.gguf": qwen,
+        "ngram/Big-ngram-BF16.gguf": table, "ngram/Big-ngram-Q8_0.gguf": table, "README.md": ""}}
+    folder = Path(hub.resolve("ista/Big-GGUF:Q4_K_S", vision=False))
+    assert folder == gguf_hub.home / "models" / "Big-GGUF-Q4_K_S"
+    assert ("snapshot", "ista/Big-GGUF", ("Big-Q4_K_S-00001-of-00002.gguf", "ngram/Big-ngram-BF16.gguf"),
+            False) in gguf_hub.calls
+    second = folder / "Big-Q4_K_S-00002-of-00002.gguf"
+    assert second.is_symlink() and second.resolve().name == "Big-ngram-BF16.gguf"
+    main, mtp = gguf.model_files(folder)
+    assert [f.name for f in main] == ["Big-Q4_K_S-00001-of-00002.gguf", "Big-Q4_K_S-00002-of-00002.gguf"]
+    assert mtp == []
+    with pytest.raises(hub.ModelNotFound, match="has no GGUF model 'BF16'"):
+        hub.resolve("ista/Big-GGUF:BF16")
+
+
 def test_a_mixed_repository_gives_its_safetensors_model_or_a_named_gguf_build(gguf_hub, monkeypatch):
     """A repository with a safetensors model (config.json at its top) and GGUF builds beside it: --model owner/name
     gives the safetensors model without the GGUF files; a named GGUF variant (owner/name:VARIANT or the path of its

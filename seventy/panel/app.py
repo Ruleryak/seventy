@@ -950,8 +950,16 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
             if variant["reasons"]:
                 raise HTTPException(422, f"variant {variant['name']}: " + "; ".join(variant["reasons"]))
             mtp = d.get("mtp_file") if body.get("mtp") and not variant.get("mtp") else None
+            table = None
+            if variant.get("tables"):
+                pick = body.get("table") or variant["table"]
+                table = next((t for t in variant["tables"] if t["file"] == pick), None)
+                if table is None:
+                    raise HTTPException(422, f"variant {variant['name']}: {pick} is not one of its n-gram tables ("
+                                             + ", ".join(t["file"] for t in variant["tables"]) + ")")
             gguf = {"variant": variant["name"], "files": variant["files"], "base": d["base_model"], "mtp": mtp,
-                    "mmproj": d.get("mmproj_file")}
+                    "mmproj": d.get("mmproj_file"),
+                    "table": {"file": table["file"], "as": table["as"]} if table else None}
         endpoint, hf_token = hub_access(body)
         try:
             d = downloads.start(str(body.get("repo", "")), body.get("revision") or None, endpoint, hf_token,

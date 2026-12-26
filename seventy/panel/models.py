@@ -727,11 +727,11 @@ Mistral's format have params.json and tekken.json). The engine reads the tokeniz
 tekken.json), so vocab.json and merges.txt are not taken."""
 
 
-GGUF_NOT_MODELS = (("mtp-", "dflash", "imatrix"), ("lora", "engram", "dflash", "dspark"))
+GGUF_NOT_MODELS = (("mtp-", "dflash", "imatrix"), ("lora", "ngram", "dflash", "dspark"))
 """GGUF files of a repository that are not model variants: (name starts, words anywhere in the path, any case).
 MTP layers, drafters (DFlash and DSpark, for example dspark-Inkling-2-Mini-Q8_0.gguf beside Q8_0 model files),
-importance matrices, LoRA adapters and separate n-gram (engram) tables. Vision projector files are not model variants
-either (gguf.is_projector_name, the rule that the engine also uses)."""
+importance matrices, LoRA adapters and separate n-gram tables (ngram, engram: gguf_table_files). Vision projector files
+are not model variants either (gguf.is_projector_name, the rule that the engine also uses)."""
 
 
 def gguf_variants(files, sizes: dict | None = None) -> dict[str, list[str]]:
@@ -779,6 +779,64 @@ def gguf_variants(files, sizes: dict | None = None) -> dict[str, list[str]]:
         largest = max(total.values(), default=0)
         out = {k: v for k, v in out.items() if total[k] >= 0.05 * largest}
     return out
+
+
+def gguf_table_files(files) -> list[str]:
+    """The separate n-gram table files of a GGUF repository (GGUF files with "ngram" in their path; not projectors),
+    for example ISTA-DASLab's ngram/Qwen4-35B-A3B-ngram-BF16.gguf and ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf: each is
+    the last file of the split series of every build of the repository (gguf_variant_tables)."""
+    from ..gguf import is_projector_name
+
+    return sorted(f for f in files if f.endswith(".gguf") and "ngram" in f.lower() and not is_projector_name(f))
+
+
+def gguf_series_gaps(shards) -> list[str]:
+    """The files of the split series (SHARD_SERIES: NAME-0000k-of-0000n.gguf) of a variant's files that are not among
+    them, as repository paths beside them (by name alone)."""
+    have = set(shards)
+    out = []
+    for f in shards:
+        m = SHARD_SERIES.match(f)
+        if m is None or int(m["n"]) > 100000:
+            continue
+        width = len(m["k"])
+        for k in range(1, int(m["n"]) + 1):
+            want = f"{m['stem']}-{k:0{width}d}-of-{m['n']}{m['ext']}"
+            if want not in have and want not in out:
+                out.append(want)
+    return out
+
+
+def gguf_variant_tables(shards, files: dict) -> tuple[list[dict], str | None]:
+    """([{"file", "size", "as"}], reason) of a GGUF variant whose split series lacks a file: the repository's n-gram
+    tables (gguf_table_files) that can be that file, the largest first (the most exact one: ISTA-DASLab's README names
+    its BF16 table as the one to use, and Q8_0 for less disk), with "as" the name of the missing file in the model
+    folder (the link that their README makes, which llama.cpp and seventy read as file k of n). ([], None) for a
+    variant that lacks no file; ([], reason) for one that lacks more than one, or one with no table in its
+    repository: seventy cannot read it."""
+    gaps = gguf_series_gaps(shards)
+    if not gaps:
+        return [], None
+    tables = gguf_table_files(files)
+    if len(gaps) > 1 or not tables:
+        return [], (f"the repository lacks {', '.join(Path(g).name for g in gaps)} of this variant (files of its "
+                    f"split model)")
+    name = Path(gaps[0]).name
+    return [{"file": t, "size": files.get(t) or 0, "as": name}
+            for t in sorted(tables, key=lambda t: (-(files.get(t) or 0), t))], None
+
+
+def table_matches(first: dict, table: dict, gap: str) -> bool:
+    """Whether the header metadata of an n-gram table file is file k of n of the split model whose first file has the
+    metadata first, where gap (NAME-0000k-of-0000n.gguf) is the missing file: split.no k - 1, the same split.count and
+    split.tensors.count."""
+    m = SHARD_SERIES.match(Path(gap).name)
+    if m is None:
+        return False
+    k, n = int(m["k"]), int(m["n"])
+    return (int(table.get("split.no", -1)) == k - 1 and int(table.get("split.count", 0)) == n
+            and int(first.get("split.count", 0)) == n
+            and table.get("split.tensors.count") == first.get("split.tensors.count"))
 
 
 def is_gguf_files(files) -> bool:
@@ -1151,12 +1209,19 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
         drafters = gguf_drafter_files(files)
         if drafters:
             return _check_gguf_drafter_remote(repo, fs, f"{repo}{at}/{drafters[0]}", files[drafters[0]], tell)
-    read = [f for name, shards in by_variant.items() if only is not None and name == only for f in shards]
+    tables = {name: gguf_variant_tables(shards, files) for name, shards in by_variant.items()}
+    read = [f for name, shards in by_variant.items() if only is not None and name == only
+            for f in shards + [t["file"] for t in tables[name][0]]]
     headers = _remote_headers(fs, [f"{repo}{at}/{f}" for f in read], tell) if read else {}
     listed_arch = (getattr(info, "gguf", None) or {}).get("architecture") if only is None else None
     variants = []
     for name, shards in by_variant.items():
         v = {"name": name, "files": shards, "size": sum(files[f] for f in shards), "reasons": []}
+        found, lacking = tables[name]
+        if lacking:
+            v["reasons"].append(lacking)
+        if found:
+            v.update(tables=found, table=found[0]["file"], size=v["size"] + found[0]["size"])
         if only is None or name != only:
             if listed_arch and listed_arch not in ARCHITECTURES:
                 v["reasons"].append(f"GGUF architecture {listed_arch!r}: seventy reads {', '.join(ARCHITECTURES)}")
@@ -1171,6 +1236,23 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
                 m, t = h
                 meta = meta or m
                 tensors += t
+            if found:
+                fits = []
+                for x in found:
+                    h = headers[f"{repo}{at}/{x['file']}"]
+                    if isinstance(h, Exception):
+                        raise h
+                    if table_matches(meta, h[0], x["as"]):
+                        fits.append((x, h[1]))
+                if fits:
+                    v.update(tables=[x for x, _ in fits], table=fits[0][0]["file"],
+                             size=v["size"] - found[0]["size"] + fits[0][0]["size"])
+                    tensors += fits[0][1]
+                else:
+                    v.pop("tables"), v.pop("table")
+                    v["size"] -= found[0]["size"]
+                    v["reasons"].append(f"no n-gram table of the repository ({', '.join(x['file'] for x in found)}) "
+                                        f"is {found[0]['as']} of this variant (the split keys of their headers)")
             arch = meta.get("general.architecture")
             v["reasons"] += gguf_header_reasons(meta)
             v["arch"] = arch
@@ -2068,14 +2150,19 @@ def gguf_fetch(repo: str, g: dict, revision: str | None = None, endpoint: str | 
     """The files of the model folder of a GGUF variant, downloaded into the Hugging Face cache when it does not hold
     them: {name in the folder: cached file}. g: {"variant": name, "files": [repository paths], "base": the base
     model repository, "mtp" and "mmproj": {"repo", "file"} or None (an MTP or drafter file, a vision projector
-    file)}. The base model gives the files of GGUF_BASE_FILES that it has."""
+    file), "table": {"file", "as"} or None (the n-gram table that is the last file of the variant's split model,
+    gguf_variant_tables: linked under the name "as")}. The base model gives the files of GGUF_BASE_FILES that it
+    has."""
     from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 
     api = HfApi(endpoint=endpoint or None, token=token or None)
     base_files = [s.rfilename for s in api.model_info(g["base"]).siblings if s.rfilename in GGUF_BASE_FILES]
+    table = g.get("table")
     snap = Path(snapshot_download(repo, revision=revision, endpoint=endpoint or None, token=token or None,
-                                  allow_patterns=list(g["files"])))
+                                  allow_patterns=list(g["files"]) + ([table["file"]] if table else [])))
     links = {Path(f).name: snap / f for f in g["files"]}
+    if table:
+        links[table["as"]] = snap / table["file"]
     for f in base_files:
         links[f] = Path(hf_hub_download(g["base"], f, endpoint=endpoint or None, token=token or None))
     for x in (g.get("mtp"), g.get("mmproj")):
@@ -2203,7 +2290,7 @@ class Downloads:
 
     def _run_gguf(self, d: Download, token: str | None) -> None:
         """gguf: {"variant": name, "files": [repo paths], "base": base model repo, "mtp" and "mmproj": {"repo", "file"}
-        or None (an MTP file, a vision projector file)}."""
+        or None (an MTP file, a vision projector file), "table": {"file", "as"} or None (gguf_fetch)}."""
         from huggingface_hub import HfApi
 
         d.state = "running"
@@ -2212,7 +2299,7 @@ class Downloads:
             api = HfApi(endpoint=d.endpoint or None, token=token or None)
             sizes = {s.rfilename: s.size or 0 for s in api.model_info(d.repo, revision=d.revision,
                                                                       files_metadata=True).siblings}
-            d.total = sum(sizes.get(f, 0) for f in g["files"])
+            d.total = sum(sizes.get(f, 0) for f in g["files"] + ([g["table"]["file"]] if g.get("table") else []))
             extra = [x for x in (g.get("mtp"), g.get("mmproj")) if x]
             for x in extra:
                 d.total += next((s.size or 0 for s in api.model_info(x["repo"], files_metadata=True).siblings

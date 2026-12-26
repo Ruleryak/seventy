@@ -1168,6 +1168,71 @@ def test_an_inkling_gguf_repository_adds_its_dspark_drafter_file_to_the_download
         == {"Q4_K_XL", "IQ1_S"}
 
 
+ISTA = {"M-GSQ-RCO-Q4_K_S-00001-of-00002.gguf": 20_924_383_520, "M-GSQ-RCO-IQ2_S-00001-of-00002.gguf": 13_386_391_840,
+        "ngram/M-ngram-BF16.gguf": 40_960_917_696, "ngram/M-ngram-Q8_0.gguf": 21_760_487_616,
+        "mmproj-M-BF16.gguf": 902_822_048, "README.md": 23_514}
+"""The file list of ISTA-DASLab's Qwen4-35B-A3B-GSQ-RCO-GGUF (names shortened): each build is file 1 of 2 of its
+split model; file 2 (the n-gram table, the same for every build) is in ngram/ at BF16 and at Q8_0."""
+
+
+def _ista_check(monkeypatch, files, only=None, tensors_count=912):
+    """check_gguf_remote of the ISTA listing with headers of split keys (the tables are file 2 of a split of
+    tensors_count tensors)."""
+    import huggingface_hub
+
+    class Fs:
+        def __init__(self, **kw):
+            pass
+
+        def read_text(self, path):
+            raise FileNotFoundError(path)
+
+    def headers(fs, paths, tell):
+        out = {}
+        for p in paths:
+            if "ngram" in p:
+                out[p] = ({"split.no": 1, "split.count": 2, "split.tensors.count": tensors_count},
+                          [("per_layer_token_embd.weight", (128, 1000), "Q8_0")])
+            else:
+                out[p] = ({"general.architecture": "qwen4exp", "split.no": 0, "split.count": 2,
+                           "split.tensors.count": 912}, [("blk.0.attn_q.weight", (256, 256), "Q8_0")])
+        return out
+
+    monkeypatch.setattr(huggingface_hub, "HfFileSystem", Fs)
+    monkeypatch.setattr(models, "remote_base_config", lambda fs, b, e, t: {"architectures": ["x"]})
+    monkeypatch.setattr(models, "_remote_headers", headers)
+    info = type("I", (), {"card_data": None, "gguf": {"architecture": "qwen4exp"}})()
+    return models.check_gguf_remote("ISTA-DASLab/M-GGUF", info, files, None, None, None, only=only).details
+
+
+def test_a_shared_ngram_table_is_the_last_file_of_each_build_not_a_variant(monkeypatch):
+    """ISTA-DASLab's layout: the ngram/ files are no model variants; each build takes them as the missing last file of
+    its split model (gguf_variant_tables: linked as NAME-00002-of-00002.gguf, as their README says), the largest
+    (BF16, the exact table) first and counted in the variant's size. The Download check of a build reads the tables'
+    headers: a table whose split keys do not fit is no choice, and a build with no fitting table, or one whose
+    repository has no table for its missing file, is refused (not a ready build)."""
+    assert set(models.gguf_variants(ISTA, ISTA)) == {"Q4_K_S", "IQ2_S"}
+    d = _ista_check(monkeypatch, ISTA)
+    v = {x["name"]: x for x in d["variants"]}
+    assert set(v) == {"Q4_K_S", "IQ2_S"} and not v["Q4_K_S"]["reasons"]
+    assert v["Q4_K_S"]["tables"] == [
+        {"file": "ngram/M-ngram-BF16.gguf", "size": 40_960_917_696, "as": "M-GSQ-RCO-Q4_K_S-00002-of-00002.gguf"},
+        {"file": "ngram/M-ngram-Q8_0.gguf", "size": 21_760_487_616, "as": "M-GSQ-RCO-Q4_K_S-00002-of-00002.gguf"}]
+    assert v["Q4_K_S"]["table"] == "ngram/M-ngram-BF16.gguf"
+    assert v["Q4_K_S"]["size"] == 20_924_383_520 + 40_960_917_696
+    assert v["IQ2_S"]["tables"][0]["as"] == "M-GSQ-RCO-IQ2_S-00002-of-00002.gguf"
+    one = {x["name"]: x for x in _ista_check(monkeypatch, ISTA, only="Q4_K_S")["variants"]}["Q4_K_S"]
+    assert one["reasons"] == [] and [t["file"] for t in one["tables"]] == ["ngram/M-ngram-BF16.gguf",
+                                                                         "ngram/M-ngram-Q8_0.gguf"]
+    bad = {x["name"]: x for x in _ista_check(monkeypatch, ISTA, only="Q4_K_S", tensors_count=900)["variants"]}
+    assert "tables" not in bad["Q4_K_S"] and bad["Q4_K_S"]["size"] == 20_924_383_520
+    assert any("no n-gram table" in r for r in bad["Q4_K_S"]["reasons"])
+    lone = {k: n for k, n in ISTA.items() if not k.startswith("ngram/")}
+    gone = {x["name"]: x for x in _ista_check(monkeypatch, lone)["variants"]}["Q4_K_S"]
+    assert gone["reasons"] == ["the repository lacks M-GSQ-RCO-Q4_K_S-00002-of-00002.gguf of this variant (files of "
+                               "its split model)"] and "tables" not in gone
+
+
 def test_gguf_variants_of_files_with_the_same_last_part_stay_apart():
     """antirez/mistral-5-nano-gguf names its files by the types of the experts (...-Q8_0-IQ2_XXS-Q2_K.gguf,
     ...-Q8_0-MXFP4-Q2_K.gguf, ...-Q8_0-Q2_K.gguf): each is a variant of its own, named after the part that all of them

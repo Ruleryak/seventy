@@ -201,10 +201,12 @@ def resolve_gguf(repo: str, part: str | None, what: str = "model", draft_mtp: bo
     """The model folder of the GGUF variant of repo that part names (pick_variant; None: the only one), made in
     models_dir() as the panel's Download makes it (panel.models.gguf_fetch and gguf_link): the variant's files, the
     configuration and tokenizer files of the base model (panel.models.check_gguf_remote finds it from the Hub's file
-    lists and model cards; no model file is read before its download) and, with vision, the vision projector file of
-    the repository. With draft_mtp, when the downloaded model has no MTP layer (config.has_mtp): the repository's MTP
-    file (or the Inkling 2 DSpark drafter file), else for the architectures of panel.models.MTP_FROM_GGML_ORG the MTP
-    file of ggml-org's GGUF repository of the base model. Without the Hub, the folder made before (made_folder)."""
+    lists and model cards; no model file is read before its download), the n-gram table that is the last file of the
+    variant's split model when the repository keeps it apart (panel.models.gguf_variant_tables: the largest one) and,
+    with vision, the vision projector file of the repository. With draft_mtp, when the downloaded model has no MTP
+    layer (config.has_mtp): the repository's MTP file (or the Inkling 2 DSpark drafter file), else for the
+    architectures of panel.models.MTP_FROM_GGML_ORG the MTP file of ggml-org's GGUF repository of the base model.
+    Without the Hub, the folder made before (made_folder)."""
     from huggingface_hub import HfApi, hf_hub_download
 
     from .panel import models as pm
@@ -230,8 +232,10 @@ def resolve_gguf(repo: str, part: str | None, what: str = "model", draft_mtp: bo
     if not check.ok:
         raise ModelNotFound(f"seventy cannot serve {repo}:{v['name']}: " + "; ".join(check.reasons))
     d = check.details
+    table = next((t for t in v.get("tables", []) if t["file"] == v.get("table")), None)
     g = {"variant": v["name"], "files": v["files"], "base": d["base_model"], "mtp": None,
-         "mmproj": d.get("mmproj_file") if vision else None}
+         "mmproj": d.get("mmproj_file") if vision else None,
+         "table": {"file": table["file"], "as": table["as"]} if table else None}
     from .config import has_mtp
     from .gguf import model_architecture
 

@@ -215,6 +215,9 @@ IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, MXFP4, NVFP4, F32, F16, BF16; F8_E4M3 onl
 - A repository with a safetensors model (`config.json` at its top) and GGUF files: `--model OWNER/NAME` (or
   **Download** of the model) gets the safetensors model without the GGUF files; a variant gets that GGUF build.
 - `--draft-model mtp` uses the MTP layer in the model file, else an `mtp-*.gguf` file (downloaded when missing).
+- A repository that keeps the n-gram table apart as the last file of every build (`ngram/*.gguf`): the folder links
+  the largest table (the exact one) as that file (`NAME-00002-of-00002.gguf`). In the panel, pills on each variant of
+  **Check** select a smaller table, with the disk and host memory that it saves.
 - The command is safe to run again: files in the Hugging Face cache are not downloaded again.
 
 ## Checkpoint formats

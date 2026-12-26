@@ -696,6 +696,38 @@ def test_gguf_downloads_need_a_variant_and_reuse_the_check(tmp_path, monkeypatch
         assert started[-1]["variant"] == "Q4_K_M" and checks == ["Q4_K_M"]
 
 
+def test_a_gguf_download_takes_the_chosen_ngram_table(tmp_path, monkeypatch):
+    """A build whose split model keeps its last file apart (ISTA-DASLab's ngram/ tables) downloads with the table that
+    the Models page pill chose (body "table"), else the variant's first (largest) one, linked under the missing file's
+    name; a file that is not one of its tables is refused before the download."""
+    from fastapi.testclient import TestClient
+
+    from seventy.panel import app as panel
+    from seventy.panel import models
+
+    monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+    as_name = "m-Q4_K_S-00002-of-00002.gguf"
+    tables = [{"file": "ngram/m-ngram-BF16.gguf", "size": 41, "as": as_name},
+              {"file": "ngram/m-ngram-Q8_0.gguf", "size": 22, "as": as_name}]
+    variant = {"name": "Q4_K_S", "files": ["m-Q4_K_S-00001-of-00002.gguf"], "size": 61, "reasons": [],
+               "tables": tables, "table": tables[0]["file"]}
+    gguf = models.ModelInfo("o/g", "o/g", "gguf", True, 2, [],
+                            {"variants": [variant], "base_model": "o/base", "mtp_file": None, "mmproj_file": None})
+    monkeypatch.setattr(models, "check_remote", lambda *a, **k: gguf)
+    started = []
+    monkeypatch.setattr(models.Downloads, "start",
+                        lambda self, *a, **k: started.append(k["gguf"]) or models.Download("i", a[0], None, None))
+    with TestClient(panel.create_app("127.0.0.1", tmp_path / "a"), base_url=LOCAL) as c:
+        assert c.post("/api/downloads", json={"repo": "o/g", "variant": "Q4_K_S"}).status_code == 200
+        assert started[-1]["table"] == {"file": "ngram/m-ngram-BF16.gguf", "as": as_name}
+        body = {"repo": "o/g", "variant": "Q4_K_S", "table": "ngram/m-ngram-Q8_0.gguf"}
+        assert c.post("/api/downloads", json=body).status_code == 200
+        assert started[-1]["table"] == {"file": "ngram/m-ngram-Q8_0.gguf", "as": as_name}
+        r = c.post("/api/downloads", json=dict(body, table="ngram/other.gguf"))
+        assert r.status_code == 422 and "not one of its n-gram tables" in r.json()["detail"] and len(started) == 2
+
+
 def test_panel_api(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
 

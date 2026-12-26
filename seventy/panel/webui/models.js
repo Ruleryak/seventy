@@ -6,7 +6,7 @@
 
 const MODELS = {
   tab: "recommended", family: null, instFamily: "all",
-  catalog: null, list: null, inv: null, prefs: null, downloads: [], confirm: null, removePlans: {}, removeMode: "list",
+  catalog: null, list: null, inv: null, prefs: null, downloads: [], confirm: null, removePlans: {}, removeMode: "list", tables: {},
   notice: null, removing: false, readErrors: {},
   plans: {}, errors: {}, checking: {}, updates: {},
   find: { view: null, check: null, checkRepo: "", folder: null, folderPath: "", search: null, query: "", busy: null, error: null },
@@ -530,7 +530,29 @@ function ggufWhat(d) {
   return [d.architecture ? `GGUF files of ${d.architecture}` : "GGUF files",
     d.base_model ? `configuration and tokenizer from ${d.base_model}` : "", d.vision ? `reads ${d.video === false ? "images" : "images and video"} (${d.mmproj_file.file})` : "text only",
     d.mtp_file ? `Download adds the ${d.mtp_file.kind || "MTP"} file ${d.mtp_file.file} to variants without an MTP layer` : d.mtp_problem || "",
-    `${n} variant${n === 1 ? "" : "s"}`].filter(Boolean).join("; ");
+    tablesText(d), `${n} variant${n === 1 ? "" : "s"}`].filter(Boolean).join("; ");
+}
+/* The n-gram table of a GGUF variant whose split model keeps its last file apart in the repository (ISTA-DASLab's
+   ngram/ files: one table serves every build): the chosen table file, its pills (the largest, most exact one first)
+   and the line that states what the other choice saves. */
+function tableKind(file) { return file.replace(/\.gguf$/i, "").split("-").pop(); }
+function tableChoice(key, v) {
+  if (!v.tables || !v.tables.length) return { pick: null, size: v.size, extra: [] };
+  const pick = v.tables.some((t) => t.file === MODELS.tables[key]) ? MODELS.tables[key] : v.table;
+  const sizeOf = (f) => (v.tables.find((t) => t.file === f) || {}).size || 0;
+  const size = v.size - sizeOf(v.table) + sizeOf(pick);
+  const pills = pillsEl(v.tables.map((t) => [t.file, `${tableKind(t.file)} table · ${fmt.gb(t.size)}`]), pick,
+    (f) => { MODELS.tables[key] = f; renderModels(); }, "N-gram table");
+  return { pick, size, extra: v.tables.length > 1 ? [pills] : [] };
+}
+/* What the n-gram tables of a repository are (once, in "What it is"): the file of each build's split model that they
+   are, and what each smaller table saves against the largest (exact) one. */
+function tablesText(d) {
+  const v = (d.variants || []).find((x) => x.tables && x.tables.length);
+  if (!v) return "";
+  const first = v.tables[0], part = first.as.match(/-(\d+)-of-(\d+)\.gguf$/);
+  const saves = v.tables.slice(1).map((t) => `${tableKind(t.file)} (${fmt.gb(t.size)}) needs ${fmt.gb(first.size - t.size)} less disk and host memory`).join("; ");
+  return `every build takes an n-gram table as file ${part ? `${+part[1]} of ${+part[2]}` : "of its split"} of its model, kept in host memory: ${tableKind(first.file)} (${fmt.gb(first.size)}) is the exact table${saves ? `; ${saves}` : ""}`;
 }
 /* One row per GGUF variant that seventy reads (with its Download), and one row for the others. */
 function ggufVariantRows(repo, d) {
@@ -540,11 +562,13 @@ function ggufVariantRows(repo, d) {
   for (const v of ok) {
     const tested = MODELS.catalog.entries.some((e) => e.repo === repo && e.variant === v.name);
     const key = `${repo}|${v.name}`;
+    const table = tableChoice(key, v);
     rows.push(itemRow({ name: `GGUF ${v.name}`, tags: [tested ? el("span", { class: "badge acc" }, "tested") : "", v.mtp ? el("span", { class: "badge acc" }, "MTP layer") : ""],
       about: (v.gpu_bytes !== undefined ? `${fmt.gib(v.gpu_bytes)} on the GPUs${v.host_bytes ? `, ${fmt.gib(v.host_bytes)} in host memory` : ""}.`
         : tested ? "The GPU columns come from the tested build, with its drafter." : "Download reads this variant's headers; then the Installed tab shows its GPU columns.") + (MODELS.errors[key] ? ` ${MODELS.errors[key]}` : ""),
-      size: fmt.gb(v.size), rows: v.rows || undefined, span: v.rows ? undefined : "not known before Download",
-      action: downloadAction(key, { repo, variant: v.name }, v.size, { repo, variant: v.name, mtp: true }) }));
+      extra: table.extra,
+      size: fmt.gb(table.size), rows: v.rows || undefined, span: v.rows ? undefined : "not known before Download",
+      action: downloadAction(key, { repo, variant: v.name }, table.size, { repo, variant: v.name, mtp: true, ...(table.pick ? { table: table.pick } : {}) }) }));
   }
   if (bad.length) {
     const why = [...new Set(bad.map((v) => v.reasons[0]))].join("; ");
