@@ -639,11 +639,16 @@ class Sampled:
 
 def chosen_top(lp: TokenLogprobs, logits: torch.Tensor, p: SamplingParams) -> TokenLogprobs:
     """A token's logprobs with the top list of the request: its top logprobs, or with vLLM's logprob_token_ids the
-    log probabilities of those tokens, in their order."""
+    log probabilities of those tokens, in their order (on the GPU with the arithmetic of logprobs_of)."""
     if p.logprob_token_ids:
-        lsm = torch.log_softmax(logits.float(), dim=-1)
         ids = torch.tensor(p.logprob_token_ids, device=logits.device)
-        lp.top = list(zip(p.logprob_token_ids, lsm[ids].tolist()))
+        x = logits.float().reshape(1, -1)
+        if row_kernels(x):
+            big = x.amax(-1)
+            vals = (x[0, ids] - big) - torch.log(exp_sums(x, big))
+        else:
+            vals = torch.log_softmax(x[0], dim=-1)[ids]
+        lp.top = list(zip(p.logprob_token_ids, vals.tolist()))
     else:
         lp.top = lp.top[: p.logprobs]
     return lp
