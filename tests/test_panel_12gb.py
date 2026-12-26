@@ -78,8 +78,9 @@ def test_the_gpu_checks_take_the_detected_gpu():
                     reason="SEVENTY_TEST_NANO_SMALL_GGUF is not set")
 def test_guided_starts_nano_ud_iq2_xxs_on_one_12_gb_gpu():
     """With the model folder: Guided's start on one 12 GB GPU fits by the plan, with the smallest share of the experts
-    in host memory that fits (planner.offload_share), no drafter and a KV cache of more than planner.TINY_KV_TOKENS
-    tokens."""
+    in host memory that fits by Guided's rule (planner.offload_share with the settings of Guided's search: the model's
+    full context, or the context of many short jobs, and the fewest streams of the use; the context then shrinks to
+    what the KV cache holds), no drafter and a KV cache of more than planner.TINY_KV_TOKENS tokens."""
     folder = os.environ["SEVENTY_TEST_NANO_SMALL_GGUF"]
     info = models.check(folder)
     details = {**info.details, "default_drafter": models.default_drafter(info, [info])}
@@ -93,8 +94,11 @@ def test_guided_starts_nano_ud_iq2_xxs_on_one_12_gb_gpu():
     assert p["ok"] and not p["errors"] and p["kv_tokens"] > planner.TINY_KV_TOKENS
     assert p["gpu_bytes"] == planner.gpu_cuda_memory(inventory(), [0])
     if share > planner.OFFLOAD_SHARES[0]:
-        lower = planner.plan(Settings(model=folder, **{**settings, "expert_offload": round(share - 0.05, 2)}),
-                             inventory())
+        use = profile["use"]
+        search = {**settings, "expert_offload": round(share - 0.05, 2),
+                  "max_model_len": guided.JOBS_CONTEXT if use == "jobs" else None,
+                  "max_num_seqs": guided.STREAM_STEPS[use][0][-1] if use in guided.STREAM_STEPS else 2}
+        lower = planner.plan(Settings(model=folder, **search), inventory())
         assert not (lower["ok"] and lower["kv_tokens"] >= planner.TINY_KV_TOKENS)
 
 

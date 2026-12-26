@@ -1747,8 +1747,7 @@ FIRST_PLAN_STARTS = [
      4_778_048, 3_208_469_504, 7_358_681_600, 0, 1_876_322_085),
     ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), None, 1, 0.0, 211_936, 3_068_089_856, 23_785_383_936, 0, 3_080_059_541),
     ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), None, 2, 0.0, 1_824_928, 2_871_991_296, 12_528_861_696, 0, 2_555_103_628),
-    ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), None, 4, 0.0,
-     5_186_016, 2_871_991_296, 6_900_594_688, 131, 1_527_588_645),
+    ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), None, 4, 0.0, 5_161_888, 2_973_948_928, 6_900_594_688, 0, 1_527_588_645),
     ((NANO, "SEVENTY_TEST_NANO_MODEL"), "mtp", 4, 0.0, 2_375_216, 2_171_389_952, 16_009_279_488, 0, 245_194_917),
     ((NANO, "SEVENTY_TEST_NANO_MODEL"), "mtp", 3, 0.0, 1_468_880, 2_192_363_008, 21_287_124_992, 0, 326_933_541),
     ((NANO, "SEVENTY_TEST_NANO_MODEL"), "mtp", 2, 0.25, 701_952, 2_196_557_312, 25_582_174_208, 0, 490_389_669),
@@ -1777,9 +1776,9 @@ GPUs, share of experts in host memory, KV tokens per GPU, the measured reserve, 
 GPU, MiB that another program held on GPU 0 then, the state slots' bytes). Starts of seventy 2.1.0 (2026-12-26, the
 catalog's default settings): Inkling 2 Mini with incoai's DFlash2 drafter on 1 to 4 GPUs, Mistral 5 Nano with its MTP
 layer on 4, 3, 2 (25 % of the experts in host memory) and 1 GPU (80 %) and without a drafter on 4 GPUs, its dense
-weights in FP8 blocks (SEVENTY_NANO_FP8=1, as the rows' last field sets it); Inkling 2 Mini without a drafter on 1, 2
-and 4 GPUs (2026-12-22); starts of 2026-12-25 (the catalog's default settings and drafter, the KV cache in its default
-format): RadixArk's
+weights in FP8 blocks (SEVENTY_NANO_FP8=1, as the rows' last field sets it), and Inkling 2 Mini without a drafter on
+4 GPUs; Inkling 2 Mini without a drafter on 1 and 2 GPUs (2026-12-22); starts of 2026-12-25 (the catalog's default
+settings and drafter, the KV cache in its default format): RadixArk's
 Qwen4-35B-A3B NVFP4 with its DFlash2 drafter and unsloth's UD-Q4_K_XL with the MTP layer in its model file on 1, 2 and
 4 GPUs, and Qwen3.8 27B QUASAR NVFP4 with incoai's DFlash2 drafter on 1 to 4 GPUs (before
 the count of its Gated DeltaNet and MLP layers, qwen.hybrid_layer_peak_bytes, the first plan gave 120,240 KV tokens on
