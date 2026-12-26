@@ -2382,7 +2382,9 @@ def test_the_plan_and_the_engine_size_the_default_host_tier_by_one_rule(cache, m
     ("SEVENTY_TEST_QWEN4_NVFP4", 1, 24_877_007_360), ("SEVENTY_TEST_QWEN4_NVFP4", 2, 12_884_314_624),
     ("SEVENTY_TEST_QWEN4_NVFP4", 3, 9_075_469_312), ("SEVENTY_TEST_QWEN4_NVFP4", 4, 6_982_844_928),
     ("SEVENTY_TEST_QWEN4_GGUF", 1, 24_760_763_904), ("SEVENTY_TEST_QWEN4_GGUF", 2, 12_664_232_448),
-    ("SEVENTY_TEST_QWEN4_GGUF", 4, 6_666_606_592)])
+    ("SEVENTY_TEST_QWEN4_GGUF", 4, 6_666_606_592), ("SEVENTY_TEST_QWEN27_NVFP4", 1, 19_736_194_560),
+    ("SEVENTY_TEST_QWEN27_NVFP4", 2, 9_880_461_824), ("SEVENTY_TEST_QWEN27_NVFP4", 3, 6_827_079_680),
+    ("SEVENTY_TEST_QWEN27_NVFP4", 4, 4_950_888_960)])
 def test_the_qwen_weight_estimate_holds_the_fullest_gpu(variable, gpus, measured):
     """The weights estimate of a first plan (memory.weights_per_gpu without the MTP layer) holds the weights that
     starts measured on the first GPU (GET /info) and is at most 0.3 % above them, also where the split is not even
@@ -2392,11 +2394,13 @@ def test_the_qwen_weight_estimate_holds_the_fullest_gpu(variable, gpus, measured
     NVFP4 on 3 (2026-12-23, MXFP8 weights with their block scales), Flash-Next on 4 (2026-12-23, MXFP8 weights then
     with row scales: 25 MiB below the files), Qwen4 on 1, 2 and 4 (2026-12-21) and unsloth's Qwen4-35B-A3B
     UD-Q4_K_XL with its MTP drafter on 1, 2 and 4 (2026-12-25; SEVENTY_TEST_QWEN4_GGUF: the model folder, the GGUF
-    headers are enough). Before, the estimate was 245 and 39 MiB below Flash-Next on 3 and 4 GPUs and 129 MiB below
-    Qwen4 on 3, and the UD-Q4_K_XL build was 0.6 and 102.7 MiB below on 1 and 2 GPUs and 101.6 MiB above on 4 (its
-    Q8_0 hyper-connections counted as FP16 copies, the MLP of its vision projector file in the split of the layers,
-    the Gated DeltaNet convolution and the norms in FP32, the hyper-connections' workspace: QwenFamily.weight_growth,
-    gguf_hc_bytes)."""
+    headers are enough) and Qwen3.8 27B QUASAR NVFP4 with its DFlash2 drafter on 1 to 4 (2026-12-25; the weights
+    without the drafter). Before, the estimate was 245 and 39 MiB below Flash-Next on 3 and 4 GPUs and 129 MiB below
+    Qwen4 on 3, the UD-Q4_K_XL build was 0.6 and 102.7 MiB below on 1 and 2 GPUs and 101.6 MiB above on 4 (its Q8_0
+    hyper-connections counted as FP16 copies, the MLP of its vision projector file in the split of the layers, the
+    Gated DeltaNet convolution and the norms in FP32, the hyper-connections' workspace: QwenFamily.weight_growth,
+    gguf_hc_bytes), and the 27B was 19.7, 14.5, 14.0 and 9.8 MiB below on 1 to 4 GPUs (the FP32 factor per row and
+    the padded rows of its NVFP4 GEMM weights, QwenFamily.nvfp4_gemm_growth; its norms and convolution in FP32)."""
     import os
 
     folder = os.environ.get(variable)
@@ -2428,3 +2432,31 @@ def test_the_qwen4_gguf_estimate_with_its_mtp_layer_holds_the_fullest_gpu(gpus, 
     total, _ = memory.offload_split(folder, cfg, gpus, 0.0)
     estimate = memory.start_weights(cfg, total, gpus, folder, True)
     assert weights + drafter <= estimate <= (weights + drafter) * 1.003, (estimate - weights - drafter) / 2**20
+
+
+def test_the_flash_next_coder_estimate_with_the_mtp_file_holds_its_start():
+    """ISTA-DASLab's Flash-Next Coder GGUF IQ1_M keeps 256 of each layer's 512 experts (gguf.config_overrides);
+    ggml-org's MTP file of Flash-Next has 512: moe.MoE loads 256 of them and routes over them, and keeps the whole
+    router. The weights estimate of a first plan with the MTP drafter and a quarter of the experts in host memory
+    (memory.start_weights, QwenFamily.gguf_mtp_bytes, gguf_mtp_experts) holds the weights and the drafter that the
+    start on one V100 32 GB measured (GET /info, 2026-12-25: 24,636,949,504 and 1,472,569,856 bytes) and is at most
+    0.3 % above them. Before, it counted the MTP file's 512 experts: 1,278 MiB above. SEVENTY_TEST_FLASH_NEXT_CODER:
+    the model folder with its MTP file (the GGUF headers are enough)."""
+    import os
+
+    folder = os.environ.get("SEVENTY_TEST_FLASH_NEXT_CODER")
+    if not folder:
+        pytest.skip("set SEVENTY_TEST_FLASH_NEXT_CODER to the model folder")
+    cfg = load_config(folder)
+    total, _ = memory.offload_split(folder, cfg, 1, 0.25)
+    estimate = memory.start_weights(cfg, total, 1, folder, True)
+    measured = 24_636_949_504 + 1_472_569_856
+    assert measured <= estimate <= measured * 1.003, (estimate - measured) / 2**20
+
+
+def test_the_nvfp4_gemm_tile_of_the_estimate_is_the_kernel_tile():
+    """QwenFamily.nvfp4_gemm_growth pads the rows of NVFP4 GEMM weights as nvfp4.pack_for_gemm pads them."""
+    from seventy import nvfp4
+    from seventy.families import qwen
+
+    assert qwen.NVFP4_GEMM_TILE == nvfp4.GEMM_TILE

@@ -18,6 +18,9 @@ file. SEVENTY_HC_Q8=0: FP16 copies. Qwen4-35B-A3B UD-Q4_K_XL with the MTP drafte
 copies: 6.6 % more KV tokens, the same step time at 1 and 2 streams and 3.8 to 6.7 % less at 4 to 16 streams, the
 same prompt time."""
 
+NVFP4_GEMM_TILE = 32
+"""Rows of a tile of the NVFP4 GEMM weights (nvfp4.GEMM_TILE): pack_for_gemm pads the rows of a weight to it."""
+
 MTP_EXP_ROWS = 16384
 """Most rows of one MTP pass of a Qwen4-Exp model on the GPU (model.mtp_exp.MTP_ROWS: the unit weights of the
 embedding add, FP32 [rows, hc_count] on every GPU, made before any graph capture)."""
@@ -352,8 +355,35 @@ class QwenFamily(Family):
                 if name.startswith(block) and not name.endswith(own)]
 
     def gguf_mtp_bytes(self, path) -> int:
-        """Family.gguf_mtp_bytes, or 0 when the model files hold the MTP layer (checkpoint_bytes counts it there)."""
-        return 0 if self._nextn_inside(path) else super().gguf_mtp_bytes(path)
+        """Family.gguf_mtp_bytes, or 0 when the model files hold the MTP layer (checkpoint_bytes counts it there). The
+        routed experts of an MTP file with more experts than the model (ggml-org's file of Flash-Next, 512, with
+        ISTA-DASLab's Coder build, 256: gguf.config_overrides) count as many experts as the model has: moe.MoE loads
+        that many of them and routes over them. The Coder build on one GPU: the drafter took 1.47 GB (2.1.0 engine
+        start), the file's experts count 2.68 GB."""
+        from ..config import is_gguf_folder
+        from ..gguf import config_overrides
+        from ..memory import gguf_gpu_bytes
+
+        if not is_gguf_folder(path) or self._nextn_inside(path):
+            return 0
+        tensors = self._gguf_mtp_layer(path)
+        if not tensors:
+            return 0
+        count = config_overrides(path).get("num_experts")
+        tensors = [(n, tuple(dims[:2]) + (count,) if n.endswith("_exps.weight") and count and len(dims) == 3
+                    and dims[2] > count else dims, kind) for n, dims, kind in tensors]
+        return gguf_gpu_bytes(tensors, False, self.gguf_fp16_names, fp16_keep=self.gguf_fp16_keep)[0]
+
+    def gguf_mtp_experts(self, path) -> int | None:
+        """The routed experts of the MTP layer that a GGUF folder gives (_gguf_mtp_layer: the rows of its router), or
+        None without one. moe.MoE keeps its whole router (FP16, with the FP16 copy of the gates: use_fp16_gates)."""
+        from ..config import is_gguf_folder
+
+        if path is None or not is_gguf_folder(path):
+            return None
+        rows = [dims[1] for n, dims, _ in self._gguf_mtp_layer(path) if n.endswith(".ffn_gate_inp.weight")
+                and len(dims) == 2]
+        return int(rows[0]) if rows else None
 
     def gguf_mtp_layer_bytes(self, path) -> int:
         """The MTP layer inside the model files (_nextn_inside) as memory.gguf_gpu_bytes keeps it. Unsloth's
@@ -471,9 +501,12 @@ class QwenFamily(Family):
 
     def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False, routed: int | None = None) -> int:
         """Family.weight_growth, the parts that every GPU holds in full: each MoE layer's router and its FP16 copy with
-        the shared expert's gate for the decode product (moe.MoE.use_fp16_gates: rows padded to 32); the fullest
-        GPU's part beyond an equal share where the split is not even (uneven_bytes); the vision tower as the GPUs keep
-        it (vision_growth); and for Qwen4-Exp models each attention layer's indexer projection and its FP16 copy
+        the shared expert's gate for the decode product (moe.MoE.use_fp16_gates: rows padded to 32; the MTP layer's
+        with the rows of its own router: gguf_mtp_experts); the fullest GPU's part beyond an equal share where the
+        split is not even (uneven_bytes); the vision tower as the GPUs keep it (vision_growth); the padded rows and the
+        row factors of NVFP4 GEMM weights (nvfp4_gemm_growth); for the models without hyper-connections the norms of
+        the layers, of the attention heads and of the Gated DeltaNet output in FP32 (the files count 2 bytes a value);
+        and for Qwen4-Exp models each attention layer's indexer projection and its FP16 copy
         (qwen4_exp.QSAIndexer.proj16), the hyper-connections (packed with their injection rows padded to 8; the
         Q8_0 ones of a GGUF folder in Q8_0: gguf_hc_bytes), their norms in FP32 (the files count 2 bytes a value)
         and workspace (hc_work_bytes), the n-gram embedding's key and value projections and norms (FP32), and
@@ -484,16 +517,25 @@ class QwenFamily(Family):
         GB, the estimate 2 MiB above (before the uneven split and the vision tower, 129 and 245 MiB below); unsloth's
         Qwen4-35B-A3B UD-Q4_K_XL on 1 / 2 / 4 GPUs 24.761 / 12.664 / 6.667 GB, the estimate 0.7 to 0.9 MiB above
         (before the Q8_0 hyper-connections and the vision projector's names, 0.6 and 103 MiB below on 1 and 2 GPUs
-        and 102 MiB above on 4)."""
+        and 102 MiB above on 4); Qwen3.8 27B QUASAR NVFP4 on 1 to 4 GPUs 19.736 / 9.880 / 6.827 / 4.951 GB, the
+        estimate 0.03 to 0.3 MiB above (before the NVFP4 GEMM weights and the FP32 norms, 9.8 to 19.7 MiB below)."""
         t, fp16 = cfg.text, 2
         layers = t.num_layers + (1 if mtp else 0)
         attention = sum(1 for k in t.layer_types if k == "full_attention") + (1 if mtp else 0)
         out = 0
         if t.is_moe:
-            router = t.num_experts * t.hidden_size * fp16
-            gates = -(-(t.num_experts + 1) // 32) * 32 * t.hidden_size * fp16
-            out += layers * (router - router // tp + gates)
+            for rows, count in ((t.num_experts, t.num_layers), (self.gguf_mtp_experts(path) or t.num_experts,
+                                                                  1 if mtp else 0)):
+                router = rows * t.hidden_size * fp16
+                gates = -(-(rows + 1) // 32) * 32 * t.hidden_size * fp16
+                out += count * (router - router // tp + gates)
         out += self.uneven_bytes(cfg, path, tp, mtp, routed) + self.vision_growth(cfg, path, tp)
+        out += self.nvfp4_gemm_growth(cfg, path, tp)
+        if t.exp is None:
+            gdn = sum(1 for k in t.layer_types if k != "full_attention")
+            norms = 2 * t.num_layers * t.hidden_size + 2 * (attention - (1 if mtp else 0)) * t.head_dim
+            norms += gdn * t.gdn_v_dim + t.hidden_size if t.gdn_v_heads else t.hidden_size
+            out += 2 * norms * fp16 - norms * fp16 // tp
         e = t.exp
         if e is not None:
             proj = (e.indexer_heads + e.indexer_kv_heads) * e.indexer_head_dim * t.hidden_size * fp16
@@ -630,6 +672,57 @@ class QwenFamily(Family):
 
         even = sum(files.values()) + experts
         return int(max(extra(rank) for rank in range(tp)) - even / tp)
+
+    def nvfp4_gemm_growth(self, cfg, path, tp: int = 1) -> int:
+        """What the fullest of tp GPUs keeps beyond the files' share of the NVFP4 projections of the layers of a
+        safetensors folder (compressed-tensors weight_packed or ModelOpt weight_scale_2): nvfp4.pack_for_gemm pads
+        the rows of each fused weight to NVFP4_GEMM_TILE and keeps an FP32 factor per padded row (the files keep one
+        global scale per tensor). The attention, Gated DeltaNet and dense MLP projections, fused and split as
+        model.qwen3_5 splits them; 0 without NVFP4 projections and without a folder. Qwen3.8 27B QUASAR NVFP4: 15.6 MB
+        on one GPU (the factors), 11.3, 11.1 and 7.0 MB on 2, 3 and 4 GPUs."""
+        from ..config import is_gguf_folder
+        from ..memory import _header_meta
+        from ..split import MLP_ALIGN, balanced, head_split
+
+        if path is None or is_gguf_folder(path):
+            return 0
+        names = re.compile(r"layers\.(\d+)\.(self_attn\.[qkvo]_proj|linear_attn\.(in_proj_(qkv|z|a|b)|out_proj)|"
+                           r"mlp\.(gate|up|down)_proj)\.(weight_packed|weight_scale_2)$")
+        packed: dict[int, set[str]] = {}
+        for name in _header_meta(path, lambda n: names.search(n) is not None and not n.startswith("mtp.")):
+            m = names.search(name)
+            packed.setdefault(int(m.group(1)), set()).add(m.group(2))
+        if not packed:
+            return 0
+        t = cfg.text
+        h, d, pad = t.hidden_size, t.head_dim, lambda n: -(-n // NVFP4_GEMM_TILE) * NVFP4_GEMM_TILE
+
+        def kept(rank: int) -> int:
+            out = 0
+            for i, kind in enumerate(t.layer_types):
+                have = packed.get(i, set())
+                weights = []
+                if kind == "full_attention":
+                    s = head_split(t.num_heads, t.num_kv_heads, rank, tp)
+                    s = s.narrow() if t.exp is None else s
+                    (h0, h1), (k0, k1), (o0, o1) = s.heads, s.kv, s.own
+                    weights += [({"self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"},
+                                 2 * d * (h1 - h0) + 2 * d * (k1 - k0), h), ({"self_attn.o_proj"}, h, d * (o1 - o0))]
+                else:
+                    s = head_split(t.gdn_v_heads, t.gdn_k_heads, rank, tp)
+                    (a0, a1), (b0, b1), (o0, o1) = s.kv, s.heads, s.own
+                    weights += [({f"linear_attn.in_proj_{x}" for x in ("qkv", "z", "a", "b")},
+                                 2 * (a1 - a0) * t.gdn_k_dim + 2 * (b1 - b0) * (t.gdn_v_dim + 1), h),
+                                ({"linear_attn.out_proj"}, h, (o1 - o0) * t.gdn_v_dim)]
+                if not t.is_moe:
+                    i0, i1 = balanced(t.intermediate_size, tp, rank, MLP_ALIGN)
+                    weights += [({"mlp.gate_proj", "mlp.up_proj"}, 2 * (i1 - i0), h), ({"mlp.down_proj"}, h, i1 - i0)]
+                for modules, n, k in weights:
+                    if n and k and modules <= have:
+                        out += (pad(n) - n) * (k // 2 + k // 16) + 4 * pad(n)
+            return out
+
+        return max(kept(rank) for rank in range(tp))
 
     def vision_growth(self, cfg, path, tp: int = 1) -> int:
         """What the fullest of tp GPUs keeps of the vision tower (model.vision.VisionTower: FP16 weights, the
