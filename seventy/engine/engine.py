@@ -495,7 +495,8 @@ class Engine:
                                 kwargs=dict(vision_precision=config.vision_precision,
                                             expert_compute=getattr(config, "expert_compute", None),
                                             expert_disk=config.expert_disk,
-                                            memory_limit=config.gpu_memory_limit, ngram_mode=ngram))
+                                            memory_limit=config.gpu_memory_limit, ngram_mode=ngram,
+                                            row_invariant=kernels.ROW_INVARIANT))
                 p.start()
                 child.close()
                 self.workers.append(p)

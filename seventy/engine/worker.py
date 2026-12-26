@@ -129,11 +129,16 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
                 yarn_factor: float | None = None, expert_offload: float = 0.0,
                 expert_profile: str | None = None, vision: bool = True, loop: tuple[str, int] | None = None, *,
                 vision_precision: str = "fp16", expert_compute: str | None = None, expert_disk: float = 0.0,
-                memory_limit: int | None = None, ngram_mode: str | None = None) -> None:
+                memory_limit: int | None = None, ngram_mode: str | None = None,
+                row_invariant: bool | None = None) -> None:
     """A tensor-parallel worker: rank of size, on device_name. utilization and memory_limit
     (--gpu-memory-utilization, --gpu-memory) set the memory cap of its GPU (distributed.memory_cap), which it holds
     from the start (distributed.hold_cap) and again before the KV cache and after the CUDA graphs (the "budget" and
-    "cap" messages; "cap" also gives the memory that the pool keeps free while the engine serves)."""
+    "cap" messages; "cap" also gives the memory that the pool keeps free while the engine serves). row_invariant:
+    the row-invariant mode of rank 0 (kernels.ROW_INVARIANT, which an engine in the same process as its caller can
+    get without SEVENTY_ROW_INVARIANT); every rank takes it, so the ranks run the same kernels and collectives (a
+    rank without it skipped the start's all-to-all of load_shard, and rank 0 waited for it forever). None: the
+    worker's own setting (SEVENTY_ROW_INVARIANT)."""
     faulthandler.register(signal.SIGUSR1, all_threads=True)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     _watch_parent()
@@ -143,6 +148,8 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
     try:
         os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
         device = torch.device(device_name)
+        if row_invariant is not None:
+            kernels.ROW_INVARIANT = row_invariant
         if expert_compute is not None:
             cpu_experts.COMPUTE = expert_compute
         if device.type == "cuda":

@@ -90,3 +90,39 @@ def test_the_watch_leaves_a_failed_start_to_rank_0_within_the_grace(tmp_path):
     assert done.returncode == 0, done.stdout[-2000:] + done.stderr[-2000:]
     assert "RAISED IN TIME" in done.stdout
     assert "stopping" not in done.stdout
+
+
+def test_a_worker_takes_the_row_invariant_mode_of_rank_0(monkeypatch):
+    """A tensor-parallel worker loads its shard in the row-invariant mode of rank 0 (worker_main's row_invariant, the
+    engine's kernels.ROW_INVARIANT), also when rank 0 set it in its process without SEVENTY_ROW_INVARIANT (an engine
+    made in a test or a program): load_shard's all-to-all runs on every rank or on none (one rank without it left
+    rank 0 waiting in the collective). None keeps the worker's own setting."""
+    import pytest
+
+    from seventy.engine import worker
+    from seventy.ops import kernels
+
+    seen = []
+
+    def load(*a, **k):
+        seen.append(kernels.ROW_INVARIANT)
+        raise RuntimeError("no shard in this test")
+
+    class Conn:
+        def send(self, msg):
+            pass
+
+    monkeypatch.delenv("SEVENTY_ROW_INVARIANT", raising=False)
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", False)
+    monkeypatch.setattr(worker, "_watch_parent", lambda: None)
+    monkeypatch.setattr(worker.faulthandler, "register", lambda *a, **k: None)
+    monkeypatch.setattr(worker.signal, "signal", lambda *a, **k: None)
+    monkeypatch.setattr(worker.distributed, "share_cpus", lambda *a: None)
+    monkeypatch.setattr(worker.distributed, "init", lambda *a: None)
+    monkeypatch.setattr(worker.distributed, "shutdown", lambda: None)
+    monkeypatch.setattr(worker, "load_shard", load)
+    for mode, want in ((True, True), (None, False)):
+        monkeypatch.setattr(kernels, "ROW_INVARIANT", False)
+        with pytest.raises(SystemExit):
+            worker.worker_main(1, 2, 0, "gloo", "cpu", "/path/to/model", "float32", 1.0, Conn(), row_invariant=mode)
+        assert seen[-1] is want
