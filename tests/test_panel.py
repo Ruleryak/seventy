@@ -369,29 +369,34 @@ def wait_for(sup, states, timeout=30):
 
 
 def test_supervisor_start_stop_crash_restart(tmp_path, stub_engine):
+    """Start, refuse a second start, stop; a crash with auto restart on writes a report and starts again. The engine
+    stops at the end even when an assertion fails (no stub engine outlives the test)."""
     sup = Supervisor(tmp_path / "home")
     s = Settings(model="/m", gpus=[0], port=free_port())
-    sup.start(s)
-    assert wait_for(sup, ("ready",)) == "ready"
-    assert (tmp_path / "home" / "last_good.json").is_file()
-    run_dir = tmp_path / "home" / "runs" / sup.status.run
-    assert "seventy-stage: graphs" in (run_dir / "engine.log").read_text()
-    with pytest.raises(RuntimeError):
+    try:
         sup.start(s)
-    sup.stop(timeout=10)
-    assert sup.status.state == "cold" and sup.proc is None
+        assert wait_for(sup, ("ready",)) == "ready"
+        assert (tmp_path / "home" / "last_good.json").is_file()
+        run_dir = tmp_path / "home" / "runs" / sup.status.run
+        assert "seventy-stage: graphs" in (run_dir / "engine.log").read_text()
+        with pytest.raises(RuntimeError):
+            sup.start(s)
+        sup.stop(timeout=10)
+        assert sup.status.state == "cold" and sup.proc is None
 
-    stub_engine.write_text("die")
-    sup.auto_restart = True
-    sup.start(s)
-    wait_for(sup, ("crashed",))
-    reports = sup.reports()
-    assert reports and "exited with code 3" in reports[0]["reason"]
-    assert "seventy-stage: weights" in sup.report(reports[0]["name"])["log_tail"]
-    stub_engine.write_text("serve")
-    assert wait_for(sup, ("ready",), timeout=40) == "ready"
-    assert len(sup.status.restarts) == 1
-    sup.stop(timeout=10)
+        stub_engine.write_text("die")
+        sup.auto_restart = True
+        sup.start(s)
+        wait_for(sup, ("crashed",))
+        reports = sup.reports()
+        assert reports and "exited with code 3" in reports[0]["reason"]
+        assert "seventy-stage: weights" in sup.report(reports[0]["name"])["log_tail"]
+        stub_engine.write_text("serve")
+        assert wait_for(sup, ("ready",), timeout=40) == "ready"
+        assert len(sup.status.restarts) == 1
+    finally:
+        sup.auto_restart = False
+        sup.stop(timeout=10)
 
 
 def hub_config(**text) -> dict:
