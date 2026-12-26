@@ -464,8 +464,8 @@ def graph_logprobs(model, hidden: torch.Tensor, tokens: torch.Tensor) -> dict[st
     [rows] the token of each row. Computes this rank's logits again from hidden (model.local_logits, the product of
     the step), and the log-softmax terms: each value less the row's largest logit, less the log of the sum of the
     exponentials (sampling.exp_sums: a row gets the same bits in a step of any number of rows). On tensor parallel
-    ranks, two all-gathers: the largest logit, the sum, the token's logit and the top LP_TOP of each rank's shard, then
-    the counts of larger values.
+    ranks, two all-gathers: the largest logit, the sum, the token's logit and the top LP_TOP of each rank's shard (the
+    sums of the shards added in rank order), then the counts of larger values.
 
     Returns {"lp": FP32 [rows] the log probability of the token, "lp_rank": int64 [rows] 1 + the count of tokens with
     a larger log probability, "lp_top": FP32 [rows, LP_TOP] the largest log probabilities (descending, equal values
@@ -494,7 +494,10 @@ def graph_logprobs(model, hidden: torch.Tensor, tokens: torch.Tensor) -> dict[st
         mine = torch.cat((big[:, None], total[:, None], value[:, None], top, ids.view(torch.float32)), dim=-1)
         every = torch.stack(par.all_gather(mine))
         big = every[..., 0].amax(0)
-        total = (every[..., 1] * torch.exp(every[..., 0] - big[None])).sum(0)
+        parts = every[..., 1] * torch.exp(every[..., 0] - big[None])
+        total = parts[0]
+        for part in parts[1:]:
+            total = total + part
         value = every[..., 2].sum(0)
         vals = every[..., 3 : 3 + k].permute(1, 0, 2).reshape(raw.shape[0], size * k)
         cand = every[..., 3 + k :].contiguous().view(torch.int32).permute(1, 0, 2).reshape(raw.shape[0], size * k)
