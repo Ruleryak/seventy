@@ -817,7 +817,7 @@ function renderMachine(inv) {
     el("dt", {}, "Driver"), el("dd", {}, inv.driver),
     el("dt", {}, "CPU"), el("dd", {}, `${inv.cpu} (${inv.cpu_threads} threads)`),
     el("dt", {}, "RAM"), el("dd", {}, `${fmt.gib(inv.ram_available)} free of ${fmt.gib(inv.ram_total)}`),
-    el("dt", {}, "Disk"), el("dd", {}, `${fmt.gib(inv.disk_free)} free at `, el("span", { class: "mono" }, inv.disk_path)));
+    el("dt", {}, "Disk"), el("dd", {}, `${fmt.gib(inv.disk_free)} free`));
   const ids = inv.gpus.map((g) => g.id);
   const links = ids.length > 1 ? el("table", { class: "dtable auto links" },
     el("thead", {}, el("tr", {}, el("th", {}, "NVLink"), ...ids.map((i) => el("th", { class: "num" }, "GPU " + i)))),
