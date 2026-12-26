@@ -15,7 +15,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .gguf import BLOCKS, GGUFCheckpoint, Tensor, model_files, open_model
+from .gguf import BLOCKS, GGUFCheckpoint, model_files, open_model
 
 _LAYER = {
     "attn_norm.weight": "input_layernorm.weight",
@@ -60,13 +60,7 @@ class MiniCPM5GGUF(GGUFCheckpoint):
         self.kv_heads = int(m.get(a + "attention.head_count_kv") or self.heads)
         self.head_dim = int(m.get(a + "attention.key_length") or int(m[a + "embedding_length"]) // self.heads)
         self.layers = int(m[a + "block_count"])
-        self._cache: dict[str, np.ndarray] = {}
-        self.names_map: dict[str, tuple] = {}
-        self.expert_map: dict[str, dict[str, Tensor]] = {}
-        self.slices: dict = {}
-        self.row_views: dict = {}
-        self.stacks: dict = {}
-        self.meta_tensors: dict = {}
+        self._start_maps()
         self.reordered: dict[str, tuple[tuple[str, ...], np.ndarray]] = {}
         p = text_prefix
         self.names_map[f"{p}embed_tokens.weight"] = ("token_embd.weight",)

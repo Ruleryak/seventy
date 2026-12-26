@@ -999,13 +999,8 @@ class GGUFCheckpoint:
         self.value_dim = int(m[a + "ssm.inner_size"]) // self.value_heads
         nextn = int(m.get(a + "nextn_predict_layers", 0) or 0)
         self.layers = int(m[a + "block_count"]) - nextn
-        self._cache: dict[str, np.ndarray] = {}
-        self.names_map: dict[str, tuple] = {}
-        self.expert_map: dict[str, dict[str, Tensor]] = {}
-        self.expert_scale_map: dict[str, dict[str, Tensor]] = {}
+        self._start_maps()
         unread: set[str] = set()
-        self.slices: dict[str, tuple[str, int, int, int]] = {}
-        self.row_views: dict[str, tuple[str, int, int]] = {}
         rank = int(m.get(a + "hyper_connection.low_rank", 0) or 0)
         p = text_prefix
         inside = f"blk.{self.layers}."
@@ -1054,11 +1049,9 @@ class GGUFCheckpoint:
         if problem is not None:
             raise ValueError(f"{main[0]}: {problem}")
         self.rotations, self.inverses = hadamard_rotations(m, {r: t.dims for r, t in self.raw.items()})
-        self.stacks: dict[str, tuple[str, str]] = {}
         vision = vision_file(path)
         if vision is not None:
             self._add_vision(GGUFFile(vision))
-        self.meta_tensors: dict[str, np.ndarray] = {}
         for layer in np.asarray(m.get(a + "ple.layers", []), dtype=np.int64).tolist():
             pe = f"{p}layers.{layer}.ple.ple_embedding."
             for name, key in (("layer_multipliers", "multipliers"), ("ngram_heads_vocab_sizes", "head_vocab_sizes"),
@@ -1075,6 +1068,20 @@ class GGUFCheckpoint:
             raise ValueError(f"GGUF tensors that seventy does not map: {unknown[:8]}")
 
     _skipped: set = set()
+
+    def _start_maps(self) -> None:
+        """Make the empty maps from the checkpoint's names to the GGUF tensors that the reading methods of this class
+        use. The __init__ of this class and of each subclass (the readers of other GGUF architectures) calls it before
+        it fills the maps, so that each reading method finds every map, also one that the architecture does not
+        fill."""
+        self._cache: dict[str, np.ndarray] = {}
+        self.names_map: dict[str, tuple] = {}
+        self.expert_map: dict[str, dict[str, Tensor]] = {}
+        self.expert_scale_map: dict[str, dict[str, Tensor]] = {}
+        self.slices: dict[str, tuple[str, int, int, int]] = {}
+        self.row_views: dict[str, tuple[str, int, int]] = {}
+        self.stacks: dict[str, tuple[str, str]] = {}
+        self.meta_tensors: dict[str, np.ndarray] = {}
 
     def _add_vision(self, g: "GGUFFile") -> None:
         """The vision tower and merger of a vision projector file (llama.cpp's qwen3vl_merger, from the Qwen3.5 vision

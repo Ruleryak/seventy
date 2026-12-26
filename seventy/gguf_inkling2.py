@@ -165,10 +165,7 @@ class Inkling2GGUFCheckpoint(GGUFCheckpoint):
         self.prefix = PREFIX
         self.key_heads = self.value_heads = self.key_dim = self.value_dim = 1
         self.layers = early_layers(self.metadata) if early else int(self.metadata[f"{arch}.block_count"])
-        self._cache: dict[str, np.ndarray] = {}
-        self.names_map: dict[str, tuple] = {}
-        self.expert_map: dict[str, dict] = {}
-        self.slices, self.row_views, self.stacks, self.meta_tensors = {}, {}, {}, {}
+        self._start_maps()
         self.transforms: dict[str, str] = {}
         p = PREFIX
         fixed = {"token_embd.weight": "embed.weight", "token_embd_norm.weight": "embed_norm.weight",
