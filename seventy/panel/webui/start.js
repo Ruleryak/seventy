@@ -1552,18 +1552,22 @@ function guidedSetupSection() {
       : el("div", { class: "small muted overrides" }, `None. Change any setting below to override the profile. Overrides stay when you switch to ${GUIDED}, and ${GUIDED} lists them.`))));
 }
 const FIELD_KEYS = { thinking: ["thinking", "reasoning_effort"] };
+/* The tag of a field that a Guided slot sets: "Change it in Guided", or the override with Remove. Before the model's
+   first Guided choices arrive, the same tag in its place, disabled. */
 function fieldTag(fid) {
-  if (!START.guided) return null;
+  if (!START.guided && !START.profile) return null;
   const keys = FIELD_KEYS[fid] || [fid];
   const slot = Object.keys(SLOT_KEYS).find((x) => keys.some((k) => SLOT_KEYS[x].includes(k)));
   if (!slot) return null;
+  const wait = !START.guided;
   const over = keys.filter((k) => k in START.over);
   if (over.length) {
     const k = over[0];
-    return el("span", { class: "tag-over" }, `Override; ${GUIDED}: ${valueText(k, START.base) ?? START.base[k]}`,
+    return el("span", { class: "tag-over" }, `Override; ${GUIDED}: ${wait ? "…" : valueText(k, START.base) ?? START.base[k]}`,
       el("button", { type: "button", onclick: () => { for (const x of keys) delete START.over[x]; renderStart(); schedulePlan(); } }, "Remove"));
   }
-  return el("button", { type: "button", class: "tag", title: `Set by ${GUIDED}: ${sentenceParts(S())[slot].text}`, onclick: () => { START.open = slot; go("start/guided"); } }, `Change it in ${GUIDED}`);
+  return el("button", { type: "button", class: "tag", disabled: wait || null, title: wait ? "Reading the choices of this model…" : `Set by ${GUIDED}: ${sentenceParts(S())[slot].text}`,
+    onclick: () => { START.open = slot; go("start/guided"); } }, `Change it in ${GUIDED}`);
 }
 
 /* ---------- the page ---------- */
