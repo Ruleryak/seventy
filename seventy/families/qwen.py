@@ -62,10 +62,11 @@ def mtp_layer_experts(model: int, own: int, offload: float) -> int:
     cuts its router to them: MoE._load_router). They differ for an MTP file of the base model beside an
     expert-pruned build: ggml-org's MTP file of Flash-Next has 512 experts, ISTA-DASLab's Coder build 256. Coder
     IQ1_M with that file, 2.1.0 code, 4 chat prompts at temperature 1 with 2 seeds each, 256 tokens, 1 stream, the
-    same prompt and seed paired: on 2 GPUs all 512 experts gave MTP acceptance 0.371 against 0.313 (+0.057 in 8 of 8
-    pairs, sd 0.030) and 112.8 against 101.1 tok/s (+11.7 in 8 of 8, sd 5.7) for 1,328,192 instead of 1,405,824 KV
-    tokens (5.5 % fewer); on 1 GPU at --expert-offload 0.25, 0.380 against 0.314 (+0.066, 7 of 8) and 45.9 against
-    42.8 tok/s (+3.0, 7 of 8), but 50,736 instead of 123,248 KV tokens, so the model's count stays there."""
+    same prompt and seed paired: on 2 GPUs all 512 experts gave MTP acceptance 0.371 against 0.323 with 256 and the
+    cut router (+0.048 in 8 of 8 pairs, sd 0.014) and 111.9 against 103.1 tok/s (+8.9 in 8 of 8, sd 2.3) for
+    1,328,192 instead of 1,405,824 KV tokens (5.5 % fewer); on 1 GPU at --expert-offload 0.25, 0.380 against 0.314
+    (+0.066, 7 of 8) and 45.9 against 42.8 tok/s (+3.0, 7 of 8), but 50,736 instead of 123,248 KV tokens, so the
+    model's count stays there."""
     return own if offload <= 0 and own > model else model
 
 
