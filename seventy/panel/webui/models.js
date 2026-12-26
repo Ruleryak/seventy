@@ -48,10 +48,13 @@ function hostCell(h) {
   return el("span", { class: `cell ${h.state || "na"}`, title: [head, counts ? `${counts}.` : ""].filter(Boolean).join(" ") }, text);
 }
 
-/* The Recommended and Installed tabs show a host-memory column after the GPU columns; renderModels sets it. */
-let hostColumn = false;
-function colCount() { return gpuCount() + 3 + (hostColumn ? 1 : 0); }
-function colClasses() { return ["col-name", "col-size", ...Array(gpuCount()).fill("col-gpu"), ...(hostColumn ? ["col-host"] : []), "col-act"]; }
+/* The Recommended and Installed tabs show a host-memory column after the GPU columns; renderModels sets it. A Hub
+   check made with Read model headers on check off has no GPU columns (fitColumns false): its builds show name, size
+   and Download. */
+let hostColumn = false, fitColumns = true;
+function fitCount() { return fitColumns ? gpuCount() : 0; }
+function colCount() { return fitCount() + 3 + (hostColumn ? 1 : 0); }
+function colClasses() { return ["col-name", "col-size", ...Array(fitCount()).fill("col-gpu"), ...(hostColumn ? ["col-host"] : []), "col-act"]; }
 Object.assign(TIPS, {
   hostcol: ["Host memory", "What the build needs in host memory besides the GPUs. Green fits easily, amber fits with little room left."],
   findcheck: ["Check a Hub repository", "Checks a model on the Hub and shows what fits. Nothing is downloaded."],
@@ -59,7 +62,7 @@ Object.assign(TIPS, {
   findsearch: ["Search the Hub", "Finds text models by name, most downloaded first."],
 });
 function modelsTable(rows, label) {
-  const n = gpuCount();
+  const n = fitCount();
   return el("div", { class: "dtable-wrap" }, el("table", { class: "dtable", "aria-label": label },
     el("colgroup", {}, ...colClasses().map((c) => el("col", { class: c }))),
     el("thead", {}, el("tr", {}, el("th", {}, "Model and build"), el("th", { class: "c-size" }, "Size"),
@@ -74,14 +77,14 @@ function groupRow(name, sub, extra) {
    columns instead), host (the host-memory cell: hostCell's argument; undefined leaves it empty), action, sub (an
    add-on of the model above), bad, extra (more lines under the name). */
 function itemRow(o) {
-  const n = gpuCount();
+  const n = fitCount();
   return el("tr", { class: [o.sub ? "sub" : "", o.bad ? "bad" : "", o.picked ? "picked" : ""].filter(Boolean).join(" ") },
     el("td", {}, el("div", { class: "iname" }, o.name, ...(o.tags || [])), o.repo ? el("div", { class: "irepo" }, o.repo) : "",
       o.about ? el("div", { class: "iabout" }, o.about) : "", ...(o.extra || []),
       o.rows ? el("div", { class: "phone-fit" }, el("span", { class: "xsmall" }, o.size || ""), fitPips(o.rows),
         hostColumn && o.host && typeof o.host === "object" ? el("span", { class: "xsmall" }, `host memory ${hostText(o.host)}`) : "") : ""),
     el("td", { class: "c-size" }, o.size || ""),
-    ...(o.span !== undefined || !o.rows ? [el("td", { class: "c-gpu", colspan: String(n) }, el("span", { class: "cell na span" }, o.span || ""))]
+    ...(!n ? [] : o.span !== undefined || !o.rows ? [el("td", { class: "c-gpu", colspan: String(n) }, el("span", { class: "cell na span" }, o.span || ""))]
       : o.rows.map((r) => el("td", { class: "c-gpu" }, fitCell(r)))),
     hostColumn ? el("td", { class: "c-host" }, o.host === undefined ? "" : hostCell(o.host)) : "",
     el("td", { class: "c-act" }, o.action || ""));
@@ -612,6 +615,12 @@ function searchRows(s) {
   }
   return rows;
 }
+/* The state of Read model headers on check (Settings) on the Find tab: a pill that opens Settings at that item. */
+function headerReadsPill() {
+  const on = !MODELS.prefs || MODELS.prefs.check_headers !== false;
+  return el("div", { class: "row" }, el("button", { type: "button", class: "pill" + (on ? " on" : ""), "data-key": "header-reads",
+    title: "Change it in Settings", onclick: () => go("settings/headers") }, `Header reads: ${on ? "on" : "off"}`));
+}
 function findPage() {
   const f = MODELS.find;
   const input = (id, value, label, placeholder, onEnter) => el("input", { id, type: "text", class: "grow", value, "aria-label": label, placeholder, spellcheck: "false", autocomplete: "off",
@@ -621,7 +630,7 @@ function findPage() {
   const boxes = el("div", { class: "cols-3 find-boxes" },
     sectionEl("f-check", el("span", { class: "row" }, "Check a Hub repository", tipButton("findcheck", "Check a Hub repository")), el("div", { class: "stack tight" },
       el("div", { class: "row" }, input("find-repo", f.checkRepo, "Repository", "owner/name", runCheck), el("button", { class: "btn primary", type: "button", onclick: () => runCheck($("find-repo").value) }, "Check")),
-      ), { collapsible: false }),
+      headerReadsPill()), { collapsible: false }),
     sectionEl("f-folder", el("span", { class: "row" }, "Import a folder", tipButton("findfolder", "Import a folder")), el("div", { class: "stack tight" },
       el("div", { class: "row" }, input("find-folder", f.folderPath, "Folder", "/path/to/models", runFolder), el("button", { class: "btn", type: "button", onclick: () => runFolder($("find-folder").value) }, "Check")),
       dirs.length ? el("div", { class: "added-dirs" }, el("div", { class: "xsmall ink2" }, "Added folders:"),
@@ -668,6 +677,8 @@ function renderModels() {
   const READ_WHAT = { plans: "the plans of the GPU columns", downloads: "the downloads", page: "the models, the catalog or the GPUs again (the page shows the last answer)" };
   for (const [what, err] of Object.entries(MODELS.readErrors)) out.push(el("div", { class: "msg bad notice", "data-read-error": what }, el("span", {}, `The panel cannot read ${READ_WHAT[what] || what}: ${err}`)));
   hostColumn = MODELS.tab !== "find";
+  const fc = MODELS.find.check;
+  fitColumns = !(MODELS.tab === "find" && MODELS.find.view === "check" && fc && (fc.details || {}).header_reads === false);
   if (MODELS.tab === "recommended") {
     const fam = MODELS.catalog.tabs.find((t) => t.tab === MODELS.family) || MODELS.catalog.tabs[0];
     out.push(el("div", { class: "toolbar" }, pillsEl(MODELS.catalog.tabs.map((t) => [t.tab, t.name]), fam.tab, (v) => go(`models/recommended/${v}`), "Model family"),

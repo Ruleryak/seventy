@@ -833,6 +833,7 @@ let downloadSource = "huggingface";
 Object.assign(TIPS, {
   source: ["Download source", "Where the panel finds and downloads models. A custom mirror is a server on your network that answers as Hugging Face does."],
   autostarts: ["Automatic starts", "Both switches start the last engine that worked. After a crash, the panel restarts it at most 3 times in 10 minutes."],
+  checkheaders: ["Read model headers on check", "A Hub check reads the file headers of each build, a few MB per build and never the weights, to show what fits on these GPUs."],
   gpusize: ["GPU size", "The panel and the engine use at most this much memory of each GPU. Whole GPU uses all of it."],
 });
 /* The GPU size of the Settings page: a slider from 2 GiB to the smallest GPU's own size (its right end: the whole
@@ -859,6 +860,7 @@ async function loadSettings() {
   renderSource();
   $("s-autostart").checked = !!p.autostart;
   $("s-restart").checked = !!p.auto_restart;
+  $("s-headers").checked = p.check_headers !== false;
   const sizes = ((inv && inv.gpus) || []).map((g) => (g.memory_physical || g.memory_total) / 2 ** 30);
   gpuSizeMax = sizes.length ? Math.max(3, Math.floor(Math.min(...sizes))) : 32;
   gpuSize = p.gpu_size && p.gpu_size < gpuSizeMax ? p.gpu_size : null;
@@ -870,7 +872,7 @@ $("btn-save").addEventListener("click", async () => {
   const saved = $("s-saved");
   saved.classList.remove("bad-ink");
   try {
-    await api("/api/prefs", { body: { instance_name: $("s-name").value, download_source: downloadSource, hf_endpoint: $("s-endpoint").value.trim(), autostart: $("s-autostart").checked, auto_restart: $("s-restart").checked,
+    await api("/api/prefs", { body: { instance_name: $("s-name").value, download_source: downloadSource, hf_endpoint: $("s-endpoint").value.trim(), autostart: $("s-autostart").checked, auto_restart: $("s-restart").checked, check_headers: $("s-headers").checked,
       ...(gpuSizeFixed === null ? { gpu_size: gpuSize } : {}) } });
   } catch (e) {
     saved.classList.add("bad-ink");
@@ -882,7 +884,14 @@ $("btn-save").addEventListener("click", async () => {
   setTimeout(() => (saved.textContent = ""), 2000);
   refreshState();
 });
-PAGES.settings = { show() { loadSettings(); } };
+/* Settings opens at one item with #settings/ITEM (headers: Read model headers on check). */
+PAGES.settings = {
+  async show(args) {
+    await loadSettings();
+    const item = { headers: "s-headers" }[args && args[0]];
+    if (item) { $(item).scrollIntoView({ block: "center" }); $(item).focus(); }
+  },
+};
 
 /* ---------- boot and the refresh loop ---------- */
 async function tick() {

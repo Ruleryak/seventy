@@ -7,7 +7,7 @@ import struct
 
 import pytest
 from test_panel_families import V100_CUDA, fake_inventory
-from test_panel_models_page import hub_config
+from test_panel_models_page import LOCAL, hub_config
 
 from seventy import gguf
 from seventy.panel import hub_fit, models, planner
@@ -166,3 +166,59 @@ def _whole(path, head: bytes, size: int):
         f.write(head)
         f.truncate(size)
     return path
+
+
+def test_the_check_reads_no_header_with_the_setting_off(monkeypatch, tmp_path):
+    """The Settings page's switch check_headers (on by default) decides whether a Check reads the headers of the weight
+    files: off, the check of a mocked Hub repository opens no weight file and says header_reads false; on, it reads
+    the headers and gives the GPU columns."""
+    import huggingface_hub
+    from fastapi.testclient import TestClient
+
+    from seventy.panel import app as panel
+    from seventy.panel import hardware
+
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
+    weights = qwen_files()
+    index = {"weight_map": {n: f for f, (h, _) in weights.items()
+                            for n in json.loads(h[8:]) if n != "__metadata__"}}
+    small = {"config.json": json.dumps(hub_config()), "model.safetensors.index.json": json.dumps(index)}
+    sizes = {**{n: len(t) for n, t in small.items()}, "tokenizer.json": 11 << 20,
+             **{n: size for n, (_, size) in weights.items()}}
+    opened: list[str] = []
+
+    class Api:
+        def __init__(self, **kw):
+            pass
+
+        def model_info(self, repo, revision=None, files_metadata=False):
+            return type("I", (), {"siblings": [type("S", (), {"rfilename": k, "size": v})() for k, v in sizes.items()],
+                                  "card_data": None, "sha": "a" * 40})()
+
+    class Fs:
+        def __init__(self, endpoint=None, token=None, **kw):
+            pass
+
+        def read_text(self, path):
+            return small[path.split("/", 2)[2]]
+
+        def open(self, path, mode="rb", **kw):
+            name = path.split("/", 2)[2]
+            opened.append(name)
+            return RangeFile(weights[name][0], weights[name][1], [])
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
+    monkeypatch.setattr(huggingface_hub, "HfFileSystem", Fs)
+    monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+    with TestClient(panel.create_app("127.0.0.1", tmp_path / "home"), base_url=LOCAL) as c:
+        assert c.get("/api/prefs").json()["check_headers"] is True
+        assert c.post("/api/prefs", json={"check_headers": "no"}).status_code == 400
+        assert c.post("/api/prefs", json={"check_headers": False}).json()["check_headers"] is False
+        off = c.post("/api/models/check-remote", json={"repo": "o/qwen"}).json()
+        assert off["details"]["header_reads"] is False and "header_bytes" not in off["details"]
+        assert not [n for n in opened if n.endswith(".safetensors")]
+        c.post("/api/prefs", json={"check_headers": True})
+        on = c.post("/api/models/check-remote", json={"repo": "o/qwen"}).json()
+        assert on["details"]["header_reads"] is True and on["details"]["header_bytes"] > 0
+        assert set(weights) <= set(opened)

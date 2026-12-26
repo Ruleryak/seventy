@@ -64,7 +64,7 @@ HUB_URL = "https://huggingface.co"
 DOWNLOAD_SOURCES = ("huggingface", "custom")
 """The download sources of the Settings page: the public Hub, or a custom mirror at the address hf_endpoint."""
 PREFS_KEYS = ("hf_endpoint", "download_source", "model_dirs", "instance_name", "autostart", "auto_restart",
-              "last_settings", "gpu_size")
+              "last_settings", "gpu_size", "check_headers")
 """The panel settings that POST /api/prefs changes (Prefs.DEFAULTS)."""
 WILDCARD_HOSTS = ("0.0.0.0", "::", "")
 """Listen addresses that take every address of the machine."""
@@ -136,7 +136,7 @@ def normal_address(address: str) -> str:
 
 class Prefs:
     DEFAULTS = {"hf_endpoint": "", "download_source": None, "model_dirs": [], "instance_name": "", "autostart": True,
-                "auto_restart": True, "last_settings": None, "gpu_size": None}
+                "auto_restart": True, "last_settings": None, "gpu_size": None, "check_headers": True}
 
     def __init__(self, home: Path, problems: store.Problems | None = None):
         self.path = home / "prefs.json"
@@ -681,10 +681,13 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         variant whose header the kept check did not read (a full check reads the headers of every variant that
         seventy can read). only: if no kept check is given, check only this GGUF variant, with the header of its files
         (such a check is not kept). The GPU columns are the plans of the files' headers (models.header_rows) with the
-        drafter that the Start page would pick among this machine's drafters (the last scan)."""
+        drafter that the Start page would pick among this machine's drafters (the last scan). With the setting
+        check_headers off, a check without only reads no header (no inventory goes to models.check_remote), and
+        details["header_reads"] tells the page so."""
         endpoint, hf_token = hub_access(body)
         repo, revision = str(body.get("repo", "")).strip(), body.get("revision") or None
-        key = (repo, revision, endpoint, hf_token)
+        heads = only is not None or bool(prefs.load().get("check_headers", True))
+        key = (repo, revision, endpoint, hf_token, heads)
         kept = checked.get(key)
         if reuse and kept and time.monotonic() - kept[0] < CHECK_REUSE:
             listed = next((v for v in (kept[1].details or {}).get("variants") or () if v["name"] == only), None)
@@ -702,7 +705,7 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         try:
             async with hub_gate:
                 info = await asyncio.to_thread(models.check_remote, repo, revision, endpoint, hf_token, gpu_bytes,
-                                               len(inv.gpus), tell, only, drafters, inv)
+                                               len(inv.gpus), tell, only, drafters, inv if heads else None)
         except json.JSONDecodeError as e:
             raise HTTPException(502, f"the repository cannot be checked: {models.hub_error(e)}")
         except ValueError as e:
@@ -711,6 +714,7 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
             raise HTTPException(502, f"the repository cannot be checked: {models.hub_error(e)}")
         finally:
             checking.pop(cid, None)
+        info.details["header_reads"] = heads
         if only is None:
             checked[key] = (time.monotonic(), info)
         return info
@@ -829,7 +833,7 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         unknown = sorted(k for k in body if k not in PREFS_KEYS)
         if unknown:
             raise HTTPException(400, f"these settings cannot change here: {', '.join(unknown)}")
-        for key in ("autostart", "auto_restart"):
+        for key in ("autostart", "auto_restart", "check_headers"):
             if key in body and not isinstance(body[key], bool):
                 raise HTTPException(400, f"{key} is true or false")
         for key in ("instance_name", "hf_endpoint", "download_source"):
