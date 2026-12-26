@@ -1115,8 +1115,11 @@ def test_a_download_of_a_mixed_repository_leaves_out_its_gguf_files(tmp_path, mo
 
 def test_a_plan_with_the_ladder_starts_no_probe_and_is_kept(cache, tmp_path, monkeypatch):
     """POST /api/plan with "probe": false starts no probe; with "ladder" it gives the KV cache tokens of each stream
-    count; the same request again gets the kept answer (no new plan). POST /api/probe (a user's click) starts the
+    count; the same request again gets the kept answer (no new plan of the requests: the panel's warm-up thread,
+    plan-warm, plans the models at the same time and does not count). POST /api/probe (a user's click) starts the
     probe, also after a failed one."""
+    import threading
+
     from fastapi.testclient import TestClient
 
     from seventy.panel import app as panel
@@ -1128,7 +1131,8 @@ def test_a_plan_with_the_ladder_starts_no_probe_and_is_kept(cache, tmp_path, mon
     runs, plans = [], []
     monkeypatch.setattr(planner.Probes, "run", lambda self, *a, **k: runs.append((a, k)))
     real = planner.plan
-    monkeypatch.setattr(planner, "plan", lambda *a, **k: plans.append(1) or real(*a, **k))
+    monkeypatch.setattr(planner, "plan", lambda *a, **k: (threading.current_thread().name != "plan-warm"
+                                                          and plans.append(1)) or real(*a, **k))
     with TestClient(panel.create_app("127.0.0.1", tmp_path / "home"), base_url=LOCAL) as c:
         path = next(m["path"] for m in c.get("/api/models").json() if m["name"] == MINICPM5)
         body = {"model": path, "gpus": [0, 1], "probe": False, "ladder": [1, 2, 8]}
