@@ -93,6 +93,7 @@ def test_the_loaders_take_the_mode_of_the_start_check(monkeypatch):
     the loader chooses), before the model loads; worker_main gives it on, and the engine's start gives the mode of
     its start check to rank 0 and to every worker process."""
     import inspect
+    import re
 
     from seventy.engine import engine, worker
     from seventy.model import qwen4_exp
@@ -115,7 +116,7 @@ def test_the_loaders_take_the_mode_of_the_start_check(monkeypatch):
     assert inspect.signature(worker.worker_main).parameters["ngram_mode"].default is None
     assert "ngram_mode=ngram_mode" in inspect.getsource(worker.worker_main)
     start = inspect.getsource(engine.Engine._start)
-    assert "ngram = _check_weights_fit(" in start and start.count("ngram_mode=ngram)") == 2
+    assert "ngram = _check_weights_fit(" in start and len(re.findall(r"ngram_mode=ngram\b", start)) == 2
 
 
 def test_the_catalog_rows_choose_the_mode_of_the_start():
