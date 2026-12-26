@@ -432,53 +432,58 @@ def test_the_drafter_takes_the_bytes_that_engine_starts_measured():
 
 
 CATALOG_STARTS = {
-    ("inkling-2-mini", 1, 0.0, 32): (102_224, 0),
-    ("inkling-2-mini", 2, 0.0, 32): (1_667_984, 0),
-    ("inkling-2-mini", 3, 0.0, 32): (2_777_648, 0),
-    ("inkling-2-mini", 4, 0.0, 32): (4_858_688, 137_363_456),
-    ("inkling-2-mini-nvfp4", 1, 0.0, 32): (328_656, 0),
-    ("inkling-2-mini-nvfp4", 2, 0.0, 32): (1_907_488, 0),
-    ("inkling-2-mini-q4", 1, 0.0, 32): (318_112, 0),
-    ("inkling-2-mini-q4", 2, 0.0, 32): (1_900_032, 0),
-    ("inkling-2-mini-q4", 3, 0.0, 32): (3_033_456, 0),
-    ("inkling-2-mini-q4", 4, 0.0, 32): (5_158_512, 0),
-    ("inkling-2-mini-q4km", 1, 0.0, 32): (315_120, 0),
-    ("minicpm5-15b", 1, 0.0, 32): (39_872, 0),
-    ("minicpm5-15b", 2, 0.0, 32): (2_124_128, 0),
-    ("minicpm5-15b", 3, 0.0, 32): (2_810_736, 0),
-    ("minicpm5-15b", 4, 0.0, 32): (3_175_792, 0),
-    ("minicpm5-15b-q4", 1, 0.0, 32): (1_369_008, 0),
-    ("minicpm5-15b-q8", 1, 0.0, 32): (907_840, 0),
-    ("minicpm5-1b-q8", 1, 0.0, 32): (2_500_416, 0),
-    ("minicpm5-2b-q8", 1, 0.0, 32): (1_270_944, 0),
-    ("nano", 1, 0.75, 32): (248_592, 0),
-    ("nano", 2, 0.25, 32): (712_144, 0),
-    ("nano", 3, 0.0, 32): (1_465_504, 0),
-    ("nano", 4, 0.0, 32): (2_375_408, 137_363_456),
+    ("inkling-2-mini", 1, 0.0, 32): (91_760, 0),
+    ("inkling-2-mini", 2, 0.0, 32): (1_629_696, 0),
+    ("inkling-2-mini", 3, 0.0, 32): (2_735_952, 0),
+    ("inkling-2-mini", 4, 0.0, 32): (4_778_048, 0),
+    ("inkling-2-mini-nvfp4", 1, 0.0, 32): (318_208, 0),
+    ("inkling-2-mini-nvfp4", 2, 0.0, 32): (1_859_280, 0),
+    ("inkling-2-mini-q4", 1, 0.0, 32): (307_408, 0),
+    ("inkling-2-mini-q4", 2, 0.0, 32): (1_851_344, 0),
+    ("inkling-2-mini-q4", 3, 0.0, 32): (2_957_936, 0),
+    ("inkling-2-mini-q4", 4, 0.0, 32): (5_032_240, 0),
+    ("inkling-2-mini-q4km", 1, 0.0, 32): (304_176, 0),
+    ("minicpm5-15b", 1, 0.0, 32): (33_712, 0),
+    ("minicpm5-15b", 2, 0.0, 32): (2_069_344, 0),
+    ("minicpm5-15b", 3, 0.0, 32): (2_740_640, 0),
+    ("minicpm5-15b", 4, 0.0, 32): (3_098_880, 0),
+    ("minicpm5-15b-q4", 1, 0.0, 32): (1_363_712, 0),
+    ("minicpm5-15b-q8", 1, 0.0, 32): (903_968, 0),
+    ("minicpm5-1b-q8", 1, 0.0, 32): (2_497_280, 0),
+    ("minicpm5-2b-q8", 1, 0.0, 32): (1_267_920, 0),
+    ("nano", 1, 0.75, 32): (291_248, 0),
+    ("nano", 2, 0.25, 32): (592_944, 0),
+    ("nano", 3, 0.0, 32): (1_388_112, 0),
+    ("nano", 4, 0.0, 32): (2_311_600, 0),
     ("nano-mxfp4", 2, 0.25, 32): (1_070_608, 0),
     ("nano-mxfp4", 3, 0.0, 32): (1_697_440, 0),
-    ("nano-mxfp4", 4, 0.0, 32): (2_552_304, 137_363_456),
+    ("nano-mxfp4", 4, 0.0, 32): (2_553_904, 0),
     ("nano-ud-iq2", 1, 0.25, 32): (554_432, 0),
     ("nano-ud-iq2", 2, 0.0, 32): (2_305_392, 0),
     ("nano-ud-iq2", 3, 0.0, 32): (3_171_312, 0),
-    ("nano-ud-iq2", 4, 0.0, 32): (3_651_632, 137_363_456),
+    ("nano-ud-iq2", 4, 0.0, 32): (3_651_632, 131 << 20),
     ("nano-ud-q3", 2, 0.3, 32): (1_471_952, 0),
     ("nano-ud-q3", 3, 0.0, 32): (1_849_344, 0),
-    ("nano-ud-q3", 4, 0.0, 32): (2_671_680, 137_363_456),
-    ("qwen4-35b-a3b-nvfp4", 1, 0.0, 32): (282_528, 0), ("qwen4-35b-a3b-nvfp4", 2, 0.0, 32): (2_547_056, 0),
-    ("qwen4-35b-a3b-nvfp4", 4, 0.0, 32): (6_580_752, 0), ("qwen4-35b-a3b", 1, 0.0, 32): (297_008, 0),
-    ("qwen4-35b-a3b", 2, 0.0, 32): (2_451_424, 0), ("qwen4-35b-a3b", 4, 0.0, 32): (6_212_336, 0),
-    ("27b", 1, 0.0, 32): (103_344, 0), ("27b", 2, 0.0, 32): (958_800, 0), ("27b", 3, 0.0, 32): (1_183_776, 0),
+    ("nano-ud-q3", 4, 0.0, 32): (2_671_680, 131 << 20),
+    ("qwen4-35b-a3b-nvfp4", 1, 0.0, 32): (282_528, 0),
+    ("qwen4-35b-a3b-nvfp4", 2, 0.0, 32): (2_547_056, 0),
+    ("qwen4-35b-a3b-nvfp4", 4, 0.0, 32): (6_580_752, 0),
+    ("qwen4-35b-a3b", 1, 0.0, 32): (297_008, 0),
+    ("qwen4-35b-a3b", 2, 0.0, 32): (2_451_424, 0),
+    ("qwen4-35b-a3b", 4, 0.0, 32): (6_212_336, 0),
+    ("27b", 1, 0.0, 32): (103_344, 0),
+    ("27b", 2, 0.0, 32): (958_800, 0),
+    ("27b", 3, 0.0, 32): (1_183_776, 0),
     ("27b", 4, 0.0, 32): (2_744_112, 0),
 }
 """KV tokens per GPU of engine starts with the catalog's settings (the default drafter, 8 streams, the model's
 context) and the memory that another program held on one of their GPUs (bytes), by (catalog key, GPUs, share of
-experts in host memory, GPU memory GiB): the 2026-12-22 starts of the 2.1.0 engine of every recommended build of
-Mistral 5 Nano, Inkling 2 Mini and MiniCPM5 on V100-SXM2 32 GB, the 2026-12-25 starts of Qwen4-35B-A3B NVFP4 with
-RadixArk's DFlash2, UD-Q4_K_XL with its MTP file and Qwen3.8 27B QUASAR NVFP4 with incoai's DFlash2 (FIRST_PLAN_STARTS
-of test_panel_families), and the 2026-12-23 start of Mistral's Nano checkpoint on one V100 32 GB with 75 % of the
-experts in host memory and the dense weights as FP16 copies of their masters (the default; the 2026-12-22 Nano starts
-kept them in FP8 blocks)."""
+experts in host memory, GPU memory GiB), on V100-SXM2 32 GB: the 2026-12-26 starts of the 2.1.0 engine of every
+recommended build of Inkling 2 Mini and MiniCPM5 and of Mistral's Nano checkpoint (1 to 4 GPUs) and its MXFP4 build
+on 4 GPUs, the dense weights of Nano as FP16 copies of their masters (the default); the 2026-12-22 starts of the other
+Nano builds (the dense weights in FP8 blocks); the 2026-12-25 starts of Qwen4-35B-A3B NVFP4 with RadixArk's DFlash2,
+UD-Q4_K_XL with its MTP file and Qwen3.8 27B QUASAR NVFP4 with incoai's DFlash2 (FIRST_PLAN_STARTS of
+test_panel_families)."""
 
 RESERVE_SLACK = {"inkling2": (0.26, 0.07), "minicpm5": (0.04, 0.04), "nemochonk": (0.2, 0.2), "qwen": (0.1, 0.1)}
 """The most that the reserve estimate may exceed the measured reserve (GiB, on one GPU and on more), as the tests of

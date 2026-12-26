@@ -1662,7 +1662,8 @@ DATA = Path(__file__).parent / "data"
 
 
 def _probe_data(name: str) -> dict:
-    """A probe of tests/data (seventy.probe of 2026-12-22, probe version 2) with the current memory.PROBE_VERSION
+    """A probe of tests/data (seventy.probe of 2026-12-22, probe version 2; Mistral 5 Nano's of 2026-12-26, probe
+    version 5) with the current memory.PROBE_VERSION
     and the version of the seventy package. Probe version 3 changed only the experts of the FP8 and MXFP8 layers,
     which it counts as movable. These probes have no FP8 layers; Inkling's MXFP8 layers count no movable experts
     here, which plans without experts in host memory do not read. Probe version 4 counts the workspaces that the
@@ -1689,13 +1690,13 @@ def test_the_probe_fixtures_count_for_every_seventy_version(monkeypatch, tmp_pat
 INKLING_PROBE_1 = _probe_data("probe_inkling_2_mini_1gpu.json")
 """seventy.probe of Inkling-2-Mini on one GPU with the MTP drafter (2026-12-22: the loader with the vision tower)."""
 NANO_PROBE_3 = _probe_data("probe_nano_3gpu.json")
-"""seventy.probe of Mistral 5 Nano for 3 GPUs with the MTP drafter (2026-12-22)."""
+"""seventy.probe of Mistral 5 Nano for 3 GPUs with the MTP drafter (2026-12-26, probe version 5)."""
 
 
 @pytest.mark.parametrize("repo, probe, settings, engine_tokens, reserve, weights, state", [
     (INKLING, INKLING_PROBE_1, {"gpus": [0]}, 211_936, 3_068_089_856, 23_785_383_936, 3_080_059_541),
-    (NANO, NANO_PROBE_3, {"gpus": [0, 1, 2], "draft_model": "mtp"}, 1_465_504, 2_440_797_696, 21_290_451_968,
-     326_933_541),
+    (NANO, NANO_PROBE_3, {"gpus": [0, 1, 2], "draft_model": "mtp"},
+     1_388_112, 2_192_363_008, 21_754_817_024, 326_933_541),
 ])
 def test_a_first_plan_does_not_promise_more_kv_cache_than_the_engine_had(repo, probe, settings, engine_tokens,
                                                                          reserve, weights, state, tmp_path):
@@ -1703,8 +1704,8 @@ def test_a_first_plan_does_not_promise_more_kv_cache_than_the_engine_had(repo, p
     the plan's range (the most and the least memory outside the weights of measured starts), and with the estimated
     reserve the plan gives no more than the engine; the slack is the probe estimate's error against the start's
     weights and state and two blocks. Starts of seventy 2.1.0 with the default settings (GET /info): Inkling 2 Mini
-    on one GPU without a drafter, Mistral 5 Nano on 3 GPUs with its MTP layer; probes of 2026-12-22. A probe of
-    another seventy version does not count (Probes.get)."""
+    on one GPU without a drafter (with its probe of 2026-12-22), Mistral 5 Nano on 3 GPUs with its MTP layer (start and
+    probe of 2026-12-26). A probe of another seventy version does not count (Probes.get)."""
     model = str(snapshot(repo))
     probes = planner.Probes(tmp_path)
     probes.path.write_text(json.dumps({planner.Probes.key(model, len(settings["gpus"])): probe}))
@@ -1737,22 +1738,22 @@ def folder(env: str, repo: str | None = None) -> Path:
 
 FIRST_PLAN_STARTS = [
     ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), (INKLING_DFLASH2, "SEVENTY_TEST_INKLING_DFLASH2"), 1, 0.0,
-     102_224, 3_361_691_136, 24_956_321_792, 0, 3_128_309_702),
+     91_760, 3_534_309_376, 24_956_321_792, 0, 3_128_309_702),
     ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), (INKLING_DFLASH2, "SEVENTY_TEST_INKLING_DFLASH2"), 2, 0.0,
-     1_667_984, 3_129_940_992, 13_224_565_760, 0, 2_584_948_403),
+     1_629_696, 3_239_644_672, 13_224_565_760, 0, 2_584_948_403),
     ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), (INKLING_DFLASH2, "SEVENTY_TEST_INKLING_DFLASH2"), 3, 0.0,
-     2_777_648, 3_106_872_320, 9_434_575_360, 0, 2_791_191_909),
+     2_735_952, 3_218_673_152, 9_434_575_360, 0, 2_706_610_336),
     ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), (INKLING_DFLASH2, "SEVENTY_TEST_INKLING_DFLASH2"), 4, 0.0,
-     4_858_688, 3_100_580_864, 7_358_681_600, 131, 1_876_322_085),
+     4_778_048, 3_208_469_504, 7_358_681_600, 0, 1_876_322_085),
     ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), None, 1, 0.0, 211_936, 3_068_089_856, 23_785_383_936, 0, 3_080_059_541),
     ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), None, 2, 0.0, 1_824_928, 2_871_991_296, 12_528_861_696, 0, 2_555_103_628),
-    ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), None, 4, 0.0, 5_186_016, 2_871_991_296, 6_900_594_688, 131,
-     1_527_588_645),
-    ((NANO, "SEVENTY_TEST_NANO_MODEL"), "mtp", 4, 0.0, 2_375_408, 2_419_824_640, 16_011_769_856, 131, 245_194_917),
-    ((NANO, "SEVENTY_TEST_NANO_MODEL"), "mtp", 3, 0.0, 1_465_504, 2_440_797_696, 21_290_451_968, 0, 326_933_541),
-    ((NANO, "SEVENTY_TEST_NANO_MODEL"), "mtp", 2, 0.25, 712_144, 2_438_700_544, 25_587_139_584, 0, 490_389_669),
-    ((NANO, "SEVENTY_TEST_NANO_MODEL"), None, 4, 0.0, 2_823_904, 2_398_853_120, 15_418_935_296, 131, 245_194_917),
-    ((NANO, "SEVENTY_TEST_NANO_MODEL"), "mtp", 1, 0.8, 839_024, 2_501_618_176, 24_329_570_816, 0, 832_176_268),
+    ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), None, 4, 0.0,
+     5_186_016, 2_871_991_296, 6_900_594_688, 131, 1_527_588_645),
+    ((NANO, "SEVENTY_TEST_NANO_MODEL"), "mtp", 4, 0.0, 2_375_216, 2_171_389_952, 16_009_279_488, 0, 245_194_917),
+    ((NANO, "SEVENTY_TEST_NANO_MODEL"), "mtp", 3, 0.0, 1_468_880, 2_192_363_008, 21_287_124_992, 0, 326_933_541),
+    ((NANO, "SEVENTY_TEST_NANO_MODEL"), "mtp", 2, 0.25, 701_952, 2_196_557_312, 25_582_174_208, 0, 490_389_669),
+    ((NANO, "SEVENTY_TEST_NANO_MODEL"), None, 4, 0.0, 2_862_688, 2_154_621_440, 15_416_444_928, 0, 245_194_917),
+    ((NANO, "SEVENTY_TEST_NANO_MODEL"), "mtp", 1, 0.8, 888_784, 2_257_574_400, 24_319_621_632, 0, 861_896_849),
     ((None, "SEVENTY_TEST_QWEN4_NVFP4"), (None, "SEVENTY_TEST_QWEN4_DFLASH2"), 1, 0.0,
      282_528, 2_338_331_136, 25_938_263_040, 0, 1_301_779_301),
     ((None, "SEVENTY_TEST_QWEN4_NVFP4"), (None, "SEVENTY_TEST_QWEN4_DFLASH2"), 2, 0.0,
@@ -1773,20 +1774,22 @@ FIRST_PLAN_STARTS = [
 ]
 """Engine starts with the default settings on V100-SXM2 32 GB (NVML: 32 GiB, 274 MiB of it reserved): (model, drafter,
 GPUs, share of experts in host memory, KV tokens per GPU, the measured reserve, the weights and drafter on the first
-GPU, MiB that another program held on GPU 0 then, the state slots' bytes). Starts of seventy 2.1.0 (2026-12-22): Inkling
-2 Mini with and without incoai's DFlash2 drafter, Mistral 5 Nano with and without its MTP layer (on one GPU with 80 %
-of the experts in host memory: a start of the same code on 2026-12-22, its dense weights in FP8 blocks); starts of
-2026-12-25 (the catalog's default settings and drafter, the KV cache in its default format): RadixArk's
+GPU, MiB that another program held on GPU 0 then, the state slots' bytes). Starts of seventy 2.1.0 (2026-12-26, the
+catalog's default settings): Inkling 2 Mini with incoai's DFlash2 drafter on 1 to 4 GPUs, Mistral 5 Nano with its MTP
+layer on 4, 3, 2 (25 % of the experts in host memory) and 1 GPU (80 %) and without a drafter on 4 GPUs, its dense
+weights in FP8 blocks (SEVENTY_NANO_FP8=1, as the rows' last field sets it); Inkling 2 Mini without a drafter on 1, 2
+and 4 GPUs (2026-12-22); starts of 2026-12-25 (the catalog's default settings and drafter, the KV cache in its default
+format): RadixArk's
 Qwen4-35B-A3B NVFP4 with its DFlash2 drafter and unsloth's UD-Q4_K_XL with the MTP layer in its model file on 1, 2 and
 4 GPUs, and Qwen3.8 27B QUASAR NVFP4 with incoai's DFlash2 drafter on 1 to 4 GPUs (before
 the count of its Gated DeltaNet and MLP layers, qwen.hybrid_layer_peak_bytes, the first plan gave 120,240 KV tokens on
 one GPU for the engine's 103,344: its reserve estimate was 0.82 GiB below the measured reserve).
 """
 FIRST_PLAN_MASTERS_STARTS = [
-    ((NANO, "SEVENTY_TEST_NANO_MODEL"), "mtp", 1, 0.8, 643_792, 2_501_618_176, 25_592_867_328, 0, 713_293_944),
+    ((NANO, "SEVENTY_TEST_NANO_MODEL"), "mtp", 1, 0.8, 672_864, 2_257_574_400, 25_582_918_144, 0, 713_293_944),
 ]
 """Starts as FIRST_PLAN_STARTS with the dense weights of Mistral 5 Nano as FP16 copies of their masters (the default;
-SEVENTY_NANO_FP8 unset or 0): one GPU, 80 % of the experts in host memory, the MTP layer (2026-12-22)."""
+SEVENTY_NANO_FP8 unset or 0): one GPU, 80 % of the experts in host memory, the MTP layer (2026-12-26)."""
 
 
 @pytest.mark.parametrize("model, drafter, gpus, offload, engine_tokens, reserve, weights, held, state, nano_fp8",

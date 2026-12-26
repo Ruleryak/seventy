@@ -1,6 +1,6 @@
 {
  "alpha": {
-  "dsa+moe": 3326976,
+  "dsa+moe": 0,
   "gdp": 0,
   "gdp+dense": 0,
   "gdp+moe": 3326976
@@ -103,7 +103,7 @@
    "experts.w2.weight_scale": 50331648
   }
  },
- "base": 1075937506,
+ "base": 1073730974,
  "count": {
   "dsa+moe": 8,
   "gdp": 8,
@@ -111,23 +111,23 @@
   "gdp+moe": 20
  },
  "experts": {
-  "dsa+moe": 574866432,
+  "dsa+moe": 571539456,
   "gdp": 0,
   "gdp+dense": 0,
   "gdp+moe": 574866432
  },
  "experts_per_rank": 171,
  "layer": {
-  "dsa+moe": 610727123,
-  "gdp": 41125947,
-  "gdp+dense": 67493204,
-  "gdp+moe": 637826128
+  "dsa+moe": 627735727,
+  "gdp": 41112706,
+  "gdp+dense": 91825810,
+  "gdp+moe": 645984501
  },
  "layers_built": 5,
- "mtp": 781375488,
+ "mtp": 820177408,
  "mtp_q2_0": 0,
- "seventy": "2.0.1",
+ "seventy": "2.1.0",
  "tp": 3,
- "version": 2,
+ "version": 5,
  "vision": 1200396568
 }
