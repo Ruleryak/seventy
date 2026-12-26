@@ -2520,20 +2520,21 @@ def checkpoint_bytes(path: str | Path) -> int:
     return total - host_table_bytes(path) + fp8_growth(path) if total else total
 
 
-def counted_bytes(path: str | Path, keep) -> int:
+def counted_bytes(path: str | Path, keep, vision: bool = True) -> int:
     """The bytes that checkpoint_bytes counts for the tensors whose names keep(name) accepts (safetensors names;
     GGUF names, of the model files and of the vision projector file): the files' bytes with their format terms
     (fp8_growth), or gguf_gpu_bytes of a GGUF folder (a vision projector at two bytes a value). Used for the tensors
-    that a family's loader keeps whole on every GPU (Family.weight_growth)."""
+    that a family's loader keeps whole on every GPU (Family.weight_growth). vision False: not the vision projector
+    file of a GGUF folder (its names, such as v.blk.0.attn_qkv.weight, can be like those of the model's layers)."""
     files = _shard_files(Path(path))
     if not files and any(Path(path).glob("*.gguf")):
         from .gguf import header, model_files, vision_file
 
         main, _ = model_files(path)
-        vision = vision_file(path)
+        projector = vision_file(path) if vision else None
         tensors = [(n, dims, kind) for f in main for n, dims, kind, _ in header(f).tensors if keep(n)]
         arch = header(main[0]).metadata.get("general.architecture") if main else None
-        tower = sum(2 * math.prod(dims) for n, dims, _, _ in header(vision).tensors if keep(n)) if vision else 0
+        tower = sum(2 * math.prod(dims) for n, dims, _, _ in header(projector).tensors if keep(n)) if projector else 0
         return gguf_gpu_bytes(tensors, gguf_tables_on_gpu(arch), gguf_fp16_names(arch),
                               gguf_float_layers_whole(arch), gguf_fp16_keep(arch))[0] + tower
     return _tensor_bytes(path, keep) + fp8_growth(path, keep)

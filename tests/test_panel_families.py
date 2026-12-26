@@ -2380,7 +2380,9 @@ def test_the_plan_and_the_engine_size_the_default_host_tier_by_one_rule(cache, m
 @pytest.mark.parametrize("variable, gpus, measured", [
     ("SEVENTY_TEST_FLASH_NEXT", 3, 26_833_323_520), ("SEVENTY_TEST_FLASH_NEXT", 4, 20_498_073_088),
     ("SEVENTY_TEST_QWEN4_NVFP4", 1, 24_877_007_360), ("SEVENTY_TEST_QWEN4_NVFP4", 2, 12_884_314_624),
-    ("SEVENTY_TEST_QWEN4_NVFP4", 3, 9_075_469_312), ("SEVENTY_TEST_QWEN4_NVFP4", 4, 6_982_844_928)])
+    ("SEVENTY_TEST_QWEN4_NVFP4", 3, 9_075_469_312), ("SEVENTY_TEST_QWEN4_NVFP4", 4, 6_982_844_928),
+    ("SEVENTY_TEST_QWEN4_GGUF", 1, 24_760_763_904), ("SEVENTY_TEST_QWEN4_GGUF", 2, 12_664_232_448),
+    ("SEVENTY_TEST_QWEN4_GGUF", 4, 6_666_606_592)])
 def test_the_qwen_weight_estimate_holds_the_fullest_gpu(variable, gpus, measured):
     """The weights estimate of a first plan (memory.weights_per_gpu without the MTP layer) holds the weights that
     starts measured on the first GPU (GET /info) and is at most 0.3 % above them, also where the split is not even
@@ -2388,8 +2390,13 @@ def test_the_qwen_weight_estimate_holds_the_fullest_gpu(variable, gpus, measured
     256 of 640 shared-expert columns on the first of 3 GPUs; its attention rows are FP8, one byte a value) and with
     the vision tower in FP16 (QwenFamily.vision_growth). Starts: Flash-Next FP4-Local on 3 V100s and Qwen4-35B-A3B
     NVFP4 on 3 (2026-12-23, MXFP8 weights with their block scales), Flash-Next on 4 (2026-12-23, MXFP8 weights then
-    with row scales: 25 MiB below the files) and Qwen4 on 1, 2 and 4 (2026-12-21). Before, the estimate was 245 and
-    39 MiB below Flash-Next on 3 and 4 GPUs and 129 MiB below Qwen4 on 3."""
+    with row scales: 25 MiB below the files), Qwen4 on 1, 2 and 4 (2026-12-21) and unsloth's Qwen4-35B-A3B
+    UD-Q4_K_XL with its MTP drafter on 1, 2 and 4 (2026-12-25; SEVENTY_TEST_QWEN4_GGUF: the model folder, the GGUF
+    headers are enough). Before, the estimate was 245 and 39 MiB below Flash-Next on 3 and 4 GPUs and 129 MiB below
+    Qwen4 on 3, and the UD-Q4_K_XL build was 0.6 and 102.7 MiB below on 1 and 2 GPUs and 101.6 MiB above on 4 (its
+    Q8_0 hyper-connections counted as FP16 copies, the MLP of its vision projector file in the split of the layers,
+    the Gated DeltaNet convolution and the norms in FP32, the hyper-connections' workspace: QwenFamily.weight_growth,
+    gguf_hc_bytes)."""
     import os
 
     folder = os.environ.get(variable)
@@ -2400,3 +2407,24 @@ def test_the_qwen_weight_estimate_holds_the_fullest_gpu(variable, gpus, measured
     estimate = (memory.weights_per_gpu(cfg, total, gpus, folder) - memory.unloaded_bytes(cfg, folder) // gpus
                 - memory.mtp_layer_bytes(cfg, folder) // gpus)
     assert measured <= estimate <= measured * 1.003, (estimate - measured) / 2**20
+
+
+@pytest.mark.parametrize("gpus, weights, drafter", [(1, 24_760_763_904, 624_641_536),
+                                                     (2, 12_664_232_448, 337_364_480),
+                                                     (4, 6_666_606_592, 197_314_560)])
+def test_the_qwen4_gguf_estimate_with_its_mtp_layer_holds_the_fullest_gpu(gpus, weights, drafter):
+    """The weights estimate of a first plan with the MTP drafter (memory.start_weights) holds the weights and the
+    drafter that starts of unsloth's Qwen4-35B-A3B UD-Q4_K_XL with its MTP layer measured on the first GPU (GET /info,
+    2026-12-25) and is at most 0.3 % above them: the MTP layer of the model files (its hyper-connections in FP16, its
+    input projections fc_embedding and fc_hidden in FP16 on every GPU, the unit weights of its embedding add). Before,
+    the drafter was 10.8, 13.6 and 15.3 MiB below on 1, 2 and 4 GPUs. SEVENTY_TEST_QWEN4_GGUF: the model folder (the
+    GGUF headers are enough)."""
+    import os
+
+    folder = os.environ.get("SEVENTY_TEST_QWEN4_GGUF")
+    if not folder:
+        pytest.skip("set SEVENTY_TEST_QWEN4_GGUF to the model folder")
+    cfg = load_config(folder)
+    total, _ = memory.offload_split(folder, cfg, gpus, 0.0)
+    estimate = memory.start_weights(cfg, total, gpus, folder, True)
+    assert weights + drafter <= estimate <= (weights + drafter) * 1.003, (estimate - weights - drafter) / 2**20

@@ -26,14 +26,13 @@ import torch
 
 from ..checkpoint import Checkpoint
 from ..engine.step import StepInput
+from ..families.qwen import MTP_EXP_ROWS as MTP_ROWS
 from ..parallel import SINGLE, Parallel
 from .layers import Linear, Source
 from .mtp import MtpConfig, MtpDrafter, _nvfp4_head
 from .qwen4_exp import STREAMS, ExpLayer, HyperConnection, _grouped_norm_weight, grouped_rms_norm
 
 
-MTP_ROWS = 16384
-"""Most rows of one MTP pass on the GPU (the unit weights of the embedding add, made before any graph capture)."""
 QWEN4_FIRST_MTP = "27ca066f3e11de6300695f95b65ffb86dc227d2f4e2d0b15920e50d5a5dc5366"
 """sha256 of the FP32 values of mtp.pre_fc_norm_embedding.weight in the first MTP layer of Qwen4-35B-A3B
 (2026-12-03): the same in the BF16, FP8, RadixArk NVFP4 and unsloth GGUF files of that date. Qwen replaced the layer

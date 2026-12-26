@@ -18,6 +18,10 @@ file. SEVENTY_HC_Q8=0: FP16 copies. Qwen4-35B-A3B UD-Q4_K_XL with the MTP drafte
 copies: 6.6 % more KV tokens, the same step time at 1 and 2 streams and 3.8 to 6.7 % less at 4 to 16 streams, the
 same prompt time."""
 
+MTP_EXP_ROWS = 16384
+"""Most rows of one MTP pass of a Qwen4-Exp model on the GPU (model.mtp_exp.MTP_ROWS: the unit weights of the
+embedding add, FP32 [rows, hc_count] on every GPU, made before any graph capture)."""
+
 IDX_RING = 32
 """The raw indexer keys of the last IDX_RING tokens that each attention layer of a Qwen4-Exp model keeps per state
 slot (csrc/qsa.cu, qsa_pool)."""
@@ -360,6 +364,82 @@ class QwenFamily(Family):
         inside = self._nextn_inside(path)
         return gguf_gpu_bytes(inside, False, self.gguf_fp16_names, fp16_keep=self.gguf_fp16_keep)[0] if inside else 0
 
+    def _gguf_mtp_layer(self, path) -> list:
+        """The tensors (name, dims, type) of the MTP layer that gguf.GGUFCheckpoint loads from a GGUF folder: the
+        block inside the model files (_nextn_inside), else the last block of the first MTP file, without the block's
+        own embedding table and output head; [] without one."""
+        from ..gguf import header, model_files
+
+        inside = self._nextn_inside(path)
+        files = model_files(path)[1] if not inside else []
+        if inside or not files:
+            return inside
+        h = header(files[0])
+        arch = h.metadata.get("general.architecture")
+        block = f"blk.{int(h.metadata[f'{arch}.block_count']) - 1}."
+        own = ("nextn.embed_tokens.weight", "nextn.shared_head_head.weight")
+        return [(name, dims, kind) for name, dims, kind, _ in h.tensors
+                if name.startswith(block) and not name.endswith(own)]
+
+    def gguf_hc_bytes(self, cfg, path, mtp: bool = False) -> tuple[int, int] | None:
+        """(GPU bytes that each GPU keeps of the hyper-connections' weights, the bytes of them that
+        memory.checkpoint_bytes and the MTP layer's count hold) of a Qwen4-Exp GGUF folder (with mtp, the MTP layer's
+        two and its mixer too); None for other folders and without a folder. Each GPU keeps all of them
+        (model.qwen4_exp.HyperConnection): in Q8_0 (HC_Q8) when all weights of the hyper-connection are Q8_0 in the
+        file, as memory.gguf_gpu_bytes counts them; else in FP16, the first product's rows (mix rows, then injection
+        rows) padded to 8. The MTP layer's two hyper-connections stay in FP16 when the file has their mix and
+        injection rows in one tensor (gguf.GGUFCheckpoint reads it in slices). Unsloth's Qwen4-35B-A3B UD-Q4_K_XL
+        (80 Q8_0 hyper-connections, the output mixer in Q8_0): 0.364 GB on each GPU, the FP16 count 0.690 GB."""
+        from ..config import is_gguf_folder
+        from ..gguf import header, model_files
+        from ..memory import gguf_gpu_bytes
+
+        e = cfg.text.exp
+        if e is None or path is None or not is_gguf_folder(path):
+            return None
+        main = model_files(path)[0]
+        if not main:
+            return None
+        width, rank = cfg.text.hidden_size * e.hc_count, e.hc_lowrank
+        layers = cfg.text.num_layers
+        block = re.compile(r"^blk\.(\d+)\.hc_(attn|ffn)_(down_inject|down|inject|up)\.weight$")
+        mixer = re.compile(r"^(output_hc_|blk\.\d+\.nextn\.hc_head_)(down|up)\.weight$")
+        sources = [(False, [(n, dims, kind) for f in main for n, dims, kind, _ in header(f).tensors])]
+        if mtp:
+            sources.append((True, self._gguf_mtp_layer(path)))
+        groups: dict[tuple, list] = {}
+        for in_mtp, tensors in sources:
+            for name, dims, kind in tensors:
+                b, m = block.match(name), mixer.match(name)
+                if b and (in_mtp or int(b.group(1)) < layers):
+                    groups.setdefault((in_mtp, b.group(1), b.group(2)), []).append((name, dims, kind, b.group(3)))
+                elif m and in_mtp == m.group(1).startswith("blk."):
+                    groups.setdefault((in_mtp, None, "mixer"), []).append((name, dims, kind, m.group(2)))
+        kept = counted = 0
+        for (in_mtp, _, branch), parts in groups.items():
+            count = gguf_gpu_bytes([p[:3] for p in parts], False, self.gguf_fp16_names,
+                                   fp16_keep=self.gguf_fp16_keep)[0]
+            q8 = HC_Q8 and all(p[2] == "Q8_0" for p in parts) and not (
+                in_mtp and any(p[3] == "down_inject" for p in parts))
+            first = rank + (e.hc_count if branch != "mixer" else 0)
+            kept += count if q8 else (-(-first // 8) * 8 + rank) * width * 2
+            counted += count
+        return kept, counted
+
+    def mtp_fc_bytes(self, path, default: int) -> int:
+        """The bytes that the counts of the weights (memory.checkpoint_bytes, the MTP layer's) hold of the input
+        projections of a Qwen4-Exp MTP layer (fc_embedding and fc_hidden; llama.cpp's eh_proj): from the files of a
+        folder (a GGUF folder: as memory.gguf_gpu_bytes counts them), else default."""
+        from ..config import is_gguf_folder
+        from ..memory import counted_bytes, gguf_gpu_bytes
+
+        if path is None:
+            return default
+        if is_gguf_folder(path):
+            fc = [t for t in self._gguf_mtp_layer(path) if t[0].endswith(".nextn.eh_proj.weight")]
+            return gguf_gpu_bytes(fc, False, self.gguf_fp16_names, fp16_keep=self.gguf_fp16_keep)[0] if fc else default
+        return counted_bytes(path, lambda n: n in ("mtp.fc_embedding.weight", "mtp.fc_hidden.weight")) or default
+
     def activation_bytes(self, cfg, rows: int, tp: int = 1, gguf: bool = False) -> int:
         """The buffers of the tiled GGUF expert kernel of a mixture-of-experts model with GGUF experts
         (memory.moe_gguf_pair_bytes); 0 otherwise. Qwen4-35B-A3B UD-Q4_K_XL with its MTP file on one GPU measured a
@@ -394,11 +474,17 @@ class QwenFamily(Family):
         the shared expert's gate for the decode product (moe.MoE.use_fp16_gates: rows padded to 32); the fullest
         GPU's part beyond an equal share where the split is not even (uneven_bytes); the vision tower as the GPUs keep
         it (vision_growth); and for Qwen4-Exp models each attention layer's indexer projection and its FP16 copy
-        (qwen4_exp.QSAIndexer.proj16), the hyper-connections (packed with their injection rows padded to 8) and the
-        n-gram embedding's key and value projections; with mtp the MTP layer's too. Measured weights of rank 0:
-        Qwen4-35B-A3B NVFP4 on 1 / 2 / 4 GPUs 24.877 / 12.884 / 6.983 GB, the estimate within 0.3 %; on 3 GPUs
-        Qwen4 9.075 GB and Qwen3.8 Flash-Next FP4 26.833 GB, the estimate 2 MiB above (before the uneven split and
-        the vision tower, 129 and 245 MiB below)."""
+        (qwen4_exp.QSAIndexer.proj16), the hyper-connections (packed with their injection rows padded to 8; the
+        Q8_0 ones of a GGUF folder in Q8_0: gguf_hc_bytes), their norms in FP32 (the files count 2 bytes a value)
+        and workspace (hc_work_bytes), the n-gram embedding's key and value projections and norms (FP32), and
+        EXP_SMALL_BYTES; with mtp the MTP layer's too, its two input projections (mtp_exp.ExpMtpDrafter:
+        fc_embedding and fc_hidden, FP16 on every GPU; mtp_fc_bytes), its input norms (FP32) and the unit weights of
+        its embedding add (MTP_EXP_ROWS). Measured weights of rank 0: Qwen4-35B-A3B NVFP4 on 1 / 2 / 4 GPUs 24.877
+        / 12.884 / 6.983 GB, the estimate within 0.3 %; on 3 GPUs Qwen4 9.075 GB and Qwen3.8 Flash-Next FP4 26.833
+        GB, the estimate 2 MiB above (before the uneven split and the vision tower, 129 and 245 MiB below); unsloth's
+        Qwen4-35B-A3B UD-Q4_K_XL on 1 / 2 / 4 GPUs 24.761 / 12.664 / 6.667 GB, the estimate 0.7 to 0.9 MiB above
+        (before the Q8_0 hyper-connections and the vision projector's names, 0.6 and 103 MiB below on 1 and 2 GPUs
+        and 102 MiB above on 4)."""
         t, fp16 = cfg.text, 2
         layers = t.num_layers + (1 if mtp else 0)
         attention = sum(1 for k in t.layer_types if k == "full_attention") + (1 if mtp else 0)
@@ -413,13 +499,22 @@ class QwenFamily(Family):
             proj = (e.indexer_heads + e.indexer_kv_heads) * e.indexer_head_dim * t.hidden_size * fp16
             out += attention * (2 * proj - proj // tp)
             width = t.hidden_size * e.hc_count
-            stored = 2 * e.hc_lowrank * width * fp16 + e.hc_count * width * fp16
-            blocks = 2 * layers
-            mixers = 1 + (1 if mtp else 0)
-            kept = blocks * (2 * e.hc_lowrank + 8) * width * fp16 + mixers * 2 * e.hc_lowrank * width * fp16
-            out += kept - (blocks * stored + mixers * 2 * e.hc_lowrank * width * fp16) // tp
+            hc = self.gguf_hc_bytes(cfg, path, mtp)
+            if hc is None:
+                stored = 2 * e.hc_lowrank * width * fp16 + e.hc_count * width * fp16
+                blocks = 2 * layers
+                mixers = 1 + (1 if mtp else 0)
+                hc = (blocks * (2 * e.hc_lowrank + 8) * width * fp16 + mixers * 2 * e.hc_lowrank * width * fp16,
+                      blocks * stored + mixers * 2 * e.hc_lowrank * width * fp16)
+            out += hc[0] - hc[1] // tp
             ple = (width * e.ple_embed_dim + e.ple_embed_dim ** 2) * fp16 * len(e.ple_layers)
             out += ple - ple // tp
+            norms = (2 * layers + 1 + (1 if mtp else 0) + 3 * len(e.ple_layers)) * width
+            norms += t.hidden_size + width if mtp else 0
+            out += 2 * norms * fp16 - norms * fp16 // tp + hc_work_bytes(cfg) + EXP_SMALL_BYTES
+            if mtp:
+                fc = 2 * t.hidden_size * t.hidden_size * fp16
+                out += fc - self.mtp_fc_bytes(path, fc) // tp + MTP_EXP_ROWS * e.hc_count * 4
         if mtp and path is not None:
             out += self.mtp_drafter_growth(cfg, path, tp)
         return out
@@ -466,17 +561,20 @@ class QwenFamily(Family):
         attention layers' query, key, value and output projections by the GPU's heads (split.head_split, narrowed
         as model.qwen3_5.AttentionLayer narrows it: with fewer KV heads than GPUs, a GPU of a Qwen4-Exp model
         computes all query heads of its KV head), the Gated DeltaNet projections by the GPU's key heads and value
-        heads (head_split of the value heads over the key heads; the convolution in FP32), the routed experts
+        heads (head_split of the value heads over the key heads; the convolution in FP32, also on one GPU: the
+        files count 2 bytes a value), the routed experts
         (split.balanced: 171 of 512 on 3 GPUs; memory.routed_expert_bytes), the columns of the shared expert and of
         the dense MLP (split.MLP_ALIGN units) and the rows of the output head and the embedding (split.VOCAB_ALIGN
-        units). Without mtp, not the MTP layer's tensors. Without a folder (the catalog), from the shapes at 2 bytes
+        units). Without mtp, not the MTP layer's tensors. Not the vision tower (vision_growth; the names of a GGUF
+        vision projector file are like those of the layers: Qwen4-35B-A3B's ffn_up, ffn_down and attn_qkv, 0.75 GB,
+        counted 0.27 GB below the GPU's share on 2 GPUs). Without a folder (the catalog), from the shapes at 2 bytes
         a value, the routed experts from routed when given. Qwen3.8 Flash-Next FP4 on 3 GPUs: 0.15 GiB (experts
         42 MiB, Gated DeltaNet 62 MiB, attention 52 MiB, shared expert 16 MiB)."""
         from ..split import MLP_ALIGN, VOCAB_ALIGN, balanced, head_split
 
-        if tp == 1:
-            return 0
         t = cfg.text
+        if tp == 1 and not t.gdn_v_heads:
+            return 0
         h, d = t.hidden_size, t.head_dim
         ks, vs = t.gdn_key_size, t.gdn_value_size
         if path is not None:
@@ -485,7 +583,7 @@ class QwenFamily(Family):
             skip = () if mtp else tuple(self.mtp_prefixes)
             nextn = set() if mtp else {name for name, _, _ in self._nextn_inside(path)}
             files = {part: counted_bytes(path, lambda n, rx=rx: rx.search(n) is not None and n not in nextn
-                                         and not (skip and n.startswith(skip)))
+                                         and not (skip and n.startswith(skip)), vision=False)
                      for part, rx in SPLIT_PARTS.items()}
             experts = routed_expert_bytes(path) if t.is_moe else 0
             if mtp and t.is_moe:
@@ -502,6 +600,8 @@ class QwenFamily(Family):
                      "shared": 2 * mlp * 3 * h * t.shared_expert_intermediate_size if t.is_moe else 0,
                      "dense": 0 if t.is_moe else 2 * mlp * 3 * h * t.intermediate_size}
             experts = (routed or 2 * mlp * t.num_experts * 3 * h * t.moe_intermediate_size) if t.is_moe else 0
+        if tp == 1:
+            return files["gdn_conv"]
         qkv = 2 * ks + vs
         sizes = (("shared", t.shared_expert_intermediate_size), ("dense", t.intermediate_size))
 
@@ -528,7 +628,7 @@ class QwenFamily(Family):
                 out += experts * (e1 - e0) / t.num_experts
             return out
 
-        even = sum(files.values()) + files["gdn_conv"] + experts
+        even = sum(files.values()) + experts
         return int(max(extra(rank) for rank in range(tp)) - even / tp)
 
     def vision_growth(self, cfg, path, tp: int = 1) -> int:
@@ -610,6 +710,36 @@ def gdn_rule_bytes(cfg, rows: int, heads: int) -> int:
     dk, dv = t.gdn_k_dim, t.gdn_v_dim
     chunks = -(-rows // GDN_CHUNK)
     return heads * (chunks * GDN_CHUNK * (4 * dk + 2 * dv + GDN_CHUNK) + chunks * dk * dv) * 2
+
+
+HC_TILE = 1024
+"""Weight columns per tile of the sliced first product of a hyper-connection (csrc/hyper.cu kHcTileNarrow)."""
+HC_MMA_SLICE = 512
+"""Weight columns per slice of the first product of a Q8_0 hyper-connection on tensor cores (csrc/hyper.cu
+kHcMmaSlice)."""
+HC_MMA_ROWS = 128
+"""Most rows of one launch of that product (ops.kernels.HC_MMA_ROWS)."""
+
+
+def hc_work_bytes(cfg) -> int:
+    """GPU bytes on each GPU of the workspace and the counters of the hyper-connections of a Qwen4-Exp model
+    (ops.kernels.hc_split_work: one for all hyper-connections of a GPU, for the first product of the mix and injection
+    rows over hc x hidden values): the most of csrc/hyper.cu seventy_hc_split_workspace and
+    seventy_hc_q8_mma_workspace, and at least 64 counters. Qwen4-35B-A3B: 2.36 MB; Flash-Next: 3.6 MB."""
+    e = cfg.text.exp
+    rows, k = e.hc_lowrank + e.hc_count, cfg.text.hidden_size * e.hc_count
+    groups = -(-rows // 8)
+    split = groups * (k // HC_TILE) * 72 * 4 + groups * 4
+    mma = -(-rows // 32) * (k // HC_MMA_SLICE) * (HC_MMA_ROWS // 8) * 256 * 4
+    return (max(split, mma) // 4 + 4) * 4 + max(groups, 64) * 4
+
+
+EXP_SMALL_BYTES = 1 << 20
+"""GPU bytes on each GPU beyond the other terms of QwenFamily.weight_growth of a Qwen4-Exp model: the small tensors
+that its layers keep in FP32 (the attention layers' query and key norms, the Gated DeltaNet norms, A_log and dt_bias;
+the files count 2 bytes a value) and the allocator's 512-byte blocks of every tensor. Unsloth's Qwen4-35B-A3B
+UD-Q4_K_XL measured 0.20, 0.35 and 0.44 MB on 1, 2 and 4 GPUs (2.1.0 engine starts); 1 MiB also holds a build
+with twice as many tensors."""
 
 
 EXP_GRAPHS_BASE = 67 << 20
