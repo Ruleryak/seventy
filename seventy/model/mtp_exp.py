@@ -5,7 +5,8 @@ The layer works on hyper-connection streams. One pass over rows at positions p: 
 p + 1), pre_fc_norm_embedding)); the streams [rows, hc x hidden] at p get an RMS norm (pre_fc_norm_hidden, one weight of
 hc x hidden; over all streams for Qwen4 MoE, per stream for Flash-Next: ExpConfig.mtp_full_norm) and fc_hidden per
 stream, and e adds to every stream. Then one Qwen4-Exp layer (hyper-connections around a QSA attention layer with its
-own KV cache, indexer and pooled keys at layer index num_layers, and a mixture of experts; no PLE). The streams after
+own KV cache, indexer and pooled keys at layer index num_layers, and a mixture of experts of its own count when
+all the model's experts are on the GPUs: families.qwen.mtp_layer_experts; no PLE). The streams after
 the layer are the next pass's input; their final mix (hyper_connection_mixer, without injection) feeds the LM head and
 predicts the token at p + 2. The streams of the first pass are the target's streams after its last layer, before its
 final mix (capture STREAMS).
@@ -19,6 +20,7 @@ Qwen replaced the MTP layer of Qwen4-35B-A3B on 2026-12-07 (all its tensors). Th
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import os
 
@@ -27,6 +29,7 @@ import torch
 from ..checkpoint import Checkpoint
 from ..engine.step import StepInput
 from ..families.qwen import MTP_EXP_ROWS as MTP_ROWS
+from ..families.qwen import mtp_layer_experts
 from ..parallel import SINGLE, Parallel
 from .layers import Linear, Source
 from .mtp import MtpConfig, MtpDrafter, _nvfp4_head
@@ -65,8 +68,15 @@ class ExpMtpDrafter(MtpDrafter):
             self.fc_h = Linear(ckpt, [Source("mtp.fc_hidden")], dtype, device)
             self.pre_e = _grouped_norm_weight(ckpt, "mtp.pre_fc_norm_embedding.weight", device)
             self.pre_h = _grouped_norm_weight(ckpt, "mtp.pre_fc_norm_hidden.weight", device)
-            self.layer = ExpLayer(t, ckpt, t.num_layers, par, dtype, device, False, eos, prefix="mtp.layers.0",
-                                  kind="full_attention")
+            layer_cfg = t
+            if t.is_moe:
+                from . import moe
+
+                own = int(ckpt.tensor("mtp.layers.0.mlp.gate.weight").shape[0])
+                count = mtp_layer_experts(t.num_experts, own, moe.EXPERT_OFFLOAD)
+                layer_cfg = dataclasses.replace(t, num_experts=count) if count != t.num_experts else t
+            self.layer = ExpLayer(layer_cfg, ckpt, t.num_layers, par, dtype, device, False, eos,
+                                  prefix="mtp.layers.0", kind="full_attention")
             self.mixer = HyperConnection(t, ckpt, "mtp.hyper_connection_mixer", dtype, device, combine=False)
             self.notice = FIRST_MTP_NOTICE if first_qwen4_mtp(ckpt) else None
         attn = self.layer.mixer.attn

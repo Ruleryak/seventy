@@ -59,7 +59,8 @@ def fit_tokens(cfg, size: int, gpu_bytes: int, gpu_count: int, routed: int = 0, 
                gguf: bool = False, mtp: int = 0, drafter: tuple[DrafterShape, dict[int, int]] | None = None,
                mtp_layer: bool = False, bank_arrays: dict[str, int] | None = None, whole: int = 0,
                split: dict[str, int] | None = None, padding: int = 0, rings: int = 0,
-               mtp_whole: bool = False, growth: dict[str, int] | None = None) -> dict[int, int]:
+               mtp_whole: bool = False, growth: dict[str, int] | None = None, mtp_all: int = 0,
+               mtp_experts: int = 0) -> dict[int, int]:
     """The KV cache tokens of each GPU count of this machine (up to gpu_count GPUs of gpu_bytes, as CUDA reports:
     hardware.usable_memory) that the code splits over, with the default settings (supervisor.Settings) and the
     planner's rules for a model whose files are not on this machine: its facts instead of its files. size: the bytes
@@ -83,10 +84,12 @@ def fit_tokens(cfg, size: int, gpu_bytes: int, gpu_count: int, routed: int = 0, 
     GPU count (the catalog fact split_bytes: NemoChonkFamily.gguf_split_bytes, GGUF weights whose column split loads
     in FP16). growth: what each GPU keeps beyond an equal share, from the build's files for each GPU count (the catalog
     fact growth_bytes: Family.weight_growth with the folder), in place of the count from the shapes, which takes every
-    split part at 2 bytes a value (Qwen3.8 27B QUASAR NVFP4 on 3 GPUs: 554 MB more than its NVFP4 files). The memory
-    outside the weights is the most of the measured starts (planner.overhead_guess), the
-    reserve memory.activation_estimate and the KV cache planner.kv_plan, as the plan's first estimate. 0: the weights
-    leave no room for a KV cache."""
+    split part at 2 bytes a value (Qwen3.8 27B QUASAR NVFP4 on 3 GPUs: 554 MB more than its NVFP4 files). mtp_all and
+    mtp_experts: the MTP drafter on one GPU and the experts of its router when the MTP layer loads its own count of
+    experts, with all of the model's experts on the GPUs (offload 0: families.qwen.mtp_layer_experts; the catalog
+    facts mtp_size_all, mtp_experts), in place of mtp there. The memory outside the weights is the most of the
+    measured starts (planner.overhead_guess), the reserve memory.activation_estimate and the KV cache planner.kv_plan,
+    as the plan's first estimate. 0: the weights leave no room for a KV cache."""
     from ..memory import activation_estimate, offload_terms
     from .planner import kv_plan, overhead_guess
     from .supervisor import Settings
@@ -96,12 +99,19 @@ def fit_tokens(cfg, size: int, gpu_bytes: int, gpu_count: int, routed: int = 0, 
     shape, drafter_bytes = drafter if drafter is not None else (None, {})
     if offload > 0 and routed and family.prefill_banks and not bank_arrays:
         raise ValueError("an estimate with experts in host memory needs the bank_arrays fact of the build")
+    mtp_cfg = cfg
+    if mtp and mtp_all and offload <= 0:
+        import dataclasses
+
+        mtp = mtp_all
+        if mtp_experts and mtp_experts != cfg.text.num_experts:
+            mtp_cfg = dataclasses.replace(cfg, text=dataclasses.replace(cfg.text, num_experts=mtp_experts))
     on_mtp = bool(mtp or mtp_layer)
     max_len = s.max_model_len or cfg.text.max_context
 
     def mtp_growth(n: int) -> int:
-        return (family.weight_growth(cfg, None, n, True, routed or None)
-                - family.weight_growth(cfg, None, n, False, routed or None))
+        return (family.weight_growth(mtp_cfg, None, n, True, routed or None)
+                - family.weight_growth(mtp_cfg, None, n, False, routed or None))
 
     def mtp_share(n: int) -> int:
         if not mtp or mtp_whole:
@@ -1351,7 +1361,10 @@ layout adds to the GGUF blocks of those experts (routed_padding: memory.offload_
 Mini), for a GGUF build the bytes of its embedding table in host memory (host_embed:
 memory.gguf_host_embedding_bytes) and the text config values that its GGUF metadata sets over the base model's
 configuration (config_overrides: gguf.config_overrides; ISTA-DASLab's Coder build of Flash-Next keeps 256 of each
-layer's 512 experts), for a build whose split parts are not 16-bit the bytes that each GPU keeps beyond an
+layer's 512 experts), for a build whose MTP layer loads its own count of experts when all of the model's experts are
+on the GPUs (families.qwen.mtp_layer_experts: the Coder with ggml-org's MTP file of 512) the drafter on one GPU and
+that count in that case (mtp_size_all, mtp_experts; mtp_size then holds the drafter with the model's count), for a
+build whose split parts are not 16-bit the bytes that each GPU keeps beyond an
 equal share for each GPU count, from its files (growth_bytes: Family.weight_growth with the folder, with the MTP layer
 when growth_mtp is true: the build's default drafter), and for a gpu_size that an engine start or a probe measured on
 one GPU the part of it that the family's loader adds on every GPU (size_growth: Family.weight_growth on one GPU), which
@@ -1492,7 +1505,8 @@ def _catalog_parts(entry: dict):
         return fit_tokens(cfg, size, gpu_bytes, gpu_count, routed, share, gguf,
                           bank_arrays=facts.get("bank_arrays"), whole=int(facts.get("whole_size") or 0),
                           split=facts.get("split_bytes"), padding=int(facts.get("routed_padding") or 0),
-                          growth=growth, **terms)
+                          growth=growth, mtp_all=int(facts.get("mtp_size_all") or 0),
+                          mtp_experts=int(facts.get("mtp_experts") or 0), **terms)
 
     return facts, cfg, chosen, tokens
 

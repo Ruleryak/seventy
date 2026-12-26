@@ -55,6 +55,20 @@ STEP_ROW_BYTES = 640
 (3.7 MB at 8192 rows)."""
 
 
+def mtp_layer_experts(model: int, own: int, offload: float) -> int:
+    """The routed experts that the MoE MTP layer of a Qwen model loads (model.mtp_exp.ExpMtpDrafter), of the model's
+    count (model) and the count of the MTP layer's own router (own): all of its own when all of the model's experts
+    are on the GPUs (offload 0: no --expert-offload), else as many as the model has (moe.MoE loads the first ones and
+    cuts its router to them: MoE._load_router). They differ for an MTP file of the base model beside an
+    expert-pruned build: ggml-org's MTP file of Flash-Next has 512 experts, ISTA-DASLab's Coder build 256. Coder
+    IQ1_M with that file, 2.1.0 code, 4 chat prompts at temperature 1 with 2 seeds each, 256 tokens, 1 stream, the
+    same prompt and seed paired: on 2 GPUs all 512 experts gave MTP acceptance 0.371 against 0.313 (+0.057 in 8 of 8
+    pairs, sd 0.030) and 112.8 against 101.1 tok/s (+11.7 in 8 of 8, sd 5.7) for 1,328,192 instead of 1,405,824 KV
+    tokens (5.5 % fewer); on 1 GPU at --expert-offload 0.25, 0.380 against 0.314 (+0.066, 7 of 8) and 45.9 against
+    42.8 tok/s (+3.0, 7 of 8), but 50,736 instead of 123,248 KV tokens, so the model's count stays there."""
+    return own if offload <= 0 and own > model else model
+
+
 class QwenFamily(Family):
     """The qwen family (module docstring)."""
 
@@ -354,31 +368,45 @@ class QwenFamily(Family):
         return [(name, dims, kind) for f in main for name, dims, kind, _ in header(f).tensors
                 if name.startswith(block) and not name.endswith(own)]
 
-    def gguf_mtp_bytes(self, path) -> int:
-        """Family.gguf_mtp_bytes, or 0 when the model files hold the MTP layer (checkpoint_bytes counts it there). The
-        routed experts and the router rows of an MTP file with more experts than the model (ggml-org's file of
-        Flash-Next, 512, with ISTA-DASLab's Coder build, 256: gguf.config_overrides) count as many experts as the
-        model has: moe.MoE loads that many of them and cuts its router to them (MoE._load_router). The Coder build on
-        one GPU: the drafter took 1.47 GB (2.1.0 engine start), the file's experts count 2.68 GB."""
+    def gguf_mtp_bytes(self, path, offload: float = 0.0) -> int:
+        """Family.gguf_mtp_bytes, or 0 when the model files hold the MTP layer (checkpoint_bytes counts it there),
+        with the routed experts and the router rows that the MTP layer loads (_gguf_mtp_file). ISTA-DASLab's Coder
+        build with ggml-org's MTP file on one GPU at --expert-offload 0.25: 1.47 GB (256 of the file's 512 experts),
+        2.81 GB with all 512 (2.1.0 engine starts)."""
         from ..memory import gguf_gpu_bytes
 
-        tensors = self._gguf_mtp_file(path)
+        tensors = self._gguf_mtp_file(path, offload)
         return gguf_gpu_bytes(tensors, False, self.gguf_fp16_names, fp16_keep=self.gguf_fp16_keep)[0] if tensors else 0
 
-    def _gguf_mtp_file(self, path) -> list:
+    def _gguf_mtp_file(self, path, offload: float = 0.0) -> list:
         """The tensors (name, dims, type) of the MTP layer of a separate MTP file of a GGUF folder (_gguf_mtp_layer;
         [] when the model files hold the layer or there is no such file), with the routed experts and the router
-        rows of the model's count of experts (gguf.config_overrides) as moe.MoE loads them."""
+        rows that moe.MoE loads: mtp_layer_experts of the model's count (gguf.config_overrides), the file's and the
+        share of the experts in host memory (offload)."""
         from ..config import is_gguf_folder
-        from ..gguf import config_overrides
 
         if path is None or not is_gguf_folder(path) or self._nextn_inside(path):
             return []
         tensors = self._gguf_mtp_layer(path)
-        count = config_overrides(path).get("num_experts") if tensors else None
+        count = self.mtp_experts(path, offload) if tensors else None
         return [(n, tuple(dims[:2]) + (count,) if n.endswith("_exps.weight") and count and len(dims) == 3
                  and dims[2] > count else (dims[0], count) if n.endswith(".ffn_gate_inp.weight") and count
                  and len(dims) == 2 and dims[1] > count else dims, kind) for n, dims, kind in tensors]
+
+    def mtp_experts(self, path, offload: float = 0.0) -> int | None:
+        """Family.mtp_experts: mtp_layer_experts of the model's count (gguf.config_overrides) and the rows of the MTP
+        file's router, or None without such a file."""
+        from ..config import is_gguf_folder
+        from ..gguf import config_overrides
+
+        if path is None or not is_gguf_folder(path) or self._nextn_inside(path):
+            return None
+        rows = [dims[1] for n, dims, _ in self._gguf_mtp_layer(path) if n.endswith(".ffn_gate_inp.weight")
+                and len(dims) == 2]
+        model = config_overrides(path).get("num_experts")
+        if not rows or not model:
+            return None
+        return mtp_layer_experts(model, int(rows[0]), offload)
 
     def gguf_mtp_layer_bytes(self, path) -> int:
         """The MTP layer inside the model files (_nextn_inside) as memory.gguf_gpu_bytes keeps it. Unsloth's
@@ -494,12 +522,13 @@ class QwenFamily(Family):
             return EXP_GRAPHS_BASE + one // (2 * tp)
         return one // 2 + one // (2 * tp)
 
-    def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False, routed: int | None = None) -> int:
+    def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False, routed: int | None = None,
+                      offload: float = 0.0) -> int:
         """Family.weight_growth, the parts that every GPU holds in full: each MoE layer's router and its FP16 copy with
-        the shared expert's gate for the decode product (moe.MoE.use_fp16_gates: rows padded to 32); the fullest GPU's
-        part beyond an equal share where the
-        split is not even (uneven_bytes); the vision tower as the GPUs keep it (vision_growth); the padded rows and the
-        row factors of NVFP4 GEMM weights (nvfp4_gemm_growth); for the models without hyper-connections the norms of
+        the shared expert's gate for the decode product (moe.MoE.use_fp16_gates: rows padded to 32; the MTP layer's
+        with the experts that it loads: mtp_experts, by offload); the fullest GPU's part beyond an equal share where
+        the split is not even (uneven_bytes); the vision tower as the GPUs keep it (vision_growth); the padded rows and
+        the row factors of NVFP4 GEMM weights (nvfp4_gemm_growth); for the models without hyper-connections the norms of
         the layers, of the attention heads and of the Gated DeltaNet output in FP32 (the files count 2 bytes a value);
         and for Qwen4-Exp models each attention layer's indexer projection and its FP16 copy
         (qwen4_exp.QSAIndexer.proj16), the hyper-connections (packed with their injection rows padded to 8; the
@@ -519,10 +548,12 @@ class QwenFamily(Family):
         attention = sum(1 for k in t.layer_types if k == "full_attention") + (1 if mtp else 0)
         out = 0
         if t.is_moe:
-            router = t.num_experts * t.hidden_size * fp16
-            gates = -(-(t.num_experts + 1) // 32) * 32 * t.hidden_size * fp16
-            out += layers * (router - router // tp + gates)
-        out += self.uneven_bytes(cfg, path, tp, mtp, routed) + self.vision_growth(cfg, path, tp)
+            own = (self.mtp_experts(path, offload) or t.num_experts) if mtp else t.num_experts
+            for rows, count in ((t.num_experts, t.num_layers), (own, 1 if mtp else 0)):
+                router = rows * t.hidden_size * fp16
+                gates = -(-(rows + 1) // 32) * 32 * t.hidden_size * fp16
+                out += count * (router - router // tp + gates)
+        out += self.uneven_bytes(cfg, path, tp, mtp, routed, offload) + self.vision_growth(cfg, path, tp)
         out += self.nvfp4_gemm_growth(cfg, path, tp)
         if t.exp is None:
             gdn = sum(1 for k in t.layer_types if k != "full_attention")
@@ -590,7 +621,8 @@ class QwenFamily(Family):
                         split += values
         return out + whole * 9 // 16 - whole * 2 // tp + split * 9 // 16 // tp - split * 2 // tp
 
-    def uneven_bytes(self, cfg, path, tp: int, mtp: bool = False, routed: int | None = None) -> int:
+    def uneven_bytes(self, cfg, path, tp: int, mtp: bool = False, routed: int | None = None,
+                     offload: float = 0.0) -> int:
         """What the fullest of tp GPUs keeps beyond an equal share of the files' bytes (memory.counted_bytes: FP8
         rows at one byte a value, GGUF blocks as the GPUs keep them) where the split is not even (SPLIT_PARTS): the
         attention layers' query, key, value and output projections by the GPU's heads (split.head_split, narrowed
@@ -625,7 +657,7 @@ class QwenFamily(Family):
             experts = routed_expert_bytes(path) if t.is_moe else 0
             if mtp and t.is_moe:
                 experts += counted_bytes(path, lambda n: n.startswith(tuple(self.mtp_prefixes)) and ".experts." in n)
-            own = self._gguf_mtp_file(path) if mtp else []
+            own = self._gguf_mtp_file(path, offload) if mtp else []
             if own:
                 from ..memory import gguf_gpu_bytes
 

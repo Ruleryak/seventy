@@ -172,6 +172,28 @@ def build_rank0(model_path: str, tp: int, layers: int | None = None, vision: boo
 
 
 @alone()
+def _drafter_bytes(model_path, model, dev, experts: str = "model", offload: float = 0.0) -> int:
+    """GPU bytes of the MTP drafter of model_path for model on dev with moe.MTP_EXPERTS experts and moe.EXPERT_OFFLOAD
+    offload (the MTP layer's own experts stay on the GPU: offload only sets their count, qwen.mtp_layer_experts)."""
+    from .engine.engine import make_drafter
+    from .model import moe
+
+    gc.collect()
+    torch.cuda.empty_cache()
+    kept = moe.MTP_EXPERTS, moe.EXPERT_OFFLOAD
+    moe.MTP_EXPERTS, moe.EXPERT_OFFLOAD = experts, offload
+    try:
+        with engine_allocator():
+            before = torch.cuda.memory_allocated(dev)
+            drafter = make_drafter("mtp:3", str(model_path), model, dev, torch.float16, model.par)
+            torch.cuda.synchronize(dev)
+            used = torch.cuda.memory_allocated(dev) - before
+            del drafter
+        return used
+    finally:
+        moe.MTP_EXPERTS, moe.EXPERT_OFFLOAD = kept
+
+
 def probe(model_path: str, tp: int, vision: bool = True, mtp: bool = False, device: str = "cuda:0") -> dict:
     """Rank 0's GPU bytes of model_path split over tp GPUs, measured by building the first k layers, up to one of each
     kind (layer_kind), with the engine's loader and allocator settings (engine_allocator), without experts in host
@@ -182,14 +204,15 @@ def probe(model_path: str, tp: int, vision: bool = True, mtp: bool = False, devi
     device, which all layers share, such as kernels.hc_split_work; the k-layer build does not allocate them again)
     count once, in base: not in the bytes of the layer that refers to them first, and not in the bytes of k layers.
     Returns base (embeddings, head and the other model parts), vision, mtp (the MTP layer as a drafter, when asked and
-    present; for GGUF models also mtp_q2_0, with its experts in Q2_0 as --mtp-experts q2_0 stores them), per layer
+    present; for GGUF models also mtp_q2_0, with its experts in Q2_0 as --mtp-experts q2_0 stores them, and when the
+    MTP layer loads another count of experts with --expert-offload, mtp_offload and mtp_q2_0_offload), per layer
     kind its bytes, its routed experts' bytes (0 when the layer's experts cannot leave the GPU: an MLP whose
     offloadable is False) and the routed experts per rank, and the count of each kind in the model. For a GGUF model
     also the kind of each layer and, from the file headers, each layer's other tensors and routed experts in bytes
     over those of the measured layer of its kind (other_scale, expert_scale). For a MoE model also the bytes of each
     host array of the prefill banks per layer, from the file headers (memory.bank_arrays)."""
+    from . import families
     from .config import has_mtp, is_gguf_folder, load_config
-    from .engine.engine import make_drafter
 
     cfg = load_config(Path(model_path))
     count = len(cfg.text.layer_types)
@@ -242,32 +265,20 @@ def probe(model_path: str, tp: int, vision: bool = True, mtp: bool = False, devi
         per_kind = {k: int(v * scale) for k, v in per_kind.items()}
     built = sum(per_kind[kinds[i]] for i in range(layers))
     base = total + persistent - vision_bytes - built
-    mtp_bytes = mtp_q2_0 = 0
+    mtp_bytes = mtp_q2_0 = mtp_offload = mtp_q2_0_offload = 0
     if mtp and has_mtp(model_path):
-        with engine_allocator():
-            torch.cuda.synchronize(dev)
-            before = torch.cuda.memory_allocated(dev)
-            drafter = make_drafter("mtp:3", str(model_path), model, dev, torch.float16, model.par)
-            torch.cuda.synchronize(dev)
-            mtp_bytes = torch.cuda.memory_allocated(dev) - before
-            del drafter
-            if is_gguf_folder(Path(model_path)):
-                from .model import moe
-
-                gc.collect()
-                torch.cuda.empty_cache()
-                kept, moe.MTP_EXPERTS = moe.MTP_EXPERTS, "q2_0"
-                try:
-                    before = torch.cuda.memory_allocated(dev)
-                    drafter = make_drafter("mtp:3", str(model_path), model, dev, torch.float16, model.par)
-                    torch.cuda.synchronize(dev)
-                    mtp_q2_0 = torch.cuda.memory_allocated(dev) - before
-                    del drafter
-                finally:
-                    moe.MTP_EXPERTS = kept
+        mtp_bytes = _drafter_bytes(model_path, model, dev)
+        if is_gguf_folder(Path(model_path)):
+            mtp_q2_0 = _drafter_bytes(model_path, model, dev, experts="q2_0")
+            fam = families.of(cfg)
+            if fam.mtp_experts(model_path) != fam.mtp_experts(model_path, 1.0):
+                mtp_offload = _drafter_bytes(model_path, model, dev, offload=1.0)
+                mtp_q2_0_offload = _drafter_bytes(model_path, model, dev, experts="q2_0", offload=1.0)
     out = {"version": PROBE_VERSION, "seventy": __version__, "tp": tp, "vision": vision_bytes, "base": base,
            "mtp": mtp_bytes, "mtp_q2_0": mtp_q2_0, "layer": per_kind, "experts": experts, "alpha": alpha,
            "experts_per_rank": per_rank, "count": {k: kinds.count(k) for k in first}, "layers_built": layers}
+    if mtp_offload:
+        out.update(mtp_offload=mtp_offload, mtp_q2_0_offload=mtp_q2_0_offload)
     if cfg.text.is_moe:
         from .memory import bank_arrays
 

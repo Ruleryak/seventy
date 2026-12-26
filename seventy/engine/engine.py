@@ -373,7 +373,7 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
         own = memory.drafter_gpu_bytes(memory.drafter_config(config.draft_model), cfg, len(devices), head)
     mtp = config.draft_model == "mtp"
     drafter = drafter or (mtp and families.of(cfg).gguf_mtp_bytes(config.model) > 0)
-    per_gpu = (memory.start_weights(cfg, need, len(devices), config.model, mtp, vision)
+    per_gpu = (memory.start_weights(cfg, need, len(devices), config.model, mtp, vision, offload)
                + memory.loop_adapter_bytes(cfg) + own)
     utilization = getattr(config, "gpu_memory_utilization", 1.0)
     limit = getattr(config, "gpu_memory_limit", None)

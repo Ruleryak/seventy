@@ -674,7 +674,8 @@ class NemoChonkFamily(Family):
         table = GRAPHS_MTP if drafter == "MTP" or captures else GRAPHS_PLAIN
         return table[0 if tp == 1 else 1]
 
-    def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False, routed: int | None = None) -> int:
+    def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False, routed: int | None = None,
+                      offload: float = 0.0) -> int:
         """Family.weight_growth: each MoE layer's router [experts, hidden] on every GPU twice in FP16 (the router of
         latent_moe.LatentMoE._set_router and its DenseWeight for the decode product; the files hold it once, 88 MB),
         its latent down projection [latent, hidden] whole on every GPU in FP16 (LatentMoE.down_proj; 132 MB in all),
@@ -831,7 +832,7 @@ class NemoChonkFamily(Family):
         ld = -(-max(-(-max_len // 16) * 16 + SELECT_ROWS, SELECT_TOP) // 32) * 32
         return SELECT_ROWS * (ld * 4 + 2048 * 4 + 4 * 4 + SELECT_CAP * 2 * 4 + 2 * (ld // 32) * 4)
 
-    def gguf_mtp_bytes(self, path) -> int:
+    def gguf_mtp_bytes(self, path, offload: float = 0.0) -> int:
         """GPU bytes of the nextn block of the folder's MTP file, all GPUs together, by the rules of the model's GGUF
         tensors (memory.gguf_gpu_bytes with gguf_fp16_names: MXFP4 experts with the FP32 factor of each row, Q8_0 and
         other block types in their blocks, latent_moe.block_linear); 0 without an MTP file. The file's own head and

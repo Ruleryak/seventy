@@ -641,7 +641,8 @@ class Inkling2Family(Family):
         return any(name.endswith("ffn_gate_up_exps.weight") and kind != "NVFP4" and gguf_expert_offloads(kind)
                    and name[: -len("weight")] + "scale" in tensors for name, kind in tensors.items())
 
-    def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False, routed: int | None = None) -> int:
+    def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False, routed: int | None = None,
+                      offload: float = 0.0) -> int:
         """Family.weight_growth, on every GPU: the message gates of the loop core (model.inkling2.MessageGate: four
         per layer, each a down [gate_rank, 2 x hidden] and a forget and a gain [hidden, gate_rank]) in FP32 and the
         layer's stacked copies of them in FP32 and BF16 for the gate kernels (10 bytes per value), and each MoE

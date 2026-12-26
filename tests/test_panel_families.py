@@ -2435,19 +2435,20 @@ def test_the_qwen4_gguf_estimate_with_its_mtp_layer_holds_the_fullest_gpu(gpus, 
 
 
 @pytest.mark.parametrize("gpus, offload, weights, drafter", [
-    (1, 0.25, 24_636_949_504, 1_469_948_416), (2, 0.0, 16_078_889_984, 769_788_416),
-    (3, 0.0, 11_650_741_248, 544_887_296), (4, 0.0, 8_912_920_576, 429_021_696)])
+    (1, 0.25, 24_636_949_504, 1_469_948_416), (2, 0.0, 16_078_889_984, 1_443_498_496),
+    (3, 0.0, 11_650_741_248, None), (4, 0.0, 8_912_920_576, None)])
 def test_the_flash_next_coder_estimate_with_the_mtp_file_holds_its_start(gpus, offload, weights, drafter):
     """ISTA-DASLab's Flash-Next Coder GGUF IQ1_M keeps 256 of each layer's 512 experts (gguf.config_overrides);
-    ggml-org's MTP file of Flash-Next has 512: moe.MoE loads 256 of them and cuts the router to them. The weights
-    estimate of a first plan with the MTP drafter (memory.start_weights; QwenFamily.gguf_mtp_bytes, uneven_bytes with
-    the MTP file, gguf_dense_split_bytes) holds the weights and the drafter of the first GPU (GET /info) and is at
-    most 0.3 % above them. Starts of the 2.1.0 code: 2 GPUs 2026-12-26 with the cut router; 1 GPU at
-    --expert-offload 0.25 (2026-12-25), 3 and 4 GPUs (2026-12-25) with the whole router, their drafter less the
-    2,621,440 bytes that the cut saves (the 2-GPU starts with and without it). Before, the estimate counted the MTP
-    file's 512 experts (1,246 MiB above on 1 GPU), and on 3 GPUs it was 235 MB below the weights (the Gated DeltaNet
-    output projections in FP16: gguf_dense_split_bytes). SEVENTY_TEST_FLASH_NEXT_CODER: the model folder with its
-    MTP file (the GGUF headers are enough)."""
+    ggml-org's MTP file of Flash-Next has 512. The MTP layer loads all 512 when all of the model's experts are on the
+    GPUs, else 256 with the router cut to them (qwen.mtp_layer_experts). The weights estimate of a first plan
+    (memory.start_weights with the MTP drafter when the start had it: QwenFamily.gguf_mtp_bytes, mtp_experts,
+    uneven_bytes with the MTP file, gguf_dense_split_bytes) holds the weights and the drafter of the first GPU (GET
+    /info) and is at most 0.3 % above them. Starts of the 2.1.0 code: 2 GPUs (2026-12-26) with all 512 experts;
+    1 GPU at --expert-offload 0.25 (2026-12-25), its drafter with the whole router less the 2,621,440 bytes that the
+    cut saves (2-GPU starts with and without it); 3 and 4 GPUs (2026-12-25), the weights. Before, the estimate counted
+    the MTP file's 512 experts with offload too (1,246 MiB above on 1 GPU), and on 3 GPUs it was 235 MB below the
+    weights (the Gated DeltaNet output projections in FP16: gguf_dense_split_bytes). SEVENTY_TEST_FLASH_NEXT_CODER: the
+    model folder with its MTP file (the GGUF headers are enough)."""
     import os
 
     folder = os.environ.get("SEVENTY_TEST_FLASH_NEXT_CODER")
@@ -2455,9 +2456,32 @@ def test_the_flash_next_coder_estimate_with_the_mtp_file_holds_its_start(gpus, o
         pytest.skip("set SEVENTY_TEST_FLASH_NEXT_CODER to the model folder")
     cfg = load_config(folder)
     total, _ = memory.offload_split(folder, cfg, gpus, offload)
-    estimate = memory.start_weights(cfg, total, gpus, folder, True)
-    measured = weights + drafter
+    estimate = memory.start_weights(cfg, total, gpus, folder, drafter is not None, offload=offload)
+    measured = weights + (drafter or 0)
     assert measured <= estimate <= measured * 1.003, (estimate - measured) / 2**20
+
+
+def test_the_mtp_layer_loads_its_own_experts_only_with_all_experts_on_the_gpus():
+    """qwen.mtp_layer_experts, the rule of the engine (model.mtp_exp.ExpMtpDrafter) and of the estimate: the MTP
+    layer's own count of experts without --expert-offload, the model's with it, and never fewer than the model's."""
+    from seventy.families import qwen
+
+    assert qwen.mtp_layer_experts(256, 512, 0.0) == 512
+    assert qwen.mtp_layer_experts(256, 512, 0.25) == 256
+    assert qwen.mtp_layer_experts(256, 256, 0.0) == 256 and qwen.mtp_layer_experts(512, 256, 0.0) == 512
+
+
+def test_a_probe_gives_the_mtp_drafter_of_the_offload_share():
+    """memory.probe_weights takes the probe's MTP drafter as it loads with --expert-offload (mtp_offload,
+    mtp_q2_0_offload) for a share above 0, else mtp (and mtp_q2_0): the Coder's MTP layer loads 512 experts without
+    offload and 256 with it (qwen.mtp_layer_experts). A probe without them gives mtp for every share."""
+    probe = {"base": 1000, "vision": 0, "mtp": 500, "mtp_q2_0": 200, "mtp_offload": 300, "mtp_q2_0_offload": 100,
+             "experts_per_rank": 0, "layer": {}, "experts": {}, "count": {}, "tp": 1}
+    weights = lambda offload, experts="model": memory.probe_weights(probe, offload, False, True, experts, pool=0)[0]
+    assert weights(0.0) == 1500 and weights(0.25) == 1300
+    assert weights(0.0, "q2_0") == 1200 and weights(0.25, "q2_0") == 1100
+    old = {k: v for k, v in probe.items() if "offload" not in k}
+    assert memory.probe_weights(old, 0.25, False, True, pool=0)[0] == 1500
 
 
 def test_the_nvfp4_gemm_tile_of_the_estimate_is_the_kernel_tile():

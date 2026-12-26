@@ -537,12 +537,13 @@ def test_the_catalog_holds_every_measured_start(start, monkeypatch):
 
 def test_the_catalog_of_the_flash_next_coder_counts_its_experts_and_its_mtp_drafter(monkeypatch):
     """The catalog estimate of ISTA-DASLab's Flash-Next Coder GGUF IQ1_M (256 of each layer's 512 experts: the fact
-    config_overrides) with its MTP drafter (ggml-org's MTP file: the engine loads 256 of its 512 experts, the fact
-    mtp_size) and a quarter of the experts in host memory counts the weights and the drafter that its start on one
-    V100 32 GB measured (GET /info, 2026-12-25: 24,636,949,504 and 1,472,569,856 bytes, the drafter with the whole
-    router of the MTP file; the cut router takes 2,621,440 bytes less) and at most 0.3 % more. Before, it took the
-    base model's 512 experts and the drafter of all 512 of the MTP file: the weights 1,042 MiB below and the drafter
-    1,240 MiB above the start."""
+    config_overrides) with its MTP drafter (ggml-org's MTP file: the engine loads 256 of its 512 experts with
+    --expert-offload, the fact mtp_size, and all 512 without, mtp_size_all and mtp_experts) counts the weights and the
+    drafter that its starts on V100s of 32 GB measured (GET /info) and at most 0.3 % more: one GPU with a quarter of
+    the experts in host memory (2026-12-25: 24,636,949,504 and 1,472,569,856 bytes, the drafter with the whole router
+    of the MTP file; the cut router takes 2,621,440 bytes less) and 2 GPUs (2026-12-26, all 512 experts: 16,078,889,984
+    and 1,443,498,496 bytes). Before, it took the base model's 512 experts and the drafter of all 512 of the MTP file
+    with offload: the weights 1,042 MiB below and the drafter 1,240 MiB above the 1-GPU start."""
     seen = {}
     real = planner.kv_plan
 
@@ -552,12 +553,14 @@ def test_the_catalog_of_the_flash_next_coder_counts_its_experts_and_its_mtp_draf
 
     monkeypatch.setattr(planner, "kv_plan", spy)
     build = next(r for r in models.RECOMMENDED if r.get("key") == "flash-next-coder")
-    models.catalog_tokens(build, V100_CUDA, 1, 0.25)
-    cfg, used = seen[1]
-    assert cfg.text.num_experts == 256
-    estimate = used - planner.overhead_guess(cfg, 1, "mtp", cfg.text.max_context).most
-    measured = 24_636_949_504 + 1_472_569_856 - 2_621_440
-    assert measured <= estimate <= measured * 1.003, (estimate - measured) / 2**20
+    for gpus, share, measured in ((1, 0.25, 24_636_949_504 + 1_472_569_856 - 2_621_440),
+                                  (2, 0.0, 16_078_889_984 + 1_443_498_496)):
+        seen.clear()
+        models.catalog_tokens(build, V100_CUDA, gpus, share)
+        cfg, used = seen[gpus]
+        assert cfg.text.num_experts == 256
+        estimate = used - planner.overhead_guess(cfg, gpus, "mtp", cfg.text.max_context).most
+        assert measured <= estimate <= measured * 1.003, (gpus, (estimate - measured) / 2**20)
 
 
 def test_catalog_rows_offer_expert_offload_on_16_gb_gpus():

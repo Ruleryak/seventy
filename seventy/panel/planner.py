@@ -599,7 +599,7 @@ def _plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes:
                                                          cpu_layers=on_cpu, pool_layers=on_pool)
         else:
             gpu_total, host_experts = memory.offload_split(s.model, cfg, tp, offload, pool, on_cpu, on_pool)
-            weights = memory.start_weights(cfg, gpu_total, tp, s.model, mtp, s.vision)
+            weights = memory.start_weights(cfg, gpu_total, tp, s.model, mtp, s.vision, offload)
         if s.draft_model and not mtp:
             weights += memory.drafter_gpu_bytes(memory.drafter_config(s.draft_model), cfg, tp,
                                                 memory.head_in_fp16(cfg, s.model, s.dense_q8))

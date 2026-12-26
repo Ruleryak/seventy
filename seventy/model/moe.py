@@ -1311,18 +1311,12 @@ class MoE:
 
     def _load_router(self, ckpt: Checkpoint, p: str, device) -> None:
         """The router (FP32 [E, H]: the rows of the num_experts experts that the layer loads) and the shared expert's
-        gate (FP32 [1, H]). A router with more rows is cut to them: the MTP file of a model with fewer experts than
-        its base model (ggml-org's MTP file of Flash-Next, 512 experts, with ISTA-DASLab's Coder build, 256). The
-        layer then routes over the experts that it loads, and the FP16 gates (use_fp16_gates) keep the shared
-        expert's gate at column num_experts, where _logits reads it (with the whole router, that column was the
-        router's row 256: the MTP layer's decode steps took that expert's logit as the shared expert's gate). The
-        MTP layer keeps the model's count of experts: Coder IQ1_M, decode of 4 chat prompts at temperature 1 with 2
-        seeds, 256 tokens, 1 stream (2.1.0 code, 2026-12-26), MTP acceptance and tok/s: on 2 GPUs whole router
-        0.313 / 101.1, cut router 0.323 / 103.2, all 512 experts of the file 0.371 / 112.8 with 1,328,192 instead of
-        1,405,824 KV tokens; on 1 GPU at --expert-offload 0.25, 256 experts 0.314 / 42.8 with 123,248 KV tokens, 512
-        experts 0.380 / 45.9 with 50,736. The differences are inside the spread of each start's 8 samples (acceptance
-        0.14 to 0.18, 13 to 29 tok/s; paired by prompt and seed, 512 experts gave more in 8 of 8 samples on 2 GPUs
-        and 7 of 8 on 1 GPU), and the 512 experts take 1.34 GB more on each GPU."""
+        gate (FP32 [1, H]). A router with more rows is cut to them: the MTP layer of a model with fewer experts than
+        the MTP file (ggml-org's MTP file of Flash-Next, 512 experts, with ISTA-DASLab's Coder build, 256) when it
+        loads the model's count (families.qwen.mtp_layer_experts: with --expert-offload). The layer then routes over
+        the experts that it loads, and the FP16 gates (use_fp16_gates) keep the shared expert's gate at column
+        num_experts, where _logits reads it (with the whole router, that column was the router's row 256: the MTP
+        layer's decode steps took that expert's logit as the shared expert's gate)."""
         router = ckpt.tensor(f"{p}.gate.weight")
         self.router = to_device(router[: self.cfg.num_experts].float(), device)
         self.shared_gate = to_device(ckpt.tensor(f"{p}.shared_expert_gate.weight").float(), device)

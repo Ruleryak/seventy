@@ -613,11 +613,12 @@ class Family:
         prefill keeps in FP32 (unsloth's low-bit files); False by default."""
         return False
 
-    def gguf_mtp_bytes(self, path) -> int:
+    def gguf_mtp_bytes(self, path, offload: float = 0.0) -> int:
         """GPU bytes on all GPUs together of the MTP drafter in a separate MTP file of a GGUF folder (llama.cpp's
         nextn file, gguf.model_files), which checkpoint_bytes leaves out: the tensors of the file's last block as
         memory.gguf_gpu_bytes keeps them, without the block's own embedding table and output head (the drafter takes
-        the model's, gguf.GGUFCheckpoint._add_mtp); 0 without such a file."""
+        the model's, gguf.GGUFCheckpoint._add_mtp); 0 without such a file. offload: the share of the model's routed
+        experts in host memory (--expert-offload), for a family whose MTP layer depends on it."""
         from ..config import is_gguf_folder
         from ..gguf import header, model_files
         from ..memory import gguf_gpu_bytes
@@ -635,19 +636,26 @@ class Family:
                                if name.startswith(block) and not name.endswith(own)], False, self.gguf_fp16_names,
                               fp16_keep=self.gguf_fp16_keep)[0]
 
+    def mtp_experts(self, path, offload: float = 0.0) -> int | None:
+        """The routed experts that the MTP layer of a separate GGUF MTP file loads with the share offload of the
+        model's experts in host memory, when that count depends on the share; None by default."""
+        return None
+
     def gguf_mtp_layer_bytes(self, path) -> int:
         """GPU bytes on all GPUs together of an MTP layer inside the model files of a GGUF folder, which
         memory.checkpoint_bytes counts and the engine loads only with the MTP drafter (memory.mtp_layer_bytes); 0 by
         default."""
         return 0
 
-    def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False, routed: int | None = None) -> int:
+    def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False, routed: int | None = None,
+                      offload: float = 0.0) -> int:
         """GPU bytes on each of tp GPUs that the family's loader keeps beyond its share of memory.checkpoint_bytes
         (the files' bytes over tp, with the format terms of memory.fp8_growth): copies that every GPU holds, second
         copies in another layout, and with mtp the MTP drafter's own copies. The plan adds them until a probe or a
         start measures the weights. routed: without a folder (path None, the catalog), the bytes of the routed
         experts on all GPUs together (the catalog fact routed_size), for the parts that depend on their format;
-        0 by default."""
+        offload: the share of the routed experts in host memory (--expert-offload), for the parts that depend on
+        it. 0 by default."""
         return 0
 
     def workspace_bytes(self, cfg, max_len: int, tp: int = 1) -> int:

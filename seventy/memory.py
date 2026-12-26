@@ -2267,11 +2267,12 @@ def engine_alloc_conf() -> str:
     return os.environ.get("PYTORCH_CUDA_ALLOC_CONF", ENGINE_ALLOC_CONF)
 
 
-PROBE_VERSION = 4
+PROBE_VERSION = 5
 """The format of seventy.probe's measurement; the panel measures again when its stored one has another version (3:
 FP8 routed experts measured in FP8, and the experts of every format counted as movable; 4: the workspaces that the
 kernels keep for a device count once, in base, not in the bytes of each layer; the builds use the engine's allocator
-settings, ENGINE_ALLOC_CONF)."""
+settings, ENGINE_ALLOC_CONF; 5: the MTP drafter also as it loads with --expert-offload, mtp_offload, when the MTP
+layer then loads another count of experts)."""
 
 
 def probe_weights(probe: dict, offload: float = 0.0, vision: bool = True, mtp: bool = False,
@@ -2285,8 +2286,9 @@ def probe_weights(probe: dict, offload: float = 0.0, vision: bool = True, mtp: b
     the two prefill banks of moe.PrefillStage: each as large as the largest layer's host experts, or, with the
     probe's bank_arrays (bank_arrays of the files), as the sum of the largest layer's bytes of each host array, when
     that is more; host memory keeps the offloaded experts and the copies of those in the slots. vision and
-    mtp: count the vision tower and the MTP layer (the probe measures both when the model has them); mtp_experts
-    q2_0: the MTP layer with its experts in Q2_0 (--mtp-experts q2_0, GGUF models; the probe's mtp_q2_0). With the
+    mtp: count the vision tower and the MTP layer (the probe measures both when the model has them; with offload, its
+    mtp_offload when it has one); mtp_experts q2_0: the MTP layer with its experts in Q2_0 (--mtp-experts q2_0, GGUF
+    models; the probe's mtp_q2_0). With the
     probe's per-layer scales (GGUF models), each layer's other tensors and experts scale from the measured layer of
     its kind. banks: the family keeps the prefill banks (families.Family.prefill_banks). visits: the layers that run
     more than once per token and their runs (Family.expert_visits), with their extra expert slots on the GPU
@@ -2303,7 +2305,9 @@ def probe_weights(probe: dict, offload: float = 0.0, vision: bool = True, mtp: b
     pool = gpu_path_slots(n, hosted, pool_slots, beside)
     growth = gpu_path_growth(n, hosted, pool_slots, beside)
     cpu_pool = cpu_expert_pool(n - hosted) if hosted else 0
-    drafter = (probe.get("mtp_q2_0") or probe["mtp"]) if mtp_experts == "q2_0" else probe["mtp"]
+    side = "_offload" if offload > 0 and probe.get("mtp_offload") else ""
+    drafter = ((probe.get("mtp_q2_0" + side) or probe["mtp" + side]) if mtp_experts == "q2_0"
+               else probe["mtp" + side])
     gpu = probe["base"] + (probe["vision"] if vision else 0) + (drafter if mtp else 0)
     bank = host = 0
     layers = probe.get("kinds") or [k for k, c in probe["count"].items() for _ in range(c)]
@@ -2552,37 +2556,41 @@ def tied_head_bytes(cfg: ModelConfig, tp: int = 1) -> int:
 
 
 def weights_per_gpu(cfg: ModelConfig, total: int, tp: int, path: str | Path | None = None, mtp: bool = False,
-                    routed: int | None = None) -> int:
+                    routed: int | None = None, offload: float = 0.0) -> int:
     """GPU bytes of the weights on each of tp GPUs: total (the bytes of all GPUs together that the files give, as
     checkpoint_bytes and offload_split count them) split over the GPUs, the head copy of tied embeddings
     (tied_head_bytes) and what the family's loader keeps beyond that on every GPU (Family.weight_growth: second
     copies, parts that every GPU holds in full; path: the model folder, None for the catalog; mtp: with the MTP
-    drafter; routed: without path, the bytes of the routed experts, Family.weight_growth). The rule of the engine's
-    weights check, of the panel's first plan and of its catalog rows."""
+    drafter; routed: without path, the bytes of the routed experts, Family.weight_growth; offload: the share of the
+    routed experts in host memory). The rule of the engine's weights check, of the panel's first plan and of its
+    catalog rows."""
     from . import families
 
-    return total // tp + tied_head_bytes(cfg, tp) + families.of(cfg).weight_growth(cfg, path, tp, mtp, routed)
+    return total // tp + tied_head_bytes(cfg, tp) + families.of(cfg).weight_growth(cfg, path, tp, mtp, routed,
+                                                                                   offload=offload)
 
 
 def start_weights(cfg: ModelConfig, total: int, tp: int, path: str | Path, mtp: bool = False,
-                  vision: bool = True) -> int:
+                  vision: bool = True, offload: float = 0.0) -> int:
     """GPU bytes of the weights that a start loads on each of tp GPUs from the model folder path, before the weight
     options and a DFlash2 or DSpark drafter: total (the bytes of all GPUs together of offload_split) by
     weights_per_gpu, less the tensors that the engine does not load: those of unloaded_bytes, the vision tower
     without vision (vision_bytes) and the MTP layer without the MTP drafter (mtp_layer_bytes: 1.75 GiB in Mistral's
     checkpoint of Mistral 5 Nano). With the MTP drafter (mtp) the drafter in the model's own drafter file
-    (own_drafter_bytes, Family.own_drafter_growth) and in a separate GGUF file (Family.gguf_mtp_bytes) are added. The
-    rule of the engine's weights check (engine._check_weights_fit) and of the panel's first plan (panel.planner)."""
+    (own_drafter_bytes, Family.own_drafter_growth) and in a separate GGUF file (Family.gguf_mtp_bytes) are added.
+    offload: the share of the routed experts in host memory (--expert-offload; the MTP layer of a Qwen model loads its
+    own count of experts only without it: families.qwen.mtp_layer_experts). The rule of the engine's weights check
+    (engine._check_weights_fit) and of the panel's first plan (panel.planner)."""
     from . import families
 
     fam = families.of(cfg)
-    weights = weights_per_gpu(cfg, total, tp, path, mtp) - unloaded_bytes(cfg, path) // tp
+    weights = weights_per_gpu(cfg, total, tp, path, mtp, offload=offload) - unloaded_bytes(cfg, path) // tp
     if not vision and cfg.vision is not None:
         weights -= vision_bytes(path, fam.vision_prefixes) // tp
     if not mtp:
         return weights - mtp_layer_bytes(cfg, path) // tp
     return (weights + own_drafter_bytes(path) // (1 if fam.own_drafter_whole else tp)
-            + fam.own_drafter_growth(cfg, path) + fam.gguf_mtp_bytes(path) // tp)
+            + fam.own_drafter_growth(cfg, path) + fam.gguf_mtp_bytes(path, offload) // tp)
 
 
 CAP_NOTE = " that the memory cap allows (--gpu-memory, --gpu-memory-utilization)"

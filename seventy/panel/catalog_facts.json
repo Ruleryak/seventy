@@ -1526,7 +1526,9 @@
    "config_overrides": {
     "num_experts": 256,
     "num_experts_per_tok": 10
-   }
+   },
+   "mtp_size_all": 2814747136,
+   "mtp_experts": 512
   },
   "inkling-2-mini": {
    "config": "thinkingmachines/Inkling-2-Mini",
