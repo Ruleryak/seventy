@@ -1955,6 +1955,24 @@ def catalog_fit_rows(entry: dict, gpu_bytes: int, gpu_count: int) -> list[dict] 
     return [dict(r) for r in rows[:gpu_count]] if rows is not None else None
 
 
+def rows_for_ram(rows: list[dict] | None, ram_available: int) -> list[dict] | None:
+    """Shipped or refreshed rows against this machine's free host memory (ram_available; 0: unknown, no change): a
+    count that runs the build but needs more host memory (row host) than is free less planner.HOST_SPARE becomes
+    "no", with the numbers in its note, as the host-memory column (planner.host_fit) judges it."""
+    from .planner import HOST_SPARE
+
+    if not rows or not ram_available:
+        return rows
+    out = []
+    for r in rows:
+        need = r.get("host")
+        if r.get("state") in ("yes", "tight", "ram") and need is not None and need > ram_available - HOST_SPARE:
+            r = {**r, "state": "no", "tokens": None,
+                 "note": f"needs {need / 2**30:.0f} GiB of host memory, {ram_available / 2**30:.0f} GiB is free"}
+        out.append(r)
+    return out
+
+
 def build_catalog_rows(revisions: dict) -> dict:
     """The content of CATALOG_ROWS: catalog_rows of each recommended build for the GPUs of CATALOG_CLASSES on 8 GPUs
     (free host memory unknown), and revisions ({build key: Hub sha}) as given."""
@@ -1972,7 +1990,7 @@ def recommended(found: list["ModelInfo"], gguf_dir: Path | None, gpu_bytes: int 
     ram_available); for an installed build that seventy cannot serve, rows that say why (count_rows). GGUF entries of an
     architecture that seventy does not read (gguf_arch not in gguf.ARCHITECTURES) are left out. The rows of a build
     that is not installed are the refreshed rows (refreshed: {build key: rows}, the Refresh of the Settings page),
-    else catalog_fit_rows."""
+    else catalog_fit_rows, against the free host memory (rows_for_ram)."""
     from ..gguf import ARCHITECTURES
     from .planner import host_fit
 
@@ -1999,6 +2017,7 @@ def recommended(found: list["ModelInfo"], gguf_dir: Path | None, gpu_bytes: int 
             mine = (refreshed or {}).get(r["key"])
             rows = [dict(x) for x in mine[:gpu_count]] if mine else catalog_fit_rows(r, gpu_bytes, gpu_count) \
                 if gpu_bytes and gpu_count else None
+            rows = rows_for_ram(rows, ram_available)
         out.append({**r, "drafter": r in RECOMMENDED_DRAFTERS, "adapter": False, "installed": hit is not None,
                     "path": hit.path if hit else None, "ok": bool(hit and hit.ok), "rows": rows,
                     "host": host_fit(rows, ram_available) if rows else None})

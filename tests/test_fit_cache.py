@@ -197,3 +197,57 @@ def test_the_panel_does_no_fit_work_at_its_start(monkeypatch, tmp_path, cache):
         time.sleep(1.0)
         names = {t.name for t in threading.enumerate()}
     assert work == [] and "plan-warm" not in names
+
+
+def test_a_running_measurement_is_watched_by_its_state_and_planned_once(monkeypatch, tmp_path, cache):
+    """While a measurement of the weights runs, the Start page asks only its state (POST /api/probe/status, which
+    plans nothing) and plans once when it ends: no plan every few seconds."""
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    from seventy.panel import app as panel_app
+
+    monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+
+    def refuse(*a, **k):
+        raise AssertionError("a plan for a status request")
+
+    monkeypatch.setattr(planner, "plan", refuse)
+    monkeypatch.setattr(planner, "count_plans", refuse)
+    with _app(tmp_path) as c:
+        assert c.post("/api/probe/status", json={"model": "/path/to/model", "gpus": [0]}).json() == {"probe": "none"}
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("no node to run the page's rule")
+    js = (Path(panel_app.__file__).parent / "webui" / "start.js").read_text()
+    run = js[js.index("async function runPlan() {"):]
+    run = run[:run.index("\n}\n")]
+    assert "runPlan()" not in run.replace("async function runPlan()", "")
+    watch = js[js.index("const PROBE_POLL_MS"):]
+    watch = watch[:watch.index("\n}\n") + 3]
+    script = ("const START = { planSeq: 1 }; const seen = []; let plans = 0;\n"
+              "const states = ['running', 'running', 'measured'];\n"
+              "async function api(url) { seen.push(url); return { probe: states.shift() }; }\n"
+              "function body() { return {}; } function runPlan() { plans += 1; }\n"
+              "function setTimeout(f) { f(); }\n" + watch +
+              "watchProbe(1).then(() => new Promise((r) => global.setTimeout(r, 50)))"
+              ".then(() => console.log(JSON.stringify({ seen, plans })));\n")
+    got = json.loads(subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout)
+    assert got == {"seen": ["/api/probe/status"] * 3, "plans": 1}
+
+
+def test_shipped_rows_follow_the_free_host_memory():
+    """A shipped row whose count needs more host memory than this machine has free (less planner.HOST_SPARE) shows
+    "no" with the numbers, so the GPU cells and the host-memory column agree; with enough memory it stays."""
+    from test_panel_families import NANO, V100_16_CUDA
+
+    gib = 2**30
+    key = next(r["key"] for r in models.RECOMMENDED if r["repo"] == NANO and not r["variant"])
+    roomy = next(e for e in models.recommended([], None, V100_16_CUDA, 4, 100 * gib) if e["key"] == key)
+    short = next(e for e in models.recommended([], None, V100_16_CUDA, 4, 12 * gib) if e["key"] == key)
+    assert roomy["rows"][3]["state"] == "ram"
+    assert short["rows"][3]["state"] == "no" and "GiB of host memory" in short["rows"][3]["note"]
+    assert all(r["state"] == "no" for r in short["rows"] if (r.get("host") or 0) > 12 * gib - planner.HOST_SPARE)
+    assert short["host"] is None or short["host"]["state"] != "yes"

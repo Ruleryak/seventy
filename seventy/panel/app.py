@@ -514,6 +514,13 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         return await asyncio.to_thread(kept_answer, "guided", profile,
                                        lambda: guided.choices(profile, m.details, inv, profiles, probes))
 
+    @app.post("/api/probe/status")
+    async def probe_status(body: dict):
+        """The state of the measurement of the weights for these settings ("running", "measured", "failed: why" or
+        "none"), with no plan: the Start page asks it while a measurement runs and plans once when it ends."""
+        s = settings_from(body)
+        return {"probe": probes.status(s.model, len(s.gpus), planner.weight_options(s))}
+
     @app.post("/api/probe")
     async def start_probe(body: dict):
         """Measure the weights of a model for a GPU count with a probe on a chosen GPU that no other process uses

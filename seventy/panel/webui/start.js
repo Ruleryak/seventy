@@ -816,6 +816,17 @@ function body() {
   return out;
 }
 const LADDER = [1, 2, 4, 8, 16, 32];
+/* While a measurement of the weights runs, the page asks only its state (POST /api/probe/status, no plan) every
+   PROBE_POLL_MS, and plans once when it ends. A newer plan of the page stops the watch. */
+const PROBE_POLL_MS = 3000;
+async function watchProbe(seq) {
+  if (seq !== START.planSeq) return;
+  let st;
+  try { st = (await api("/api/probe/status", { body: body() })).probe; } catch (e) { st = `failed: ${e.message}`; }
+  if (seq !== START.planSeq) return;
+  if (st === "running") START.planRetry = setTimeout(() => watchProbe(seq), PROBE_POLL_MS);
+  else runPlan();
+}
 let planAbort = null;
 async function runPlan() {
   const s = body();
@@ -835,7 +846,7 @@ async function runPlan() {
   if (seq !== START.planSeq) return;
   clearTimeout(START.planRetry);
   if (p.probe && p.probe.startsWith("failed")) START.probeAsked = false;
-  if (p.probe === "running" || p.probe === "waiting") START.planRetry = setTimeout(() => { if (seq === START.planSeq) runPlan(); }, p.probe === "running" ? 3000 : 15000);
+  if (p.probe === "running") START.planRetry = setTimeout(() => watchProbe(seq), PROBE_POLL_MS);
   START.plan = p;
   START.plannedBody = key;
   START.recalc.plan = false;
@@ -874,7 +885,10 @@ function recalcLabel() { return el("span", { class: "recalc-label", role: "statu
 async function measureWeights() {
   START.probeAsked = true;
   renderSide();
-  try { await api("/api/probe", { body: body() }); } catch (e) { START.startError = e.message; }
+  try {
+    const r = await api("/api/probe", { body: body() });
+    if (r.probe !== "running") { START.probeAsked = false; START.startError = r.probe === "waiting" ? "The measurement needs a GPU that no other program uses." : cap(r.probe) + "."; }
+  } catch (e) { START.probeAsked = false; START.startError = e.message; }
   schedulePlan();
 }
 
