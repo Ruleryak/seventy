@@ -555,3 +555,32 @@ def test_an_engine_and_the_start_page_refuse_a_model_while_its_update_runs(cache
         assert (cache / "models--owner--model" / "refs" / "main").read_text() == OLD
         sup.status.state = "cold"
     assert inuse.update_runs([str(snap)]) is None
+
+
+def test_an_update_moves_the_saved_settings_before_it_reads_done(tmp_path, monkeypatch):
+    """An update that moves a model to a new snapshot folder calls Downloads.moved (the saved settings follow) before
+    its state reads "done": a client that polls the download and then reads the saved settings never sees the old
+    folder after done. moved here is slow, so the order shows on every run."""
+    import threading
+
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
+    old, new = str(tmp_path / "old"), str(tmp_path / "new")
+    monkeypatch.setattr(updates, "fetch", lambda path, result, endpoint, token, link_dirs, blocked=None: {
+        "path": new, "fetched": ["a"], "removed": [], "kept": 0})
+    seen = []
+    moved_done = threading.Event()
+
+    def moved(a, b):
+        time.sleep(0.5)
+        seen.append((a, b))
+        moved_done.set()
+
+    downloads = models.Downloads()
+    downloads.moved = moved
+    result = {"repos": [{"repo": "owner/model", "changed": True, "added": False}], "files": 1, "bytes": 1}
+    d = downloads.start_update(old, result)
+    end = time.time() + 10
+    while d.state not in ("done", "failed") and time.time() < end:
+        time.sleep(0.01)
+    assert d.state == "done", d.error
+    assert moved_done.is_set() and seen == [(old, new)]

@@ -2033,7 +2033,8 @@ class Downloads:
 
     def _run_update(self, d: Download, token: str | None, result: dict, link_dirs: list) -> None:
         """updates.fetch of an update download (with the in-use guard and self.blocked); then self.moved when the
-        model has a new folder. The progress is the size of the files in the staging folders."""
+        model has a new folder, before the state reads "done" (a client that sees done finds the saved settings
+        moved). The progress is the size of the files in the staging folders."""
         from . import updates
 
         d.state = "running"
@@ -2052,10 +2053,10 @@ class Downloads:
                 stop.set()
             d.path = out["path"]
             d.update.update(fetched=len(out["fetched"]), removed=len(out["removed"]), kept=out["kept"])
-            d.done = d.total
-            d.state = "done"
             if self.moved is not None and out["path"] != d.update["path"]:
                 self.moved(d.update["path"], out["path"])
+            d.done = d.total
+            d.state = "done"
         except Exception as e:
             d.state, d.error = "failed", f"{type(e).__name__}: {e}"
 
