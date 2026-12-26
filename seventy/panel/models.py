@@ -1956,19 +1956,26 @@ def catalog_fit_rows(entry: dict, gpu_bytes: int, gpu_count: int) -> list[dict] 
 
 
 def rows_for_ram(rows: list[dict] | None, ram_available: int) -> list[dict] | None:
-    """Shipped or refreshed rows against this machine's free host memory (ram_available; 0: unknown, no change): a
-    count that runs the build but needs more host memory (row host) than is free less planner.HOST_SPARE becomes
-    "no", with the numbers in its note, as the host-memory column (planner.host_fit) judges it."""
-    from .planner import HOST_SPARE
+    """Shipped or refreshed rows against this machine's free host memory, decided at display time from the stored
+    requirement (row host: the bytes that a count needs in host memory, host_parts its parts) with the measure and
+    margin of the engine's start (ram_available: memory.available_host_memory; memory.HOST_SPARE; 0: unknown, no
+    change). As memory.ngram_mode decides at a start, n-gram tables that do not fit stay in the model files (host
+    without them, tables_in_files); a count that still needs more than is free becomes "no", with the numbers."""
+    from ..memory import HOST_SPARE
 
     if not rows or not ram_available:
         return rows
+    room = ram_available - HOST_SPARE
     out = []
     for r in rows:
-        need = r.get("host")
-        if r.get("state") in ("yes", "tight", "ram") and need is not None and need > ram_available - HOST_SPARE:
-            r = {**r, "state": "no", "tokens": None,
-                 "note": f"needs {need / 2**30:.0f} GiB of host memory, {ram_available / 2**30:.0f} GiB is free"}
+        need, tables = r.get("host"), (r.get("host_parts") or {}).get("tables") or 0
+        if r.get("state") in ("yes", "tight", "ram") and need is not None and need > room:
+            if tables and need - tables <= room:
+                r = {**r, "host": need - tables, "host_parts": {**r["host_parts"], "tables": 0},
+                     "tables_in_files": (r.get("tables_in_files") or 0) + tables}
+            else:
+                r = {**r, "state": "no", "tokens": None,
+                     "note": f"needs {need / 2**30:.0f} GiB of host memory, {ram_available / 2**30:.0f} GiB is free"}
         out.append(r)
     return out
 

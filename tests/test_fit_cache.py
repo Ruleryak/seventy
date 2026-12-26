@@ -251,3 +251,18 @@ def test_shipped_rows_follow_the_free_host_memory():
     assert short["rows"][3]["state"] == "no" and "GiB of host memory" in short["rows"][3]["note"]
     assert all(r["state"] == "no" for r in short["rows"] if (r.get("host") or 0) > 12 * gib - planner.HOST_SPARE)
     assert short["host"] is None or short["host"]["state"] != "yes"
+
+
+def test_shipped_rows_hold_requirements_and_tables_move_to_the_files_when_short():
+    """The shipped rows hold the host-memory requirement of each count (host and its parts in bytes), and no verdict
+    about host memory (they are computed with the free host memory unknown). With little free memory, a Qwen4 build's
+    n-gram tables stay in the model files, as the engine's start decides it, before the count is judged."""
+    gib = 2**30
+    shipped = models.shipped_rows()["classes"][str(V100_CUDA)]
+    assert all(isinstance(r.get("host"), int) for rows in shipped.values() for r in rows or ()
+               if r["state"] in ("yes", "tight", "ram"))
+    rows = shipped["qwen4-35b-a3b-nvfp4"]
+    tables = rows[3]["host_parts"]["tables"]
+    room = rows[3]["host"] - tables + planner.HOST_SPARE + gib
+    got = models.rows_for_ram([dict(r) for r in rows], room)[3]
+    assert got["state"] == rows[3]["state"] and got["tables_in_files"] == tables and got["host_parts"]["tables"] == 0
