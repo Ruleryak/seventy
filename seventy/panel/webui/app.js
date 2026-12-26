@@ -839,6 +839,7 @@ Object.assign(TIPS, {
   source: ["Download source", "Where the panel finds and downloads models. A custom mirror is a server on your network that answers as Hugging Face does."],
   autostarts: ["Automatic starts", "Both switches start the last engine that worked. After a crash, the panel restarts it at most 3 times in 10 minutes."],
   checkheaders: ["Read model headers on check", "A Hub check reads the file headers of each build, a few MB per build and never the weights, to show what fits on these GPUs."],
+  refreshrec: ["Refresh recommended model headers", "Checks the Hub for newer versions of the recommended models and reads only their headers to update their fit."],
   gpusize: ["GPU size", "The panel and the engine use at most this much memory of each GPU. Whole GPU uses all of it."],
 });
 /* The GPU size of the Settings page: a slider from 2 GiB to the smallest GPU's own size (its right end: the whole
@@ -890,6 +891,22 @@ $("btn-save").addEventListener("click", async () => {
   saved.textContent = "Saved.";
   setTimeout(() => (saved.textContent = ""), 2000);
   refreshState();
+});
+/* Refresh recommended model headers: the user's click runs it (POST /api/catalog/refresh); a spinner while it runs. */
+$("btn-refresh").addEventListener("click", async () => {
+  const btn = $("btn-refresh"), out = $("s-refresh");
+  btn.disabled = true;
+  out.classList.remove("bad-ink");
+  out.replaceChildren(busyEl("Refreshing…"));
+  try {
+    const r = await api("/api/catalog/refresh", { body: {} });
+    out.textContent = r.refreshed.length ? `${r.refreshed.length} of ${r.checked} refreshed.` : `All ${r.checked} are up to date.`;
+    if (r.failed.length) { out.classList.add("bad-ink"); out.textContent += ` ${r.failed.length} could not be checked.`; }
+    if (typeof MODELS !== "undefined") MODELS.catalog = null;
+  } catch (e) {
+    out.classList.add("bad-ink");
+    out.textContent = `Not refreshed: ${e.message}.`;
+  } finally { btn.disabled = false; }
 });
 /* Settings opens at one item with #settings/ITEM (headers: Read model headers on check). */
 PAGES.settings = {

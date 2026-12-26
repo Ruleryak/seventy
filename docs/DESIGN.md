@@ -121,12 +121,14 @@ API server process ──requests/tokens──────┘
   layer on GPU 0 and measures them; the planner scales the result. After a start it uses the engine's measurement.
 - Plan speed: the byte counts that the planner takes from a checkpoint's file headers (`seventy/folder_cache.py`)
   stay cached per state of the folder's files (name, size, time of change and inode of each file); a changed file
-  makes them read again. At its start the panel checks its model folders and plans each model in the background,
-  so the Start page gets the rows of every GPU count and the Guided choices in well under a second. The Start page
-  draws before they arrive and fills them in their places.
-- Models page: Recommended (`models.RECOMMENDED`; estimates from `catalog_facts.json` before a download), Find and
-  import (Hub check, folder check, search), Installed (Remove, Check for updates). A host-memory column compares
-  what a build needs in host memory with the free memory.
+  makes them read again. The panel plans nothing in the background: a page plans what it shows when the user opens
+  it, and the results stay on disk (`seventy/panel/fitcache.py`, in `fit-cache/` of the panel's home): the GPU columns
+  of an installed model until its files or its default drafter change, a Hub check for 7 days. The Start page draws
+  before the rows arrive and fills them in their places.
+- Models page: Recommended (`models.RECOMMENDED`; the rows of `catalog_rows.json`, computed before the release from
+  `catalog_facts.json` for 32 GB and 16 GB V100s; Refresh on the Settings page reads the headers of a build whose Hub
+  revision changed), Find and import (Hub check, folder check, search), Installed (Remove, Check for updates). Every
+  tab has the same columns; a host-memory column compares what a build needs in host memory with the free memory.
 - Remove (`seventy/panel/removal.py`) deletes only model folders and cache repositories, never an added folder, a
   folder above one or a link, and not while the engine, the saved settings or a download uses the model.
 - GGUF build parts (`models.part_of`): a GGUF download puts the base model's configuration and tokenizer (and an

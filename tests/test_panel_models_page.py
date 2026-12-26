@@ -1120,9 +1120,8 @@ def test_a_download_of_a_mixed_repository_leaves_out_its_gguf_files(tmp_path, mo
 
 def test_a_plan_with_the_ladder_starts_no_probe_and_is_kept(cache, tmp_path, monkeypatch):
     """POST /api/plan with "probe": false starts no probe; with "ladder" it gives the KV cache tokens of each stream
-    count; the same request again gets the kept answer (no new plan of the requests: the panel's warm-up thread,
-    plan-warm, plans the models at the same time and does not count). POST /api/probe (a user's click) starts the
-    probe, also after a failed one."""
+    count; the same request again gets the kept answer (no new plan of the requests). POST /api/probe (a user's
+    click) starts the probe, also after a failed one."""
     import threading
 
     from fastapi.testclient import TestClient

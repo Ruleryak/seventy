@@ -588,7 +588,7 @@ def check_expert_profile(path: str, model: str) -> dict:
 
 def check_remote(repo: str, revision: str | None = None, endpoint: str | None = None,
                  token: str | None = None, gpu_bytes: int = 0, gpu_count: int = 0, progress=None,
-                 only: str | None = None, drafters=(), inv=None) -> ModelInfo:
+                 only: str | None = None, drafters=(), inv=None, use_catalog: bool = True) -> ModelInfo:
     """Whether seventy can serve a Hub repository, before its download: the file list, config.json (or params.json)
     and, for the MTP layer and the files that stay in host memory, model.safetensors.index.json. Without inv it reads
     no weight file: the bytes on the GPUs are the sizes
@@ -603,7 +603,8 @@ def check_remote(repo: str, revision: str | None = None, endpoint: str | None = 
     them; with only, the check of that GGUF variant. With inv (this machine's Inventory), the rows of a repository
     that is not a recommended build are the plans of its files (header_rows): the check reads the headers of its
     safetensors files from hub_fit.HUB_URL by range requests and its JSON files up to hub_fit.SMALL_FILE;
-    details["header_bytes"] counts the bytes read."""
+    details["header_bytes"] counts the bytes read. use_catalog false: a recommended build gets the rows of its headers
+    too, not its shipped rows (the Refresh of the Settings page)."""
     from huggingface_hub import HfApi, HfFileSystem
 
     repo = repo.strip()
@@ -618,7 +619,7 @@ def check_remote(repo: str, revision: str | None = None, endpoint: str | None = 
     mixed = is_mixed_files(files)
     if is_gguf_files(files) or (mixed and only is not None):
         out = check_gguf_remote(repo, info, files, revision, endpoint, token, gpu_bytes, gpu_count, tell, only,
-                                inv, drafters)
+                                inv, drafters, use_catalog)
         out.details["revision"] = getattr(info, "sha", None)
         return out
     tell("Reading the configuration", 0, 0)
@@ -662,7 +663,8 @@ def check_remote(repo: str, revision: str | None = None, endpoint: str | None = 
                 chosen = remote_drafter(cfg, repo, False, mtp, own if own_mtp else 0, skeleton, drafters)
             except (UnsupportedModel, OSError, ValueError, KeyError, TypeError):
                 chosen = {}
-        entry = next((r for r in RECOMMENDED if r["repo"] == repo and not r["variant"]), None)
+        entry = (next((r for r in RECOMMENDED if r["repo"] == repo and not r["variant"]), None) if use_catalog
+                 else None)
         planned, header_bytes = None, None
         if inv is not None and gpu_bytes and gpu_count and family is not None and entry is None:
             planned, header_bytes = _plan_safetensors(repo, base, files, texts, skeleton, fs, token, gpu_bytes,
@@ -678,12 +680,12 @@ def check_remote(repo: str, revision: str | None = None, endpoint: str | None = 
     if header_bytes is not None:
         out.details["header_bytes"] = header_bytes
     if entry is not None and out.ok and out.details.get("rows") is not None:
-        out.details["rows"] = catalog_rows(entry, gpu_bytes, gpu_count) or out.details["rows"]
+        out.details["rows"] = catalog_fit_rows(entry, gpu_bytes, gpu_count) or out.details["rows"]
         out.details["drafter"] = out.details["rows"][0].get("drafter") if out.details["rows"] else None
     out.details["revision"] = getattr(info, "sha", None)
     if mixed:
         gguf = check_gguf_remote(repo, info, files, revision, endpoint, token, gpu_bytes, gpu_count, tell, None,
-                                 inv, drafters)
+                                 inv, drafters, use_catalog)
         out.details["gguf"] = {k: gguf.details.get(k) for k in ("variants", "base_model", "architecture", "vision",
                                                                   "video", "mmproj_file", "mtp_file", "mtp_problem")}
         out.details["gguf"]["reasons"] = list(gguf.reasons)
@@ -1282,7 +1284,7 @@ def gguf_header_reasons(meta: dict) -> list[str]:
 
 def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, gpu_bytes: int = 0,
                       gpu_count: int = 0, tell=None, only: str | None = None, inv=None,
-                      drafters=()) -> ModelInfo:
+                      drafters=(), use_catalog: bool = True) -> ModelInfo:
     """A GGUF repository (llama.cpp files, no config.json) before its download: its variants with their files and
     sizes (the Hub's GGUF facts give the architecture; the GPU columns of a variant, "rows", are its catalog_rows when
     it is a recommended build, else "unknown": the bytes on the GPUs need the headers), and for the variant only (the
@@ -1448,7 +1450,7 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
                 if v["reasons"] or not gpu_bytes or not gpu_count:
                     continue
                 entry = next((r for r in RECOMMENDED if r["repo"] == repo and r["variant"] == v["name"]), None)
-                v["rows"] = catalog_rows(entry, gpu_bytes, gpu_count) if entry is not None else None
+                v["rows"] = catalog_fit_rows(entry, gpu_bytes, gpu_count) if entry is not None and use_catalog else None
                 why = None
                 if v["rows"] is None and plan and v.get("arch") is not None:
                     try:
@@ -1917,15 +1919,60 @@ def catalog_rows(entry: dict, gpu_bytes: int, gpu_count: int, ram_available: int
     return rows
 
 
+CATALOG_ROWS = Path(__file__).with_name("catalog_rows.json")
+"""The GPU columns of every recommended build, computed from CATALOG_FACTS before the release (build_catalog_rows) for
+the GPUs of CATALOG_CLASSES on up to 8 GPUs, with the Hub revision of each build: the Recommended tab reads them with
+no computation and no request."""
+CATALOG_CLASSES = (34_072_559_616, 16_928_342_016)
+"""The GPU memory (as CUDA reports it, hardware.usable_memory) of the GPUs that CATALOG_ROWS covers: a Tesla
+V100-SXM2-32GB and a Tesla V100-PCIE-16GB (driver 580)."""
+
+
+@functools.lru_cache(maxsize=1)
+def shipped_rows() -> dict:
+    """CATALOG_ROWS, read once ({"classes": {GPU bytes: {build key: rows}}, "revisions": {build key: sha}})."""
+    try:
+        return json.loads(CATALOG_ROWS.read_text())
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f"the catalog rows that ship with seventy ({CATALOG_ROWS}) cannot be read "
+                           f"({type(e).__name__}: {e}); install seventy again") from e
+
+
+@functools.lru_cache(maxsize=256)
+def _computed_rows(key: str, gpu_bytes: int, gpu_count: int) -> str:
+    entry = next(r for r in RECOMMENDED if r["key"] == key)
+    return json.dumps(catalog_rows(entry, gpu_bytes, gpu_count))
+
+
+def catalog_fit_rows(entry: dict, gpu_bytes: int, gpu_count: int) -> list[dict] | None:
+    """The GPU columns of a recommended build on gpu_count GPUs of gpu_bytes: the shipped rows (CATALOG_ROWS) for a
+    GPU of CATALOG_CLASSES, else catalog_rows of the shipped facts, computed once per process. Neither reads a file
+    of the build nor the Hub. The free host memory does not change the rows (the host-memory column compares them
+    with it: planner.host_fit)."""
+    rows = shipped_rows()["classes"].get(str(gpu_bytes), {}).get(entry["key"])
+    if rows is None:
+        rows = json.loads(_computed_rows(entry["key"], gpu_bytes, 8))
+    return [dict(r) for r in rows[:gpu_count]] if rows is not None else None
+
+
+def build_catalog_rows(revisions: dict) -> dict:
+    """The content of CATALOG_ROWS: catalog_rows of each recommended build for the GPUs of CATALOG_CLASSES on 8 GPUs
+    (free host memory unknown), and revisions ({build key: Hub sha}) as given."""
+    return {"classes": {str(b): {r["key"]: catalog_rows(r, b, 8) for r in RECOMMENDED} for b in CATALOG_CLASSES},
+            "revisions": revisions}
+
+
 def recommended(found: list["ModelInfo"], gguf_dir: Path | None, gpu_bytes: int = 0,
-                gpu_count: int = 0, ram_available: int = 0) -> list[dict]:
+                gpu_count: int = 0, ram_available: int = 0, refreshed: dict | None = None) -> list[dict]:
     """RECOMMENDED, RECOMMENDED_DRAFTERS and RECOMMENDED_ADAPTERS with what this machine has: installed (a folder of the
     scan, found by its Hugging Face cache folder or, for a GGUF variant, the folder that Downloads makes in gguf_dir or
     a folder of the scan whose GGUF_SOURCE names the variant; for an adapter, its file in the cache), its path and
     whether seventy can serve it; for a build that is not installed, rows: its GPU columns from the shipped facts
     (catalog_rows; None without facts) and host: its host-memory column (planner.host_fit of the rows against
     ram_available); for an installed build that seventy cannot serve, rows that say why (count_rows). GGUF entries of an
-    architecture that seventy does not read (gguf_arch not in gguf.ARCHITECTURES) are left out."""
+    architecture that seventy does not read (gguf_arch not in gguf.ARCHITECTURES) are left out. The rows of a build
+    that is not installed are the refreshed rows (refreshed: {build key: rows}, the Refresh of the Settings page),
+    else catalog_fit_rows."""
     from ..gguf import ARCHITECTURES
     from .planner import host_fit
 
@@ -1949,7 +1996,9 @@ def recommended(found: list["ModelInfo"], gguf_dir: Path | None, gpu_bytes: int 
         elif hit is not None:
             rows = count_rows(None, [], 0, hit.reasons or ["seventy cannot serve this model"], gpu_count)
         else:
-            rows = catalog_rows(r, gpu_bytes, gpu_count, ram_available)
+            mine = (refreshed or {}).get(r["key"])
+            rows = [dict(x) for x in mine[:gpu_count]] if mine else catalog_fit_rows(r, gpu_bytes, gpu_count) \
+                if gpu_bytes and gpu_count else None
         out.append({**r, "drafter": r in RECOMMENDED_DRAFTERS, "adapter": False, "installed": hit is not None,
                     "path": hit.path if hit else None, "ok": bool(hit and hit.ok), "rows": rows,
                     "host": host_fit(rows, ram_available) if rows else None})

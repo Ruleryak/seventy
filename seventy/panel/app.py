@@ -39,7 +39,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 
 from .. import __version__, inuse
 from ..hub import default_home
-from . import guided, hardware, models, planner, removal, store, updates
+from . import fitcache, guided, hardware, models, planner, removal, store, updates
 from .supervisor import Settings, Supervisor
 from .telemetry import Telemetry
 
@@ -265,6 +265,7 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         return int(size * 2**30) if size else None
 
     probes = planner.Probes(home, problems)
+    fits = fitcache.FitCache(home)
     downloads = models.Downloads(home / "models")
     engine_info: dict = {}
 
@@ -308,26 +309,16 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
             elif st.state != "ready":
                 seen = None if st.state in ("cold", "crashed") else seen
 
-    def warm_plans() -> None:
-        """At the start of the panel, in the background: check the model folders (models.scan, as GET /api/models)
-        and plan each model that the panel can serve on each GPU count (planner.count_plans, as
-        /api/models/plans) and for the Guided choices of its default profile (guided.choices, as /api/guided). The
-        counts that the plans read from the model files stay cached (folder_cache, the header caches), so the Start
-        page gets its plans at once, also while an engine keeps the CPUs busy. The last scan of the requests
-        (recent_scan) does not change. Stops when the panel stops; an error stops it, and the requests then read
-        the files and report the error."""
-        try:
-            inv = machine()
-            dirs = prefs.load()["model_dirs"] + [str(home / "models")]
-            for m in models.scan(dirs, hardware.usable_memory(inv.gpus), len(inv.gpus)):
-                if watch_stop.is_set():
-                    return
-                if m.kind == "target" and m.ok:
-                    rows = planner.count_plans(m.path, m.details.get("default_drafter"), inv, profiles, probes)
-                    profile = guided.normalize({"model": m.path}, m.details, inv, lambda: rows)
-                    guided.choices(profile, m.details, inv, profiles, probes)
-        except Exception:
-            return
+    def installed_rows(m: models.ModelInfo, inv: hardware.Inventory) -> list[dict]:
+        """The GPU columns of an installed model with its default drafter (planner.count_plans), computed once and
+        kept on disk (fitcache) until the model's files or its default drafter change."""
+        draft = m.details.get("default_drafter")
+        key = f"{fitcache.machine_key(inv)}|{draft}"
+        got = fits.installed_get(m.path, key)
+        if got is None:
+            got = {"rows": planner.count_plans(m.path, draft, inv, profiles, probes)}
+            fits.installed_put(m.path, key, got)
+        return got["rows"]
 
     @asynccontextmanager
     async def lifespan(app):
@@ -335,7 +326,6 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         watch_stop.clear()
         watcher = threading.Thread(target=watch_ready, daemon=True, name="ready-watch")
         watcher.start()
-        threading.Thread(target=warm_plans, daemon=True, name="plan-warm").start()
         p = prefs.load()
         good = sup.last_good()
         if prefs.damaged and good is not None:
@@ -453,7 +443,43 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         return {"tabs": list(models.CATALOG_TABS),
                 "entries": await asyncio.to_thread(models.recommended, found, downloads.gguf_dir,
                                                    hardware.usable_memory(gpus), len(gpus),
-                                                   inv.ram_available)}
+                                                   inv.ram_available, fits.recommended(fitcache.machine_key(inv)))}
+
+    @app.post("/api/catalog/refresh")
+    async def refresh_catalog():
+        """The Refresh of the Settings page (the user's click; nothing else runs it): for each recommended build,
+        the revision of its repository on the download source; a build whose revision is not the one of its rows
+        (the last Refresh, else CATALOG_ROWS) gets the rows of its file headers (models.check_remote without the
+        shipped rows), kept in fitcache until the next Refresh. Returns the builds checked and the ones refreshed."""
+        endpoint, hf_token = hub_access({})
+        inv = await asyncio.to_thread(machine)
+        mkey = fitcache.machine_key(inv)
+        drafters = [m for m in await asyncio.to_thread(recent_scan) if m.kind == "drafter" and m.ok]
+        shipped = models.shipped_rows().get("revisions", {})
+
+        def run() -> dict:
+            from huggingface_hub import HfApi
+
+            api = HfApi(endpoint=endpoint or None, token=hf_token or None)
+            done, failed = [], []
+            for r in models.RECOMMENDED:
+                try:
+                    sha = api.model_info(r["repo"]).sha
+                    if sha == (fits.recommended_revision(r["key"]) or shipped.get(r["key"])):
+                        continue
+                    info = models.check_remote(r["repo"], None, endpoint, hf_token, hardware.usable_memory(inv.gpus),
+                                               len(inv.gpus), None, r["variant"], drafters, inv, use_catalog=False)
+                    rows = info.details.get("rows") if not r["variant"] else next(
+                        (v.get("rows") for v in info.details.get("variants") or () if v["name"] == r["variant"]), None)
+                    if rows:
+                        fits.recommended_put(r["key"], sha, mkey, rows)
+                        done.append(r["key"])
+                except Exception as e:
+                    failed.append(f"{r['key']}: {models.hub_error(e)}")
+            return {"checked": len(models.RECOMMENDED), "refreshed": done, "failed": failed}
+
+        async with hub_gate:
+            return await asyncio.to_thread(run)
 
     @app.post("/api/models/plans")
     async def model_plans(body: dict):
@@ -470,7 +496,7 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
                                       for n in range(1, min(8, len(inv.gpus)) + 1)]}
             else:
                 draft = m.details.get("default_drafter")
-                rows = await asyncio.to_thread(planner.count_plans, path, draft, inv, profiles, probes)
+                rows = await asyncio.to_thread(installed_rows, m, inv)
                 error = next((r["drafter_error"] for r in rows if r.get("drafter_error")), None)
                 out[path] = {"draft_model": None if error else draft, "drafter_error": error, "rows": rows,
                              "host": planner.host_fit(rows, inv.ram_available)}
@@ -484,8 +510,7 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         if m is None or m.kind != "target" or not m.ok:
             raise HTTPException(400, "choose a model of this machine that seventy can serve")
         inv = await asyncio.to_thread(machine)
-        profile = guided.normalize({**profile, "model": m.path}, m.details, inv, lambda: planner.count_plans(
-            m.path, m.details.get("default_drafter"), inv, profiles, probes))
+        profile = guided.normalize({**profile, "model": m.path}, m.details, inv, lambda: installed_rows(m, inv))
         return await asyncio.to_thread(kept_answer, "guided", profile,
                                        lambda: guided.choices(profile, m.details, inv, profiles, probes))
 
@@ -694,7 +719,10 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         (such a check is not kept). The GPU columns are the plans of the files' headers (models.header_rows) with the
         drafter that the Start page would pick among this machine's drafters (the last scan). With the setting
         check_headers off, a check without only reads no header (no inventory goes to models.check_remote), and
-        details["header_reads"] tells the page so."""
+        details["header_reads"] tells the page so. A full check is kept on disk too (fitcache, by repository, revision,
+        check_headers and this machine's GPUs): the same check within fitcache.HUB_DAYS days gives it with no request
+        to the Hub (details["cached"]: the time of the check), its host-memory column compared with the free host
+        memory of now."""
         endpoint, hf_token = hub_access(body)
         repo, revision = str(body.get("repo", "")).strip(), body.get("revision") or None
         heads = only is not None or bool(prefs.load().get("check_headers", True))
@@ -705,6 +733,14 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
             if listed is None or "arch" in listed:
                 return kept[1]
         inv = await asyncio.to_thread(machine)
+        disk_key = json.dumps([repo, revision or "main", heads, fitcache.machine_key(inv)])
+        if only is None:
+            hit = await asyncio.to_thread(fits.hub_get, disk_key)
+            if hit is not None:
+                info = models.ModelInfo(**hit)
+                if heads:
+                    host_columns(info.details, inv.ram_available)
+                return info
         gpu_bytes = hardware.usable_memory(inv.gpus)
         drafters = [m for m in await asyncio.to_thread(recent_scan) if m.kind == "drafter" and m.ok]
         cid = str(body.get("check_id") or "")[:64]
@@ -730,6 +766,9 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
             host_columns(info.details, inv.ram_available)
         if only is None:
             checked[key] = (time.monotonic(), info)
+            info.details["cached"] = time.time()
+            await asyncio.to_thread(fits.hub_put, disk_key, dataclasses.asdict(info))
+            info.details.pop("cached")
         return info
 
     @app.post("/api/models/check-remote")

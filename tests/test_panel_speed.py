@@ -177,11 +177,11 @@ def test_the_cached_gguf_header_leaves_out_only_the_tokenizer_arrays(tmp_path):
     assert gguf.GGUFFile(path, tokenizer=False).metadata["tokenizer.ggml.tokens"] is None
 
 
-def test_the_panel_plans_its_models_at_its_start_and_the_start_page_reads_the_catalog_without_columns(
-        tmp_path, monkeypatch):
-    """At its start the panel checks its model folders and plans each model in the background (warm_plans), so the
-    first POST /api/models/plans reads no file header; GET /api/catalog?rows=0 (the Start page) gives the entries
-    without their GPU columns, GET /api/catalog (the Models page) with them."""
+def test_the_panel_plans_a_model_once_and_the_start_page_reads_the_catalog_without_columns(tmp_path, monkeypatch):
+    """The panel plans nothing at its start; the first POST /api/models/plans of a model plans it and keeps the rows
+    on disk (fitcache), so after a restart the request reads no file header beyond the scan of the folders.
+    GET /api/catalog?rows=0 (the Start page) gives the entries without their GPU columns, GET /api/catalog (the
+    Models page) with them."""
     from fastapi.testclient import TestClient
 
     from seventy.folder_cache import clear_folder_caches
@@ -194,14 +194,16 @@ def test_the_panel_plans_its_models_at_its_start_and_the_start_page_reads_the_ca
     monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
     monkeypatch.setattr(hardware, "sample", lambda: [])
     with TestClient(panel.create_app("127.0.0.1", home), base_url=LOCAL) as c:
-        deadline = time.monotonic() + 60
-        while any(t.name == "plan-warm" for t in threading.enumerate()) and time.monotonic() < deadline:
-            time.sleep(0.05)
-        reads = []
-        real = memory.shard_header
+        assert not any(t.name == "plan-warm" for t in threading.enumerate())
+        first = c.post("/api/models/plans", json={"paths": [str(folder)]}).json()[str(folder)]["rows"]
+    clear_folder_caches()
+    reads = []
+    real = memory.shard_header
+    with TestClient(panel.create_app("127.0.0.1", home), base_url=LOCAL) as c:
+        c.get("/api/models")
         monkeypatch.setattr(memory, "shard_header", lambda f, reader=None: reads.append(f) or real(f, reader))
         rows = c.post("/api/models/plans", json={"paths": [str(folder)]}).json()[str(folder)]["rows"]
-        assert reads == [] and [r["gpus"] for r in rows] == [1, 2, 3, 4]
+        assert reads == [] and rows == first and [r["gpus"] for r in rows] == [1, 2, 3, 4]
         bare = c.get("/api/catalog?rows=0").json()["entries"]
         full = c.get("/api/catalog").json()["entries"]
     assert all(e["rows"] is None for e in bare) and any(e["rows"] for e in full)
