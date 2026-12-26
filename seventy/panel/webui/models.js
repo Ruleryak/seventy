@@ -659,7 +659,7 @@ function renderModels() {
   const { inv, list } = MODELS;
   const nInst = list.length;
   const mem = inv && inv.gpus.length ? [...new Set(inv.gpus.map((g) => fmt.gib(g.memory_total)))] : [];
-  const sub = inv ? `Free disk: ${fmt.gb(inv.disk_free)} · GPU size: ${mem.join(", ")}` : "";
+  const sub = inv ? `Free Disk: ${fmt.gb(inv.disk_free)} · GPU Size: ${mem.join(", ")}` : "";
   const tabs = el("div", { class: "tabs-page", role: "tablist", "aria-label": "Models" },
     ...[["recommended", "Recommended"], ["installed", "Installed", nInst], ["find", "Find and import"]].map(([k, l, c]) =>
       el("button", { type: "button", role: "tab", "aria-selected": String(MODELS.tab === k), onclick: () => go(k === "recommended" ? `models/recommended/${MODELS.family}` : `models/${k}`) },

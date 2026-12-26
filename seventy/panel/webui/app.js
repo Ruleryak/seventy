@@ -169,6 +169,53 @@ function toggleButton(sec, id, title, meta, onToggle, bodyId) {
   });
   return t;
 }
+/* ---------- Title Case of labels ---------- */
+/* Every title and label of the panel shows in Title Case: page titles, section heads, field labels, pills, buttons,
+   tabs, table heads, badges and legend labels. Sentences (help texts, messages, notes) keep sentence case. The page
+   code writes labels in sentence case; LABEL_SELECTOR names the label elements, and the observer converts their own
+   text when they enter the page or change. A word that has a capital letter, a digit or a symbol (a unit, a format,
+   a model name) stays as written; small words stay lower case unless they come first or last. */
+const SMALL_WORDS = new Set(["a", "an", "the", "and", "but", "or", "nor", "for", "of", "in", "on", "at", "to", "by",
+  "per", "with", "from", "as", "vs"]);
+function titleCase(text) {
+  const parts = text.split(/(\s+)/);
+  const words = parts.map((p, i) => (i % 2 ? null : p)).filter((p) => p);
+  let seen = 0;
+  return parts.map((p, i) => {
+    if (i % 2 || !p) return p;
+    seen += 1;
+    const edge = seen === 1 || seen === words.length;
+    const m = p.match(/^([^A-Za-z0-9]*)([a-z][a-z'’-]*)([^A-Za-z0-9]*)$/);
+    if (!m || (!edge && SMALL_WORDS.has(m[2]))) return p;
+    return m[1] + m[2].split("-").map((w) => (w ? w.charAt(0).toUpperCase() + w.slice(1) : w)).join("-") + m[3];
+  }).join("");
+}
+const LABEL_SELECTOR = ["h1", "h2", "h3", "th", "dt", ".field-label", ".pill", ".seg button", ".tabs-page button",
+  ".badge", ".btn", ".tag", ".tag-over", ".gname", ".gsub", ".iname", ".legend-fit", ".cell.span", ".nav a",
+  ".nav-util a", ".status-chip", ".memlegend span", ".ladder-row > span:first-child", ".wyg-head", ".wyg-head small",
+  ".mem-title", ".tip-pop strong", ".opt .on", ".section-meta", ".section-toggle > span", "h2 > .row", ".check-rows label", ".recalc-label",
+  "a.field-note.link"].join(", ");
+function titleLabel(n) {
+  for (const t of n.childNodes) if (t.nodeType === Node.TEXT_NODE && /[a-z]/.test(t.data)) {
+    const v = titleCase(t.data);
+    if (v !== t.data) t.data = v;
+  }
+  if (n.dataset && n.dataset.label) n.dataset.label = titleCase(n.dataset.label);
+}
+function titleLabels(root) {
+  if (!(root instanceof Element)) return;
+  if (root.matches(LABEL_SELECTOR)) titleLabel(root);
+  root.querySelectorAll(LABEL_SELECTOR).forEach(titleLabel);
+}
+new MutationObserver((list) => {
+  for (const r of list) {
+    if (r.type === "characterData") { const p = r.target.parentElement; if (p && p.matches(LABEL_SELECTOR)) titleLabel(p); continue; }
+    if (r.target instanceof Element && r.target.matches(LABEL_SELECTOR)) titleLabel(r.target);
+    r.addedNodes.forEach(titleLabels);
+  }
+}).observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+titleLabels(document.body);
+
 function pageHead(title, sub, actions) {
   return el("div", { class: "page-head" }, el("h1", {}, title), sub ? el("span", { class: "page-sub" }, sub) : "",
     actions ? el("div", { class: "page-actions" }, actions) : "");
@@ -765,7 +812,7 @@ PAGES.reports = { show(args) { loadReports(args[0]); } };
 /* The machine's facts (GPUs, driver, CPU, RAM, disk, NVLink links), which the Start page showed before. */
 function renderMachine(inv) {
   if (!inv || inv.error) { $("machine").replaceChildren(el("div", { class: "msg bad" }, inv ? inv.error : "The machine cannot be read.")); return; }
-  const facts = el("dl", { class: "facts-grid" },
+  const facts = el("dl", { class: "facts-grid" }, el("dt", {}, "Version"), el("dd", {}, `seventy ${state ? state.version : ""}`),
     el("dt", {}, "GPUs"), el("dd", {}, inv.gpus.length ? `${inv.gpus.length} × ${inv.gpus[0].name}` : "none found"),
     el("dt", {}, "Driver"), el("dd", {}, inv.driver),
     el("dt", {}, "CPU"), el("dd", {}, `${inv.cpu} (${inv.cpu_threads} threads)`),
@@ -785,7 +832,7 @@ const SOURCE_PILLS = [["huggingface", "Hugging Face"], ["custom", "Custom mirror
 let downloadSource = "huggingface";
 Object.assign(TIPS, {
   source: ["Download source", "Where the panel finds and downloads models. A custom mirror is a server on your network that answers as Hugging Face does."],
-  autostarts: ["Automatic starts", "Both switches start the last engine that worked. Each switch works without the other."],
+  autostarts: ["Automatic starts", "Both switches start the last engine that worked. After a crash, the panel restarts it at most 3 times in 10 minutes."],
   gpusize: ["GPU size", "The panel and the engine use at most this much memory of each GPU. Whole GPU uses all of it."],
 });
 /* The GPU size of the Settings page: a slider from 2 GiB to the smallest GPU's own size (its right end: the whole
@@ -817,9 +864,6 @@ async function loadSettings() {
   gpuSize = p.gpu_size && p.gpu_size < gpuSizeMax ? p.gpu_size : null;
   gpuSizeFixed = p.gpu_size_fixed ?? null;
   renderGpuSize();
-  $("about").replaceChildren(el("dl", { class: "facts-grid flat" }, el("dt", {}, "Version"), el("dd", {}, `seventy ${state ? state.version : ""}`),
-    el("dt", {}, "Program"), el("dd", {}, "Control panel"),
-    el("dt", {}, "Panel access"), el("dd", {}, !state ? "" : !state.network ? "This machine only" : state.token_required ? "The network, with a UI token" : "The network")));
   renderMachine(inv);
 }
 $("btn-save").addEventListener("click", async () => {
