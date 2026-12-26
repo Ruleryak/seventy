@@ -356,3 +356,56 @@ def test_narrow_bytes_counts_the_memory_beyond_the_profile_graphs():
     assert spec_graphs.narrow_bytes(driver, 12) == 0
     assert spec_graphs.narrow_bytes(driver, 16) == 16 * 17 * mib - 24 * 9 * mib
     assert spec_graphs.narrow_bytes({}, 24) == 0
+
+
+GPU_VOCAB = 248_320
+"""The vocabulary of the Qwen3.5 family (Qwen3.8 27B): a long sum, whose order the reduction kernels pick by shape."""
+
+
+def _gpu_logits(rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+    g = torch.Generator(device="cuda").manual_seed(0)
+    logits = torch.randn(rows, GPU_VOCAB, device="cuda", generator=g) * 3.0
+    tokens = torch.randint(0, GPU_VOCAB, (rows,), device="cuda", generator=g)
+    tokens[: rows // 2] = logits[: rows // 2].argmax(-1)
+    return logits, tokens
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
+def test_graph_logprobs_give_a_row_the_same_bits_in_a_step_of_any_rows():
+    """The log probabilities of a row do not depend on the other rows of its step: a plain step (one row per
+    sequence) and a verify step (a block of rows) of the same position report the same values, as the row-invariant
+    mode (--repeatable) gives the same logits. Each row of a step of 2 to 64 rows equals the row in a step alone."""
+    from seventy.ops import kernels_available
+
+    if not kernels_available():
+        pytest.skip("needs the kernel library")
+    logits, tokens = _gpu_logits(64)
+    model = types.SimpleNamespace(vocab_span=(0, GPU_VOCAB), par=None, local_logits=lambda h: h.clone())
+    alone = [graph_logprobs(model, logits[i : i + 1], tokens[i : i + 1]) for i in range(64)]
+    for rows in (2, 3, 8, 9, 32, 64):
+        got = graph_logprobs(model, logits[:rows], tokens[:rows])
+        for key in ("lp", "lp_rank", "lp_top", "lp_ids"):
+            want = torch.cat([a[key] for a in alone[:rows]])
+            assert torch.equal(got[key], want), (rows, key, (got[key] != want).nonzero()[:4].tolist())
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
+def test_the_host_logprobs_equal_the_graph_logprobs_bit_for_bit():
+    """sampling.logprobs_of (host steps, the sampler of plain decode steps, steps without CUDA graphs) gives the same
+    values as graph_logprobs for the same logits, so that a row's log probabilities do not change with the path of
+    its step."""
+    from seventy.ops import kernels_available
+
+    if not kernels_available():
+        pytest.skip("needs the kernel library")
+    logits, tokens = _gpu_logits(40)
+    model = types.SimpleNamespace(vocab_span=(0, GPU_VOCAB), par=None, local_logits=lambda h: h.clone())
+    graph = graph_logprobs(model, logits, tokens)
+    host = logprobs_of(logits, tokens, LP_TOP, rows=16)
+    for i, h in enumerate(host):
+        assert h.logprob == float(graph["lp"][i]), (i, h.logprob, float(graph["lp"][i]))
+        assert h.rank == int(graph["lp_rank"][i]), i
+        assert [t for t, _ in h.top] == graph["lp_ids"][i].tolist(), i
+        assert [v for _, v in h.top] == graph["lp_top"][i].tolist(), i

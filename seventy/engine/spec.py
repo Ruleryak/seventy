@@ -28,7 +28,7 @@ import torch
 from .. import fallbacks
 from . import chain, noise
 from .noise import pick_vocab, scaled
-from .sampling import KMAX, RowState, _apply_penalties, _filter, ban_early_stops, chain_target, host_only
+from .sampling import KMAX, RowState, _apply_penalties, _filter, ban_early_stops, chain_target, exp_sums, host_only
 
 FULL_VOCAB = os.environ.get("SEVENTY_SPEC_FULL_VOCAB", "1") != "0"
 """Whether the speculative graphs take rows of top_k 0 (FullVocab); else such rows take the host verify path
@@ -462,9 +462,10 @@ def graph_logprobs(model, hidden: torch.Tensor, tokens: torch.Tensor) -> dict[st
     """The raw log probabilities (before penalties, temperature and filters, as sampling.logprobs_of) of a speculative
     step's rows, in a CUDA graph: hidden [rows, H] the LM head's input of the step (FullVocab.hidden), tokens int64
     [rows] the token of each row. Computes this rank's logits again from hidden (model.local_logits, the product of
-    the step), and the log-softmax terms as torch.log_softmax does: each value less the row's largest logit, less the
-    log of the sum of the exponentials. On tensor parallel ranks, two all-gathers: the largest logit, the sum, the
-    token's logit and the top LP_TOP of each rank's shard, then the counts of larger values.
+    the step), and the log-softmax terms: each value less the row's largest logit, less the log of the sum of the
+    exponentials (sampling.exp_sums: a row gets the same bits in a step of any number of rows). On tensor parallel
+    ranks, two all-gathers: the largest logit, the sum, the token's logit and the top LP_TOP of each rank's shard, then
+    the counts of larger values.
 
     Returns {"lp": FP32 [rows] the log probability of the token, "lp_rank": int64 [rows] 1 + the count of tokens with
     a larger log probability, "lp_top": FP32 [rows, LP_TOP] the largest log probabilities (descending, equal values
@@ -485,7 +486,7 @@ def graph_logprobs(model, hidden: torch.Tensor, tokens: torch.Tensor) -> dict[st
         top, ids = torch.topk(raw, k, dim=-1)
         ids = (ids + lo).int()
     big = raw.amax(-1)
-    total = (raw - big[:, None]).exp_().sum(-1)
+    total = exp_sums(raw, big)
     col = tokens - lo
     own = (col >= 0) & (col < width)
     value = torch.where(own, raw.gather(1, col.clamp(0, width - 1)[:, None])[:, 0], torch.zeros_like(big))

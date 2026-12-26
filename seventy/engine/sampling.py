@@ -298,19 +298,63 @@ def _filter(logits: torch.Tensor, p: SamplingParams) -> torch.Tensor:
     return logits
 
 
+def row_kernels(x: torch.Tensor) -> bool:
+    """Whether the log probabilities of FP32 logits x take the kernels of exp_sums and ops.topk (a CUDA tensor with
+    unit column stride and the kernel library)."""
+    if not x.is_cuda or x.dtype != torch.float32 or x.stride(1) != 1:
+        return False
+    from ..ops import kernels_available
+
+    return kernels_available()
+
+
+def exp_sums(x: torch.Tensor, big: torch.Tensor) -> torch.Tensor:
+    """FP32 [rows]: the sum of exp(x - big) over each row of FP32 logits x [rows, n], big FP32 [rows] (each row's
+    largest value). With row_kernels(x): ops.vocab_chunk_sums and ops.vocab_row_stats, which add each row in an order
+    that follows the row alone, so a row gets the same sum in a step of any number of rows and on every path (a
+    plain step and a verify step of the same position, a step with or without CUDA graphs). PyTorch's sum takes its
+    order from the shape of the whole tensor (a row's sum changed by 1 to 2 units in the last place between steps of
+    1 and of 8 rows of 248,320 values). Else PyTorch's sum."""
+    if not row_kernels(x):
+        return (x - big[:, None]).exp_().sum(-1)
+    from ..ops import kernels
+
+    ones, zeros = torch.ones_like(big), torch.zeros_like(big)
+    sums = kernels.vocab_chunk_sums(x, big, ones, zeros, LOGPROB_CHUNK)
+    probe = torch.zeros(x.shape[0], dtype=torch.long, device=x.device)
+    return kernels.vocab_row_stats(sums, x, 0, probe, big, ones, zeros)[:, 0].contiguous()
+
+
+LOGPROB_CHUNK = 1024
+"""Vocabulary entries per chunk of exp_sums (the chunk of the whole-vocabulary sampling, spec.FULL_CHUNK)."""
+
+
 def logprobs_of(logits: torch.Tensor, tokens: torch.Tensor, n: int, rows: int = 64) -> list[TokenLogprobs]:
     """Raw log probabilities of `tokens` (one per row) and the top-n of each row, `rows` rows at a time (the
-    temporaries are rows x vocabulary), on the device of tokens (logits may be in host memory)."""
+    temporaries are rows x vocabulary), on the device of tokens (logits may be in host memory). With row_kernels: the
+    arithmetic of spec.graph_logprobs (each value less the row's largest, less the log of exp_sums; the top by
+    ops.topk), so that the host path and the graphs give a row the same bits; else torch.log_softmax."""
     out = []
     for r0 in range(0, logits.shape[0], rows):
-        lp = torch.log_softmax(logits[r0 : r0 + rows].to(tokens.device, non_blocking=True).float(), dim=-1)
+        x = logits[r0 : r0 + rows].to(tokens.device, non_blocking=True).float()
         tok = tokens[r0 : r0 + rows]
-        chosen = lp.gather(1, tok[:, None])[:, 0]
-        rank = (lp > chosen[:, None]).sum(-1) + 1
-        top_v, top_i = torch.topk(lp, max(n, 1), dim=-1)
+        if row_kernels(x):
+            from ..ops import kernels
+
+            big = x.amax(-1)
+            log_total = torch.log(exp_sums(x, big))
+            chosen = (x.gather(1, tok[:, None])[:, 0] - big) - log_total
+            rank = (x - big[:, None]).sub_(log_total[:, None]).gt_(chosen[:, None]).sum(-1) + 1
+            top_v, top_i = kernels.topk(x, max(n, 1))
+            top_v = (top_v - big[:, None]) - log_total[:, None]
+        else:
+            lp = torch.log_softmax(x, dim=-1)
+            chosen = lp.gather(1, tok[:, None])[:, 0]
+            rank = (lp > chosen[:, None]).sum(-1) + 1
+            top_v, top_i = torch.topk(lp, max(n, 1), dim=-1)
         chosen_l, rank_l, tok_l = chosen.tolist(), rank.tolist(), tok.tolist()
         top_i_l, top_v_l = top_i[:, :n].tolist(), top_v[:, :n].tolist()
-        for r in range(lp.shape[0]):
+        for r in range(x.shape[0]):
             top = list(zip(top_i_l[r], top_v_l[r])) if n else []
             out.append(TokenLogprobs(tok_l[r], chosen_l[r], rank_l[r], top))
     return out

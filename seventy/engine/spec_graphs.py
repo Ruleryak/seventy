@@ -67,8 +67,8 @@ memory for each kind of graph (driver).
 Logprobs: a step with a sequence that asks for logprobs replays the whole-vocabulary graph, which keeps the LM head's
 input of the step (FullVocab.hidden), and then the key's logprob graph (lp_graphs): spec.graph_logprobs computes the
 raw logits of every row again and gives the log probability, rank and top LP_TOP alternatives of each row's new token,
-as sampling.logprobs_of does on the host path. The tokens do not change; the values can differ from the host path's
-in the last bits (another order of the sums). Without SEVENTY_SPEC_FULL_VOCAB such requests take the host path.
+as sampling.logprobs_of does on the host path, with the same bits (sampling.exp_sums). Without
+SEVENTY_SPEC_FULL_VOCAB such requests take the host path.
 
 Inputs: all but the block tables live in one device buffer per graph (the graph reads views of it). Rank 0 fills the
 matching pinned host buffer through numpy views and sends its bytes to the other ranks; every rank copies them with
