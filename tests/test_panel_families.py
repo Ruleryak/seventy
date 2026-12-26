@@ -29,6 +29,8 @@ INKLING = "thinkingmachines/Inkling-2-Mini"
 MINICPM5 = "openbmb/MiniCPM5-15B-A2.5B"
 DSPARK = "openbmb/MiniCPM5-15B-A2.5B-DSpark"
 INKLING_DFLASH2 = "incoai/Inkling-2-Mini-DFlash2"
+QWEN27 = "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4"
+QWEN27_DFLASH2 = "incoai/Qwen3.8-27B-DFlash2"
 SMALL = 1 << 20
 V100 = 34359738368
 """The memory of a Tesla V100-SXM2-32GB as NVML reports it (driver 580)."""
@@ -1266,6 +1268,34 @@ def test_the_qwen4_estimate_holds_its_measured_reserve(key, dflash2, gguf, tp, p
     assert reserve <= estimate <= reserve + 0.1 * 2**30
 
 
+QWEN27_PROMPT_STEPS = [(1, True, 1_968_556_032), (2, True, 1_320_237_056), (3, True, 1_158_163_456),
+                       (4, True, 1_071_437_312), (1, False, 1_549_125_632), (4, False, 652_072_448)]
+"""(GPUs, DFlash2 drafter, the prompt step that the engine measured: activations_prompt) of Qwen3.8 27B QUASAR NVFP4
+starts of the 2.1.0 code at 8192 rows: with incoai's DFlash2 drafter on 1 to 4 GPUs (2026-12-25), without a drafter
+on one GPU and with the MTP layer on 4 (2026-12-24). The allocations at the peaks (rank 0) were the last Gated DeltaNet
+layer's on 1 to 3 GPUs and an MLP's on 4."""
+
+
+@pytest.mark.parametrize("tp, dflash2, measured", QWEN27_PROMPT_STEPS)
+def test_the_qwen27_prompt_step_is_counted_from_its_layers(tp, dflash2, measured):
+    """Before a first start, the prompt step of Qwen3.8 27B (Gated DeltaNet layers without hyper-connections) is
+    QwenFamily.layer_peak_bytes (qwen.hybrid_layer_peak_bytes): at least the measured prompt step, and at most the
+    small buffers that it counts for the step (STEP_ROW_BYTES a row, 0.9 MB of them at the peaks) and cuBLAS's
+    workspace more. It sets the prompt term of memory.activation_estimate. Before, the estimate counted only the
+    shared terms (1.05 GB with DFlash2 on every GPU count): 0.92 GB short on one GPU."""
+    from seventy.families import CUBLAS_WORKSPACE, qwen
+
+    facts = models.catalog_facts()
+    cfg = models.parse_config(facts["configs"][facts["entries"]["27b"]["config"]])
+    peak = families.of(cfg).layer_peak_bytes(cfg, 8192, tp, dflash2)
+    assert measured <= peak <= measured + 8192 * qwen.STEP_ROW_BYTES + CUBLAS_WORKSPACE
+    estimate = memory.activation_estimate(cfg, tp, 8192, dflash2=dflash2, drafter="DFlash2" if dflash2 else "MTP")
+    graphs = families.of(cfg).graph_bytes(cfg, tp, dflash2, "DFlash2" if dflash2 else "MTP")
+    image_rows = families.of(cfg).largest_image(cfg, None)[1]
+    held = memory.pending_image_bytes(2 * cfg.text.hidden_size, image_rows, 8192)[0]
+    assert estimate == peak + held + graphs + max(memory.RESERVE_MARGIN, (peak + held) // 10) + memory.SERVE_KEEP
+
+
 @pytest.mark.parametrize("key, slots", [("qwen4-35b-a3b-nvfp4", 16), ("qwen4-35b-a3b", 16),
                                         ("flash-next", 16), ("flash-next-coder", 16)])
 def test_qwen_models_keep_the_expert_slots_that_were_measured(key, slots, monkeypatch):
@@ -1671,24 +1701,33 @@ FIRST_PLAN_STARTS = [
     ((NANO, "SEVENTY_TEST_NANO_MODEL"), None, 4, 0.0, 2_823_904, 2_398_853_120, 15_418_935_296, 131, 245_194_917),
     ((NANO, "SEVENTY_TEST_NANO_MODEL"), "mtp", 1, 0.8, 839_024, 2_501_618_176, 24_329_570_816, 0, 832_176_268),
     ((None, "SEVENTY_TEST_QWEN4_NVFP4"), (None, "SEVENTY_TEST_QWEN4_DFLASH2"), 1, 0.0,
-     308_320, 2_386_008_576, 25_935_979_520, 0, 1_301_779_301),
-    ((None, "SEVENTY_TEST_QWEN4_NVFP4"), (None, "SEVENTY_TEST_QWEN4_DFLASH2"), 1, 0.0,
-     306_432, 2_406_980_096, 25_935_979_520, 0, 1_301_779_301),
+     282_528, 2_338_331_136, 25_938_263_040, 0, 1_301_779_301),
     ((None, "SEVENTY_TEST_QWEN4_NVFP4"), (None, "SEVENTY_TEST_QWEN4_DFLASH2"), 2, 0.0,
-     2_636_176, 2_534_975_488, 13_546_717_184, 131, 1_269_709_749),
+     2_547_056, 2_306_840_576, 13_549_000_704, 0, 1_269_709_749),
     ((None, "SEVENTY_TEST_QWEN4_NVFP4"), (None, "SEVENTY_TEST_QWEN4_DFLASH2"), 4, 0.0,
-     6_844_336, 2_205_689_856, 7_454_873_088, 131, 728_256_309),
-    ((None, "SEVENTY_TEST_QWEN4_GGUF"), "mtp", 1, 0.0, 309_568, 2_585_324_032, 25_709_327_360, 0, 1_122_268_005),
-    ((None, "SEVENTY_TEST_QWEN4_GGUF"), "mtp", 2, 0.0, 2_428_912, 2_465_769_984, 13_325_518_848, 131, 1_095_613_365),
-    ((None, "SEVENTY_TEST_QWEN4_GGUF"), "mtp", 4, 0.0, 6_272_896, 2_182_621_696, 7_187_843_072, 131, 554_159_925),
+     6_580_752, 2_113_804_288, 7_457_156_608, 0, 728_256_309),
+    ((None, "SEVENTY_TEST_QWEN4_GGUF"), "mtp", 1, 0.0, 297_008, 2_587_421_184, 25_385_405_440, 0, 1_122_268_005),
+    ((None, "SEVENTY_TEST_QWEN4_GGUF"), "mtp", 2, 0.0, 2_451_424, 2_252_482_560, 13_001_596_928, 0, 1_095_613_365),
+    ((None, "SEVENTY_TEST_QWEN4_GGUF"), "mtp", 4, 0.0, 6_212_336, 2_099_292_160, 6_863_921_152, 0, 554_159_925),
+    ((QWEN27, "SEVENTY_TEST_QWEN27_NVFP4"), (QWEN27_DFLASH2, "SEVENTY_TEST_QWEN27_DFLASH2"), 1, 0.0,
+     103_344, 3_182_807_040, 23_199_041_536, 0, 3_356_758_613),
+    ((QWEN27, "SEVENTY_TEST_QWEN27_NVFP4"), (QWEN27_DFLASH2, "SEVENTY_TEST_QWEN27_DFLASH2"), 2, 0.0,
+     958_800, 2_429_630_464, 11_773_122_560, 0, 2_665_661_319),
+    ((QWEN27, "SEVENTY_TEST_QWEN27_NVFP4"), (QWEN27_DFLASH2, "SEVENTY_TEST_QWEN27_DFLASH2"), 3, 0.0,
+     1_183_776, 2_250_779_648, 8_215_057_920, 0, 2_441_822_757),
+    ((QWEN27, "SEVENTY_TEST_QWEN27_NVFP4"), (QWEN27_DFLASH2, "SEVENTY_TEST_QWEN27_DFLASH2"), 4, 0.0,
+     2_744_112, 2_140_984_832, 6_058_456_576, 0, 1_629_015_333),
 ]
 """Engine starts with the default settings on V100-SXM2 32 GB (NVML: 32 GiB, 274 MiB of it reserved): (model, drafter,
 GPUs, share of experts in host memory, KV tokens per GPU, the measured reserve, the weights and drafter on the first
 GPU, MiB that another program held on GPU 0 then, the state slots' bytes). Starts of seventy 2.1.0 (2026-12-22): Inkling
 2 Mini with and without incoai's DFlash2 drafter, Mistral 5 Nano with and without its MTP layer (on one GPU with 80 %
 of the experts in host memory: a start of the same code on 2026-12-22, its dense weights in FP8 blocks); starts of
-2026-12-21:
-RadixArk's Qwen4-35B-A3B NVFP4 with its DFlash2 drafter and unsloth's UD-Q4_K_XL with the MTP layer in its model file.
+2026-12-25 (the catalog's default settings and drafter, the KV cache in its default format): RadixArk's
+Qwen4-35B-A3B NVFP4 with its DFlash2 drafter and unsloth's UD-Q4_K_XL with the MTP layer in its model file on 1, 2 and
+4 GPUs, and Qwen3.8 27B QUASAR NVFP4 with incoai's DFlash2 drafter on 1 to 4 GPUs (before
+the count of its Gated DeltaNet and MLP layers, qwen.hybrid_layer_peak_bytes, the first plan gave 120,240 KV tokens on
+one GPU for the engine's 103,344: its reserve estimate was 0.82 GiB below the measured reserve).
 """
 FIRST_PLAN_MASTERS_STARTS = [
     ((NANO, "SEVENTY_TEST_NANO_MODEL"), "mtp", 1, 0.8, 643_792, 2_501_618_176, 25_592_867_328, 0, 713_293_944),

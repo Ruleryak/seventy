@@ -370,11 +370,16 @@ class QwenFamily(Family):
 
     def graph_bytes(self, cfg, tp: int = 1, captures: bool = False, drafter: str | None = None) -> int:
         """Family.graph_bytes: on one GPU a quarter GiB when the prompt steps capture features for a DFlash2 or DSpark
-        drafter (its blocks of 8 rows per stream; Qwen4-35B-A3B NVFP4 with RadixArk's DFlash2: 0.217 and 0.236 GiB),
-        else an eighth (the MTP layer's 4 rows per stream or none; UD-Q4_K_XL with MTP: 0.115 GiB); on tp GPUs half
-        of it plus half over tp (the head's logits split over the GPUs), the most that starts on 2 and 4 GPUs took
-        (NVFP4 with DFlash2 0.14 and 0.10 GiB, UD-Q4_K_XL with MTP 0.074 and 0.076 GiB)."""
-        one = self.graph_reserve if captures else self.graph_reserve // 2
+        drafter (its blocks of 8 rows per stream; Qwen4-35B-A3B NVFP4 with RadixArk's DFlash2: 0.217 and 0.236 GiB,
+        Qwen3.8 27B NVFP4 with incoai's DFlash2: 0.219 GiB), else an eighth (the MTP layer's 4 rows per stream or none;
+        UD-Q4_K_XL with MTP: 0.115 GiB). On tp GPUs, with such a drafter a quarter of it plus three quarters over tp
+        (the verify rows' logits and the drafter's work split over the GPUs), the most that starts on 2 to 4 GPUs took
+        (Qwen4 NVFP4 with DFlash2 0.14 and 0.10 GiB on 2 and 4 GPUs; the 27B with DFlash2 0.121, 0.105 and 0.084 GiB
+        on 2, 3 and 4 GPUs; half of it plus half over tp gave 0.07 GiB more on 4 GPUs); without, half of it plus half
+        over tp (UD-Q4_K_XL with MTP 0.074 GiB on 2 to 4 GPUs)."""
+        if captures:
+            return self.graph_reserve // 4 + 3 * self.graph_reserve // (4 * tp)
+        one = self.graph_reserve // 2
         return one // 2 + one // (2 * tp)
 
     def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False, routed: int | None = None) -> int:
@@ -516,7 +521,9 @@ class QwenFamily(Family):
 
     def layer_peak_bytes(self, cfg, rows: int, tp: int = 1, captures: bool = False, gguf: bool = False,
                          scaled: bool = False) -> int:
-        """A Qwen4-Exp model on one GPU: a Gated DeltaNet layer of the prompt step holds the old and the new residual
+        """A model with Gated DeltaNet layers and no hyper-connections (Qwen3.8 27B and the smaller Qwen3.8 models):
+        hybrid_layer_peak_bytes on every GPU count.
+        A Qwen4-Exp model on one GPU: a Gated DeltaNet layer of the prompt step holds the old and the new residual
         streams (FP32, hc_count of them), the embeddings (FP32) and the layer's input (FP16), the in_proj and the
         convolution outputs (FP16), and the chunked gated delta rule's buffers (ops.gdn_prefill, FP16, per value
         head: w, u, gq and klt over the key dimension and vt and the output over the value dimension for each row,
@@ -526,16 +533,65 @@ class QwenFamily(Family):
         the prompt step splits the streams by rows (Qwen4ExpTextModel._forward_sp) and peaks in the n-gram embedding
         layer (ple_layer_peak_bytes)."""
         t = cfg.text
-        if t.exp is None or not t.gdn_v_heads:
+        if not t.gdn_v_heads:
             return 0
+        if t.exp is None:
+            return hybrid_layer_peak_bytes(cfg, rows, tp, captures)
         if tp > 1:
             return ple_layer_peak_bytes(cfg, rows, tp) if t.exp.ple_layers else 0
-        hidden, heads, dk, dv = t.hidden_size, t.gdn_v_heads, t.gdn_k_dim, t.gdn_v_dim
+        hidden, heads = t.hidden_size, t.gdn_v_heads
         streams = rows * hidden * (8 * t.exp.hc_count + 4 + 2)
         projections = rows * (t.conv_dim + t.gdn_value_size + 2 * heads) * 2 + rows * t.conv_dim * 2
-        chunks = -(-rows // GDN_CHUNK)
-        rule = heads * (chunks * GDN_CHUNK * (4 * dk + 2 * dv + GDN_CHUNK) + chunks * dk * dv) * 2
-        return streams + projections + rule
+        return streams + projections + gdn_rule_bytes(cfg, rows, heads)
+
+
+def gdn_rule_bytes(cfg, rows: int, heads: int) -> int:
+    """The buffers of the chunked gated delta rule of a prompt step of rows tokens over heads value heads
+    (ops.gdn_prefill, FP16, per value head): w, u, gq and klt over the key dimension and vt and the output over the
+    value dimension for each row, p for each row and chunk position, and hs for each chunk of GDN_CHUNK rows."""
+    t = cfg.text
+    dk, dv = t.gdn_k_dim, t.gdn_v_dim
+    chunks = -(-rows // GDN_CHUNK)
+    return heads * (chunks * GDN_CHUNK * (4 * dk + 2 * dv + GDN_CHUNK) + chunks * dk * dv) * 2
+
+
+DRAFTER_CAPTURES = 5
+"""Layers whose output a prompt step keeps for a DFlash2 drafter (target_layer_ids of the drafters of this family;
+memory.activation_estimate counts as many)."""
+
+
+def hybrid_layer_peak_bytes(cfg, rows: int, tp: int, captures: bool) -> int:
+    """The prompt step of rows tokens of a Qwen model with Gated DeltaNet layers and no hyper-connections (t.exp None)
+    on the fullest of tp GPUs: the larger of two layers. A Gated DeltaNet layer holds 3 FP16 rows of the hidden size
+    (the embedding output, which the forward pass keeps, the layer's input and its residual), the in_proj and the
+    convolution outputs of the GPU's key and value heads (FP16; split.max_head_split), the chunked delta rule's
+    buffers (gdn_rule_bytes) and the gates g and beta (FP32). The MLP of a dense model holds 5 FP16 rows of the
+    hidden size (also the input and the residual that the caller keeps), the gate and up output of the GPU's columns
+    (FP16; split.balanced in MLP_ALIGN units) and an FP16 copy of their weights (the prompt-step product dequantizes
+    NVFP4, FP8, GGUF and --dense-q8 weights; BF16 weights without --dense-q8 have no copy, so the count is high by
+    the copy there). Plus, for a drafter that captures features, the outputs of DRAFTER_CAPTURES layers (FP16; the
+    peak layers come after the last of them), the step's small buffers and the block tables (STEP_ROW_BYTES a row)
+    and cuBLAS's workspace (CUBLAS_WORKSPACE, which a start without the vision tower makes in its first prompt step).
+    Qwen3.8 27B QUASAR NVFP4 with incoai's DFlash2 drafter at 8192 rows (the allocations at the peaks, rank 0):
+    1,968,029,420 / 1,319,710,476 / 1,157,636,876 bytes in the last Gated DeltaNet layer on 1 / 2 / 3 GPUs, and an MLP
+    on 4 GPUs (1,071,437,312 measured with the block tables); this count's tensors, less its small buffers and the
+    workspace, are the ones alive there. The 2B Q8_0 GGUF build with its MTP layer and without the vision tower measured
+    8,519,680 bytes more than the 2B BF16 build: the cuBLAS workspace."""
+    from ..split import MLP_ALIGN, balanced, max_head_split
+    from . import CUBLAS_WORKSPACE
+
+    t = cfg.text
+    hidden = t.hidden_size
+    hk, hv = max_head_split(t.gdn_v_heads, t.gdn_k_heads, tp)
+    conv = 2 * hk * t.gdn_k_dim + hv * t.gdn_v_dim
+    gdn = (rows * hidden * 3 * 2 + rows * (conv + hv * t.gdn_v_dim + 2 * hv) * 2 + rows * conv * 2
+           + gdn_rule_bytes(cfg, rows, hv) + rows * hv * 8)
+    mlp = 0
+    if not t.is_moe:
+        cols = max(b - a for a, b in (balanced(t.intermediate_size, tp, r, MLP_ALIGN) for r in range(tp)))
+        mlp = rows * hidden * 5 * 2 + rows * 2 * cols * 2 + 2 * cols * hidden * 2
+    held = rows * hidden * DRAFTER_CAPTURES * 2 if captures else 0
+    return max(gdn, mlp) + held + rows * STEP_ROW_BYTES + CUBLAS_WORKSPACE
 
 
 def ple_layer_peak_bytes(cfg, rows: int, tp: int) -> int:
