@@ -588,10 +588,10 @@ def check_expert_profile(path: str, model: str) -> dict:
 
 def check_remote(repo: str, revision: str | None = None, endpoint: str | None = None,
                  token: str | None = None, gpu_bytes: int = 0, gpu_count: int = 0, progress=None,
-                 only: str | None = None, drafters=()) -> ModelInfo:
+                 only: str | None = None, drafters=(), inv=None) -> ModelInfo:
     """Whether seventy can serve a Hub repository, before its download: the file list, config.json (or params.json)
-    and, for the MTP layer and the files that stay in host memory, model.safetensors.index.json. It reads no weight
-    file (a range read of a large file makes a caching mirror fetch all of it): the bytes on the GPUs are the sizes
+    and, for the MTP layer and the files that stay in host memory, model.safetensors.index.json. Without inv it reads
+    no weight file: the bytes on the GPUs are the sizes
     of the weight files less the files that hold only host tables (memory.HOST_TABLE) and less a drafter in files of
     its own (safetensors files that the index does not name, counted as its drafter). Nothing is written to the
     Hugging Face cache. With gpu_bytes and gpu_count, details["rows"] are the GPU columns of the Models page
@@ -600,7 +600,10 @@ def check_remote(repo: str, revision: str | None = None, endpoint: str | None = 
     the GPUs. progress(step, done, total) is called as the check goes on; only: for a GGUF repository, the one
     variant whose headers are read (check_gguf_remote). A mixed repository (is_mixed_files) gives the check of its
     safetensors model with details["gguf"]: the facts and the variants of its GGUF files, as check_gguf_remote lists
-    them; with only, the check of that GGUF variant."""
+    them; with only, the check of that GGUF variant. With inv (this machine's Inventory), the rows of a repository
+    that is not a recommended build are the plans of its files (header_rows): the check reads the headers of its
+    safetensors files from hub_fit.HUB_URL by range requests and its JSON files up to hub_fit.SMALL_FILE;
+    details["header_bytes"] counts the bytes read."""
     from huggingface_hub import HfApi, HfFileSystem
 
     repo = repo.strip()
@@ -614,16 +617,18 @@ def check_remote(repo: str, revision: str | None = None, endpoint: str | None = 
     size = sum(v for k, v in files.items() if k.endswith(".safetensors"))
     mixed = is_mixed_files(files)
     if is_gguf_files(files) or (mixed and only is not None):
-        out = check_gguf_remote(repo, info, files, revision, endpoint, token, gpu_bytes, gpu_count, tell, only)
+        out = check_gguf_remote(repo, info, files, revision, endpoint, token, gpu_bytes, gpu_count, tell, only,
+                                inv, drafters)
         out.details["revision"] = getattr(info, "sha", None)
         return out
     tell("Reading the configuration", 0, 0)
     fs = HfFileSystem(endpoint=endpoint or None, token=token or None)
     base = f"{repo}@{revision}" if revision else repo
-    mtp, own, names = None, 0, None
+    mtp, own, names, texts = None, 0, None, {}
     index = next((n for n in INDEX_FILES if n in files), None)
     if index is not None:
-        names = json.loads(fs.read_text(f"{base}/{index}")).get("weight_map", {})
+        texts[index] = fs.read_text(f"{base}/{index}")
+        names = json.loads(texts[index]).get("weight_map", {})
         mtp = names_have_mtp(names)
         host = {f for f in set(names.values()) if all(HOST_TABLE in n for n, g in names.items() if g == f)}
         size -= sum(files.get(f, 0) for f in host)
@@ -657,23 +662,61 @@ def check_remote(repo: str, revision: str | None = None, endpoint: str | None = 
                 chosen = remote_drafter(cfg, repo, False, mtp, own if own_mtp else 0, skeleton, drafters)
             except (UnsupportedModel, OSError, ValueError, KeyError, TypeError):
                 chosen = {}
+        entry = next((r for r in RECOMMENDED if r["repo"] == repo and not r["variant"]), None)
+        planned, header_bytes = None, None
+        if inv is not None and gpu_bytes and gpu_count and family is not None and entry is None:
+            planned, header_bytes = _plan_safetensors(repo, base, files, texts, skeleton, fs, token, gpu_bytes,
+                                                      gpu_count, inv, drafters, tell)
     out = classify(raw, repo, repo, size, tokenizer, mtp, gpu_bytes=gpu_bytes, gpu_count=gpu_count, base=card_base,
                    gpu_size=size - own, drafter=chosen)
     packed = packed_integer_reason(names) if names is not None else None
     if packed is not None and not any(r.startswith("quantization") for r in out.reasons):
         out.ok = False
         out.reasons = list(out.reasons) + [packed]
-    entry = next((r for r in RECOMMENDED if r["repo"] == repo and not r["variant"]), None)
+    if planned is not None and out.ok and planned[0] is not None:
+        out.details["rows"], out.details["drafter"] = planned
+    if header_bytes is not None:
+        out.details["header_bytes"] = header_bytes
     if entry is not None and out.ok and out.details.get("rows") is not None:
         out.details["rows"] = catalog_rows(entry, gpu_bytes, gpu_count) or out.details["rows"]
         out.details["drafter"] = out.details["rows"][0].get("drafter") if out.details["rows"] else None
     out.details["revision"] = getattr(info, "sha", None)
     if mixed:
-        gguf = check_gguf_remote(repo, info, files, revision, endpoint, token, gpu_bytes, gpu_count, tell, None)
+        gguf = check_gguf_remote(repo, info, files, revision, endpoint, token, gpu_bytes, gpu_count, tell, None,
+                                 inv, drafters)
         out.details["gguf"] = {k: gguf.details.get(k) for k in ("variants", "base_model", "architecture", "vision",
                                                                   "video", "mmproj_file", "mtp_file", "mtp_problem")}
         out.details["gguf"]["reasons"] = list(gguf.reasons)
     return out
+
+
+def _plan_safetensors(repo: str, base: str, files: dict, texts: dict, skeleton: Path, fs, token, gpu_bytes: int,
+                      gpu_count: int, inv, drafters, tell) -> tuple:
+    """((rows, drafter) of header_rows or None, bytes read) of a safetensors repository whose file names are in
+    skeleton (remote_skeleton): the files of texts (name: content that the check read), its other JSON files up to
+    hub_fit.SMALL_FILE through fs (the download endpoint) and the headers of its safetensors files from
+    hub_fit.HUB_URL. None when a read fails."""
+    from .hub_fit import SMALL_FILE, hub_files, read_safetensors, write_sparse
+
+    used = 0
+    try:
+        for name, text in texts.items():
+            (skeleton / name).write_text(text)
+        for name, size in files.items():
+            if (name.endswith(".json") and name not in texts and name not in REMOTE_CONFIG_FILES and size <= SMALL_FILE
+                    and (skeleton / name).is_file()):
+                (skeleton / name).write_text(fs.read_text(f"{base}/{name}"))
+                used += size
+        weights = [n for n in files if n.endswith(".safetensors") and (skeleton / n).is_file()]
+        tell("Reading the headers of the weight files", 0, len(weights))
+        heads, more = read_safetensors(hub_files(token), [f"{base}/{n}" for n in weights],
+                                       {f"{base}/{n}": files[n] for n in weights})
+        used += more
+        for n in weights:
+            write_sparse(skeleton / n, files[n], heads[f"{base}/{n}"])
+        return header_rows(skeleton, repo, gpu_bytes, gpu_count, inv, drafters), used
+    except hub_errors():
+        return None, used
 
 
 REMOTE_CONFIG_FILES = ("config.json", "params.json")
@@ -999,6 +1042,88 @@ def hub_search(query: str, endpoint: str | None = None, token: str | None = None
     return out
 
 
+def header_rows(folder: Path, name: str, gpu_bytes: int, gpu_count: int, inv, drafters=()) -> tuple:
+    """(rows, drafter) of a folder of header files (hub_fit: the files of a Hub repository as Download makes them, with
+    their headers only): the rows of planner.count_plans with the drafter that the Start page picks once the files
+    are on this machine (default_drafter among drafters, the scan's drafters), as the Installed tab plans them, and
+    the name of that drafter ("MTP", the folder of a drafter, or None). (None, None) when seventy cannot serve the
+    folder. The notes of the rows name the repository (name), not the folder."""
+    from .planner import count_plans
+
+    info, cfg = _check(folder, gpu_bytes, gpu_count)
+    if cfg is None or not info.ok or info.kind != "target":
+        return None, None
+    path = str(folder)
+    others = [ModelInfo(d.path, d.name, d.kind, d.ok, d.size, d.reasons,
+                        {**d.details, "targets": [] if drafter_problems(cfg, d.path) else [path]})
+              for d in drafters if d.kind == "drafter" and d.ok and d.details]
+    draft = default_drafter(info, others)
+    named = "MTP" if draft == "mtp" else draft
+    rows = count_plans(path, draft, inv)
+    for row in rows:
+        if row.get("note"):
+            row["note"] = row["note"].replace(path, name)
+        row["drafter"] = None if row.get("drafter_left_out") else named
+    return rows, named
+
+
+def gguf_header_rows(repo: str, at: str, v: dict, base: str | None, details: dict, cache: dict, files: dict,
+                     endpoint, token, gpu_bytes: int, gpu_count: int, inv, drafters=()) -> tuple:
+    """(rows, drafter, bytes read) of GGUF variant v of repo (at: "@revision" or "") by header_rows: a folder as
+    Download makes it (the base model's files of GGUF_BASE_FILES, JSON files up to hub_fit.SMALL_FILE with their
+    content, the others empty; the variant's files and its n-gram table; the MTP file for a variant without an MTP
+    layer and the vision projector file of details) with the headers of cache (path: hub_fit.read_ggufs's value),
+    which also keeps the files that this reads for the next variant. (None, None, 0) without a base model."""
+    from huggingface_hub import HfApi, HfFileSystem
+
+    from .hub_fit import SMALL_FILE, hub_files, read_ggufs, write_sparse
+
+    if base is None:
+        return None, None, 0
+    used = 0
+    if ("base", base) not in cache:
+        listing = HfApi(endpoint=endpoint or None, token=token or None).model_info(base, files_metadata=True)
+        sizes = {s.rfilename: s.size or 0 for s in listing.siblings or []}
+        fs = HfFileSystem(endpoint=endpoint or None, token=token or None)
+        texts = {}
+        for f in GGUF_BASE_FILES:
+            if f in sizes:
+                small = f.endswith(".json") and sizes[f] <= SMALL_FILE
+                texts[f] = fs.read_text(f"{base}/{f}") if small else ""
+                used += sizes[f] if small else 0
+        cache[("base", base)] = texts
+    extra = [x for x in (None if v.get("mtp") else details.get("mtp_file"), details.get("mmproj_file")) if x]
+    for x in extra:
+        path = f"{repo}{at}/{x['file']}" if x["repo"] == repo else f"{x['repo']}/{x['file']}"
+        if path not in cache:
+            size = files.get(x["file"]) if x["repo"] == repo else next(
+                (s.size or 0 for s in HfApi(endpoint=endpoint or None, token=token or None).model_info(
+                    x["repo"], files_metadata=True).siblings or [] if s.rfilename == x["file"]), 0)
+            got, more = read_ggufs(hub_files(token), [path], {path: size or 0})
+            cache[path] = (got[path], size or 0)
+            used += more
+    with tempfile.TemporaryDirectory(prefix="seventy-fit-") as tmp:
+        folder = Path(tmp) / f"{repo.split('/')[-1]}-{v['name'].replace('/', '-')}"
+        for f, text in cache[("base", base)].items():
+            (folder / f).parent.mkdir(parents=True, exist_ok=True)
+            (folder / f).write_text(text)
+        parts = [(Path(f).name, f"{repo}{at}/{f}", files[f]) for f in v["files"]]
+        table = next((t for t in v.get("tables") or () if t["file"] == v.get("table")), None)
+        if table is not None:
+            parts.append((table["as"], f"{repo}{at}/{table['file']}", files[table["file"]]))
+        for name, path, size in parts:
+            _, _, segs, fillers = cache[path]
+            write_sparse(folder / name, size, segs, fillers)
+        for x in extra:
+            path = f"{repo}{at}/{x['file']}" if x["repo"] == repo else f"{x['repo']}/{x['file']}"
+            got, size = cache[path]
+            if isinstance(got, Exception):
+                raise got
+            write_sparse(folder / Path(x["file"]).name, size, got[2], got[3])
+        rows, drafter = header_rows(folder, repo, gpu_bytes, gpu_count, inv, drafters)
+    return rows, drafter, used
+
+
 def _remote_header(fs, path: str) -> tuple[dict, list]:
     """The header of a GGUF file on the Hub, read from the start of the file in steps until it is complete (4 MiB
     steps for the first or only file of a model, whose header holds the tokenizer; 1 MiB first for its later shards).
@@ -1156,7 +1281,8 @@ def gguf_header_reasons(meta: dict) -> list[str]:
 
 
 def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, gpu_bytes: int = 0,
-                      gpu_count: int = 0, tell=None, only: str | None = None) -> ModelInfo:
+                      gpu_count: int = 0, tell=None, only: str | None = None, inv=None,
+                      drafters=()) -> ModelInfo:
     """A GGUF repository (llama.cpp files, no config.json) before its download: its variants with their files and
     sizes (the Hub's GGUF facts give the architecture; the GPU columns of a variant, "rows", are its catalog_rows when
     it is a recommended build, else "unknown": the bytes on the GPUs need the headers), and for the variant only (the
@@ -1167,7 +1293,10 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
     model, and so on; then the base of the repository's RECOMMENDED entry; last, the repository of the same name
     without the GGUF ending, gguf_twin), and for Flash-Next a separate MTP file (in the repository, or ggml-org's of
     the base model). seventy reads the GGUF architectures of gguf.ARCHITECTURES (gguf_header_reasons). With only, the
-    reasons of that variant are the check's reasons: the check refuses a variant that the engine cannot load."""
+    reasons of that variant are the check's reasons: the check refuses a variant that the engine cannot load.
+    With inv (this machine's Inventory), the check reads the headers of every variant (only: of that variant) from
+    hub_fit.HUB_URL by range requests, and the rows of a variant that is not a recommended build are the plans of its
+    files (gguf_header_rows); details["header_bytes"] counts the bytes read."""
     from ..gguf import ARCHITECTURES, HADAMARD_KEY, is_projector_name, tensor_problems
 
     from huggingface_hub import HfApi, HfFileSystem
@@ -1212,9 +1341,21 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
         if drafters:
             return _check_gguf_drafter_remote(repo, fs, f"{repo}{at}/{drafters[0]}", files[drafters[0]], tell)
     tables = {name: gguf_variant_tables(shards, files) for name, shards in by_variant.items()}
-    read = [f for name, shards in by_variant.items() if only is not None and name == only
-            for f in shards + [t["file"] for t in tables[name][0]]]
-    headers = _remote_headers(fs, [f"{repo}{at}/{f}" for f in read], tell) if read else {}
+    plan = inv is not None and bool(gpu_bytes and gpu_count)
+    picked = [name for name, shards in by_variant.items() if name == only or (only is None and plan
+                                                                               and not tables[name][1])]
+    read = [f for name in picked for f in by_variant[name] + [t["file"] for t in tables[name][0]]]
+    images, header_bytes = {}, 0
+    if plan and read:
+        from .hub_fit import hub_files, read_ggufs
+
+        tell("Reading the headers of the GGUF files", 0, len(read))
+        got, header_bytes = read_ggufs(hub_files(token), [f"{repo}{at}/{f}" for f in read],
+                                       {f"{repo}{at}/{f}": files.get(f) or 0 for f in read})
+        headers = {p: h if isinstance(h, Exception) else (h[0], h[1]) for p, h in got.items()}
+        images = {p: h for p, h in got.items() if not isinstance(h, Exception)}
+    else:
+        headers = _remote_headers(fs, [f"{repo}{at}/{f}" for f in read], tell) if read else {}
     listed_arch = (getattr(info, "gguf", None) or {}).get("architecture") if only is None else None
     variants = []
     for name, shards in by_variant.items():
@@ -1224,7 +1365,7 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
             v["reasons"].append(lacking)
         if found:
             v.update(tables=found, table=found[0]["file"], size=v["size"] + found[0]["size"])
-        if only is None or name != only:
+        if f"{repo}{at}/{shards[0]}" not in headers:
             if listed_arch and listed_arch not in ARCHITECTURES:
                 v["reasons"].append(f"GGUF architecture {listed_arch!r}: seventy reads {', '.join(ARCHITECTURES)}")
             variants.append(v)
@@ -1308,9 +1449,18 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
                     continue
                 entry = next((r for r in RECOMMENDED if r["repo"] == repo and r["variant"] == v["name"]), None)
                 v["rows"] = catalog_rows(entry, gpu_bytes, gpu_count) if entry is not None else None
+                why = None
+                if v["rows"] is None and plan and v.get("arch") is not None:
+                    try:
+                        v["rows"], v["drafter"], more = gguf_header_rows(
+                            repo, at, v, base, details, images, files, endpoint, token, gpu_bytes, gpu_count, inv,
+                            drafters)
+                        header_bytes += more
+                    except hub_errors() as e:
+                        why = f"the file headers that give the fit cannot be read ({header_problem(e)})"
                 if v["rows"] is None:
                     counts = [n for n in split_ok if n == 1] if v.get("hadamard") else split_ok
-                    v["rows"] = count_rows(None, counts, cfg.text.max_context, [], gpu_count, unknown=(
+                    v["rows"] = count_rows(None, counts, cfg.text.max_context, [], gpu_count, unknown=why or (
                         f"the GPU bytes of this variant are not known before Download reads the headers of its files "
                         f"(the files hold {v['size'] / 1e9:.1f} GB; the GPUs can need more or less than that); then "
                         f"the Installed tab plans it with its drafter"))
@@ -1321,6 +1471,8 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
         reasons += [f"variant {asked['name']}: {r}" for r in asked["reasons"]]
         if asked.get("hadamard") and details.get("gpu_counts"):
             details["gpu_counts"] = [n for n in details["gpu_counts"] if n == 1]
+    if plan:
+        details["header_bytes"] = header_bytes
     ok = not reasons and any(not v["reasons"] for v in variants)
     if not any(not v["reasons"] for v in variants) and variants:
         reasons.append("no variant of this repository can be read")

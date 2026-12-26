@@ -678,9 +678,10 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
     async def remote_check(body: dict, reuse: bool = False, only: str | None = None) -> models.ModelInfo:
         """models.check_remote of body["repo"]. Its progress is in checking[body["check_id"]] while it runs. A full
         check is kept for CHECK_REUSE seconds; reuse: give the kept check if there is one, unless only names a GGUF
-        variant whose header the kept check did not read (a full check reads none). only: if no kept check is given,
-        check only this GGUF variant, with the header of its files (such a check is not kept). The GPU columns count
-        the drafter that the Start page would pick among this machine's drafters (the last scan)."""
+        variant whose header the kept check did not read (a full check reads the headers of every variant that
+        seventy can read). only: if no kept check is given, check only this GGUF variant, with the header of its files
+        (such a check is not kept). The GPU columns are the plans of the files' headers (models.header_rows) with the
+        drafter that the Start page would pick among this machine's drafters (the last scan)."""
         endpoint, hf_token = hub_access(body)
         repo, revision = str(body.get("repo", "")).strip(), body.get("revision") or None
         key = (repo, revision, endpoint, hf_token)
@@ -701,7 +702,7 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         try:
             async with hub_gate:
                 info = await asyncio.to_thread(models.check_remote, repo, revision, endpoint, hf_token, gpu_bytes,
-                                               len(inv.gpus), tell, only, drafters)
+                                               len(inv.gpus), tell, only, drafters, inv)
         except json.JSONDecodeError as e:
             raise HTTPException(502, f"the repository cannot be checked: {models.hub_error(e)}")
         except ValueError as e:
