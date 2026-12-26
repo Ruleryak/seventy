@@ -300,10 +300,11 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
     def warm_plans() -> None:
         """At the start of the panel, in the background: check the model folders (models.scan, as GET /api/models)
         and plan each model that the panel can serve on each GPU count (planner.count_plans, as
-        /api/models/plans). The counts that the plans read from the model files stay cached (folder_cache, the
-        header caches), so the Start page gets its plans at once, also while an engine keeps the CPUs busy. The
-        last scan of the requests (recent_scan) does not change. Stops when the panel stops; an error stops it, and
-        the requests then read the files and report the error."""
+        /api/models/plans) and for the Guided choices of its default profile (guided.choices, as /api/guided). The
+        counts that the plans read from the model files stay cached (folder_cache, the header caches), so the Start
+        page gets its plans at once, also while an engine keeps the CPUs busy. The last scan of the requests
+        (recent_scan) does not change. Stops when the panel stops; an error stops it, and the requests then read
+        the files and report the error."""
         try:
             inv = machine()
             dirs = prefs.load()["model_dirs"] + [str(home / "models")]
@@ -311,7 +312,9 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
                 if watch_stop.is_set():
                     return
                 if m.kind == "target" and m.ok:
-                    planner.count_plans(m.path, m.details.get("default_drafter"), inv, profiles, probes)
+                    rows = planner.count_plans(m.path, m.details.get("default_drafter"), inv, profiles, probes)
+                    profile = guided.normalize({"model": m.path}, m.details, inv, lambda: rows)
+                    guided.choices(profile, m.details, inv, profiles, probes)
         except Exception:
             return
 

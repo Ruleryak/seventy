@@ -1602,9 +1602,10 @@ function renderStart() {
   if (focusKey) { const again = page.querySelector(`[data-key="${CSS.escape(focusKey)}"]`); if (again) again.focus({ preventScroll: true }); }
 }
 
-/* The page shows as soon as the models and the GPUs are known; the rows of each GPU count (/api/models/plans) and the
-   Guided choices (/api/guided) fill in when they arrive, in the places that wait for them. A newer load replaces the
-   rows of an older one. */
+/* The page shows as soon as the models and the GPUs are known; the Guided choices (/api/guided) and then the rows of
+   each GPU count of every model (/api/models/plans: the model choices' fit marks) fill in when they arrive, in the
+   places that wait for them. The rows come after the choices, so that they do not share the panel's CPU time. A newer
+   load replaces the rows of an older one. */
 let countPlansSeq = 0;
 async function loadStart() {
   try {
@@ -1618,10 +1619,13 @@ async function loadStart() {
   const ok = targets().filter((m) => m.ok).map((m) => m.path);
   const seq = ++countPlansSeq;
   renderStart();
-  const plans = ok.length ? api("/api/models/plans", { body: { paths: ok } })
+  await loadGuided();
+  renderStart();
+  schedulePlan();
+  if (!ok.length) { START.countPlans = {}; return; }
+  await api("/api/models/plans", { body: { paths: ok } })
     .then((v) => { if (seq !== countPlansSeq) return; START.countPlans = v; delete START.readErrors.plans; renderStart(); })
-    .catch((e) => { if (seq !== countPlansSeq) return; START.readErrors.plans = e.message; renderStart(); }) : (START.countPlans = {});
-  await Promise.all([plans, loadGuided().then(() => { renderStart(); schedulePlan(); })]);
+    .catch((e) => { if (seq !== countPlansSeq) return; START.readErrors.plans = e.message; renderStart(); });
 }
 
 PAGES.start = {
