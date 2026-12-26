@@ -751,6 +751,7 @@ class NemoChonkFamily(Family):
                           rf"^mm\.(patch_merger|1|2)\.)")
         return counted_bytes(path, lambda name: keep.search(name) is not None) if dsa else 0
 
+    @per_folder_state
     def gguf_split_bytes(self, cfg, path, tp: int) -> int:
         """What the first GPU of tp keeps beyond its share of a GGUF folder's weights that split by columns (the
         output projections of the sparse-attention and GDP mixers, the shared experts' and the dense FFNs' down

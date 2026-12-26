@@ -314,15 +314,16 @@ def vision_params(path: str | Path, model_file: str | Path | None) -> dict | Non
     without one. The image token ids come from the vocabulary of model_file (ValueError when it has no [IMG],
     [IMG_BREAK] or [IMG_END] token); model_file None leaves them out (to check that a projector is there). The GELU
     tanh approximation of the adapter is the Preview's (llama.cpp's GELU is the tanh form too)."""
-    from .gguf import GGUFFile, header, token_ids, vision_file
+    from .gguf import header, token_ids, vision_file
 
     f = vision_file(path)
     if f is None:
         return None
-    m = header(f).metadata
+    h = header(f)
+    m = h.metadata
     if m.get("clip.projector_type") != "pixtral":
         return None
-    names = set(GGUFFile(f).tensors)
+    names = {name for name, _, _, _ in h.tensors}
     c = "clip.vision."
     out = {"hidden_size": int(m[c + "embedding_length"]), "intermediate_size": int(m[c + "feed_forward_length"]),
             "num_hidden_layers": int(m[c + "block_count"]), "num_attention_heads": int(m[c + "attention.head_count"]),
