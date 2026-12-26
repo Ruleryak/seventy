@@ -212,6 +212,7 @@ TIP_MAKERS.offload = () => {
 /* Why the CPU cannot compute the experts in host memory with settings s of the model with details d (--expert-compute
    cpu), or null when it can. */
 function cpuExpertsBlock(s, d) {
+  if (!d.moe) return "This model is dense: it has no experts.";
   if (!d.cpu_experts_family) return "Mistral 5 Nano, Qwen4-35B-A3B, MiniCPM5 and Inkling 2 have this option; this model does not.";
   if (!d.cpu_experts) return "Only GGUF builds and NVFP4 or MXFP4 checkpoints of this model have this option (with other checkpoints the experts would be twice in RAM).";
   const layers = d.cpu_expert_layers;
@@ -255,6 +256,7 @@ function expertCacheBlock(s, d) {
 function diskBlock(s, d) {
   if (!d.expert_disk_family) return "Only the mixture-of-experts models of Qwen, MiniCPM5, Mistral 5 Nano and Inkling 2 have this option.";
   if (d.expert_disk_types && d.expert_disk_types.length) return `The ${listJoin(d.expert_disk_types)} experts of this build load converted, and this option reads the experts from the model files as stored.`;
+  if (!d.expert_disk && d.expert_disk_csf) return "This checkpoint keeps the block scales of its NVFP4 experts CSF-coded, and this option reads the experts from the model files as stored.";
   if (!d.expert_disk) return d.expert_disk_nvfp4 ? `Only GGUF builds and ${d.expert_disk_nvfp4} checkpoints of this model have this option.` : "Only the GGUF builds of this model have this option.";
   if (!(s.expert_offload > 0)) return "On with experts in host memory (above).";
   return null;

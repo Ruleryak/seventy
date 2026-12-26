@@ -37,8 +37,8 @@ from ..memory import (HOST_TABLE, INDEX_FILES, DrafterShape, UnreadableFile, _dr
                       drafter_base, drafter_for_exp, drafter_gpu_bytes, drafter_method, drafter_problems,
                       drafter_quant_problem, expert_host_share, has_fp8_masters, has_mxfp8_values, index_files,
                       kv_bytes_per_block, kv_split,
-                      loop_pool_share, split_problems, state_bytes_per_slot, unloaded_bytes, vision_bytes,
-                      weights_per_gpu)
+                      loop_pool_share, nvfp4_csf_scales, split_problems, state_bytes_per_slot, unloaded_bytes,
+                      vision_bytes, weights_per_gpu)
 
 
 @dataclass
@@ -341,7 +341,9 @@ def _check_folder(p: Path, gpu_bytes: int = 0, gpu_count: int = 0):
         info.details["prefetch"] = can_prefetch(cfg, p)
         info.details["cpu_experts"] = can_cpu_experts(cfg, p)
         info.details["cpu_experts_family"] = family.cpu_experts_model(cfg)
-        info.details["expert_disk"] = info.details["offload"] and disk_problem(cfg, p, 0.5, 0.5) is None
+        disk = disk_problem(cfg, p, 0.5, 0.5) if info.details["offload"] else None
+        info.details["expert_disk"] = bool(info.details["offload"]) and disk is None
+        info.details["expert_disk_csf"] = bool(disk) and not gguf and family.disk_nvfp4 and nvfp4_csf_scales(p)
         info.details["expert_disk_types"] = disk_refused_types(cfg, p) if gguf and family.expert_disk else []
         info.details["expert_disk_family"] = family.expert_disk and cfg.text.is_moe
         info.details["expert_disk_nvfp4"] = ("NVFP4" if family.disk_nvfp4 else "MXFP4" if family.disk_mxfp4

@@ -259,19 +259,24 @@ def _disk_block(*cases) -> list:
 
 def test_the_start_page_names_the_expert_types_that_block_experts_on_disk():
     """Experts on disk is disabled with the reason: the family, the expert types that load converted, a checkpoint
-    that is not GGUF, no experts in host memory; open otherwise, also with the CPU computing the host experts."""
+    that is not GGUF, an NVFP4 checkpoint with CSF-coded block scales, no experts in host memory; open otherwise, also
+    with the CPU computing the host experts."""
     on = {"expert_offload": 0.5}
-    family, types, plain, ram, cpu, ok = _disk_block(
+    family, types, plain, ram, cpu, ok, csf = _disk_block(
         (on, {"expert_disk_family": False}),
         (on, {"expert_disk_family": True, "expert_disk": False, "expert_disk_types": ["BF16", "MXFP4"]}),
         (on, {"expert_disk_family": True, "expert_disk": False, "expert_disk_types": []}),
         ({}, {"expert_disk_family": True, "expert_disk": True}),
         ({**on, "expert_compute": "cpu"}, {"expert_disk_family": True, "expert_disk": True}),
-        (on, {"expert_disk_family": True, "expert_disk": True}))
+        (on, {"expert_disk_family": True, "expert_disk": True}),
+        (on, {"expert_disk_family": True, "expert_disk": False, "expert_disk_types": [], "expert_disk_csf": True,
+              "expert_disk_nvfp4": "NVFP4"}))
     assert family.startswith("Only the mixture-of-experts models of Qwen, MiniCPM5, Mistral 5 Nano and Inkling 2")
     assert types.startswith("The BF16 and MXFP4 experts of this build load converted")
     assert plain == "Only the GGUF builds of this model have this option."
     assert ram.startswith("On with experts in host memory") and cpu is None and ok is None
+    assert csf == ("This checkpoint keeps the block scales of its NVFP4 experts CSF-coded, and this option reads the "
+                   "experts from the model files as stored.")
 
 
 def test_the_disk_tier_takes_nvfp4_checkpoints_of_qwen_models(tmp_path):
@@ -306,6 +311,16 @@ def test_the_disk_tier_takes_nvfp4_checkpoints_of_qwen_models(tmp_path):
     cpm = dataclasses.replace(cpm, quant=dataclasses.replace(cpm.quant, method="modelopt"))
     assert memory.disk_problem(cpm, nvfp4, 0.5, 0.5).endswith("model files of GGUF builds: give one of them")
 
+
+
+def test_the_models_page_says_when_csf_coded_scales_block_experts_on_disk(flash_next_path):
+    """nvidia's Qwen3.8 Flash-Next FP4-Local keeps the block scales of its NVFP4 experts CSF-coded: the model's details
+    say so (expert_disk_csf), so the Start page gives that reason, not "only NVFP4 checkpoints"."""
+    from seventy.panel import models
+
+    d = models.check(flash_next_path).details
+    assert d["expert_disk_family"] and d["expert_disk_nvfp4"] == "NVFP4"
+    assert d["expert_disk"] is False and d["expert_disk_csf"] is True
 
 def test_the_disk_tier_takes_mistral_mxfp4_checkpoints_of_nano(tmp_path):
     """Mistral's MXFP4 checkpoint of Mistral 5 Nano can keep its offloaded experts in the safetensors files; a Qwen

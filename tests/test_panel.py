@@ -1268,8 +1268,8 @@ def test_settings_page_shows_the_mirror_address_always_and_groups_the_automatic_
 
 def test_the_cpu_experts_switch_keeps_its_place_and_says_why_it_is_off():
     """The Start page's switch "CPU computes the host experts" follows "Experts in host memory" and is always shown
-    (the layout does not shift): a switch that is disabled, with the reason, unless the model is a GGUF build or an
-    NVFP4 checkpoint of a model with the option, on any number of GPUs, with experts in host memory and the CPU has
+    (the layout does not shift): a switch that is disabled, with the reason (a dense model: the dense reason, as its
+    other expert fields give), unless the model is a GGUF build or an NVFP4 checkpoint of a model with the option, on any number of GPUs, with experts in host memory and the CPU has
     the kernels' features. Its tooltip gives measured speeds. A switch that is on but disabled is not sent (the plan
     and the start get gpu). The inventory tells the page whether this CPU has the features."""
     import re
@@ -1291,6 +1291,8 @@ def test_the_cpu_experts_switch_keeps_its_place_and_says_why_it_is_off():
         pytest.skip("no node to run the page's rule")
     rule = re.search(r"function cpuExpertsBlock\(s, d\) \{.*?\n\}", js, re.S).group(0)
     cases = [
+        ({"moe": False, "cpu_experts_family": True, "cpu_experts": False}, {"gpus": [0], "expert_offload": 0}, True,
+         "This model is dense: it has no experts."),
         ({"cpu_experts_family": True, "cpu_experts": True}, {"gpus": [0], "expert_offload": 0.9}, True, None),
         ({"cpu_experts_family": True, "cpu_experts": True}, {"gpus": [0, 1], "expert_offload": 0.9}, True, None),
         ({"cpu_experts_family": True, "cpu_experts": True}, {"gpus": [0], "expert_offload": 0}, True,
@@ -1313,7 +1315,8 @@ def test_the_cpu_experts_switch_keeps_its_place_and_says_why_it_is_off():
     ]
     join = re.search(r"function listJoin\(items\) \{.*?\}\n", js, re.S).group(0)
     script = "const START = { inv: {} };\n" + join + rule + "\nconst out = [];\n" + "".join(
-        f"START.inv.cpu_experts = {json.dumps(cpu)}; out.push(cpuExpertsBlock({json.dumps(s)}, {json.dumps(d)}));\n"
+        f"START.inv.cpu_experts = {json.dumps(cpu)}; "
+        f"out.push(cpuExpertsBlock({json.dumps(s)}, {json.dumps({'moe': True, **d})}));\n"
         for d, s, cpu, _ in cases) + "console.log(JSON.stringify(out));\n"
     got = json.loads(subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout)
     assert got == [want for *_, want in cases]
