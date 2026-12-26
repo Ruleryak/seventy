@@ -6,8 +6,8 @@
    "gpus": 1,
    "drafter": "draft",
    "least": 848962048,
-   "most": 1080324608,
-   "starts": 25,
+   "most": 1082421760,
+   "starts": 32,
    "builds": [
     "AtomicChat/Inkling-2-Mini-GGUF",
     "AtomicChat/Inkling-2-Mini-Uncensored-GGUF",
@@ -32,7 +32,7 @@
    "drafter": "mtp",
    "least": 785170432,
    "most": 865373696,
-   "starts": 3,
+   "starts": 5,
    "builds": [
     "thinkingmachines/Inkling-2-Mini",
     "unsloth/Inkling-2-Mini-GGUF"
@@ -50,7 +50,7 @@
    "drafter": "none",
    "least": 549878272,
    "most": 688992768,
-   "starts": 17,
+   "starts": 26,
    "builds": [
     "lmstudio-community/Inkling-2-Mini-GGUF",
     "thinkingmachines/Inkling-2-Mini",
@@ -69,7 +69,7 @@
    "drafter": "draft",
    "least": 1253516288,
    "most": 1370904064,
-   "starts": 4,
+   "starts": 5,
    "builds": [
     "ggml-org/Inkling-2-Mini-GGUF",
     "thinkingmachines/Inkling-2-Mini",
@@ -88,7 +88,7 @@
    "drafter": "none",
    "least": 699317760,
    "most": 728137728,
-   "starts": 2,
+   "starts": 3,
    "builds": [
     "ggml-org/Inkling-2-Mini-GGUF",
     "thinkingmachines/Inkling-2-Mini"
@@ -141,7 +141,7 @@
    "drafter": "draft",
    "least": 1444507136,
    "most": 1479081984,
-   "starts": 2,
+   "starts": 3,
    "builds": [
     "thinkingmachines/Inkling-2-Mini",
     "unsloth/Inkling-2-Mini-GGUF"
@@ -159,7 +159,7 @@
    "drafter": "none",
    "least": 866600960,
    "most": 866600960,
-   "starts": 1,
+   "starts": 2,
    "builds": [
     "thinkingmachines/Inkling-2-Mini"
    ],
@@ -195,7 +195,7 @@
    "drafter": "none",
    "least": 458907136,
    "most": 606066176,
-   "starts": 10,
+   "starts": 11,
    "builds": [
     "GnLOLot/MiniCPM5-1B-Claude-Opus-Fable5-V2-Thinking-GGUF",
     "Xylolabs/MiniCPM5-1B-GGUF",
@@ -493,7 +493,7 @@
    "drafter": "draft",
    "least": 894482432,
    "most": 1238074368,
-   "starts": 4,
+   "starts": 8,
    "builds": [
     "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4",
     "Qwen4-35B-A3B-NVFP4",
@@ -512,14 +512,16 @@
    "drafter": "mtp",
    "least": 677657088,
    "most": 1227459584,
-   "starts": 14,
+   "starts": 25,
    "builds": [
     "ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF",
     "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF",
     "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4",
     "Qwen/Qwen4-35B-A3B-FP8",
+    "cdiamond/Qwen3.8-27B-iMatrix-NVFP4-MTP-GGUF",
     "empero-ai/Qwen3.8-2B-Distill-GGUF",
     "empero-ai/Qwen3.8-9B-Distill",
+    "prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
     "unsloth/Qwen3.8-27B-GGUF",
     "unsloth/Qwen4-35B-A3B-GGUF"
    ],
@@ -536,7 +538,7 @@
    "drafter": "none",
    "least": 503581184,
    "most": 771617280,
-   "starts": 12,
+   "starts": 17,
    "builds": [
     "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4",
     "RadixArk/Qwen4-35B-A3B-NVFP4",
@@ -559,7 +561,7 @@
    "drafter": "draft",
    "least": 1249536000,
    "most": 1432397824,
-   "starts": 3,
+   "starts": 6,
    "builds": [
     "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4",
     "Qwen4-35B-A3B-NVFP4",
@@ -578,7 +580,7 @@
    "drafter": "mtp",
    "least": 1297467392,
    "most": 1596690944,
-   "starts": 3,
+   "starts": 6,
    "builds": [
     "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF",
     "Qwen/Qwen4-35B-A3B-FP8",
@@ -596,8 +598,8 @@
    "gpus": 3,
    "drafter": "draft",
    "least": 1447877632,
-   "most": 1458448896,
-   "starts": 2,
+   "most": 1466837504,
+   "starts": 4,
    "builds": [
     "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4",
     "RadixArk/Qwen4-35B-A3B-NVFP4"
@@ -614,13 +616,14 @@
    "gpus": 3,
    "drafter": "mtp",
    "least": 1381655552,
-   "most": 1768811520,
-   "starts": 5,
+   "most": 1770908672,
+   "starts": 9,
    "builds": [
     "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF",
     "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
     "Qwen/Qwen4-35B-A3B",
     "Qwen/Qwen4-35B-A3B-FP8",
+    "nvidia/Qwen3.8-Flash-Next-FP4-Local",
     "unsloth/Qwen4-35B-A3B-GGUF"
    ],
    "gpu": [
@@ -636,7 +639,7 @@
    "drafter": "draft",
    "least": 1413040640,
    "most": 1587204608,
-   "starts": 3,
+   "starts": 7,
    "builds": [
     "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4",
     "Qwen4-35B-A3B-NVFP4",
@@ -655,7 +658,7 @@
    "drafter": "mtp",
    "least": 1248689152,
    "most": 1773019648,
-   "starts": 8,
+   "starts": 17,
    "builds": [
     "AtomicChat/Qwen3.8-Flash-Next-GGUF",
     "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF",
@@ -663,6 +666,7 @@
     "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4",
     "Qwen/Qwen4-35B-A3B",
     "Qwen/Qwen4-35B-A3B-FP8",
+    "nvidia/Qwen3.8-Flash-Next-FP4-Local",
     "unsloth/Qwen4-35B-A3B-GGUF"
    ],
    "gpu": [
@@ -677,10 +681,11 @@
    "gpus": 4,
    "drafter": "none",
    "least": 985362944,
-   "most": 985362944,
-   "starts": 1,
+   "most": 1019510272,
+   "starts": 4,
    "builds": [
-    "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4"
+    "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4",
+    "nvidia/Qwen3.8-Flash-Next-FP4-Local"
    ],
    "gpu": [
     "V100-SXM2-32GB"
