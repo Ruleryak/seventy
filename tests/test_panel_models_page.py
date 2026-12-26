@@ -465,16 +465,18 @@ CATALOG_STARTS = {
     ("nano-ud-q3", 2, 0.3, 32): (1_471_952, 0),
     ("nano-ud-q3", 3, 0.0, 32): (1_849_344, 0),
     ("nano-ud-q3", 4, 0.0, 32): (2_671_680, 137_363_456),
-    ("qwen4-35b-a3b-nvfp4", 1, 0.0, 32): (306_432, 0), ("qwen4-35b-a3b-nvfp4", 2, 0.0, 32): (2_636_176, 131 << 20),
-    ("qwen4-35b-a3b-nvfp4", 4, 0.0, 32): (6_844_336, 131 << 20), ("qwen4-35b-a3b", 1, 0.0, 32): (309_568, 0),
-    ("qwen4-35b-a3b", 2, 0.0, 32): (2_428_912, 131 << 20), ("qwen4-35b-a3b", 4, 0.0, 32): (6_272_896, 131 << 20),
+    ("qwen4-35b-a3b-nvfp4", 1, 0.0, 32): (282_528, 0), ("qwen4-35b-a3b-nvfp4", 2, 0.0, 32): (2_547_056, 0),
+    ("qwen4-35b-a3b-nvfp4", 4, 0.0, 32): (6_580_752, 0), ("qwen4-35b-a3b", 1, 0.0, 32): (297_008, 0),
+    ("qwen4-35b-a3b", 2, 0.0, 32): (2_451_424, 0), ("qwen4-35b-a3b", 4, 0.0, 32): (6_212_336, 0),
+    ("27b", 1, 0.0, 32): (103_344, 0), ("27b", 2, 0.0, 32): (958_800, 0), ("27b", 3, 0.0, 32): (1_183_776, 0),
+    ("27b", 4, 0.0, 32): (2_744_112, 0),
 }
 """KV tokens per GPU of engine starts with the catalog's settings (the default drafter, 8 streams, the model's
 context) and the memory that another program held on one of their GPUs (bytes), by (catalog key, GPUs, share of
 experts in host memory, GPU memory GiB): the 2026-12-22 starts of the 2.1.0 engine of every recommended build of
-Mistral 5 Nano, Inkling 2 Mini and MiniCPM5 on V100-SXM2 32 GB, and the 2026-12-21 starts of
-Qwen4-35B-A3B NVFP4 with RadixArk's DFlash2 and UD-Q4_K_XL with its MTP file (FIRST_PLAN_STARTS of
-test_panel_families), and the 2026-12-23 start of Mistral's Nano checkpoint on one V100 32 GB with 75 % of the
+Mistral 5 Nano, Inkling 2 Mini and MiniCPM5 on V100-SXM2 32 GB, the 2026-12-25 starts of Qwen4-35B-A3B NVFP4 with
+RadixArk's DFlash2, UD-Q4_K_XL with its MTP file and Qwen3.8 27B QUASAR NVFP4 with incoai's DFlash2 (FIRST_PLAN_STARTS
+of test_panel_families), and the 2026-12-23 start of Mistral's Nano checkpoint on one V100 32 GB with 75 % of the
 experts in host memory and the dense weights as FP16 copies of their masters (the default; the 2026-12-22 Nano starts
 kept them in FP8 blocks)."""
 
@@ -516,19 +518,21 @@ def catalog_gap(build: dict, gpus: int, offload: float, gpu_bytes: int, tokens: 
     return gap, (spread.most - spread.least) / 2**20 + slack * 1024 + 64
 
 
-def test_the_catalog_holds_every_measured_start(monkeypatch):
+@pytest.mark.parametrize("start", list(CATALOG_STARTS))
+def test_the_catalog_holds_every_measured_start(start, monkeypatch):
     """The catalog estimate of every recommended build (models.catalog_tokens with its default drafter) never gives more
     KV cache than the engine start of the same build, GPU count, share of experts in host memory and GPU size
     (CATALOG_STARTS, with the memory that another program held), and keeps at most the spread of the measured start
-    overheads, the reserve estimate's slack and 64 MiB more (catalog_gap): 33 starts on 1 to 4 GPUs of 32 GB and 6 of
-    Qwen4. The rows of 16 GB GPUs are estimates without a measured start. Before, the band was 10 % below to 5 % above
-    (25 % below and 6 % above on a tight row), and MiniCPM5-15B-A2.5B with BF16 experts on 2 GPUs was 0.26 % above its
-    start."""
-    for (key, gpus, offload, gib), (tokens, held) in CATALOG_STARTS.items():
-        build = next(r for r in models.RECOMMENDED if r.get("key") == key)
-        gap, most = catalog_gap(build, gpus, offload, V100_CUDA if gib == 32 else V100_16_CUDA, tokens, held,
-                                monkeypatch)
-        assert 0 <= gap <= most, (key, gpus, offload, gib, round(gap), round(most))
+    overheads, the reserve estimate's slack and 64 MiB more (catalog_gap): 33 starts on 1 to 4 GPUs of 32 GB, 6 of Qwen4
+    and 4 of Qwen3.8 27B, each start a case of its own. The rows of 16 GB GPUs are estimates without a measured start.
+    Before, the band was 10 % below to 5 % above (25 % below and 6 % above on a tight row), and MiniCPM5-15B-A2.5B with
+    BF16 experts on 2 GPUs was 0.26 % above its start."""
+    key, gpus, offload, gib = start
+    tokens, held = CATALOG_STARTS[start]
+    build = next(r for r in models.RECOMMENDED if r.get("key") == key)
+    gap, most = catalog_gap(build, gpus, offload, V100_CUDA if gib == 32 else V100_16_CUDA, tokens, held,
+                            monkeypatch)
+    assert 0 <= gap <= most, (key, gpus, offload, gib, round(gap), round(most))
 
 
 def test_catalog_rows_offer_expert_offload_on_16_gb_gpus():

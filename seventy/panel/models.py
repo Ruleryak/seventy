@@ -59,7 +59,7 @@ def fit_tokens(cfg, size: int, gpu_bytes: int, gpu_count: int, routed: int = 0, 
                gguf: bool = False, mtp: int = 0, drafter: tuple[DrafterShape, dict[int, int]] | None = None,
                mtp_layer: bool = False, bank_arrays: dict[str, int] | None = None, whole: int = 0,
                split: dict[str, int] | None = None, padding: int = 0, rings: int = 0,
-               mtp_whole: bool = False) -> dict[int, int]:
+               mtp_whole: bool = False, growth: dict[str, int] | None = None) -> dict[int, int]:
     """The KV cache tokens of each GPU count of this machine (up to gpu_count GPUs of gpu_bytes, as CUDA reports:
     hardware.usable_memory) that the code splits over, with the default settings (supervisor.Settings) and the
     planner's rules for a model whose files are not on this machine: its facts instead of its files. size: the bytes
@@ -81,7 +81,10 @@ def fit_tokens(cfg, size: int, gpu_bytes: int, gpu_count: int, routed: int = 0, 
     whole and that the family counts from the files (the catalog fact whole_size:
     families.nemochonk.NemoChonkFamily.whole_bytes). split: bytes that the first GPU keeps beyond its share for each
     GPU count (the catalog fact split_bytes: NemoChonkFamily.gguf_split_bytes, GGUF weights whose column split loads
-    in FP16). The memory outside the weights is the most of the measured starts (planner.overhead_guess), the
+    in FP16). growth: what each GPU keeps beyond an equal share, from the build's files for each GPU count (the catalog
+    fact growth_bytes: Family.weight_growth with the folder), in place of the count from the shapes, which takes every
+    split part at 2 bytes a value (Qwen3.8 27B QUASAR NVFP4 on 3 GPUs: 554 MB more than its NVFP4 files). The memory
+    outside the weights is the most of the measured starts (planner.overhead_guess), the
     reserve memory.activation_estimate and the KV cache planner.kv_plan, as the plan's first estimate. 0: the weights
     leave no room for a KV cache."""
     from ..memory import activation_estimate, offload_terms
@@ -115,7 +118,10 @@ def fit_tokens(cfg, size: int, gpu_bytes: int, gpu_count: int, routed: int = 0, 
             on_gpus = offload_terms(cfg, n, offload, size, routed, padding, banks,
                                     int(routed * loop_pool_share(cfg, n, offload)))[0]
         draft = "mtp" if on_mtp else ("drafter" if shape is not None else None)
-        weights = (weights_per_gpu(cfg, on_gpus, n, mtp=mtp_layer, routed=routed or None) + whole - whole // n
+        grow = 0
+        if growth and str(n) in growth:
+            grow = int(growth[str(n)]) - family.weight_growth(cfg, None, n, mtp_layer, routed or None)
+        weights = (weights_per_gpu(cfg, on_gpus, n, mtp=mtp_layer, routed=routed or None) + grow + whole - whole // n
                    + int((split or {}).get(str(n), 0)) + mtp_share(n) + drafter_bytes.get(n, 0))
         ring = rings if on_mtp else 0
         reserve = activation_estimate(cfg, n, s.prefill_budget, s.max_image_pixels, s.vision,
@@ -1343,9 +1349,12 @@ memory (host_table, Qwen4 builds), for a build with routed_size whose family kee
 largest layer of each bank array (bank_arrays: memory.bank_layer_bytes) and, when it is not 0, the bytes that the GPU
 layout adds to the GGUF blocks of those experts (routed_padding: memory.offload_terms; the GGUF builds of Inkling 2
 Mini), for a GGUF build the bytes of its embedding table in host memory (host_embed:
-memory.gguf_host_embedding_bytes), and for a gpu_size that an engine start or a probe measured on one GPU the part of
-it that the family's loader adds on every GPU (size_growth: Family.weight_growth on one GPU), which the rows take out
-before they split the rest over the GPUs and add the growth of each GPU count (memory.weights_per_gpu). The Models
+memory.gguf_host_embedding_bytes), for a build whose split parts are not 16-bit the bytes that each GPU keeps beyond an
+equal share for each GPU count, from its files (growth_bytes: Family.weight_growth with the folder, with the MTP layer
+when growth_mtp is true: the build's default drafter), and for a gpu_size that an engine start or a probe measured on
+one GPU the part of it that the family's loader adds on every GPU (size_growth: Family.weight_growth on one GPU), which
+the rows take out before they split the rest over the GPUs and add the growth of each GPU count
+(memory.weights_per_gpu). The Models
 page computes the GPU columns and the host-memory column of a build that is not on the machine from them, this
 machine's GPUs and its free host memory, with no request to the Hub."""
 
@@ -1473,10 +1482,12 @@ def _catalog_parts(entry: dict):
     routed = int(facts.get("routed_size") or 0)
 
     def tokens(gpu_bytes: int, gpu_count: int, share: float, drafted: bool = True) -> dict[int, int]:
+        terms = drafter_terms(chosen if drafted else {})
+        growth = facts.get("growth_bytes") if bool(facts.get("growth_mtp")) == terms["mtp_layer"] else None
         return fit_tokens(cfg, size, gpu_bytes, gpu_count, routed, share, gguf,
                           bank_arrays=facts.get("bank_arrays"), whole=int(facts.get("whole_size") or 0),
                           split=facts.get("split_bytes"), padding=int(facts.get("routed_padding") or 0),
-                          **drafter_terms(chosen if drafted else {}))
+                          growth=growth, **terms)
 
     return facts, cfg, chosen, tokens
 

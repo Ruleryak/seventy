@@ -1442,7 +1442,15 @@
    "config": "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4",
    "mtp_size": 849398784,
    "gpu_size": 19709882552,
-   "head_fp16": true
+   "head_fp16": true,
+   "growth_bytes": {
+    "1": 5698816,
+    "2": 10317696,
+    "3": 242496258,
+    "4": 13125016,
+    "8": 26325188
+   },
+   "growth_mtp": false
   },
   "dflash2-27b": {
    "config": "incoai/Qwen3.8-27B-DFlash2",
@@ -1483,7 +1491,15 @@
     "mlp.experts.down_proj.input_scale": 2048,
     "mlp.experts.gate_proj.input_scale": 2048,
     "mlp.experts.up_proj.input_scale": 2048
-   }
+   },
+   "growth_bytes": {
+    "1": 192798976,
+    "2": 975081856,
+    "3": 1439246622,
+    "4": 1501848216,
+    "8": 1765231396
+   },
+   "growth_mtp": true
   },
   "flash-next-coder": {
    "bank_arrays": {
