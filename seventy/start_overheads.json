@@ -14,7 +14,6 @@
     "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
     "bartowski/Inkling-2-Mini-GGUF",
     "ggml-org/Inkling-2-Mini-GGUF",
-    "inkling2-mini",
     "lmstudio-community/Inkling-2-Mini-GGUF",
     "thinkingmachines/Inkling-2-Mini",
     "unsloth/Inkling-2-Mini-GGUF"
@@ -199,9 +198,9 @@
    "builds": [
     "GnLOLot/MiniCPM5-1B-Claude-Opus-Fable5-V2-Thinking-GGUF",
     "Xylolabs/MiniCPM5-1B-GGUF",
-    "cpm1b-q4",
     "openbmb/MiniCPM5-1B",
-    "openbmb/MiniCPM5-1B-GGUF"
+    "openbmb/MiniCPM5-1B-GGUF",
+    "openbmb/MiniCPM5-1B-GGUF MiniCPM5-1B-Q4_K_M.gguf"
    ],
    "gpu": [
     "V100-SXM2-32GB"
@@ -257,7 +256,6 @@
    "most": 1605680640,
    "starts": 3,
    "builds": [
-    "mx-cpm15-bf16",
     "openbmb/MiniCPM5-15B-A2.5B",
     "openbmb/MiniCPM5-15B-A2.5B-GGUF"
    ],
@@ -362,8 +360,8 @@
    "starts": 5,
    "builds": [
     "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-    "nano-iq2",
-    "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
+    "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+    "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf"
    ],
    "gpu": [
     "V100-SXM2-32GB"
@@ -381,7 +379,7 @@
    "starts": 9,
    "builds": [
     "grokked-it/Mistral-5-Nano-95B-A7B-Preview-GGUF",
-    "nano-official",
+    "mistralai/NemoChonk-Nano-95B-A7B-Preview",
     "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
    ],
    "gpu": [
@@ -496,7 +494,6 @@
    "starts": 8,
    "builds": [
     "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4",
-    "Qwen4-35B-A3B-NVFP4",
     "RadixArk/Qwen4-35B-A3B-NVFP4"
    ],
    "gpu": [
@@ -523,7 +520,8 @@
     "empero-ai/Qwen3.8-9B-Distill",
     "prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
     "unsloth/Qwen3.8-27B-GGUF",
-    "unsloth/Qwen4-35B-A3B-GGUF"
+    "unsloth/Qwen4-35B-A3B-GGUF",
+    "unsloth/Qwen4-35B-A3B-GGUF Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
    ],
    "gpu": [
     "V100-SXM2-32GB"
@@ -540,12 +538,12 @@
    "most": 771617280,
    "starts": 17,
    "builds": [
+    "ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf",
     "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4",
     "RadixArk/Qwen4-35B-A3B-NVFP4",
     "bartowski/Qwen4-35B-A3B-GGUF",
     "empero-ai/Qwen3.8-2B-Distill",
     "empero-ai/Qwen3.8-4B-Distill",
-    "q27-ista-iq3s",
     "unsloth/Qwen4-35B-A3B-GGUF"
    ],
    "gpu": [
@@ -564,7 +562,6 @@
    "starts": 6,
    "builds": [
     "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4",
-    "Qwen4-35B-A3B-NVFP4",
     "RadixArk/Qwen4-35B-A3B-NVFP4"
    ],
    "gpu": [
@@ -584,7 +581,8 @@
    "builds": [
     "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF",
     "Qwen/Qwen4-35B-A3B-FP8",
-    "unsloth/Qwen4-35B-A3B-GGUF"
+    "unsloth/Qwen4-35B-A3B-GGUF",
+    "unsloth/Qwen4-35B-A3B-GGUF Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
    ],
    "gpu": [
     "V100-SXM2-32GB"
@@ -642,7 +640,6 @@
    "starts": 7,
    "builds": [
     "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4",
-    "Qwen4-35B-A3B-NVFP4",
     "RadixArk/Qwen4-35B-A3B-NVFP4"
    ],
    "gpu": [
@@ -667,7 +664,8 @@
     "Qwen/Qwen4-35B-A3B",
     "Qwen/Qwen4-35B-A3B-FP8",
     "nvidia/Qwen3.8-Flash-Next-FP4-Local",
-    "unsloth/Qwen4-35B-A3B-GGUF"
+    "unsloth/Qwen4-35B-A3B-GGUF",
+    "unsloth/Qwen4-35B-A3B-GGUF Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
    ],
    "gpu": [
     "V100-SXM2-32GB"

@@ -1978,6 +1978,15 @@ def test_the_engine_check_counts_the_weights_of_the_plan(cache, monkeypatch):
     assert pool == 278_921_216 and 30.5 * 2**30 < weights[0] - pool < 30.8 * 2**30
 
 
+def test_the_start_overheads_name_each_model_by_its_public_name():
+    """start_overheads.json (in the wheel) names the models of its starts by their Hugging Face repository id, and a
+    GGUF build by that id and its first model file: no name of a folder on the machine that measured the starts."""
+    import re
+
+    names = {n for e in json.loads(memory.START_OVERHEADS.read_text())["entries"] for n in e["builds"]}
+    assert names and all(re.fullmatch(r"[\w.-]+/[\w.-]+( [\w.-]+\.gguf)?", n) for n in names), sorted(names)
+
+
 def test_the_overhead_before_a_start_is_the_most_of_the_measured_starts_with_nanos_workspace(cache):
     """Before a start measures it, the plan's memory outside the weights is the most that measured starts of the family
     on as many GPUs with the same drafter class left (memory.start_overhead: Mistral 5 Nano with its MTP layer on 4 GPUs
