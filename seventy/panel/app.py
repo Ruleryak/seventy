@@ -188,6 +188,17 @@ def download_endpoint(p: dict) -> str:
     return address if source == "custom" and address else HUB_URL
 
 
+def host_columns(details: dict, ram_available: int) -> None:
+    """Adds the host-memory column of the Models page (planner.host_fit) to a check's details: "host" of the checked
+    model from its rows, and of each GGUF variant (also the GGUF files of a mixed repository) from the variant's rows.
+    Rows that the check did not plan give no host value."""
+    if details.get("rows"):
+        details["host"] = planner.host_fit(details["rows"], ram_available)
+    for v in [*(details.get("variants") or ()), *((details.get("gguf") or {}).get("variants") or ())]:
+        if v.get("rows"):
+            v["host"] = planner.host_fit(v["rows"], ram_available)
+
+
 def prefs_view(p: dict) -> dict:
     """The panel settings p as the Settings page shows them: download_source and hf_endpoint from download_source."""
     source, address = download_source(p)
@@ -715,6 +726,8 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         finally:
             checking.pop(cid, None)
         info.details["header_reads"] = heads
+        if heads:
+            host_columns(info.details, inv.ram_available)
         if only is None:
             checked[key] = (time.monotonic(), info)
         return info

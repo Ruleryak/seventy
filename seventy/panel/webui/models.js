@@ -41,6 +41,7 @@ const HOST_WORDS = { yes: "Fits in the free host memory", tight: "Fits, with lit
 function hostText(h) { return h.most - h.least > 2 ** 30 ? `${fmt.gib(h.least)} to ${fmt.gib(h.most)}` : fmt.gib(h.most); }
 function hostCell(h) {
   if (h === "loading") return MODELS.readErrors.plans ? el("span", { class: "cell no", title: `The plans cannot be read: ${MODELS.readErrors.plans}` }, "not read") : el("span", { class: "cell na", title: "Planning…" }, spinEl());
+  if (h === "unknown") return el("span", { class: "cell na", title: "Not known without the headers of its files." }, "–");
   if (!h) return el("span", { class: "cell na", title: "No GPU count of this machine runs the build." }, "–");
   const text = hostText(h);
   const counts = h.rows.map((r) => `${r.gpus} GPU${r.gpus > 1 ? "s" : ""} ${fmt.gib(r.host)}`).join(", ");
@@ -48,11 +49,15 @@ function hostCell(h) {
   return el("span", { class: `cell ${h.state || "na"}`, title: [head, counts ? `${counts}.` : ""].filter(Boolean).join(" ") }, text);
 }
 
-/* The Recommended and Installed tabs show a host-memory column after the GPU columns; renderModels sets it. A Hub
-   check made with Read model headers on check off has no GPU columns (fitColumns false): its builds show name, size
-   and Download. */
-let hostColumn = false, fitColumns = true;
-function fitCount() { return fitColumns ? gpuCount() : 0; }
+/* Every tab of the Models page has the same columns: name, size, one per GPU count, host memory, actions. A Hub
+   check made with Read model headers on check off shows one quiet link over the GPU and host-memory columns
+   (fitOffLink) instead of fit cells. */
+const hostColumn = true;
+function fitCount() { return gpuCount(); }
+function fitOffLink() {
+  return el("button", { class: "btn link quiet", type: "button", "data-key": "header-reads-off", onclick: () => go("settings/headers") },
+    "Turn on header reads to see fit");
+}
 function colCount() { return fitCount() + 3 + (hostColumn ? 1 : 0); }
 function colClasses() { return ["col-name", "col-size", ...Array(fitCount()).fill("col-gpu"), ...(hostColumn ? ["col-host"] : []), "col-act"]; }
 Object.assign(TIPS, {
@@ -84,9 +89,10 @@ function itemRow(o) {
       o.rows ? el("div", { class: "phone-fit" }, el("span", { class: "xsmall" }, o.size || ""), fitPips(o.rows),
         hostColumn && o.host && typeof o.host === "object" ? el("span", { class: "xsmall" }, `host memory ${hostText(o.host)}`) : "") : ""),
     el("td", { class: "c-size" }, o.size || ""),
-    ...(!n ? [] : o.span !== undefined || !o.rows ? [el("td", { class: "c-gpu", colspan: String(n) }, el("span", { class: "cell na span" }, o.span || ""))]
-      : o.rows.map((r) => el("td", { class: "c-gpu" }, fitCell(r)))),
-    hostColumn ? el("td", { class: "c-host" }, o.host === undefined ? "" : hostCell(o.host)) : "",
+    ...(o.fitNote ? [el("td", { class: "c-gpu fit-note", colspan: String(n + (hostColumn ? 1 : 0)) }, o.fitNote)]
+      : [...(o.span !== undefined || !o.rows ? [el("td", { class: "c-gpu", colspan: String(n) }, el("span", { class: "cell na span" }, o.span || ""))]
+        : o.rows.map((r) => el("td", { class: "c-gpu" }, fitCell(r)))),
+      hostColumn ? el("td", { class: "c-host" }, o.host === undefined ? "" : hostCell(o.host)) : ""]),
     el("td", { class: "c-act" }, o.action || ""));
 }
 function fitLegend() {
@@ -535,8 +541,13 @@ function tablesText(d) {
   const v = (d.variants || []).find((x) => x.tables && x.tables.length);
   return v ? "n-gram table in host memory" : "";
 }
-/* One row per GGUF variant that seventy reads (with its Download), and one row for the others. */
-function ggufVariantRows(repo, d) {
+/* One row per GGUF variant that seventy reads (with its Download), and one row for the others. off: the check read
+   no header (Read model headers on check off), so the rows have no fit cells. */
+function variantHost(v) {
+  if (!v.rows || v.rows.every((r) => r.state === "unknown")) return "unknown";
+  return v.host || null;
+}
+function ggufVariantRows(repo, d, off) {
   const rows = [];
   const variants = (d.variants || []).slice().sort((a, b) => a.size - b.size);
   const ok = variants.filter((v) => !v.reasons.length), bad = variants.filter((v) => v.reasons.length);
@@ -547,7 +558,8 @@ function ggufVariantRows(repo, d) {
     rows.push(itemRow({ name: `GGUF ${v.name}`, tags: [tested ? el("span", { class: "badge acc" }, "Recommended") : "", v.mtp ? el("span", { class: "badge acc" }, "MTP layer") : ""],
       about: (v.gpu_bytes !== undefined ? `${fmt.gib(v.gpu_bytes)} on the GPUs${v.host_bytes ? `, ${fmt.gib(v.host_bytes)} in host memory` : ""}.`
         : "") + (MODELS.errors[key] ? ` ${MODELS.errors[key]}` : ""),
-      size: fmt.gb(table.size), rows: v.rows || undefined, span: v.rows ? undefined : "not known before Download",
+      size: fmt.gb(table.size), rows: off ? undefined : v.rows || undefined, span: off ? "" : v.rows ? undefined : "not known before Download",
+      host: off ? undefined : variantHost(v),
       action: downloadAction(key, { repo, variant: v.name }, table.size, { repo, variant: v.name, mtp: true, ...(table.pick ? { table: table.pick } : {}) }) }));
   }
   if (bad.length) {
@@ -560,11 +572,13 @@ function checkRows(c) {
   const rows = [];
   const d = c.details || {};
   const badge = c.ok ? el("span", { class: "badge ok" }, "Compatible") : el("span", { class: "badge bad" }, "Cannot serve yet");
+  const off = d.header_reads === false;
   rows.push(groupRow(c.name, "", badge));
   const installed = MODELS.list.find((m) => m.name === c.name);
   if (c.kind === "gguf") {
-    rows.push(itemRow({ sub: true, name: "What it is", about: sentence(ggufWhat(d)) + (c.reasons.length ? ` ${sentence(c.reasons.join(". "))}` : ""), extra: tablePills(c.name, d), span: "" }));
-    rows.push(...ggufVariantRows(c.name, d));
+    rows.push(itemRow({ sub: true, name: "What it is", about: sentence(ggufWhat(d)) + (c.reasons.length ? ` ${sentence(c.reasons.join(". "))}` : ""), extra: tablePills(c.name, d), span: "",
+      fitNote: off ? fitOffLink() : undefined }));
+    rows.push(...ggufVariantRows(c.name, d, off));
     return rows;
   }
   const key = c.name;
@@ -574,11 +588,14 @@ function checkRows(c) {
       : el("button", { class: "btn small quiet", type: "button", title: "Downloads the repository although it fails the checks", onclick: (e) => startDownload(key, { repo: c.name, force: true }, e.currentTarget) }, "Download anyway");
   rows.push(itemRow({ name: c.name.split("/").pop(), repo: c.name, bad: !c.ok,
     about: (c.ok ? facts : sentence(c.reasons.join(". "))) + (MODELS.errors[key] ? ` ${MODELS.errors[key]}` : ""),
-    size: c.size ? fmt.gb(c.size) : "", rows: c.kind === "target" && c.ok && d.rows ? d.rows : undefined,
+    size: c.size ? fmt.gb(c.size) : "", rows: c.kind === "target" && c.ok && d.rows && !off ? d.rows : undefined,
+    host: c.kind === "target" && c.ok && !off ? (d.rows ? d.host || null : "unknown") : undefined,
+    fitNote: off && c.kind === "target" ? fitOffLink() : undefined,
     span: c.kind === "drafter" ? "with its model" : !c.ok ? "cannot start" : d.rows ? undefined : "not known before a check", action }));
   if (d.gguf && (d.gguf.variants || []).length) {
-    rows.push(itemRow({ sub: true, name: "Also GGUF files", about: sentence(ggufWhat(d.gguf)), extra: tablePills(c.name, d.gguf), span: "" }));
-    rows.push(...ggufVariantRows(c.name, d.gguf));
+    rows.push(itemRow({ sub: true, name: "Also GGUF files", about: sentence(ggufWhat(d.gguf)), extra: tablePills(c.name, d.gguf), span: "",
+      fitNote: off && !(c.kind === "target") ? fitOffLink() : undefined }));
+    rows.push(...ggufVariantRows(c.name, d.gguf, off));
   }
   return rows;
 }
@@ -650,8 +667,8 @@ function findPage() {
       el("span", { class: "small muted" }, "Only the names and facts of the models come from huggingface.co; checks and downloads still use your download source.")))
   else if (f.view === "search" && f.search) body = modelsTable(searchRows(f.search), "Search results");
   else body = el("div", { class: "empty" }, el("p", {}, "No result yet"));
-  const legend = fitLegend();
-  if (!fitColumns) { legend.style.visibility = "hidden"; legend.setAttribute("aria-hidden", "true"); }
+  const c = f.view === "check" && f.check, legend = fitLegend();
+  if (c && (c.details || {}).header_reads === false) { legend.style.visibility = "hidden"; legend.setAttribute("aria-hidden", "true"); }
   const out = [el("div", { class: "toolbar" }, el("span", { class: "grow" }), legend),
     boxes, sectionEl("f-result", "Result", body, { collapsible: false, flush: true })];
   const downs = MODELS.downloads.slice().reverse();
@@ -680,9 +697,6 @@ function renderModels() {
   const out = [pageHead("Models", sub), tabs];
   const READ_WHAT = { plans: "the plans of the GPU columns", downloads: "the downloads", page: "the models, the catalog or the GPUs again (the page shows the last answer)" };
   for (const [what, err] of Object.entries(MODELS.readErrors)) out.push(el("div", { class: "msg bad notice", "data-read-error": what }, el("span", {}, `The panel cannot read ${READ_WHAT[what] || what}: ${err}`)));
-  hostColumn = MODELS.tab !== "find";
-  const fc = MODELS.find.check;
-  fitColumns = !(MODELS.tab === "find" && MODELS.find.view === "check" && fc && (fc.details || {}).header_reads === false);
   if (MODELS.tab === "recommended") {
     const fam = MODELS.catalog.tabs.find((t) => t.tab === MODELS.family) || MODELS.catalog.tabs[0];
     out.push(el("div", { class: "toolbar" }, pillsEl(MODELS.catalog.tabs.map((t) => [t.tab, t.name]), fam.tab, (v) => go(`models/recommended/${v}`), "Model family"),

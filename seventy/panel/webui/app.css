@@ -126,3 +126,6 @@ input.port { width: 120px; }
 .btn .spin, .cell .spin { display: inline-block; vertical-align: -1px; margin-right: 6px; }
 .cell .spin { margin: 0; }
 .btn.primary .spin { border-color: rgba(255, 255, 255, .45); border-top-color: #fff; }
+.dtable td.fit-note { text-align: center; }
+.btn.link.quiet { color: var(--muted); font-size: var(--fs-s); }
+.btn.link.quiet:hover { color: var(--accent); }

@@ -171,7 +171,7 @@ def _whole(path, head: bytes, size: int):
 def test_the_check_reads_no_header_with_the_setting_off(monkeypatch, tmp_path):
     """The Settings page's switch check_headers (on by default) decides whether a Check reads the headers of the weight
     files: off, the check of a mocked Hub repository opens no weight file and says header_reads false; on, it reads
-    the headers and gives the GPU columns."""
+    the headers and gives the GPU columns and the host-memory column (planner.host_fit of its rows)."""
     import huggingface_hub
     from fastapi.testclient import TestClient
 
@@ -221,4 +221,7 @@ def test_the_check_reads_no_header_with_the_setting_off(monkeypatch, tmp_path):
         c.post("/api/prefs", json={"check_headers": True})
         on = c.post("/api/models/check-remote", json={"repo": "o/qwen"}).json()
         assert on["details"]["header_reads"] is True and on["details"]["header_bytes"] > 0
+        host = on["details"]["host"]
+        assert host["least"] > 0 and {r["gpus"] for r in host["rows"]} <= {r["gpus"] for r in on["details"]["rows"]}
+        assert "host" not in off["details"]
         assert set(weights) <= set(opened)
