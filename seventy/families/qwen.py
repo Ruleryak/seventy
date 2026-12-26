@@ -383,11 +383,13 @@ class QwenFamily(Family):
         tensors = self._gguf_mtp_file(path, offload)
         return gguf_gpu_bytes(tensors, False, self.gguf_fp16_names, fp16_keep=self.gguf_fp16_keep)[0] if tensors else 0
 
+    @per_folder_state
     def _gguf_mtp_file(self, path, offload: float = 0.0) -> list:
         """The tensors (name, dims, type) of the MTP layer of a separate MTP file of a GGUF folder (_gguf_mtp_layer;
         [] when the model files hold the layer or there is no such file), with the routed experts and the router
         rows that moe.MoE loads: mtp_layer_experts of the model's count (gguf.config_overrides), the file's and the
-        share of the experts in host memory (offload)."""
+        share of the experts in host memory (offload). Read once per state of the folder's files
+        (folder_cache.per_folder_state); the list is shared: callers read it only."""
         from ..config import is_gguf_folder
 
         if path is None or not is_gguf_folder(path) or self._nextn_inside(path):
@@ -439,6 +441,7 @@ class QwenFamily(Family):
         return [(name, dims, kind) for name, dims, kind, _ in h.tensors
                 if name.startswith(block) and not name.endswith(own)]
 
+    @per_folder_state
     def gguf_hc_bytes(self, cfg, path, mtp: bool = False) -> tuple[int, int] | None:
         """(GPU bytes that each GPU keeps of the hyper-connections' weights, the bytes of them that
         memory.checkpoint_bytes and the MTP layer's count hold) of a Qwen4-Exp GGUF folder (with mtp, the MTP layer's
@@ -447,7 +450,8 @@ class QwenFamily(Family):
         file, as memory.gguf_gpu_bytes counts them; else in FP16, the first product's rows (mix rows, then injection
         rows) padded to 8. The MTP layer's two hyper-connections stay in FP16 when the file has their mix and
         injection rows in one tensor (gguf.GGUFCheckpoint reads it in slices). Unsloth's Qwen4-35B-A3B UD-Q4_K_XL
-        (80 Q8_0 hyper-connections, the output mixer in Q8_0): 0.364 GB on each GPU, the FP16 count 0.690 GB."""
+        (80 Q8_0 hyper-connections, the output mixer in Q8_0): 0.364 GB on each GPU, the FP16 count 0.690 GB. Read
+        once per state of the folder's files (folder_cache.per_folder_state)."""
         from ..config import is_gguf_folder
         from ..gguf import header, model_files
         from ..memory import gguf_gpu_bytes
@@ -484,10 +488,12 @@ class QwenFamily(Family):
             counted += count
         return kept, counted
 
+    @per_folder_state
     def mtp_fc_bytes(self, path, default: int) -> int:
         """The bytes that the counts of the weights (memory.checkpoint_bytes, the MTP layer's) hold of the input
         projections of a Qwen4-Exp MTP layer (fc_embedding and fc_hidden; llama.cpp's eh_proj): from the files of a
-        folder (a GGUF folder: as memory.gguf_gpu_bytes counts them), else default."""
+        folder (a GGUF folder: as memory.gguf_gpu_bytes counts them), else default. Read once per state of the
+        folder's files (folder_cache.per_folder_state)."""
         from ..config import is_gguf_folder
         from ..memory import counted_bytes, gguf_gpu_bytes
 
@@ -724,17 +730,11 @@ class QwenFamily(Family):
         model.qwen3_5 splits them; 0 without NVFP4 projections and without a folder. Qwen3.8 27B QUASAR NVFP4: 15.6 MB
         on one GPU (the factors), 11.3, 11.1 and 7.0 MB on 2, 3 and 4 GPUs."""
         from ..config import is_gguf_folder
-        from ..memory import _header_meta
         from ..split import MLP_ALIGN, balanced, head_split
 
         if path is None or is_gguf_folder(path):
             return 0
-        names = re.compile(r"layers\.(\d+)\.(self_attn\.[qkvo]_proj|linear_attn\.(in_proj_(qkv|z|a|b)|out_proj)|"
-                           r"mlp\.(gate|up|down)_proj)\.(weight_packed|weight_scale_2)$")
-        packed: dict[int, set[str]] = {}
-        for name in _header_meta(path, lambda n: names.search(n) is not None and not n.startswith("mtp.")):
-            m = names.search(name)
-            packed.setdefault(int(m.group(1)), set()).add(m.group(2))
+        packed = dict(self.nvfp4_projections(path))
         if not packed:
             return 0
         t = cfg.text
@@ -767,6 +767,22 @@ class QwenFamily(Family):
 
         return max(kept(rank) for rank in range(tp))
 
+    @per_folder_state
+    def nvfp4_projections(self, path) -> tuple[tuple[int, frozenset[str]], ...]:
+        """(layer, the projections of the layer with NVFP4 tensors: weight_packed or weight_scale_2) of each layer of
+        the safetensors files of the model folder path, without the MTP layer (nvfp4_gemm_growth). Read once per state
+        of the folder's files (folder_cache.per_folder_state)."""
+        from ..memory import _header_meta
+
+        names = re.compile(r"layers\.(\d+)\.(self_attn\.[qkvo]_proj|linear_attn\.(in_proj_(qkv|z|a|b)|out_proj)|"
+                           r"mlp\.(gate|up|down)_proj)\.(weight_packed|weight_scale_2)$")
+        packed: dict[int, set[str]] = {}
+        for name in _header_meta(path, lambda n: names.search(n) is not None and not n.startswith("mtp.")):
+            m = names.search(name)
+            packed.setdefault(int(m.group(1)), set()).add(m.group(2))
+        return tuple((layer, frozenset(parts)) for layer, parts in sorted(packed.items()))
+
+    @per_folder_state
     def gguf_dense_split_bytes(self, cfg, path, tp: int, rank: int, mtp: bool = False) -> int:
         """What rank of tp GPUs keeps beyond its share of the files' bytes (the share of uneven_bytes) of the GGUF
         projections that split by input columns where their blocks do not split (gguf.GGUFCheckpoint.gguf_part: the
@@ -777,7 +793,7 @@ class QwenFamily(Family):
         on 3 GPUs: each GPU owns 16 of the 48 value heads (groups of 3), so the 36 output projections are FP16, 230
         MB beyond the share of their K-quant blocks, and its 36 rows b and a are padded from 36 to 64 (5.2 MB); 2.1.0
         engine starts on 2, 3 and 4 GPUs were 4.0, 235 and 1.7 MB above the estimate without these terms. 0 on one
-        GPU and for other folders."""
+        GPU and for other folders. Read once per state of the folder's files (folder_cache.per_folder_state)."""
         from ..config import is_gguf_folder
         from ..gguf import BLOCKS, FLOAT_TYPES, header, model_files
         from ..split import MLP_ALIGN, balanced, head_split

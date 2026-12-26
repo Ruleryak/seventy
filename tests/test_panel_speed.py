@@ -86,8 +86,8 @@ def page_answers(m: models.ModelInfo, inv) -> tuple[list[dict], dict]:
 def counted_one_by_one(monkeypatch) -> None:
     """The counts as before the single-pass counts: counted_parts as one counted_bytes for each part, _selected as
     _tensor_bytes and _header_meta, each with its own pass over the tensor names."""
-    def parts(path, keeps, near=None):
-        return {part: memory.counted_bytes(path, keep) for part, keep in keeps.items()}
+    def parts(path, keeps, near=None, vision=True):
+        return {part: memory.counted_bytes(path, keep, vision=vision) for part, keep in keeps.items()}
 
     monkeypatch.setattr(memory, "counted_parts", parts)
     monkeypatch.setattr(memory, "_selected", lambda path, keep: (memory._tensor_bytes(path, keep),
