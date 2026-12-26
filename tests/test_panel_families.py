@@ -2042,15 +2042,16 @@ def test_the_start_overheads_name_each_model_by_its_public_name():
 
 def test_the_overhead_before_a_start_is_the_most_of_the_measured_starts_with_nanos_workspace(cache):
     """Before a start measures it, the plan's memory outside the weights is the most that measured starts of the family
-    on as many GPUs with the same drafter class left (memory.start_overhead: Mistral 5 Nano with its MTP layer on 4 GPUs
-    0.86 to 1.05 GiB, without a drafter 0.77 GiB), plus the family's buffers: Nano's sparse-attention selection
-    workspace, sized like ops.dsa.SelectWorkspace (0.32 GB at a context of 1,048,576 tokens, less with a shorter
-    --max-model-len). A key without starts takes the family's other GPU counts (when a larger count was measured), else
-    the other families on as many GPUs, else all starts (8 GPUs); the basis says which. The MTP drafter adds no bytes
-    per KV token, and Nano's reserve estimate with its MTP layer holds the reserves that seventy 2.1.0 starts of
-    unsloth's UD-Q3_K_XL with its MTP layer measured on 2, 3 and 4 GPUs (2.01 GiB each: the engine's reserve leaves out
-    the selection workspace, which stays allocated), and at most 0.2 GiB more. Before, the starts measured 2.2 to 2.3
-    GiB with the workspace in their CUDA graphs."""
+    on as many GPUs with the same drafter class left (memory.start_overhead), plus the family's buffers: Nano's
+    sparse-attention selection workspace, sized like ops.dsa.SelectWorkspace (0.32 GB at a context of 1,048,576 tokens,
+    less with a shorter --max-model-len). Each entry of start_overheads.json is the least and the most of the values of
+    its starts (overheads, the generator's input), and Mistral 5 Nano has its own entries on 4 GPUs with the MTP layer
+    and without a drafter. A key without starts takes the family's other GPU counts (when a larger count was
+    measured), else the other families on as many GPUs, else all starts (8 GPUs); the basis says which. The MTP
+    drafter adds no bytes per KV token, and Nano's reserve estimate with its MTP layer holds the reserves that seventy
+    2.1.0 starts of unsloth's UD-Q3_K_XL with its MTP layer measured on 2, 3 and 4 GPUs (2.01 GiB each: the engine's
+    reserve leaves out the selection workspace, which stays allocated), and at most 0.2 GiB more. Before, the starts
+    measured 2.2 to 2.3 GiB with the workspace in their CUDA graphs."""
     from seventy.model.nemochonk import SELECT_ROWS
     from seventy.ops.dsa import SelectWorkspace
 
@@ -2062,9 +2063,14 @@ def test_the_overhead_before_a_start_is_the_most_of_the_measured_starts_with_nan
     for tokens in (1000, 100_000):
         assert family.workspace_bytes(cfg, tokens) == SelectWorkspace(SELECT_ROWS, tokens + SELECT_ROWS, "cpu").nbytes()
     assert family.workspace_bytes(cfg, 1_048_576) == 319_309_824
+    table = memory._start_overheads()
+    for e in table.values():
+        assert (e["least"], e["most"], e["starts"]) == (min(e["overheads"]), max(e["overheads"]), len(e["overheads"]))
     mtp4, none4 = memory.start_overhead("nemochonk", 4, "mtp"), memory.start_overhead("nemochonk", 4, "none")
-    assert 0.83 * 2**30 < mtp4.least < mtp4.most < 1.06 * 2**30 and none4.least == none4.most
-    assert mtp4.basis.startswith("8 measured starts")
+    for got, drafter in ((mtp4, "mtp"), (none4, "none")):
+        e = table[("nemochonk", 4, drafter)]
+        assert (got.least, got.most) == (e["least"], e["most"])
+        assert got.basis == f"{e['starts']} measured starts of this family on 4 GPUs with this drafter class"
     inv = fake_inventory()
     p = planner.plan(Settings(model=str(nano), gpus=[0, 1, 2, 3], draft_model="mtp"), inv)
     short = planner.plan(Settings(model=str(nano), gpus=[0, 1, 2, 3], draft_model="mtp", max_model_len=131072), inv)
@@ -2077,16 +2083,19 @@ def test_the_overhead_before_a_start_is_the_most_of_the_measured_starts_with_nan
     guess = planner.overhead_guess(cfg, 1, "mtp", 4096)
     assert guess.most == memory.start_overhead("nemochonk", 1, "mtp").most + family.workspace_bytes(cfg, 4096)
     assert planner.overhead_guess(load_config(cpm), 1, None, 4096) == memory.start_overhead("minicpm5", 1, "none")
-    qwen3 = memory.start_overhead("qwen", 3, "draft")
-    assert qwen3.most == max(memory.start_overhead("qwen", n, "draft").most for n in (1, 2, 4))
-    assert qwen3.basis.startswith("no measured start of this family on 3 GPUs")
+    gaps = [(f, n, d) for (f, _, d) in table for n in range(1, max(m for g, m, h in table if (g, h) == (f, d)))
+            if (f, n, d) not in table]
+    assert gaps
+    for f, n, d in gaps:
+        got = memory.start_overhead(f, n, d)
+        assert got.most == max(e["most"] for (g, _, h), e in table.items() if (g, h) == (f, d))
+        assert got.basis.startswith(f"no measured start of this family on {n} GPU")
     llama = memory.start_overhead("llama", 2, "none")
-    assert llama.most == max(memory.start_overhead(f, 2, "none").most for f in ("inkling2", "minicpm5"))
+    assert ("llama", 2, "none") not in table and max(m for f, m, _ in table if f == "llama") < 2
+    assert llama.most == max(e["most"] for (f, n, d), e in table.items() if n == 2 and d == "none")
     assert llama.basis.startswith("no measured start of this family; the starts of the other families on 2 GPUs")
     eight = memory.start_overhead("nemochonk", 8, "mtp")
-    assert eight.most == max(memory.start_overhead(f, n, "mtp").most for f, n in (
-        ("nemochonk", 1), ("nemochonk", 2), ("nemochonk", 3), ("nemochonk", 4), ("inkling2", 1), ("qwen", 1),
-        ("qwen", 2), ("qwen", 4)))
+    assert eight.most == max(e["most"] for (_, _, d), e in table.items() if d == "mtp")
     assert eight.basis.startswith("no measured start on 8 GPUs")
 
 
