@@ -20,6 +20,7 @@ from typing import NamedTuple
 
 from .config import ModelConfig
 from .families import KV_FORMATS
+from .folder_cache import kept_once, per_folder_state
 
 from .split import MLP_ALIGN, VOCAB_ALIGN, balanced, kv_groups, max_head_split
 
@@ -631,6 +632,7 @@ def drafter_gpu_bytes(raw: dict, target: ModelConfig, tp: int = 1, fp16_head: bo
     return fullest
 
 
+@per_folder_state
 def head_in_fp16(cfg: ModelConfig, path: str | Path, dense_q8: bool = False) -> bool:
     """Whether the engine keeps the LM head of the model in a folder in FP16 on the GPUs (ops.kernels.DenseWeight),
     of which a DFlash2 or DSpark drafter keeps an FP8 copy (drafter_gpu_bytes). Not with --dense-q8 (a Q8_0 head),
@@ -737,11 +739,24 @@ def _tensor_bytes(path: str | Path, keep) -> int:
         return sum(size for name, _, size in _gguf_tensors(Path(path)) if keep(name))
     total = 0
     for f in _shard_files(Path(path)):
-        total += sum(b for name, b in shard_header(f) if keep(name))
+        total += sum(b for name, _, _, b in shard_header(f, _shard_meta) if keep(name))
     return total
 
 
-@functools.lru_cache(maxsize=4096)
+def _selected(path: str | Path, keep) -> tuple[int, dict[str, tuple[str, tuple[int, ...], int]]]:
+    """(_tensor_bytes, _header_meta) of keep, with one call of keep for each tensor name."""
+    if any(Path(path).glob("*.gguf")) and not _shard_files(Path(path)):
+        return _tensor_bytes(path, keep), {}
+    total, meta = 0, {}
+    for f in _shard_files(Path(path)):
+        for name, dtype, dims, nbytes in shard_header(f, _shard_meta):
+            if keep(name):
+                total += nbytes
+                meta[name] = (dtype, dims, nbytes)
+    return total, meta
+
+
+@kept_once(4096)
 def _shard_meta(path: str, size: int, mtime: int) -> tuple[tuple[str, str, tuple[int, ...], int], ...]:
     """(tensor name, dtype, shape, bytes) of one safetensors file, from its header; cached by path, size and time of
     change."""
@@ -840,6 +855,7 @@ def moe_gguf_pair_bytes(cfg: ModelConfig, rows: int, tp: int = 1) -> int:
     return int(rows * t.experts_per_token * pair * share)
 
 
+@per_folder_state
 def vision_bytes(path: str | Path, prefixes: tuple[str, ...] = ("model.visual.",)) -> int:
     """Bytes of the vision tower's tensors (names that start with one of prefixes: the family's vision_prefixes; in a
     GGUF folder the vision projector file's, _gguf_tensors) as checkpoint_bytes counts them (with fp8_growth:
@@ -849,10 +865,11 @@ def vision_bytes(path: str | Path, prefixes: tuple[str, ...] = ("model.visual.",
 
     if is_gguf_folder(path):
         return _tensor_bytes(path, lambda name: name.startswith("model.visual."))
-    keep = lambda name: name.startswith(prefixes)
-    return _tensor_bytes(path, keep) + fp8_growth(path, keep)
+    total, meta = _selected(path, lambda name: name.startswith(prefixes))
+    return total + fp8_growth_of_meta(meta)
 
 
+@per_folder_state
 def vision_fp32_growth(path: str | Path, prefixes: tuple[str, ...] = ("model.visual.",), tp: int = 1,
                        whole: tuple[str, ...] = ()) -> int:
     """GPU bytes that the FP32 vision tower (--vision-precision fp32) holds beyond the count of checkpoint_bytes and
@@ -882,6 +899,7 @@ def vision_fp32_growth(path: str | Path, prefixes: tuple[str, ...] = ("model.vis
     return total
 
 
+@per_folder_state
 def mtp_layer_bytes(cfg: ModelConfig, path: str | Path) -> int:
     """Bytes of the MTP layer's tensors in a safetensors checkpoint (the family's mtp_prefixes), with their format terms
     (fp8_growth): the engine loads them only with the MTP drafter (--draft-model mtp). A GGUF folder: the family's
@@ -891,8 +909,9 @@ def mtp_layer_bytes(cfg: ModelConfig, path: str | Path) -> int:
 
     if is_gguf_folder(path):
         return families.of(cfg).gguf_mtp_layer_bytes(path)
-    keep = lambda name: name.startswith(families.of(cfg).mtp_prefixes)
-    return _tensor_bytes(path, keep) + fp8_growth(path, keep)
+    prefixes = families.of(cfg).mtp_prefixes
+    total, meta = _selected(path, lambda name: name.startswith(prefixes))
+    return total + fp8_growth_of_meta(meta)
 
 
 def unloaded_bytes(cfg: ModelConfig, path: str | Path) -> int:
@@ -906,6 +925,7 @@ def unloaded_bytes(cfg: ModelConfig, path: str | Path) -> int:
     return vision_bytes(path, families.of(cfg).vision_prefixes)
 
 
+@per_folder_state
 def own_drafter_bytes(path: str | Path) -> int:
     """Bytes of the safetensors files of a checkpoint folder that its index does not name: a drafter in files of its
     own (families.Family.folder_has_mtp, as Inkling's mtp.safetensors). A GGUF folder: its drafter file in safetensors
@@ -1140,6 +1160,7 @@ def ngram_mode(setting: str | None, table_bytes: int, available: int | None = No
     return "preload" if table_bytes <= available * NGRAM_PRELOAD_SHARE else "mapped"
 
 
+@per_folder_state
 def host_table_bytes(path: str | Path) -> int:
     """Bytes of the tensors that stay in host memory (HOST_TABLE), from the headers of the checkpoint's files."""
     return _tensor_bytes(path, lambda name: HOST_TABLE in name)
@@ -1391,6 +1412,7 @@ def qscale_growth_of(meta: dict[str, tuple[str, tuple[int, ...], int]], fp8: boo
     return out
 
 
+@per_folder_state
 def has_fp8_masters(path: str | Path) -> bool:
     """Whether a checkpoint folder holds BF16 weights with an FP8 scale tensor of Mistral's format (the weights that
     --nano-fp8 rounds to FP8: qscale_growth_of). False for a GGUF folder."""
@@ -1404,6 +1426,7 @@ def has_fp8_masters(path: str | Path) -> bool:
     return False
 
 
+@per_folder_state
 def has_mxfp8_values(path: str | Path) -> bool:
     """Whether a checkpoint folder holds linear modules of MXFP8 values: a two-dimensional FP8 E4M3 weight with a U8
     power-of-two scale per 32 columns (Checkpoint.kind "mxfp8" without master weights), which --mxfp8-rows changes
@@ -1418,6 +1441,7 @@ def has_mxfp8_values(path: str | Path) -> bool:
     return False
 
 
+@per_folder_state
 def nano_fp8_change(path: str | Path) -> int:
     """Bytes that --nano-fp8 adds to the GPUs (negative: it saves them) against the default 16-bit masters, for all
     GPUs together (qscale_growth_of with and without fp8)."""
@@ -1491,6 +1515,7 @@ def expert_factor_bytes_of(meta: dict[str, tuple[str, tuple[int, ...], int]]) ->
     return out
 
 
+@per_folder_state
 def pool_factor_bytes(path: str | Path, layers: frozenset[int]) -> int:
     """GPU bytes on all ranks together of the second copy of the FP32 row factors that the GPU expert pool of each
     of layers keeps (--expert-compute cpu with the GPU expert cache: moe.MoE._nvfp4_to_cpu gives
@@ -1649,6 +1674,7 @@ def disk_problem(cfg: ModelConfig, path: str | Path, offload: float, share: floa
     return None
 
 
+@per_folder_state
 def nvfp4_experts(path: str | Path) -> bool:
     """Whether the routed experts of a safetensors checkpoint are NVFP4 (ModelOpt weight_scale_2 or
     compressed-tensors weight_global_scale tensors among them, or the _weight_amax tensors of stacked NVFP4 experts
@@ -1664,6 +1690,7 @@ def nvfp4_experts(path: str | Path) -> bool:
     return bool(found)
 
 
+@per_folder_state
 def nvfp4_csf_scales(path: str | Path) -> bool:
     """Whether a safetensors checkpoint keeps NVFP4 block scales CSF-coded (weight_scale.nvfp4_csf_fixed tensors in
     its file headers), which the expert disk tier cannot read as stored."""
@@ -1687,6 +1714,7 @@ def expert_disk_families() -> list[str]:
     return [f.display_name for f in families.families() if f.expert_disk]
 
 
+@per_folder_state
 def gguf_expert_types(path: str | Path) -> frozenset[str]:
     """The GGUF types of the routed expert weights (blk.N.*_exps.weight) of a folder's model files (gguf.model_files),
     without the MTP layer (blocks from block_count less nextn_predict_layers); empty for a folder without them."""
@@ -1880,6 +1908,7 @@ CPU_POOL_TYPES = CPU_EXPERT_TYPES
 the CPU store)."""
 
 
+@per_folder_state
 def _routed_layers(path: str | Path) -> frozenset[int]:
     """The layer numbers of a safetensors checkpoint's routed expert tensors (ROUTED_EXPERT, without the MTP
     layer's), from the headers of its files."""
@@ -2051,6 +2080,7 @@ def gguf_stack_bytes(kind: str, dims: tuple[int, ...]) -> int:
     return row * rows
 
 
+@per_folder_state
 def _bank_arrays(path: str | Path, cfg: ModelConfig, padding: bool = False) -> dict[tuple[int, str], int]:
     """{(layer, array): bytes} of the routed experts of the layers whose experts can move to host memory, as the host
     arrays of moe.PrefillStage hold them for all experts: an NVFP4 projection has its 4-bit values (32 of 36 bytes of
@@ -2243,14 +2273,20 @@ def loop_pool_bytes(path: str | Path, cfg: ModelConfig, tp: int, offload: float,
         slots = extra_pool_slots(per_gpu, offload, runs, expert_pool(cfg), gpu_path)
         if not slots:
             continue
-
-        def in_layers(name: str, layers=layers) -> bool:
-            layer = LAYER_NUMBER.search(name)
-            return (ROUTED_EXPERT.search(name) is not None and not name.startswith("mtp.") and layer is not None
-                    and int(layer.group(1)) in layers)
-
-        total += _tensor_bytes(path, in_layers) * slots * tp // cfg.text.num_experts
+        total += layer_expert_bytes(path, frozenset(layers)) * slots * tp // cfg.text.num_experts
     return total
+
+
+@per_folder_state
+def layer_expert_bytes(path: str | Path, layers: frozenset[int]) -> int:
+    """Bytes in the files of the routed expert tensors (ROUTED_EXPERT, not the MTP layer's) of layers, from the
+    headers of the checkpoint's files (loop_pool_bytes)."""
+    def in_layers(name: str) -> bool:
+        layer = LAYER_NUMBER.search(name)
+        return (ROUTED_EXPERT.search(name) is not None and not name.startswith("mtp.") and layer is not None
+                and int(layer.group(1)) in layers)
+
+    return _tensor_bytes(path, in_layers)
 
 
 ENGINE_ALLOC_CONF = "expandable_segments:True"
@@ -2343,6 +2379,7 @@ ROUTED_EXPERT = re.compile(r"\.mlp\.experts\.|(^|\.)experts\.\d+\.")
 layers.N.experts.E.* (Mistral's format; not shared_experts)."""
 
 
+@per_folder_state
 def routed_expert_bytes(path: str | Path, gpu_layers: frozenset[int] = frozenset(),
                         only: frozenset[int] | None = None) -> int:
     """Bytes of the routed experts of a MoE checkpoint (ROUTED_EXPERT) without the MTP layer's (the names that start
@@ -2363,7 +2400,8 @@ def routed_expert_bytes(path: str | Path, gpu_layers: frozenset[int] = frozenset
     def routed(name: str) -> bool:
         return ROUTED_EXPERT.search(name) is not None and not name.startswith(mtp) and not kept(name)
 
-    return _tensor_bytes(path, routed) + csf_growth_of(_header_meta(path, routed))
+    total, meta = _selected(path, routed)
+    return total + csf_growth_of(meta)
 
 
 def gguf_tables_on_gpu(arch: str | None) -> bool:
@@ -2480,7 +2518,11 @@ def fp8_growth(path: str | Path, keep=None) -> int:
     the NVFP4 block scales in the CSF code, which it decodes (csf_growth_of); the quantized weights of a vision tower,
     which it keeps in FP16 (vision_fp16_growth_of); and an FP8 lm_head, which the Qwen models keep in FP16
     (fp8_head_growth_of). keep(name): the tensors to count (default all)."""
-    meta = _header_meta(path, keep)
+    return fp8_growth_of_meta(_header_meta(path, keep))
+
+
+def fp8_growth_of_meta(meta: dict[str, tuple[str, tuple[int, ...], int]]) -> int:
+    """fp8_growth from (dtype, shape, bytes) of each tensor to count (name: tuple, as _header_meta gives them)."""
     return (fp8_growth_of({name: m[2] for name, m in meta.items()}) + fp8_expert_growth_of(meta)
             + mxfp8_stack_growth_of(meta) + qscale_growth_of(meta) + expert_factor_bytes_of(meta)
             + csf_growth_of(meta) + vision_fp16_growth_of(meta) + fp8_head_growth_of(meta))
@@ -2499,6 +2541,7 @@ def _gguf_values(path: Path) -> int:
     return total
 
 
+@per_folder_state
 def checkpoint_bytes(path: str | Path) -> int:
     """Total size of a checkpoint's safetensors files (the files of its index, which may be in a subfolder), less
     the tensors that stay in host memory (host_table_bytes), plus the growth of block-scaled FP8 weights and stacked
@@ -2541,7 +2584,29 @@ def counted_bytes(path: str | Path, keep, vision: bool = True) -> int:
         tower = sum(2 * math.prod(dims) for n, dims, _, _ in header(projector).tensors if keep(n)) if projector else 0
         return gguf_gpu_bytes(tensors, gguf_tables_on_gpu(arch), gguf_fp16_names(arch),
                               gguf_float_layers_whole(arch), gguf_fp16_keep(arch))[0] + tower
-    return _tensor_bytes(path, keep) + fp8_growth(path, keep)
+    total, meta = _selected(path, keep)
+    return total + fp8_growth_of_meta(meta)
+
+
+def counted_parts(path: str | Path, keeps: dict, near=None, vision: bool = True) -> dict:
+    """counted_bytes of each predicate of keeps (part: keep), with one pass over the tensor names of a safetensors
+    checkpoint. near(name): a quick test that is false for each name that no predicate of keeps accepts (the names
+    that fail it are not given to the predicates), or None. vision: as counted_bytes (a GGUF folder's vision
+    projector file)."""
+    files = _shard_files(Path(path))
+    if not files and any(Path(path).glob("*.gguf")):
+        return {part: counted_bytes(path, keep, vision=vision) for part, keep in keeps.items()}
+    totals = dict.fromkeys(keeps, 0)
+    metas: dict = {part: {} for part in keeps}
+    for f in files:
+        for name, dtype, dims, nbytes in shard_header(f, _shard_meta):
+            if near is not None and not near(name):
+                continue
+            for part, keep in keeps.items():
+                if keep(name):
+                    totals[part] += nbytes
+                    metas[part][name] = (dtype, dims, nbytes)
+    return {part: totals[part] + fp8_growth_of_meta(metas[part]) for part in keeps}
 
 
 def tied_head_bytes(cfg: ModelConfig, tp: int = 1) -> int:

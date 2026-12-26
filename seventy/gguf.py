@@ -34,6 +34,7 @@ from pathlib import Path
 import numpy as np
 
 from . import families, mapped
+from .folder_cache import kept_once
 from . import gguf_tables as tables
 
 TYPE_NAMES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 10: "Q2_K", 11: "Q3_K",
@@ -196,9 +197,11 @@ def read_header(head: bytes, strings: bool = True) -> tuple[dict, list[tuple[str
 
 
 class GGUFFile:
-    """One GGUF file, memory-mapped: metadata (dict; numeric arrays as NumPy arrays) and tensors (dict by name)."""
+    """One GGUF file, memory-mapped: metadata (dict; numeric arrays as NumPy arrays) and tensors (dict by name).
+    Without tokenizer, the string arrays of the tokenizer.ggml. keys (the vocabulary and the merges: hundreds of
+    thousands of strings) are skipped and read as None."""
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, tokenizer: bool = True):
         self.path = Path(path)
         with open(self.path, "rb") as f:
             self.map = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
@@ -216,6 +219,7 @@ class GGUFFile:
         self.metadata: dict = {}
         for _ in range(n_kv):
             key = h.string()
+            h.keep = tokenizer or not key.startswith("tokenizer.ggml.")
             self.metadata[key] = h.value(h.take("I"))
         infos = []
         for _ in range(n_tensors):
@@ -285,11 +289,11 @@ def embedding_rows(h: Header, name: str = "token_embd.weight") -> int | None:
     return None
 
 
-@functools.lru_cache(maxsize=64)
+@kept_once(64)
 def _header(path: str, size: int, mtime: int) -> Header:
-    g = GGUFFile(path)
+    g = GGUFFile(path, tokenizer=False)
     meta = {k: np.array(v) if isinstance(v, np.ndarray) else v for k, v in g.metadata.items()
-            if not (k.startswith("tokenizer.ggml.") and isinstance(v, (list, np.ndarray)))}
+            if not (k.startswith("tokenizer.ggml.") and (v is None or isinstance(v, (list, np.ndarray))))}
     return Header(meta, tuple((n, t.dims, t.type, t.data.nbytes) for n, t in g.tensors.items()))
 
 

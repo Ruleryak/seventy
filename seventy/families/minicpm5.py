@@ -12,6 +12,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ..folder_cache import per_folder_state
 from . import CacheLayout, ChatSetup, Family, KVSpec, LayerCache
 
 ARCHITECTURES = ("MiniCPM5MoEForCausalLM", "MiniCPM5MoeForCausalLM")
@@ -321,11 +322,7 @@ class MiniCPM5Family(Family):
         heads, kv = split.heads[1] - split.heads[0], split.kv[1] - split.kv[0]
         e0, e1 = balanced(t.num_experts, tp, 0) if t.is_moe else (0, 0)
         if path is not None:
-            from ..memory import counted_bytes, routed_expert_bytes
-
-            q = counted_bytes(path, lambda name: QUERY_PROJECTIONS.search(name) is not None)
-            k = counted_bytes(path, lambda name: KV_PROJECTIONS.search(name) is not None)
-            experts = routed_expert_bytes(path) if t.is_moe else 0
+            q, k, experts = self.split_part_bytes(path, t.is_moe)
         else:
             d, gate = t.head_dim, 2 if t.family_config.gated_attention else 1
             q = 2 * t.num_layers * t.hidden_size * d * (gate + 1) * t.num_heads
@@ -335,6 +332,18 @@ class MiniCPM5Family(Family):
         if t.is_moe:
             out += int(experts * (e1 - e0) / t.num_experts) - experts // tp
         return out
+
+    @per_folder_state
+    def split_part_bytes(self, path, moe: bool) -> tuple[int, int, int]:
+        """(bytes of the query projections (QUERY_PROJECTIONS), of the key and value projections (KV_PROJECTIONS),
+        of the routed experts with moe (memory.routed_expert_bytes), else 0) in the files of the model folder path, as
+        weight_growth counts them (memory.counted_bytes); read once per state of the folder's files
+        (folder_cache.per_folder_state)."""
+        from ..memory import counted_bytes, routed_expert_bytes
+
+        return (counted_bytes(path, lambda name: QUERY_PROJECTIONS.search(name) is not None),
+                counted_bytes(path, lambda name: KV_PROJECTIONS.search(name) is not None),
+                routed_expert_bytes(path) if moe else 0)
 
     def activation_bytes(self, cfg, rows: int, tp: int = 1, gguf: bool = False) -> int:
         """The expert buffers of a prompt step of a mixture-of-experts model (0 for the dense models). GGUF experts:

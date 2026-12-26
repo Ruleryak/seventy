@@ -1431,6 +1431,7 @@ function setsOf(slot, s) { return (SLOT_KEYS[slot] || []).map((k) => [SET_LABELS
 
 function blankEl(slot, part, opts = {}) {
   if (opts.off) return el("span", { class: "blank off", "aria-disabled": "true" }, part.text);
+  if (opts.wait) return el("span", { class: "blank wait", "aria-disabled": "true", "data-key": `blank-${slot}` }, part.text, el("span", { class: "caret", "aria-hidden": "true" }, "▾"));
   const toggle = () => {
     if (opts.jump) { START.open = slot; go("start/guided"); return; }
     START.open = START.open === slot ? null : slot;
@@ -1510,8 +1511,15 @@ function fieldLabelOf(key) {
   if (SAMPLING_KEYS.includes(key)) return SAMPLING_ROWS.find((r) => r[0] === key)[1];
   return { loop_adapter: "Loop adapter", host: "Listen on", served_model_name: "Served model name", mtp_experts: "Experts of the MTP layer" }[key] || key.replace(/_/g, " ");
 }
+/* Before the first Guided choices of the model arrive: the sentence of the chosen profile in the same place and size,
+   its parts not yet selectable, so the page does not move when the choices arrive. */
+function guidedPending() {
+  if (!START.profile) return [el("section", { class: "section" }, el("div", { class: "section-body pad-top" }, el("p", { class: "muted flat" }, "Reading the choices…")))];
+  return [el("section", { class: "section" }, el("div", { class: "section-body pad-top" }, sentenceEl(false, { wait: true }),
+    el("p", { class: "sentence-hint" }, START.guidedError ? "The choices cannot be read; the side panel says why." : "Reading the choices of this model…")))];
+}
 function guidedView() {
-  if (!START.guided) return [el("section", { class: "section" }, el("div", { class: "section-body pad-top" }, el("p", { class: "muted flat" }, "Reading the choices…")))];
+  if (!START.guided) return guidedPending();
   const main = [];
   const note = overridesNote();
   if (note) main.push(note);
@@ -1527,16 +1535,19 @@ function profileLine() {
   const host = base.expert_offload > 0 ? `, with ${Math.round(base.expert_offload * 100)} % of the experts in host memory` : "";
   return `${modelPhrase(curModel())} on ${PHRASE.gpus(base)}${host}. ${cap(USE_PHRASE[p.use])}, ${streamsOf(base)} at once. Tuned for ${PRIORITY_PHRASE[p.priority]}. ${cap(PHRASE.think(base))}.`;
 }
-/* The top of Advanced: the Guided profile in one plain line, with the link back to Guided, and the overrides. */
+/* The top of Advanced: the Guided profile in one plain line, with the link back to Guided, and the overrides. Before
+   the model's first Guided choices arrive, the same box with the profile's words, so the page does not move. */
 function guidedSetupSection() {
-  if (!START.guided) return null;
-  const s = S(), base = START.base;
+  if (!START.guided && !START.profile) return null;
+  const s = S(), base = START.base, wait = !START.guided;
   const ids = Object.keys(START.over).filter((k) => !["api_key", "model"].includes(k));
+  const p = START.profile;
+  const line = wait ? `${modelPhrase(curModel())} on ${PHRASE.gpus(base)}. ${cap(USE_PHRASE[p.use])}. Tuned for ${PRIORITY_PHRASE[p.priority]}. Reading the choices of this model…` : profileLine();
   return el("section", { class: "section" }, el("div", { class: "section-body stack profile-box" },
-    el("div", {}, el("h2", { class: "box-title" }, `Your ${GUIDED} profile`), el("div", { class: "ink2" }, profileLine(), " ",
-      el("button", { class: "btn link", type: "button", onclick: () => { START.open = null; go("start/guided"); } }, `Change it in ${GUIDED}`))),
+    el("div", {}, el("h2", { class: "box-title" }, `Your ${GUIDED} profile`), el("div", { class: "ink2" + (wait ? " muted" : "") }, line, " ",
+      el("button", { class: "btn link", type: "button", disabled: wait || null, onclick: () => { START.open = null; go("start/guided"); } }, `Change it in ${GUIDED}`))),
     el("div", {}, el("h2", { class: "box-title" }, `Overrides (${ids.length})`), ids.length
-      ? el("div", { class: "row overrides" }, ...ids.map((k) => el("span", { class: "chip-over" }, `${SET_LABELS[k] || fieldLabelOf(k)}: ${valueText(k, s) ?? s[k]} (${GUIDED}: ${valueText(k, base) ?? base[k]})`,
+      ? el("div", { class: "row overrides" }, ...ids.map((k) => el("span", { class: "chip-over" }, `${SET_LABELS[k] || fieldLabelOf(k)}: ${valueText(k, s) ?? s[k]} (${GUIDED}: ${wait ? "…" : valueText(k, base) ?? base[k]})`,
         el("button", { type: "button", "aria-label": `Remove the override of ${SET_LABELS[k] || fieldLabelOf(k)}`, onclick: () => { delete START.over[k]; renderStart(); schedulePlan(); } }, "×"))))
       : el("div", { class: "small muted overrides" }, `None. Change any setting below to override the profile. Overrides stay when you switch to ${GUIDED}, and ${GUIDED} lists them.`))));
 }
@@ -1591,21 +1602,26 @@ function renderStart() {
   if (focusKey) { const again = page.querySelector(`[data-key="${CSS.escape(focusKey)}"]`); if (again) again.focus({ preventScroll: true }); }
 }
 
+/* The page shows as soon as the models and the GPUs are known; the rows of each GPU count (/api/models/plans) and the
+   Guided choices (/api/guided) fill in when they arrive, in the places that wait for them. A newer load replaces the
+   rows of an older one. */
+let countPlansSeq = 0;
 async function loadStart() {
   try {
     const failed = (what, empty) => (e) => { START.readErrors[what] = e.message; return empty; };
     const read = (what, p) => p.then((v) => { delete START.readErrors[what]; return v; });
     const [inv, models, downloads] = await Promise.all([api("/api/inventory"), api("/api/models"), read("downloads", api("/api/downloads")).catch(failed("downloads", START.downloads || []))]);
-    const catalog = await read("catalog", api("/api/catalog")).catch(failed("catalog", { entries: [] }));
+    const catalog = await read("catalog", api("/api/catalog?rows=0")).catch(failed("catalog", { entries: [] }));
     Object.assign(START, { inv, models, downloads, catalogEntries: catalog.entries, adapters: catalog.entries.filter((r) => r.adapter), loaded: true });
   } catch (e) { $("page-start").replaceChildren(pageHead("Start the engine"), el("div", { class: "msg bad" }, e.message)); return; }
   if (!START.base || startPick || !targets().some((m) => m.path === S().model)) restoreSaved();
   const ok = targets().filter((m) => m.ok).map((m) => m.path);
-  const [plans] = await Promise.all([ok.length ? api("/api/models/plans", { body: { paths: ok } }).then((v) => { delete START.readErrors.plans; return v; })
-    .catch((e) => { START.readErrors.plans = e.message; return {}; }) : {}, loadGuided()]);
-  START.countPlans = plans;
+  const seq = ++countPlansSeq;
   renderStart();
-  schedulePlan();
+  const plans = ok.length ? api("/api/models/plans", { body: { paths: ok } })
+    .then((v) => { if (seq !== countPlansSeq) return; START.countPlans = v; delete START.readErrors.plans; renderStart(); })
+    .catch((e) => { if (seq !== countPlansSeq) return; START.readErrors.plans = e.message; renderStart(); }) : (START.countPlans = {});
+  await Promise.all([plans, loadGuided().then(() => { renderStart(); schedulePlan(); })]);
 }
 
 PAGES.start = {

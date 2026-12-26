@@ -24,6 +24,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..folder_cache import per_folder_state
 from . import (ACTIVATION, CUBLAS_WORKSPACE, CUBLASLT_WORKSPACE, KV_FORMAT, VISION_CHUNK, CacheLayout, ChatSetup,
                Family, KVSpec, LayerCache, StateSpec, allocation_bytes, all_reduce_bytes)
 
@@ -695,7 +696,6 @@ class Inkling2Family(Family):
         from routed, the catalog fact routed_size, when given); the output
         head's rows (split.VOCAB_ALIGN units) and the vision tower's attention heads (6 of 16) and MLP columns, FP16
         in every format. The official build on 3 GPUs: 0.12 GB."""
-        from ..memory import _tensor_bytes, routed_expert_bytes
         from ..split import VOCAB_ALIGN, balanced, max_head_split
 
         t, ic = cfg.text, cfg.text.family_config
@@ -715,14 +715,23 @@ class Inkling2Family(Family):
         if kv * tp == t.num_kv_heads and (e1 - e0) * tp == ic.num_experts:
             return out
         if path is not None:
-            attention = _tensor_bytes(path, lambda name: ATTENTION_PROJECTIONS.search(name) is not None)
-            experts = routed_expert_bytes(path)
+            attention, experts = self.split_part_bytes(path)
         else:
             h, d = t.hidden_size, t.head_dim
             attention = 2 * ic.num_layers * h * d * (3 * t.num_heads + 2 * t.num_kv_heads)
             experts = routed or 2 * ic.num_layers * ic.num_experts * 3 * h * t.moe_intermediate_size
         return (out + int(attention * kv / t.num_kv_heads) - attention // tp
                 + int(experts * (e1 - e0) / ic.num_experts) - experts // tp)
+
+    @per_folder_state
+    def split_part_bytes(self, path) -> tuple[int, int]:
+        """(bytes of the attention projections (ATTENTION_PROJECTIONS), bytes of the routed experts
+        (memory.routed_expert_bytes)) in the files of the model folder path, as uneven_bytes counts them; read once
+        per state of the folder's files (folder_cache.per_folder_state)."""
+        from ..memory import _tensor_bytes, routed_expert_bytes
+
+        return (_tensor_bytes(path, lambda name: ATTENTION_PROJECTIONS.search(name) is not None),
+                routed_expert_bytes(path))
 
     def drafter_layers(self, cfg) -> tuple[int, int]:
         """(layer visits, layer visits): a drafter reads the inputs of layer visits (Inkling2Config.visits order) and

@@ -9,6 +9,7 @@ import os
 import re
 from pathlib import Path
 
+from ..folder_cache import per_folder_state
 from . import ACTIVATION, CacheLayout, ChatSetup, Family, KVSpec, LayerCache, StateSpec
 
 HC_Q8 = os.environ.get("SEVENTY_HC_Q8", "1") == "1"
@@ -45,6 +46,9 @@ SPLIT_PARTS = {
 }
 """The tensors (Hugging Face and llama.cpp names) that tensor parallel splits by heads, columns, experts or rows, by
 the part of QwenFamily.uneven_bytes that splits them."""
+
+SPLIT_ANY = re.compile("|".join(f"(?:{rx.pattern})" for rx in SPLIT_PARTS.values()))
+"""The names that one pattern of SPLIT_PARTS or more finds (a single search before the search of each part)."""
 
 
 GDN_CHUNK = 64
@@ -596,7 +600,7 @@ class QwenFamily(Family):
         and 261,091,840 on 4 (the file share: 849,398,784 and 212,349,696); Flash-Next FP4-Local on one GPU at
         --expert-offload 0.8 1,969,731,072 (the allocations: its head copy 357,580,800; the file share
         1,604,584,960). Without a folder (the catalog): 0 (the growth_bytes fact counts it)."""
-        from ..memory import VOCAB_ALIGN, _shard_files, _shard_meta, balanced, head_in_fp16
+        from ..memory import VOCAB_ALIGN, balanced, head_in_fp16
         from ..config import is_gguf_folder
 
         t = cfg.text
@@ -606,6 +610,16 @@ class QwenFamily(Family):
             out += (v1 - v0) * t.hidden_size // 2 + (v1 - v0) * t.hidden_size // 16
         if t.exp is not None or is_gguf_folder(path) or os.environ.get("SEVENTY_MTP_NVFP4", "1") == "0":
             return out
+        whole, split = self.mtp_projection_values(path)
+        return out + whole * 9 // 16 - whole * 2 // tp + split * 9 // 16 // tp - split * 2 // tp
+
+    @per_folder_state
+    def mtp_projection_values(self, path) -> tuple[int, int]:
+        """(values of the MTP layer's 16-bit input projection, values of its 16-bit attention and MLP projections)
+        in the safetensors files of the model folder path (mtp_drafter_growth); read once per state of the folder's
+        files (folder_cache.per_folder_state)."""
+        from ..memory import _shard_files, _shard_meta
+
         whole = split = 0
         names = re.compile(r"^mtp\.(fc|layers\.0\.self_attn\.[qkvo]_proj|layers\.0\.mlp\.(gate|up|down)_proj)\.weight$")
         for f in _shard_files(Path(path)):
@@ -620,7 +634,7 @@ class QwenFamily(Family):
                         whole += values
                     else:
                         split += values
-        return out + whole * 9 // 16 - whole * 2 // tp + split * 9 // 16 // tp - split * 2 // tp
+        return whole, split
 
     def uneven_bytes(self, cfg, path, tp: int, mtp: bool = False, routed: int | None = None,
                      offload: float = 0.0) -> int:
@@ -648,16 +662,8 @@ class QwenFamily(Family):
         h, d = t.hidden_size, t.head_dim
         ks, vs = t.gdn_key_size, t.gdn_value_size
         if path is not None:
-            from ..memory import counted_bytes, routed_expert_bytes
-
-            skip = () if mtp else tuple(self.mtp_prefixes)
-            nextn = set() if mtp else {name for name, _, _ in self._nextn_inside(path)}
-            files = {part: counted_bytes(path, lambda n, rx=rx: rx.search(n) is not None and n not in nextn
-                                         and not (skip and n.startswith(skip)), vision=False)
-                     for part, rx in SPLIT_PARTS.items()}
-            experts = routed_expert_bytes(path) if t.is_moe else 0
-            if mtp and t.is_moe:
-                experts += counted_bytes(path, lambda n: n.startswith(tuple(self.mtp_prefixes)) and ".experts." in n)
+            files, experts = self.split_part_bytes(path, t.is_moe, mtp)
+            files = dict(files)
             own = self._gguf_mtp_file(path, offload) if mtp else []
             if own:
                 from ..memory import gguf_gpu_bytes
@@ -816,6 +822,27 @@ class QwenFamily(Family):
                 gdn = sum(1 for kind in t.layer_types if kind != "full_attention")
                 out += gdn * (-(-rows // 32) * 32 - rows) * t.hidden_size * 2
         return out
+
+    @per_folder_state
+    def split_part_bytes(self, path, moe: bool, mtp: bool = False) -> tuple[tuple[tuple[str, int], ...], int]:
+        """((part, bytes) of each part of SPLIT_PARTS, bytes of the routed experts) in the files of the model folder
+        path, as uneven_bytes counts them (memory.counted_bytes, memory.routed_expert_bytes): without mtp, not the
+        MTP layer's tensors; with mtp and moe, the MTP layer's experts are in the routed experts; not the tensors of a
+        GGUF vision projector file. Read once per state of the folder's files (memory.per_folder_state): the parts do
+        not change with the GPU count."""
+        from ..memory import counted_bytes, counted_parts, routed_expert_bytes
+
+        skip = () if mtp else tuple(self.mtp_prefixes)
+        nextn = set() if mtp else {name for name, _, _ in self._nextn_inside(path)}
+        parts = counted_parts(path, {part: (lambda n, rx=rx: rx.search(n) is not None and n not in nextn
+                                            and not (skip and n.startswith(skip)))
+                                     for part, rx in SPLIT_PARTS.items()},
+                              near=lambda n: SPLIT_ANY.search(n) is not None, vision=False)
+        files = tuple((part, parts[part]) for part in SPLIT_PARTS)
+        experts = routed_expert_bytes(path) if moe else 0
+        if mtp and moe:
+            experts += counted_bytes(path, lambda n: n.startswith(tuple(self.mtp_prefixes)) and ".experts." in n)
+        return files, experts
 
     def vision_growth(self, cfg, path, tp: int = 1) -> int:
         """What the fullest of tp GPUs keeps of the vision tower (model.vision.VisionTower: FP16 weights, the

@@ -18,6 +18,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..folder_cache import per_folder_state
 from . import (ACTIVATION, CUBLAS_WORKSPACE, VISION_CHUNK, CacheLayout, Family, KVSpec, LayerCache, StateSpec,
                allocation_bytes, all_reduce_bytes)
 
@@ -701,6 +702,7 @@ class NemoChonkFamily(Family):
             out += values // 2 + values // 8 + 8 * (v1 - v0)
         return out
 
+    @per_folder_state
     def small_fp32_bytes(self, path, mtp: bool = False) -> int:
         """Bytes that the loader keeps beyond the plan's count of the files for small tensors: the one-dimensional
         tensors (norms, biases, gates, the residual connections' logits) and the Gated DeltaProduct convolutions in
@@ -732,6 +734,7 @@ class NemoChonkFamily(Family):
         return sum(2 * math.prod(shape) for name, (dtype, shape, _) in _header_meta(path).items()
                    if dtype in ("BF16", "F16") and not name.startswith(skip) and small(name, shape))
 
+    @per_folder_state
     def whole_bytes(self, cfg, path) -> int:
         """Bytes (as memory.counted_bytes counts them) of the tensors that every GPU keeps whole besides the routers
         and the latent down projections: the K/V head and the lightning indexer of the sparse-attention layers
@@ -798,7 +801,6 @@ class NemoChonkFamily(Family):
         MXFP4 size of 17 bytes per 32 values), the query and output projections of its sparse-attention heads (6 of
         16) and its shared-expert columns (MLP_ALIGN units), counted from the files (memory.counted_bytes), and the
         vision tower's attention heads (6 of 16, FP16). Mistral's checkpoint on 3 GPUs: 0.09 GB."""
-        from ..memory import counted_bytes, routed_expert_bytes
         from ..split import MLP_ALIGN, balanced
 
         t, n = cfg.text, cfg.text.family_config
@@ -815,14 +817,24 @@ class NemoChonkFamily(Family):
         if path is None:
             experts = moe * n.num_experts * 2 * n.expert_hidden * n.latent_dim * 17 // 32
             return int(out + experts * share(e1 - e0, n.num_experts))
-        dsa = "|".join(str(b.mixer_sublayer) for b in n.blocks if b.mixer == "*")
+        experts, query, shared = self.split_part_bytes(cfg, path)
+        out += experts * share(e1 - e0, n.num_experts)
+        out += query * share(h1 - h0, t.num_heads)
+        out += shared * share(s1 - s0, n.expert_hidden * n.shared_experts)
+        return int(out)
+
+    @per_folder_state
+    def split_part_bytes(self, cfg, path) -> tuple[int, int, int]:
+        """(bytes of the routed experts (memory.routed_expert_bytes), of the query and output projections of the
+        sparse-attention layers, of the shared experts) in the files of the model folder path, as uneven_bytes counts
+        them (memory.counted_bytes); read once per state of the folder's files (folder_cache.per_folder_state)."""
+        from ..memory import counted_bytes, routed_expert_bytes
+
+        dsa = "|".join(str(b.mixer_sublayer) for b in cfg.text.family_config.blocks if b.mixer == "*")
         query = re.compile(rf"^layers\.({dsa})\.attention\.(wq|wo)\.")
         shared = re.compile(r"^layers\.\d+\.shared_experts\.")
-        out += routed_expert_bytes(path) * share(e1 - e0, n.num_experts)
-        out += counted_bytes(path, lambda name: query.search(name) is not None) * share(h1 - h0, t.num_heads)
-        out += counted_bytes(path, lambda name: shared.search(name) is not None) * share(
-            s1 - s0, n.expert_hidden * n.shared_experts)
-        return int(out)
+        return (routed_expert_bytes(path), counted_bytes(path, lambda name: query.search(name) is not None),
+                counted_bytes(path, lambda name: shared.search(name) is not None))
 
     def workspace_bytes(self, cfg, max_len: int, tp: int = 1) -> int:
         """The sparse-attention selection workspace of decode and verify steps (model.nemochonk.select_workspace, one

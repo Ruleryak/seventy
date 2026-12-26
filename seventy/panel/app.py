@@ -297,12 +297,31 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
             elif st.state != "ready":
                 seen = None if st.state in ("cold", "crashed") else seen
 
+    def warm_plans() -> None:
+        """At the start of the panel, in the background: check the model folders (models.scan, as GET /api/models)
+        and plan each model that the panel can serve on each GPU count (planner.count_plans, as
+        /api/models/plans). The counts that the plans read from the model files stay cached (folder_cache, the
+        header caches), so the Start page gets its plans at once, also while an engine keeps the CPUs busy. The
+        last scan of the requests (recent_scan) does not change. Stops when the panel stops; an error stops it, and
+        the requests then read the files and report the error."""
+        try:
+            inv = machine()
+            dirs = prefs.load()["model_dirs"] + [str(home / "models")]
+            for m in models.scan(dirs, hardware.usable_memory(inv.gpus), len(inv.gpus)):
+                if watch_stop.is_set():
+                    return
+                if m.kind == "target" and m.ok:
+                    planner.count_plans(m.path, m.details.get("default_drafter"), inv, profiles, probes)
+        except Exception:
+            return
+
     @asynccontextmanager
     async def lifespan(app):
         tele.start()
         watch_stop.clear()
         watcher = threading.Thread(target=watch_ready, daemon=True, name="ready-watch")
         watcher.start()
+        threading.Thread(target=warm_plans, daemon=True, name="plan-warm").start()
         p = prefs.load()
         good = sup.last_good()
         if prefs.damaged and good is not None:
@@ -408,8 +427,13 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         return models.recommended(found, downloads.gguf_dir)
 
     @app.get("/api/catalog")
-    async def catalog():
+    async def catalog(rows: bool = True):
+        """The recommended builds (models.recommended) with their GPU columns from the shipped facts; rows false:
+        without the columns (the Start page reads the entries only: the loop adapters and the first model)."""
         found = await asyncio.to_thread(recent_scan)
+        if not rows:
+            return {"tabs": list(models.CATALOG_TABS),
+                    "entries": await asyncio.to_thread(models.recommended, found, downloads.gguf_dir)}
         inv = await asyncio.to_thread(machine)
         gpus = inv.gpus
         return {"tabs": list(models.CATALOG_TABS),

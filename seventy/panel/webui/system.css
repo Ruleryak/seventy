@@ -262,6 +262,7 @@ input[type=text], input[type=number], select { border: 1px solid var(--line-2); 
 .blank:hover, .blank[aria-expanded=true] { background: var(--accent-soft); border-bottom-style: solid; }
 .blank.custom { color: var(--warn); border-bottom-color: var(--warn); }
 .blank.off { color: var(--muted); border-bottom-color: var(--line-2); cursor: default; background: none; }
+.blank.wait { color: var(--muted); border-bottom-color: var(--line-2); cursor: progress; background: none; }
 .blank .caret { font-family: var(--font-ui); font-size: .5em; vertical-align: .35em; margin-left: 3px; opacity: .8; }
 .sentence-hint { margin: 8px 0 0; color: var(--muted); font-size: var(--fs-s); }
 .tray { display: grid; gap: 6px; }
