@@ -939,7 +939,7 @@ function sideFacts(s, p) {
   const pill = c.fullAtOnce >= 1 ? el("span", { class: "cell yes", title }, "Yes") : el("span", { class: "cell tight", title }, "With little room");
   return el("dl", { class: "facts-grid wyg-facts" }, el("dt", {}, "Fits"), el("dd", {}, pill),
     el("dt", {}, "Context per request"), el("dd", {}, `${fmt.int(c.ctx)} tokens`),
-    el("dt", {}, "Streams"), el("dd", {}, `${c.streams} at once`));
+    el("dt", {}, "Streams"), el("dd", {}, String(c.streams)));
 }
 /* The line of a start that reads its n-gram table from the model file, or "" when the start copies it. */
 function ngramNote(s, p) {
