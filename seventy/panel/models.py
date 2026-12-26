@@ -1349,7 +1349,9 @@ memory (host_table, Qwen4 builds), for a build with routed_size whose family kee
 largest layer of each bank array (bank_arrays: memory.bank_layer_bytes) and, when it is not 0, the bytes that the GPU
 layout adds to the GGUF blocks of those experts (routed_padding: memory.offload_terms; the GGUF builds of Inkling 2
 Mini), for a GGUF build the bytes of its embedding table in host memory (host_embed:
-memory.gguf_host_embedding_bytes), for a build whose split parts are not 16-bit the bytes that each GPU keeps beyond an
+memory.gguf_host_embedding_bytes) and the text config values that its GGUF metadata sets over the base model's
+configuration (config_overrides: gguf.config_overrides; ISTA-DASLab's Coder build of Flash-Next keeps 256 of each
+layer's 512 experts), for a build whose split parts are not 16-bit the bytes that each GPU keeps beyond an
 equal share for each GPU count, from its files (growth_bytes: Family.weight_growth with the folder, with the MTP layer
 when growth_mtp is true: the build's default drafter), and for a gpu_size that an engine start or a probe measured on
 one GPU the part of it that the family's loader adds on every GPU (size_growth: Family.weight_growth on one GPU), which
@@ -1464,14 +1466,17 @@ def drafter_terms(chosen: dict) -> dict:
 
 
 def _catalog_parts(entry: dict):
-    """(facts, ModelConfig, catalog_drafter, tokens) of a recommended build from CATALOG_FACTS, or None without facts:
-    tokens(gpu_bytes, gpu_count, share, drafted) is fit_tokens of the build with its default drafter (drafted False:
-    without it) and share of the experts in host memory (the catalog fact routed_size; 0 keeps them on the GPUs), by
-    GPU count."""
+    """(facts, ModelConfig (with the build's config_overrides), catalog_drafter, tokens) of a recommended build from
+    CATALOG_FACTS, or None without facts: tokens(gpu_bytes, gpu_count, share, drafted) is fit_tokens of the build
+    with its default drafter (drafted False: without it) and share of the experts in host memory (the catalog fact
+    routed_size; 0 keeps them on the GPUs), by GPU count."""
     facts = catalog_facts()["entries"].get(entry["key"])
     raw = catalog_facts()["configs"].get(facts["config"]) if facts else None
     if raw is None:
         return None
+    if facts.get("config_overrides"):
+        raw = json.loads(json.dumps(raw))
+        (raw.get("text_config") or raw).update(facts["config_overrides"])
     try:
         cfg = parse_config(raw)
     except (UnsupportedModel, ValueError, KeyError, TypeError):
