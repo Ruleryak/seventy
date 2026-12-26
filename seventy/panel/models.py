@@ -1482,12 +1482,11 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
 
 
 CATALOG_TABS = (
-    {"tab": "qwen", "name": "Qwen", "about": "Dense and mixture-of-experts models of Qwen. Text, images and video."},
-    {"tab": "nano", "name": "Mistral 5 Nano", "about": "Mistral's mixture of experts: 95B parameters, 7B active. "
-                                                       "Text and images."},
-    {"tab": "inkling", "name": "Inkling 2 Mini", "about": "Thinking Machines' mixture of experts with looped layers. "
-                                                          "Text and images."},
-    {"tab": "minicpm5", "name": "MiniCPM5", "about": "OpenBMB's small and fast models. Text."},
+    {"tab": "qwen", "name": "Qwen", "about": "Dense and mixture-of-experts models. Text, images and video."},
+    {"tab": "nano", "name": "Mistral 5 Nano",
+     "about": "Mixture of experts, 95B parameters, 7B active. Text and images."},
+    {"tab": "inkling", "name": "Inkling 2 Mini", "about": "Mixture of experts with looped layers. Text and images."},
+    {"tab": "minicpm5", "name": "MiniCPM5", "about": "Small and fast models. Text."},
 )
 """The family tabs of the Models page, in order. Each entry of RECOMMENDED, RECOMMENDED_DRAFTERS and
 RECOMMENDED_ADAPTERS names its tab and its model (the group of its builds and add-ons in the tab)."""
@@ -1497,102 +1496,91 @@ RECOMMENDED = (
      "flavor": "Qwen4-35B-A3B", "kind": "mixture of experts, 3B active",
      "repo": "RadixArk/Qwen4-35B-A3B-NVFP4", "variant": None, "size": 46.9e9,
      "needs": "1 GPU of 32 GB and 21 GB of free host memory, or 2 or more GPUs",
-     "about": "RadixArk's NVFP4 of the Qwen4 architecture (experts NVFP4, its n-gram tables FP8 in host memory), "
-              "images and video, MTP layer; the target of the RadixArk DFlash2 drafter"},
+     "about": "NVFP4, n-gram tables in host memory, images and video, MTP layer"},
     {"key": "qwen4-35b-a3b", "tab": "qwen", "model": "Qwen4-35B-A3B", "label": "GGUF UD-Q4_K_XL",
      "flavor": "Qwen4-35B-A3B", "kind": "mixture of experts, 3B active",
      "repo": "unsloth/Qwen4-35B-A3B-GGUF", "variant": "UD-Q4_K_XL", "size": 37.2e9,
      "needs": "1 GPU of 32 GB and 12 GB of free host memory, or 2 or more GPUs",
-     "about": "GGUF UD-Q4_K_XL of the Qwen4 architecture (its n-gram tables in host memory), images and video, "
-              "MTP layer"},
+     "about": "GGUF UD-Q4_K_XL, n-gram tables in host memory, images and video, MTP layer"},
     {"key": "27b", "tab": "qwen", "model": "Qwen3.8-27B", "label": "NVFP4, trained for 4-bit",
      "flavor": "Qwen3.8-27B", "kind": "dense model", "repo": "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4",
      "variant": None, "size": 20.6e9, "needs": "1 GPU of 32 GB, or 2 or more",
-     "about": "NVFP4 weights trained for 4-bit (quantization-aware), images and video, with the DFlash2 drafter"},
+     "about": "NVFP4 trained for 4-bit, images and video, with the DFlash2 drafter"},
     {"key": "flash-next", "tab": "qwen", "model": "Qwen3.8 Flash-Next", "label": "NVFP4",
      "flavor": "Qwen3.8 Flash-Next", "kind": "mixture of experts, 512 experts",
      "repo": "nvidia/Qwen3.8-Flash-Next-FP4-Local", "variant": None, "size": 102.3e9,
      "needs": "4 GPUs of 32 GB, or 3 or 16 GB GPUs with experts in host memory",
-     "about": "NVFP4 experts trained for 4-bit (quantization-aware distillation), images and video, MTP layer"},
+     "about": "NVFP4 experts trained for 4-bit, images and video, MTP layer"},
     {"key": "flash-next-coder", "tab": "qwen", "model": "Qwen3.8 Flash-Next", "label": "Coder, GGUF IQ1_M",
      "flavor": "Qwen3.8 Flash-Next Coder", "kind": "mixture of experts, half the experts",
      "repo": "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF", "variant": "IQ1_M", "size": 63.4e9,
      "needs": "1 GPU of 32 GB and 32 GB of free host memory, or 2 or more GPUs",
-     "about": "GGUF IQ1_M for code and agent work (ISTA-DASLab removed half of the experts), images and video, "
-              "with ggml-org's MTP layer: Flash-Next on one GPU"},
+     "about": "GGUF IQ1_M for code and agents, half of the experts, images and video, MTP layer"},
     {"key": "nano", "tab": "nano", "model": "Mistral 5 Nano", "label": "Official (MXFP4 experts)",
      "flavor": "Mistral 5 Nano", "kind": "mixture of experts, 512 experts, 7B active",
      "repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview", "variant": None, "size": 63.3e9,
      "needs": "3 or 4 GPUs of 32 GB; for text also 2 with --expert-offload 0.25 or 1 with --expert-offload 0.75",
-     "about": "Mistral's own checkpoint (experts MXFP4, the rest BF16), text and images (images tested on 3 and 4 "
-              "GPUs), MTP layer, reasoning effort low, high or max"},
+     "about": "MXFP4 experts, the rest BF16, text and images, MTP layer"},
     {"key": "nano-mxfp4", "tab": "nano", "model": "Mistral 5 Nano", "label": "GGUF MXFP4",
      "flavor": "Mistral 5 Nano", "kind": "mixture of experts, 512 experts, 7B active",
      "repo": "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF", "variant": "MXFP4", "size": 53.4e9,
      "gguf_arch": "nemochonk", "needs": "3 or 4 GPUs of 32 GB; for text also 2 with --expert-offload 0.25",
-     "about": "ggml-org's GGUF MXFP4 (experts MXFP4 as released, the rest Q8_0), text and images (with its vision "
-              "projector file), with its MTP file"},
+     "about": "GGUF MXFP4 experts, the rest Q8_0, text and images with its vision projector file, MTP file"},
     {"key": "nano-ud-q3", "tab": "nano", "model": "Mistral 5 Nano", "label": "GGUF UD-Q3_K_XL",
      "flavor": "Mistral 5 Nano", "kind": "mixture of experts, 512 experts, 7B active",
      "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF", "variant": "Q3_K_XL", "size": 49.91e9,
      "gguf_arch": "nemochonk", "base": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
      "needs": "3 GPUs of 32 GB, 2 with --expert-offload 0.3, or 1 with --expert-offload 0.55",
-     "about": "unsloth's GGUF UD-Q3_K_XL (experts MXFP4, IQ3_S and IQ3_XXS; the rest Q8_0, Q6_K and BF16), text and "
-              "images (with its vision projector file), with its MTP file"},
+     "about": "GGUF UD-Q3_K_XL, text and images with its vision projector file, MTP file"},
     {"key": "nano-ud-iq2", "tab": "nano", "model": "Mistral 5 Nano", "label": "GGUF UD-IQ2_XXS",
      "flavor": "Mistral 5 Nano", "kind": "mixture of experts, 512 experts, 7B active",
      "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF", "variant": "IQ2_XXS", "size": 26.76e9,
      "gguf_arch": "nemochonk", "base": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
      "needs": "2, 3 or 4 GPUs of 32 GB, 1 with --expert-offload 0.25, or 1 of 12 GB with 0.95 and no MTP",
-     "about": "unsloth's smallest GGUF, UD-IQ2_XXS (experts IQ2_XXS, IQ2_XS, IQ2_S and IQ1_S; the rest Q8_0 and "
-              "K-quants), text and images (with its vision projector file), with its MTP file"},
+     "about": "The smallest GGUF, UD-IQ2_XXS, text and images with its vision projector file, MTP file"},
     {"key": "inkling-2-mini", "tab": "inkling", "model": "Inkling 2 Mini", "label": "Official (NVFP4)",
      "flavor": "Inkling 2 Mini", "kind": "mixture of experts, 128 experts, looped layers",
      "repo": "thinkingmachines/Inkling-2-Mini", "variant": None, "size": 20.2e9,
      "needs": "1 GPU of 32 GB, or 2 to 4 (faster)",
-     "about": "Thinking Machines' NVFP4 checkpoint (ModelOpt), text and images (images tested on 1 to 4 GPUs); "
-              "layers 6 to 17 run 3 times for each token; with its DSpark drafter (mtp.safetensors)"},
+     "about": "NVFP4, text and images, with its own DSpark drafter"},
     {"key": "inkling-2-mini-q4", "tab": "inkling", "model": "Inkling 2 Mini", "label": "GGUF UD-Q4_K_XL",
      "flavor": "Inkling 2 Mini", "kind": "mixture of experts, 128 experts, looped layers",
      "repo": "unsloth/Inkling-2-Mini-GGUF", "variant": "Q4_K_XL", "size": 17.6e9, "gguf_arch": "inkling2_loop",
      "needs": "1 GPU of 32 GB",
-     "about": "unsloth's GGUF UD-Q4_K_XL, the most used Inkling build (experts NVFP4, the rest Q8_0), text and "
-              "images (with its vision projector file; images tested with this build and with ggml-org's NVFP4)"},
+     "about": "GGUF UD-Q4_K_XL, experts NVFP4, text and images with its vision projector file"},
     {"key": "inkling-2-mini-nvfp4", "tab": "inkling", "model": "Inkling 2 Mini", "label": "GGUF NVFP4",
      "flavor": "Inkling 2 Mini", "kind": "mixture of experts, 128 experts, looped layers",
      "repo": "ggml-org/Inkling-2-Mini-GGUF", "variant": "NVFP4", "size": 17.63e9, "gguf_arch": "inkling2_loop",
      "needs": "1 GPU of 32 GB",
-     "about": "ggml-org's GGUF NVFP4 (the experts as released), text and images (with its vision projector file; "
-              "images tested with unsloth's projector file)"},
+     "about": "GGUF NVFP4, text and images with its vision projector file"},
     {"key": "inkling-2-mini-q4km", "tab": "inkling", "model": "Inkling 2 Mini", "label": "GGUF Q4_K_M",
      "flavor": "Inkling 2 Mini", "kind": "mixture of experts, 128 experts, looped layers",
      "repo": "lmstudio-community/Inkling-2-Mini-GGUF", "variant": "Q4_K_M", "size": 17.48e9,
      "gguf_arch": "inkling2_loop", "needs": "1 GPU of 32 GB",
-     "about": "lmstudio-community's GGUF Q4_K_M (standard block types), text and images (with its vision projector "
-              "file; images tested with unsloth's projector file and ggml-org's NVFP4)"},
+     "about": "GGUF Q4_K_M, text and images with its vision projector file"},
     {"key": "minicpm5-15b", "tab": "minicpm5", "model": "MiniCPM5-15B-A2.5B", "label": "Official (BF16)",
      "flavor": "MiniCPM5-15B-A2.5B", "kind": "mixture of experts, 2.5B active",
      "repo": "openbmb/MiniCPM5-15B-A2.5B", "variant": None, "size": 30.0e9,
      "needs": "2 GPUs of 32 GB, or 1 with a short context",
-     "about": "OpenBMB's BF16 checkpoint, text; with its DSpark drafter"},
+     "about": "BF16, text, with its DSpark drafter"},
     {"key": "minicpm5-15b-q8", "tab": "minicpm5", "model": "MiniCPM5-15B-A2.5B", "label": "GGUF Q8_0",
      "flavor": "MiniCPM5-15B-A2.5B", "kind": "mixture of experts, 2.5B active",
      "repo": "openbmb/MiniCPM5-15B-A2.5B-GGUF", "variant": "Q8_0", "size": 15.97e9,
      "needs": "1 GPU of 32 GB (tested)",
-     "about": "OpenBMB's own GGUF Q8_0 (8-bit weights, close to BF16), text; with the DSpark drafter"},
+     "about": "GGUF Q8_0, text, with the DSpark drafter"},
     {"key": "minicpm5-15b-q4", "tab": "minicpm5", "model": "MiniCPM5-15B-A2.5B", "label": "GGUF Q4_K_M", "first": True,
      "flavor": "MiniCPM5-15B-A2.5B", "kind": "mixture of experts, 2.5B active",
      "repo": "openbmb/MiniCPM5-15B-A2.5B-GGUF", "variant": "Q4_K_M", "size": 9.1e9,
      "needs": "1 GPU of 32 GB (tested)",
-     "about": "OpenBMB's own GGUF Q4_K_M (the most used build of the model), text; with the DSpark drafter"},
+     "about": "GGUF Q4_K_M, text, with the DSpark drafter"},
     {"key": "minicpm5-2b-q8", "tab": "minicpm5", "model": "MiniCPM5-2B", "label": "GGUF Q8_0",
      "flavor": "MiniCPM5-2B", "kind": "dense model", "base": "openbmb/MiniCPM5-2B",
      "repo": "openbmb/MiniCPM5-2B-GGUF", "variant": "Q8_0", "size": 2.68e9, "needs": "1 GPU of 32 GB (tested)",
-     "about": "OpenBMB's own GGUF Q8_0 of the dense 2B model, text; with its DSpark drafter"},
+     "about": "GGUF Q8_0 of the dense 2B model, text, with its DSpark drafter"},
     {"key": "minicpm5-1b-q8", "tab": "minicpm5", "model": "MiniCPM5-1B", "label": "GGUF Q8_0",
      "flavor": "MiniCPM5-1B", "kind": "dense model", "base": "openbmb/MiniCPM5-1B",
      "repo": "openbmb/MiniCPM5-1B-GGUF", "variant": "Q8_0", "size": 1.15e9, "needs": "1 GPU of 32 GB (tested)",
-     "about": "OpenBMB's own GGUF Q8_0 of the dense 1B model, text; no drafter"},
+     "about": "GGUF Q8_0 of the dense 1B model, text, no drafter"},
 )
 """The recommended models of the Models page (a GGUF repository with the variant to get), by family tab
 (CATALOG_TABS) and model: the official checkpoint first, then the most used builds that seventy reads (the tested
@@ -1607,35 +1595,30 @@ RECOMMENDED_DRAFTERS = (
      "flavor": "DFlash2 drafter", "kind": "for Qwen4-35B-A3B",
      "repo": "RadixArk/Qwen4-35B-A3B-Dflash2", "variant": None, "size": 0.79e9,
      "needs": "about 1.1 GB of GPU memory on one GPU, split over the GPUs",
-     "about": "drafts 7 tokens per step (a block of 8) for RadixArk/Qwen4-35B-A3B-NVFP4 (the target its card names): "
-              "faster than the MTP layer for code and math, slower for chat, tool calls and other languages",
+     "about": "drafts 7 tokens per step, faster than the MTP layer for code and math, slower for chat",
      "default_with": ("RadixArk/Qwen4-35B-A3B-NVFP4",),
      "note": "This drafter is faster than the MTP layer for code and math, and slower for chat, tool calls and other "
              "languages."},
     {"key": "dflash2-27b", "tab": "qwen", "model": "Qwen3.8-27B", "label": "DFlash2 drafter",
      "flavor": "DFlash2 drafter", "kind": "for Qwen3.8-27B", "repo": "incoai/Qwen3.8-27B-DFlash2",
      "variant": None, "size": 3.8e9, "needs": "about 3.8 GB of GPU memory on one GPU, split over the GPUs",
-     "about": "drafts a block of tokens at a time; one stream on 4 GPUs about 1.3 times the tokens per second of the "
-              "model's MTP layer"},
+     "about": "drafts a block of tokens per step, about 1.3 times the speed of the MTP layer"},
     {"key": "dflash2-inkling-2-mini", "tab": "inkling", "model": "Inkling 2 Mini", "label": "DFlash2 drafter",
      "flavor": "DFlash2 drafter", "kind": "for Inkling 2 Mini",
      "repo": "incoai/Inkling-2-Mini-DFlash2", "variant": None, "size": 0.99e9,
      "needs": "about 1.2 GB of GPU memory on one GPU, split over the GPUs",
-     "about": "drafts 7 tokens per step (a block of 8); the default drafter of Inkling 2 Mini: 1 stream on 1 GPU "
-              "about 1.25 times the tokens per second of no drafter (the model's own DSpark drafter: 1.2 times), on 2 "
-              "or 4 GPUs about 1.5 times; with 4 or 8 streams on 1 GPU, about the speed of no drafter"},
+     "about": "drafts 7 tokens per step, up to 1.5 times the speed of no drafter"},
     {"key": "dspark-minicpm5-15b", "tab": "minicpm5", "model": "MiniCPM5-15B-A2.5B", "label": "DSpark drafter",
      "flavor": "DSpark drafter", "kind": "for MiniCPM5-15B-A2.5B",
      "repo": "openbmb/MiniCPM5-15B-A2.5B-DSpark", "variant": None, "size": 0.86e9,
      "needs": "about 0.5 GB of GPU memory on one GPU with a GGUF build (0.8 GB with the BF16 checkpoint), split "
               "over the GPUs",
-     "about": "drafts 7 tokens per step, each with a confidence; the engine checks only as many as pay off (one "
-              "stream on 2 GPUs: about 1.7 times the tokens per second)"},
+     "about": "drafts 7 tokens per step, about 1.7 times the speed with one stream"},
     {"key": "dspark-minicpm5-2b", "tab": "minicpm5", "model": "MiniCPM5-2B", "label": "DSpark drafter",
      "flavor": "DSpark drafter", "kind": "for MiniCPM5-2B",
      "repo": "openbmb/MiniCPM5-2B-DSpark", "variant": None, "size": 0.65e9,
      "needs": "about 0.4 GB of GPU memory beside the model",
-     "about": "drafts 7 tokens per step, each with a confidence; the engine checks only as many as pay off"},
+     "about": "drafts 7 tokens per step"},
 )
 """DFlash2 and DSpark drafters of the Models page, with their family tab and model (CATALOG_TABS). default_with: the
 models with which the Settings page picks the drafter by default (the MTP layer of other models comes first);
@@ -1648,15 +1631,13 @@ RECOMMENDED_ADAPTERS = (
      "flavor": "Loop adapter", "kind": "for Qwen3.8-27B",
      "repo": "sliderforthewin/Looped-Qwen3.8-27B", "variant": None, "size": 0.25e9,
      "needs": "about 0.2 GB on each GPU; each extra pass adds KV cache and state",
-     "about": "recurrent depth: the core layers 24 to 39 run 2 to 4 times for each token (Looped-Qwen3.8, adapter "
-              "v3.1): slower tokens, fewer of them for hard tasks",
+     "about": "runs the middle layers 2 to 4 times for each token, for hard problems",
      "fits": {"layers": 64, "hidden": 5120}, "passes": 3, "max_passes": 4, "base": "Qwen3.8-27B"},
     {"key": "loop-flash-next", "tab": "qwen", "model": "Qwen3.8 Flash-Next", "label": "Loop adapter",
      "flavor": "Loop adapter", "kind": "for Qwen3.8 Flash-Next",
      "repo": "sliderforthewin/Looped-Qwen3.8-Flash-Next", "variant": None, "size": 0.27e9,
      "needs": "about 0.2 GB on each GPU; each extra pass adds KV cache and state",
-     "about": "recurrent depth: the core layers 16 to 31 run 2 to 9 times for each token (Looped-Qwen3.8-Flash-Next, "
-              "the merged adapter): slower tokens, fewer of them for hard tasks",
+     "about": "runs the middle layers 2 to 9 times for each token, for hard problems",
      "fits": {"layers": 48, "hidden": 2560, "experts": 512, "streams": 4}, "passes": 2, "max_passes": 9,
      "base": "Flash-Next"},
 )

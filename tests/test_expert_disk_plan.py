@@ -272,11 +272,10 @@ def test_the_start_page_names_the_expert_types_that_block_experts_on_disk():
         (on, {"expert_disk_family": True, "expert_disk": False, "expert_disk_types": [], "expert_disk_csf": True,
               "expert_disk_nvfp4": "NVFP4"}))
     assert family.startswith("Only the mixture-of-experts models of Qwen, MiniCPM5, Mistral 5 Nano and Inkling 2")
-    assert types.startswith("The BF16 and MXFP4 experts of this build load converted")
+    assert types == "This option cannot read the BF16 and MXFP4 experts of this build from its files."
     assert plain == "Only the GGUF builds of this model have this option."
     assert ram.startswith("On with experts in host memory") and cpu is None and ok is None
-    assert csf == ("This checkpoint keeps the block scales of its NVFP4 experts CSF-coded, and this option reads the "
-                   "experts from the model files as stored.")
+    assert csf == "This option cannot read the experts of this checkpoint from its files."
 
 
 def test_the_disk_tier_takes_nvfp4_checkpoints_of_qwen_models(tmp_path):

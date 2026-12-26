@@ -12,9 +12,7 @@ const MODELS = {
   find: { view: null, check: null, checkRepo: "", folder: null, folderPath: "", search: null, query: "", busy: null, error: null },
 };
 
-const FIT_LABEL = { yes: "fits", tight: "fits", ram: "fits", no: "no", split: "–", na: "–" };
-const SOURCE_WORDS = { start: "measured at an earlier start", probe: "weights measured by a probe", estimate: "estimate from the file sizes",
-  catalog: "estimate from the build's size and the model's configuration" };
+const FIT_LABEL = { yes: "Fits", tight: "Fits", ram: "Fits", no: "No", split: "–", na: "–" };
 const cap = (s) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : "");
 const sentence = (s) => (s ? cap(s).replace(/\.?$/, ".") : "");
 
@@ -26,9 +24,9 @@ function fitCell(row) {
   if (!row.state) return el("span", { class: "cell na", title: "Planning…" }, "…");
   const kind = ["split", "unknown"].includes(row.state) ? "na" : row.state;
   const tokens = row.tokens ? `${fmt.short(row.tokens)} tokens` : "";
-  const text = ["yes", "tight", "ram"].includes(row.state) ? tokens || "fits" : row.state === "no" ? "no" : row.state === "unknown" ? "?" : "–";
+  const text = ["yes", "tight", "ram"].includes(row.state) ? tokens || "Fits" : row.state === "no" ? "No" : row.state === "unknown" ? "?" : "–";
   const words = { yes: "Fits", tight: "Fits, with little room", ram: "Fits", no: "Does not fit", split: "Does not run on this count", unknown: "Not known yet", na: "" }[row.state] || "";
-  const title = [words + (row.tokens ? `: ${fmt.int(row.tokens)} tokens of conversation memory` : ""), row.note, row.source ? SOURCE_WORDS[row.source] : ""].filter(Boolean).join(". ");
+  const title = [words + (row.tokens ? `: ${fmt.int(row.tokens)} tokens of conversation memory` : ""), row.note ? cap(row.note.split("; ")[0]) : ""].filter(Boolean).join(". ") + ".";
   return el("span", { class: `cell ${kind}`, title }, text);
 }
 function fitPips(rows) {
@@ -40,23 +38,14 @@ function fitPips(rows) {
    host memory, the smallest prefix cache in host memory), the least of them against the free host memory
    (planner.host_fit). "loading": the plan is not there yet; null: no GPU count runs the build. */
 const HOST_WORDS = { yes: "Fits in the free host memory", tight: "Fits, with little host memory left for the rest", no: "Needs more host memory than is free" };
-function hostParts(parts) {
-  const out = [];
-  if (parts.tables) out.push(`n-gram tables ${fmt.gib(parts.tables)}`);
-  if (parts.experts) out.push(`experts ${fmt.gib(parts.experts)}`);
-  if (parts.expert_cache) out.push(`copies of the GPU expert cache ${fmt.gib(parts.expert_cache)}`);
-  if (parts.buffers) out.push(`engine buffers ${fmt.gib(parts.buffers)}`);
-  if (parts.prefix_cache) out.push(`prefix cache at least ${fmt.gib(parts.prefix_cache)}`);
-  return out.join(", ") || "nothing";
-}
 function hostText(h) { return h.most - h.least > 2 ** 30 ? `${fmt.gib(h.least)} to ${fmt.gib(h.most)}` : fmt.gib(h.most); }
 function hostCell(h) {
   if (h === "loading") return MODELS.readErrors.plans ? el("span", { class: "cell no", title: `The plans cannot be read: ${MODELS.readErrors.plans}` }, "not read") : el("span", { class: "cell na" }, "…");
   if (!h) return el("span", { class: "cell na", title: "No GPU count of this machine runs the build." }, "–");
   const text = hostText(h);
-  const counts = h.rows.map((r) => `${r.gpus} GPU${r.gpus > 1 ? "s" : ""}: ${fmt.gib(r.host)} (${hostParts(r.host_parts)})${r.tables_in_files ? `; n-gram tables ${fmt.gib(r.tables_in_files)} read from the model files` : ""}`);
-  const head = h.state ? `${HOST_WORDS[h.state]}: ${fmt.gib(h.ram_available)} free` : "";
-  return el("span", { class: `cell ${h.state || "na"}`, title: [head, ...counts].filter(Boolean).join(". ") }, text);
+  const counts = h.rows.map((r) => `${r.gpus} GPU${r.gpus > 1 ? "s" : ""} ${fmt.gib(r.host)}`).join(", ");
+  const head = h.state ? `${HOST_WORDS[h.state]}: ${fmt.gib(h.ram_available)} free.` : "";
+  return el("span", { class: `cell ${h.state || "na"}`, title: [head, counts ? `${counts}.` : ""].filter(Boolean).join(" ") }, text);
 }
 
 /* The Recommended and Installed tabs show a host-memory column after the GPU columns; renderModels sets it. */
@@ -64,9 +53,10 @@ let hostColumn = false;
 function colCount() { return gpuCount() + 3 + (hostColumn ? 1 : 0); }
 function colClasses() { return ["col-name", "col-size", ...Array(gpuCount()).fill("col-gpu"), ...(hostColumn ? ["col-host"] : []), "col-act"]; }
 Object.assign(TIPS, {
-  hostcol: ["Host memory",
-    "What the build needs in the computer's RAM besides the GPUs: its n-gram tables (Qwen4 builds), the experts that stay in host memory when the GPUs do not hold them all, the engine's buffers (the logits of whole prompts, the embedding table of a GGUF build), and the smallest prefix cache in host memory. A range means that it depends on the GPU count; the cell's tooltip lists each count.",
-    "The color compares the least of these with the free RAM, as the GPU columns do: green, at most half of it; amber (tight), more than half, so the prefix cache in host memory gets less room; grey, more than the free RAM less 4 GiB. The n-gram tables count only when the start copies them into host memory; when the rest leaves no room for them, the start reads them from the model files."],
+  hostcol: ["Host memory", "What the build needs in host memory besides the GPUs. Green fits easily, amber fits with little room left."],
+  findcheck: ["Check a Hub repository", "Checks a model on the Hub and shows what fits. Nothing is downloaded."],
+  findfolder: ["Import a folder", "Adds a model folder, or a folder of them, from this machine. Nothing is copied."],
+  findsearch: ["Search the Hub", "Finds text models by name, most downloaded first."],
 });
 function modelsTable(rows, label) {
   const n = gpuCount();
@@ -97,8 +87,8 @@ function itemRow(o) {
     el("td", { class: "c-act" }, o.action || ""));
 }
 function fitLegend() {
-  return el("span", { class: "legend-fit" }, el("span", { class: "cell yes" }, "fits"), "on that many GPUs",
-    el("span", { class: "cell tight" }, "fits"), "with little room or host memory", el("span", { class: "cell no" }, "no"), "does not fit");
+  return el("span", { class: "legend-fit" }, el("span", { class: "cell yes" }, "Fits"), "on that many GPUs",
+    el("span", { class: "cell tight" }, "Fits"), "with little room", el("span", { class: "cell no" }, "No"), "does not fit");
 }
 function emptyBlock(title, text, actions) {
   return el("tr", { class: "empty-row" }, el("td", { colspan: String(colCount()) }, el("div", { class: "empty" }, el("h2", {}, title), el("p", {}, text), actions ? el("div", { class: "row" }, ...actions) : "")));
@@ -115,16 +105,13 @@ function aboutTarget(d) {
   parts.push(d.moe ? `${d.experts} experts, ${d.experts_per_token} per token` : "dense");
   parts.push(mediaWords(d));
   if (d.max_context) parts.push(`up to ${fmt.short(d.max_context)} tokens per conversation`);
-  if (d.mtp === true) parts.push(d.mtp_file ? `its own ${d.mtp_name || "MTP drafter file"}` : "MTP layer");
+  if (d.mtp === true) parts.push(d.mtp_file ? `its own ${(d.mtp_name || "MTP drafter file").replace(/ \(.*\)$/, "")}` : "MTP layer");
   return sentence(parts.join(", "));
 }
 function aboutDrafter(d, list) {
   const names = (d.targets || []).map((p) => modelName((list.find((m) => m.path === p) || { name: p }).name));
   const what = `${drafterLabel(d)}, ${d.drafts ? `${d.drafts} drafts per step` : `block of ${d.block_size}`}`;
-  return sentence(`${what}; ${d.targets ? (names.length ? `fits ${names.join(", ")}` : "fits no model on this machine") : d.base ? `for ${d.base}` : ""}`);
-}
-function whereText(path) {
-  return /\/models--[^/]+\/snapshots\//.test(path) ? "In the Hugging Face cache." : "";
+  return sentence(`${what}, ${d.targets ? (names.length ? `fits ${names.join(", ")}` : "fits no model on this machine") : d.base ? `for ${d.base}` : ""}`);
 }
 
 /* ---------- loading ---------- */
@@ -227,9 +214,9 @@ function recommendedRows() {
       const action = a.installed ? el("span", { class: "badge ok" }, "On this machine")
         : downloadAction(key, a, a.size, { repo: a.repo, ...(a.adapter ? { adapter: true } : {}) });
       rows.push(itemRow({ sub: true, name: a.label, repo: a.repo, about: sentence(a.about) + (MODELS.errors[key] ? ` ${MODELS.errors[key]}` : ""),
-        size: fmt.gb(a.size), span: a.adapter ? "on each GPU of its model" : "used with its model, on the model's GPUs", action }));
+        size: fmt.gb(a.size), span: "with its model", action }));
     }
-    if (!g.addons.length && g.builds.some((b) => /MTP/.test(b.about))) rows.push(itemRow({ sub: true, name: "Drafter", about: "The MTP layer is in the model; no drafter to download.", span: "built into the model" }));
+    if (!g.addons.length && g.builds.some((b) => /MTP/.test(b.about))) rows.push(itemRow({ sub: true, name: "Drafter", about: "MTP layer, in the model", span: "with its model" }));
   }
   return rows;
 }
@@ -243,7 +230,7 @@ function recommendedRow(e, list) {
   const tags = [];
   if (e.installed) tags.push(e.ok ? el("span", { class: "badge ok" }, "On this machine") : el("span", { class: "badge bad" }, "Cannot serve"));
   const free = MODELS.inv ? MODELS.inv.disk_free : null;
-  const disk = !e.installed && free !== null && e.size > free ? ` Needs ${fmt.gb(e.size)}; the disk has ${fmt.gb(free)} free.` : "";
+  const disk = !e.installed && free !== null && e.size > free ? ` Needs ${fmt.gb(e.size)}, the disk has ${fmt.gb(free)} free.` : "";
   const err = MODELS.errors[key] ? ` ${MODELS.errors[key]}` : "";
   const download = downloadAction(key, e, e.size, { repo: e.repo, ...(e.variant ? { variant: e.variant, mtp: true } : {}) });
   const check = el("button", { class: "btn small", type: "button", title: "Reads the repository's configuration and file list from the Hub",
@@ -321,8 +308,8 @@ function updateTitle(r) {
   }
   return lines.join(". ") + ".";
 }
-const UPDATE_IDLE = "Asks the download source for the newest revision of the model's repository and the hashes of its files, and compares them with the files on this machine. It reads no model file and downloads nothing.";
-const UPDATE_NONE = "The panel checks models in the Hugging Face cache and GGUF builds that it downloaded. It does not know the Hub repository of a folder that you added.";
+const UPDATE_IDLE = "Compares the files on this machine with the newest files on the Hub. It downloads nothing.";
+const UPDATE_NONE = "The panel knows the Hub repository only of the models that it downloaded.";
 function updateControl(m) {
   const base = { class: "btn small upd", type: "button" };
   const check = () => checkUpdates(m.path);
@@ -363,9 +350,8 @@ function updateControl(m) {
 function partLines(m) {
   return (m.parts || []).map((p) => {
     const files = `${p.files} file${p.files === 1 ? "" : "s"} of ${p.repo}`;
-    const shared = p.shared ? `; ${p.shared} other model folder${p.shared === 1 ? " links" : "s link"} to ${p.repo} too` : "";
-    const title = p.own ? `${p.repo} is a model of its own on this machine. Remove of this build keeps its files, and Remove of ${p.repo} keeps the files that this build links to.`
-      : `The download of this build put these files into the Hugging Face cache (the base model's configuration and tokenizer, or an MTP file of another repository). Remove of this build removes them too, unless another model folder links to them${shared}.`;
+    const title = p.own ? `Remove of this build keeps these files. Remove of ${p.repo} keeps the files that this build uses.`
+      : `The download of this build added these files. Remove of this build removes them too, unless another model uses them.`;
     return el("div", { class: "iabout xsmall muted", title }, p.own ? `Also uses ${files}, a model of its own on this machine.`
       : `Also uses ${files} in the Hugging Face cache (${fmt.gb(p.bytes)}${p.shared ? `, shared with ${p.shared} other model${p.shared === 1 ? "" : "s"}` : ""}).`);
   });
@@ -381,13 +367,13 @@ function installedRow(m, list) {
   const saved = savedUse(m.path) ? el("span", { class: "badge acc", title: "The saved start settings use it." }, "In the saved start settings") : "";
   if (m.kind === "drafter") {
     rows.push(itemRow({ sub: true, name: drafterLabel(d), tags: [m.ok ? el("span", { class: "badge ok" }, "Ready") : el("span", { class: "badge bad" }, "Cannot serve"), saved],
-      repo: m.name, about: (m.ok ? aboutDrafter(d, list) : sentence(m.reasons.join("; "))) + " " + whereText(m.path),
-      size: fmt.gb(m.size), span: "used with its model, on the model's GPUs", bad: !m.ok, extra: partLines(m),
+      repo: m.name, about: m.ok ? aboutDrafter(d, list) : sentence(m.reasons.join(". ")),
+      size: fmt.gb(m.size), span: "with its model", bad: !m.ok, extra: partLines(m),
       action: el("div", { class: "acts" }, el("span", { class: "row" }, removeButton(m)), updateControl(m)) }));
   } else if (!m.ok) {
     const again = repo && !MODELS.downloads.some((x) => x.repo === repo && ["queued", "running"].includes(x.state));
     rows.push(itemRow({ bad: true, name: short, tags: [el("span", { class: "badge bad" }, "Cannot serve"), saved], repo: repo || m.path,
-      about: sentence(m.reasons.join("; ")) + " " + whereText(m.path), size: fmt.gb(m.size), span: "cannot start", extra: partLines(m),
+      about: sentence(m.reasons.join(". ")), size: fmt.gb(m.size), span: "cannot start", extra: partLines(m),
       action: el("span", { class: "row" }, again ? el("button", { class: "btn small", type: "button", onclick: (e) => startDownload(m.path, { repo, force: true }, e.currentTarget) }, "Download again") : "", removeButton(m)) }));
   } else rows.push(readyRow(m, list, short, repo, saved));
   if (MODELS.confirm === m.path) rows.push(confirmRow(m, short));
@@ -463,17 +449,12 @@ function confirmRow(m, short) {
     el("div", { class: "row" }, confirm, close));
 }
 /* " The plan uses the <drafter>." for a plan's draft_model (the MTP layer or a drafter folder of list), else "". */
-function planDrafter(draft, d, list) {
-  if (!draft) return "";
-  const name = draft === "mtp" ? (d.mtp_name || "MTP layer") : drafterLabel((list.find((x) => x.path === draft) || {}).details);
-  return ` The plan uses the ${name}.`;
-}
 function readyRow(m, list, short, repo, saved) {
   const d = m.details || {};
   const plan = MODELS.plans[m.path];
   const rows = plan && plan.rows ? plan.rows : Array.from({ length: gpuCount() }, (_, i) => ({ gpus: i + 1 }));
   return itemRow({ name: short, tags: [el("span", { class: "badge ok" }, "Ready"), saved], repo: repo || m.path,
-    about: `${aboutTarget(d)} ${whereText(m.path)}${planDrafter(plan && plan.draft_model, d, list)}${plan && plan.drafter_error ? ` ${sentence(plan.drafter_error)}` : ""}`, size: fmt.gb(m.size), rows,
+    about: `${aboutTarget(d)}${plan && plan.drafter_error ? ` ${sentence(plan.drafter_error)}` : ""}`, size: fmt.gb(m.size), rows,
     host: plan && plan.rows ? plan.host || null : "loading", extra: partLines(m),
     action: el("div", { class: "acts" }, el("span", { class: "row" }, el("button", { class: "btn small", type: "button", onclick: () => startWith(m.path) }, "Start with this"), removeButton(m)),
       updateControl(m)) });
@@ -527,10 +508,8 @@ async function removeFolder(path) {
 /* The facts of the GGUF files of a repository (a GGUF repository, or the GGUF files of a mixed one). */
 function ggufWhat(d) {
   const n = (d.variants || []).length;
-  return [d.architecture ? `GGUF files of ${d.architecture}` : "GGUF files",
-    d.base_model ? `configuration and tokenizer from ${d.base_model}` : "", d.vision ? `reads ${d.video === false ? "images" : "images and video"} (${d.mmproj_file.file})` : "text only",
-    d.mtp_file ? `Download adds the ${d.mtp_file.kind || "MTP"} file ${d.mtp_file.file} to variants without an MTP layer` : d.mtp_problem || "",
-    tablesText(d), `${n} variant${n === 1 ? "" : "s"}`].filter(Boolean).join("; ");
+  return [d.architecture ? `GGUF files of ${d.architecture}` : "GGUF files", d.vision ? (d.video === false ? "images" : "images and video") : "text only",
+    d.mtp_file ? `${d.mtp_file.kind || "MTP"} file added by Download` : d.mtp_problem || "", tablesText(d), `${n} variant${n === 1 ? "" : "s"}`].filter(Boolean).join(", ");
 }
 /* The n-gram table of a GGUF variant whose split model keeps its last file apart in the repository (ISTA-DASLab's
    ngram/ files: one table serves every build): the chosen table file, its pills (the largest, most exact one first)
@@ -545,14 +524,10 @@ function tableChoice(key, v) {
     (f) => { MODELS.tables[key] = f; renderModels(); }, "N-gram table");
   return { pick, size, extra: v.tables.length > 1 ? [pills] : [] };
 }
-/* What the n-gram tables of a repository are (once, in "What it is"): the file of each build's split model that they
-   are, and what each smaller table saves against the largest (exact) one. */
+/* Whether the builds of a repository take an n-gram table (once, in "What it is"). */
 function tablesText(d) {
   const v = (d.variants || []).find((x) => x.tables && x.tables.length);
-  if (!v) return "";
-  const first = v.tables[0], part = first.as.match(/-(\d+)-of-(\d+)\.gguf$/);
-  const saves = v.tables.slice(1).map((t) => `${tableKind(t.file)} (${fmt.gb(t.size)}) needs ${fmt.gb(first.size - t.size)} less disk and host memory`).join("; ");
-  return `every build takes an n-gram table as file ${part ? `${+part[1]} of ${+part[2]}` : "of its split"} of its model, kept in host memory: ${tableKind(first.file)} (${fmt.gb(first.size)}) is the exact table${saves ? `; ${saves}` : ""}`;
+  return v ? "n-gram table in host memory" : "";
 }
 /* One row per GGUF variant that seventy reads (with its Download), and one row for the others. */
 function ggufVariantRows(repo, d) {
@@ -563,15 +538,15 @@ function ggufVariantRows(repo, d) {
     const tested = MODELS.catalog.entries.some((e) => e.repo === repo && e.variant === v.name);
     const key = `${repo}|${v.name}`;
     const table = tableChoice(key, v);
-    rows.push(itemRow({ name: `GGUF ${v.name}`, tags: [tested ? el("span", { class: "badge acc" }, "tested") : "", v.mtp ? el("span", { class: "badge acc" }, "MTP layer") : ""],
+    rows.push(itemRow({ name: `GGUF ${v.name}`, tags: [tested ? el("span", { class: "badge acc" }, "Recommended") : "", v.mtp ? el("span", { class: "badge acc" }, "MTP layer") : ""],
       about: (v.gpu_bytes !== undefined ? `${fmt.gib(v.gpu_bytes)} on the GPUs${v.host_bytes ? `, ${fmt.gib(v.host_bytes)} in host memory` : ""}.`
-        : tested ? "The GPU columns come from the tested build, with its drafter." : "Download reads this variant's headers; then the Installed tab shows its GPU columns.") + (MODELS.errors[key] ? ` ${MODELS.errors[key]}` : ""),
+        : "") + (MODELS.errors[key] ? ` ${MODELS.errors[key]}` : ""),
       extra: table.extra,
       size: fmt.gb(table.size), rows: v.rows || undefined, span: v.rows ? undefined : "not known before Download",
       action: downloadAction(key, { repo, variant: v.name }, table.size, { repo, variant: v.name, mtp: true, ...(table.pick ? { table: table.pick } : {}) }) }));
   }
   if (bad.length) {
-    const why = [...new Set(bad.map((v) => v.reasons[0]))].join("; ");
+    const why = [...new Set(bad.map((v) => v.reasons[0]))].join(". ");
     rows.push(itemRow({ sub: true, name: `${bad.length} other variant${bad.length > 1 ? "s" : ""}`, about: `${bad.map((v) => v.name).join(", ")}: ${why}.`, span: "seventy cannot read these" }));
   }
   return rows;
@@ -583,22 +558,21 @@ function checkRows(c) {
   rows.push(groupRow(c.name, "", badge));
   const installed = MODELS.list.find((m) => m.name === c.name);
   if (c.kind === "gguf") {
-    rows.push(itemRow({ sub: true, name: "What it is", about: sentence(ggufWhat(d)) + (c.reasons.length ? ` ${sentence(c.reasons.join("; "))}` : ""), span: c.ok ? "fits per variant below" : "" }));
+    rows.push(itemRow({ sub: true, name: "What it is", about: sentence(ggufWhat(d)) + (c.reasons.length ? ` ${sentence(c.reasons.join(". "))}` : ""), span: "" }));
     rows.push(...ggufVariantRows(c.name, d));
     return rows;
   }
   const key = c.name;
-  const counted = d.drafter ? ` The GPU columns count the ${d.drafter === "MTP" ? "MTP drafter" : `drafter ${d.drafter.split("/").pop()}`}, as Start picks it.` : "";
-  const facts = c.kind === "drafter" ? aboutDrafter(d, MODELS.list) : c.kind === "target" && d.architecture ? aboutTarget(d) + counted : "";
+  const facts = c.kind === "drafter" ? aboutDrafter(d, MODELS.list) : c.kind === "target" && d.architecture ? aboutTarget(d) : "";
   const action = installed ? el("span", { class: "badge ok" }, "On this machine")
     : c.ok ? downloadAction(key, { repo: c.name }, c.size, { repo: c.name })
       : el("button", { class: "btn small quiet", type: "button", title: "Downloads the repository although it fails the checks", onclick: (e) => startDownload(key, { repo: c.name, force: true }, e.currentTarget) }, "Download anyway");
   rows.push(itemRow({ name: c.name.split("/").pop(), repo: c.name, bad: !c.ok,
-    about: (c.ok ? facts : sentence(c.reasons.join("; "))) + (MODELS.errors[key] ? ` ${MODELS.errors[key]}` : ""),
+    about: (c.ok ? facts : sentence(c.reasons.join(". "))) + (MODELS.errors[key] ? ` ${MODELS.errors[key]}` : ""),
     size: c.size ? fmt.gb(c.size) : "", rows: c.kind === "target" && c.ok && d.rows ? d.rows : undefined,
-    span: c.kind === "drafter" ? "used with its model, on the model's GPUs" : !c.ok ? "cannot start" : d.rows ? undefined : "not known before a check", action }));
+    span: c.kind === "drafter" ? "with its model" : !c.ok ? "cannot start" : d.rows ? undefined : "not known before a check", action }));
   if (d.gguf && (d.gguf.variants || []).length) {
-    rows.push(itemRow({ sub: true, name: "Also GGUF files", about: sentence(`${ggufWhat(d.gguf)}. Download above takes the safetensors model without them; each variant below is a build of its own`), span: "fits per variant below" }));
+    rows.push(itemRow({ sub: true, name: "Also GGUF files", about: sentence(ggufWhat(d.gguf)), span: "" }));
     rows.push(...ggufVariantRows(c.name, d.gguf));
   }
   return rows;
@@ -610,14 +584,14 @@ function folderRows(f) {
   const [kind, word] = names[f.state] || ["warn", f.state];
   const add = ["ok", "problems"].includes(f.state) ? el("button", { class: "btn small primary", type: "button", onclick: () => addFolder(f.path) }, "Add folder") : "";
   rows.push(groupRow(f.path, "", el("span", { class: `badge ${kind}` }, word)));
-  if (f.reasons.length || !f.models.length) rows.push(itemRow({ sub: true, name: f.state === "ok" ? "Note" : "Why", about: sentence(f.reasons.join("; ")), span: "", action: f.models.length ? "" : add }));
+  if (f.reasons.length || !f.models.length) rows.push(itemRow({ sub: true, name: f.state === "ok" ? "Note" : "Why", about: sentence(f.reasons.join(". ")), span: "", action: f.models.length ? "" : add }));
   f.models.forEach((m, i) => {
     const d = m.details || {};
     rows.push(itemRow({ name: m.name.split("/").pop(), tags: [m.ok ? el("span", { class: "badge ok" }, m.kind === "drafter" ? "Drafter" : "Ready") : el("span", { class: "badge bad" }, "Cannot serve")],
       repo: m.path, bad: !m.ok, size: fmt.gb(m.size),
-      about: m.ok ? (m.kind === "drafter" ? aboutDrafter(d, f.models) : aboutTarget(d) + planDrafter(d.default_drafter, d, [...f.models, ...MODELS.list])) + " Nothing is copied: seventy reads the folder where it is." : sentence(m.reasons.join("; ")),
+      about: m.ok ? (m.kind === "drafter" ? aboutDrafter(d, f.models) : aboutTarget(d)) : sentence(m.reasons.join(". ")),
       rows: m.kind === "target" && m.ok && d.rows ? d.rows : undefined,
-      span: m.kind === "drafter" ? "used with its model, on the model's GPUs" : !m.ok ? "cannot start" : d.rows ? undefined : "not planned", action: i === 0 ? add : "" }));
+      span: m.kind === "drafter" ? "with its model" : !m.ok ? "cannot start" : d.rows ? undefined : "not planned", action: i === 0 ? add : "" }));
   });
   return rows;
 }
@@ -645,17 +619,15 @@ function findPage() {
   const dirs = (MODELS.prefs && MODELS.prefs.model_dirs) || [];
   const endpoint = (state && state.download_endpoint) || "https://huggingface.co";
   const boxes = el("div", { class: "cols-3 find-boxes" },
-    sectionEl("f-check", "Check a Hub repository", el("div", { class: "stack tight" },
+    sectionEl("f-check", el("span", { class: "row" }, "Check a Hub repository", tipButton("findcheck", "Check a Hub repository")), el("div", { class: "stack tight" },
       el("div", { class: "row" }, input("find-repo", f.checkRepo, "Repository", "owner/name", runCheck), el("button", { class: "btn primary", type: "button", onclick: () => runCheck($("find-repo").value) }, "Check")),
-      el("div", { class: "xsmall muted" }, `Reads the configuration and the file list from ${endpoint}, runs the checks and says what fits. Nothing is downloaded yet.`)), { collapsible: false }),
-    sectionEl("f-folder", "Import a folder", el("div", { class: "stack tight" },
+      ), { collapsible: false }),
+    sectionEl("f-folder", el("span", { class: "row" }, "Import a folder", tipButton("findfolder", "Import a folder")), el("div", { class: "stack tight" },
       el("div", { class: "row" }, input("find-folder", f.folderPath, "Folder", "/path/to/models", runFolder), el("button", { class: "btn", type: "button", onclick: () => runFolder($("find-folder").value) }, "Check")),
-      el("div", { class: "xsmall muted" }, "A model folder, or a folder of them. Nothing is copied. The panel always reads the Hugging Face cache and its own model folder."),
       dirs.length ? el("div", { class: "added-dirs" }, el("div", { class: "xsmall ink2" }, "Added folders:"),
         ...dirs.map((d) => el("div", { class: "row added-dir" }, el("span", { class: "mono grow" }, d), el("button", { class: "btn small quiet", type: "button", onclick: () => removeFolder(d), "aria-label": `Remove ${d}` }, "Remove")))) : ""), { collapsible: false }),
-    sectionEl("f-search", "Search the Hub", el("div", { class: "stack tight" },
-      el("div", { class: "row" }, input("find-query", f.query, "Search words", "MiniCPM5", runSearch), el("button", { class: "btn", type: "button", onclick: () => runSearch($("find-query").value) }, "Search")),
-      el("div", { class: "xsmall muted" }, "Finds text models by name, most downloaded first. Check one to see if seventy reads it.")), { collapsible: false }));
+    sectionEl("f-search", el("span", { class: "row" }, "Search the Hub", tipButton("findsearch", "Search the Hub")), el("div", { class: "stack tight" },
+      el("div", { class: "row" }, input("find-query", f.query, "Search words", "MiniCPM5", runSearch), el("button", { class: "btn", type: "button", onclick: () => runSearch($("find-query").value) }, "Search"))), { collapsible: false }));
   let body;
   if (f.busy) body = el("div", { class: "empty" }, el("p", { id: "find-busy" }, f.busy));
   else if (f.error) body = el("div", { class: "section-pad" }, el("div", { class: "msg bad" }, el("span", {}, el("b", {}, "It did not work. "), f.error)));
@@ -666,8 +638,8 @@ function findPage() {
     f.search.public ? "" : el("div", { class: "row" }, el("button", { class: "btn", type: "button", onclick: () => runSearch(f.query, true) }, "Search the public Hub (metadata only)"),
       el("span", { class: "small muted" }, "Only the names and facts of the models come from huggingface.co; checks and downloads still use your download source.")))
   else if (f.view === "search" && f.search) body = modelsTable(searchRows(f.search), "Search results");
-  else body = el("div", { class: "empty" }, el("p", {}, "Check a repository, check a folder, or search the Hub. The result shows here, in the same table as the other tabs."));
-  const out = [el("div", { class: "toolbar" }, el("span", { class: "small ink2" }, "Three ways to add a model. Each one shows its result in the table below."), el("span", { class: "grow" }), fitLegend()),
+  else body = el("div", { class: "empty" }, el("p", {}, "No result yet"));
+  const out = [el("div", { class: "toolbar" }, el("span", { class: "grow" }), fitLegend()),
     boxes, sectionEl("f-result", "Result", body, { collapsible: false, flush: true })];
   const downs = MODELS.downloads.slice().reverse();
   if (downs.length) out.push(sectionEl("f-downloads", "Downloads", el("div", { class: "downloads" }, ...downs.map((d) => {
@@ -687,8 +659,7 @@ function renderModels() {
   const { inv, list } = MODELS;
   const nInst = list.length;
   const mem = inv && inv.gpus.length ? [...new Set(inv.gpus.map((g) => fmt.gib(g.memory_total)))] : [];
-  const capped = inv && inv.gpus.some((g) => g.memory_physical) ? " The panel takes each GPU as a GPU of this size (seventy panel --gpu-memory)." : "";
-  const sub = inv ? `${fmt.gb(inv.disk_free)} free on disk. Each GPU column is a count of this machine's ${mem.length === 1 ? mem[0] : ""} GPUs${mem.length > 1 ? ", largest first" : ""}.${capped}`.replace("  ", " ") : "";
+  const sub = inv ? `Free disk: ${fmt.gb(inv.disk_free)} · GPU size: ${mem.join(", ")}` : "";
   const tabs = el("div", { class: "tabs-page", role: "tablist", "aria-label": "Models" },
     ...[["recommended", "Recommended"], ["installed", "Installed", nInst], ["find", "Find and import"]].map(([k, l, c]) =>
       el("button", { type: "button", role: "tab", "aria-selected": String(MODELS.tab === k), onclick: () => go(k === "recommended" ? `models/recommended/${MODELS.family}` : `models/${k}`) },

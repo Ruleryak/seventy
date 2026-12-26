@@ -253,20 +253,16 @@ def test_fp32_growth_counts_the_parts_that_every_gpu_holds_on_each_gpu(tmp_path)
 def test_the_start_page_has_the_precision_pills():
     """The Start page's field "Vision tower precision" follows the Vision tower switch: two pills, FP16 and FP32, always
     shown; FP32 is blocked with the reason for a model whose tower has no FP32 path, without a vision tower, or with
-    the tower off, and the blocked choice is not sent. Its notes keep their room (no layout shift) and its tooltip
-    gives the measured facts."""
+    the tower off, and the blocked choice is not sent. Its tooltip gives the cost of FP32 in one sentence."""
     js = (Path(planner.__file__).parent / "webui" / "start.js").read_text()
     fields = re.findall(r'\{ id: "(\w+)", g: "vision"', js)
     assert fields.index("vision_precision") == fields.index("vision") + 1
     block = re.search(r'\{ id: "vision_precision".*?\n  \} \},', js, re.S).group(0)
-    assert 'pillsEl([["fp16", "FP16"], ["fp32", "FP32", why]]' in block and "na: !!why" in block and "alts:" in block
+    assert 'pillsEl([["fp16", "FP16"], ["fp32", "FP32", why]]' in block and "na: !!why" in block
     assert "hidden" not in block
     assert 'vision_precision: "fp16"' in js
     assert 'if (visionPrecisionBlock(out, d)) out.vision_precision = "fp16";' in js
-    tip = re.search(r'TIPS\.visionprec = \[(.*?)\];\n', js, re.S).group(1)
-    for fact in ("1.7 to 3.2 %", "7.2 to 8.1 %", "0.02 %", "3 to 5 times", "3.0 s instead of 0.9 s", "0.4 GiB",
-                 "6.6 GB", "0.6 to 2.4 %"):
-        assert fact in tip, fact
+    assert '"FP32 reads images more exactly, but takes 3 to 5 times as long."' in js
     node = shutil.which("node")
     if node is None:
         pytest.skip("no node to run the page's rule")

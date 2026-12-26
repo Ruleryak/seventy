@@ -94,7 +94,7 @@ input.port { width: 120px; }
 .profile-box .overrides { height: 40px; display: flex; align-items: flex-start; padding-top: 2px; }
 .profile-box .row.overrides { flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; }
 .profile-box .overrides > * { flex: none; }
-.field-head .tag, .field-head .tag-over { flex-basis: 100%; text-align: left; justify-content: flex-start; }
+.field-head .tag, .field-head .tag-over { margin-left: auto; }
 .note-stack { display: grid; }
 .note-stack > * { grid-area: 1 / 1; }
 .note-stack > .ghost { visibility: hidden; }
@@ -114,7 +114,7 @@ input.port { width: 120px; }
 /* Recalculation: a click shows at once; the numbers that wait for the panel's answer dim and say so */
 .recalc-label { display: none; align-items: center; gap: 6px; font-size: var(--fs-xs); color: var(--muted); font-weight: 400; white-space: nowrap; }
 .recalculating .recalc-label { display: inline-flex; }
-.recalculating .section-body .wyg, .recalculating .section-body .facts, .recalculating .section-body .mem,
+.recalculating .section-body .wyg, .recalculating .section-body .facts, .recalculating .section-body .wyg-facts, .recalculating .section-body .mem,
 #sec-tray.recalculating .og, #sec-tray.recalculating .sets { opacity: .45; transition: opacity .15s; }
 .spin { width: 11px; height: 11px; border-radius: 50%; border: 2px solid var(--line-2); border-top-color: var(--accent); animation: seventy-spin .8s linear infinite; }
 @keyframes seventy-spin { to { transform: rotate(360deg); } }

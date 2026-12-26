@@ -22,160 +22,62 @@ function S() { return { ...START.base, ...START.over }; }
 
 /* ---------- help texts of the Start page ---------- */
 Object.assign(TIPS, {
-  maxlen: ["Maximum context per request",
-    "The longest one conversation can get: the prompt and the reply together, in tokens (a token is about three quarters of a word). A longer prompt is refused, and a reply stops when it reaches this length.",
-    "It does not reserve memory: all requests share one KV cache. Keep the model's limit unless you want to stop very long requests."],
-  seqs: ["Concurrent streams",
-    "How many requests the engine works on at the same time. Other requests wait in a queue. More streams give more tokens per second in total, but each one gets a little slower.",
-    "Automatic: when it starts, the engine measures its memory and takes the most streams, up to 8, that keep one request at the context limit in the KV cache, when 2 or more streams do; else the most that leave a KV cache of at least 32,768 tokens on each GPU (or the context limit, when that is shorter). The plan shows the count. Set by hand to choose the count yourself.",
-    "Each stream keeps a state in GPU memory, so more streams leave a smaller KV cache. Use 1 or 2 for one person, 8 for several users or agents. The slider ends at the most streams that these settings can start.",
-    "Above 64 streams, each decode step runs 64 of them in turn on the CUDA graphs, without drafts, so the total speed stays at that of 64 streams: MiniCPM5-15B Q4_K_M on one V100, greedy decode, 2,326 tokens per second with 64 streams, 2,311 with 100 and 2,315 with 128 (Repeatable replies: 2,248, 2,239 and 2,250; with DSpark 2,264, 2,252 and 2,270)."],
-  util: ["GPU memory budget",
-    "The part of each GPU's memory that seventy may use: 1.00 is all of it. When the engine starts, it measures the memory that its largest steps need (a full prompt step, the largest image, the CUDA graphs) and keeps exactly that free, so 1.00 is safe.",
-    "Lower it only if another program must use these GPUs while seventy runs."],
-  prefill: ["Prompt tokens per step",
-    "How much of a new prompt the engine reads in one step. Larger values read long prompts faster.",
-    "The engine keeps memory free for one step of this size, so smaller values leave a bigger KV cache, and the replies of the other streams keep flowing more smoothly while a long prompt loads. The default suits most uses."],
-  ngram: ["N-gram table (Qwen4, Flash-Next)",
-    "Qwen4 and Qwen3.8 Flash-Next models look up rows of a large n-gram table (11 to 41 GB) for every token. The GPUs never hold it. Copy in host memory reads the table once when the model loads and keeps it in pinned memory: the fastest, but it needs that much free memory. Read from the file as used reads only the rows that requests need; the system keeps them in its cache while memory is free. Stream from the file reads the rows for each step and keeps almost nothing in memory: the slowest, for machines with little memory; a fast NVMe disk helps. Automatic copies the table when it takes at most half of the free memory and fits next to the experts in host memory, the engine's buffers and a prefix cache size set by hand, with 4 GiB left free; else it reads the table from the file as used."],
-  kv: ["KV cache format",
-    "The KV cache is the model's memory of each conversation. The 8-bit formats store it in about half the memory of FP16, so it holds about twice as many tokens (longer contexts or more streams). INT8 keeps one scale per token and head; INT8 per 32 keeps one scale per 32 values (4 % more memory than INT8), so a few large values coarsen only their own group (Qwen4 and Flash-Next models).",
-    "Qwen4 and Flash-Next models start with INT8 per 32: their attention output moves by about 0.6 % (Qwen4-35B-A3B) and 0.9 % (Flash-Next); INT8: 1.4 % and 1.7 %, FP16: 0.02 %. The other models start with INT8: choose FP16 if you need the exact values and have memory to spare."],
-  think: ["Thinking by default",
-    "When it is on, the model writes out its reasoning before the answer. This gives better answers to hard questions, but uses more tokens and time.",
-    "Each request can still turn it on or off (chat_template_kwargs: enable_thinking)."],
-  effort: ["Reasoning effort",
-    "How much the model thinks before it answers, for the requests that do not set it themselves (the OpenAI field reasoning_effort, or chat_template_kwargs). Higher levels give better answers to hard questions and take more tokens and time; lower levels answer sooner.",
-    "The model's default is marked. Mistral 5 Nano takes low, high (its default) and max. Inkling 2 takes none, minimal, low, medium, high (its default), xhigh and max (xhigh and max are the same level). A request can still set its own."],
-  loop: ["Loop passes (recurrent depth)",
-    "With a loop adapter (Models page), the model runs its middle layers more than once for each token, with small trained layers between the passes. On the 30 problems of AIME 2025 with replies of up to 16,384 tokens, Qwen3.8-27B solved 26 with 3 passes (1 pass: 15) and Qwen3.8 Flash-Next 24 with 2 passes (19), with 22 to 38 % fewer tokens. On easy tasks there is no gain. Each token takes longer: with 3 passes 0.43 to 0.68 of the speed, with 2 passes 0.63 to 0.86. Each extra pass keeps its own KV cache and state, so the KV cache holds fewer tokens (with 3 passes 35 to 60 % of them). The plan shows the number.",
-    "Off gives the model as it is. The adapter's own number of passes is marked: 3 for Qwen3.8-27B, 2 for Qwen3.8 Flash-Next. Loop adapters work with the NVFP4, BF16 and GGUF checkpoints of their model."],
-  preserve: ["Keep the thinking of earlier turns",
-    "When it is on, the prompt keeps the model's reasoning from the earlier replies of a conversation (the chat template option preserve_thinking). Each request then starts with the same text as the request before it, so the prefix cache reads that text instead of computing it again, and the model sees how it reasoned before. Agents get faster turns and steadier answers as the conversation grows.",
-    "The client must send the reasoning back with each earlier reply (reasoning_content), as agent frameworks do. When it is off, the earlier thinking is dropped at each new user message: prompts are shorter, but the engine reads the replies since the previous user message again. The chat formats of Qwen3.8 and Qwen4 keep it by default. A request can still set preserve_thinking in its chat_template_kwargs. Models whose chat format has no such option (Mistral 5 Nano, Inkling 2, MiniCPM5) keep or drop it as their format does, so the option is off for them."],
-  vision: null,
-  offload: null,
-  mtp: ["MTP draft tokens per step",
-    "How many tokens the model's MTP layer guesses ahead in each step. The model then checks all the guesses in one step and keeps the ones it agrees with, so a step can make several tokens.",
-    "More guesses help when the text is predictable (code, quoted text) and cost a little time when they are rejected. The model's own count is the default and suits most uses: 4 for most models, 3 for Qwen4-35B-A3B and Mistral 5 Nano, 2 for Inkling 2."],
-  mtpexperts: ["MTP drafter's experts",
-    "The MTP layer of a Qwen GGUF mixture-of-experts model has its own experts. 2-bit stores them in about a quarter of the memory of 8 bits: Flash-Next's MTP layer then takes 0.7 GB of GPU memory instead of 1.7 GB, which leaves more room for the model's own experts and the KV cache.",
-    "The answers do not change: the model checks every guess. With 2-bit experts a few more guesses can be rejected. On one GPU, 2-bit is usually faster overall."],
-  q8: ["Dense weights in 8-bit blocks",
-    "The projections that a checkpoint keeps in BF16 or FP16 (attention, Gated DeltaNet, shared experts) become Q8_0 blocks when the model loads: one 16-bit scale per 32 values, as in a GGUF Q8_0 file. They take half the GPU memory, which goes to the KV cache, and decoding reads half the bytes.",
-    "Turn it on when the model barely fits, or for faster decoding of one or a few streams. The answers are slightly different (as with a GGUF Q8_0 file). It does nothing for GGUF models and for weights that are already 4-bit."],
-  nanofp8: ["Nano's 16-bit weights in FP8",
-    "Mistral's checkpoint of Mistral 5 Nano stores its FP8 layers (attention, indexer, dense FFN, shared experts, MTP input) as 16-bit weights with an FP8 scale per 32 values. By default seventy keeps the 16-bit values: exact.",
-    "On: the engine rounds them to FP8 when the model loads, as Mistral's reference server does. The model takes about 1.3 GB less GPU memory, which goes to the KV cache, and decoding reads fewer bytes. 94 % of these values change, by about 2.8 % of each weight's norm, so the answers are not exact."],
-  mxfp8rows: ["MXFP8 weights with one scale per row",
-    "MXFP8 weights (in Qwen3.8 Flash-Next: attention, Gated DeltaNet and shared experts) have one power-of-two scale per 32 values. By default seventy multiplies them with these scales: exact.",
-    "On: each row gets one scale, its largest, for the per-row FP8 product. The values of the blocks with smaller scales move down, and the smallest of them round to FP8 subnormals, so the answers are not exact."],
-  repeatable: ["Repeatable replies",
-    "On: a request with a seed, or a greedy one, gets the same reply whatever runs beside it. Off (default): such a reply can change after some tokens with the other requests of a step, the step kind (plain or verify), CUDA graphs or the prefix cache.",
-    "The cost, measured per engine step on one V100: Qwen3.8-27B +0.2 % at 2K with one stream, +4 % (plain) and +12 % (verify) with 4 streams at 32K; MiniCPM5 up to +32 % at 128K. A prompt step holds one request, and the next turn of a conversation computes up to one prompt step (8,192 tokens) of the previous prompt again, and the previous reply.",
-    "The engine refuses models that the mode does not cover and drafters that verify more tokens per stream than the model's repeatable attention covers. The plan says which. With more than 64 streams, each decode step runs 64 of them in turn, without drafts, also when this is off: MiniCPM5-15B Q4_K_M on one V100, 100 streams, 2,239 tokens per second (off: 2,311; 64 streams: 2,248 and 2,326), with DSpark 2,196 (off: 2,252)."],
-  int8: ["GGUF products with 8-bit activations",
-    "By default seventy multiplies GGUF weights with the exact activations (FP16, sums in FP32). With this on, decode steps round the activations of the routed experts to 8 bits first, as llama.cpp does, for the quant types, expert shapes and token counts where that measured faster; the other products stay exact. The answers change slightly.",
-    "Leave it off unless you have measured that it is faster for your model and you accept answers that are not exact."],
-  yarn: ["Longer context with YaRN",
-    "YaRN stretches the model's position encoding so that it reads contexts longer than it was trained on: the factor multiplies the model's own limit (2: 262,144 to 524,288 tokens); for a configuration that has YaRN, it replaces the configuration's factor over its original length. At the left end of the slider it is off.",
-    "Use it only when you need contexts beyond the model's limit: the model's answers at short contexts can change a little, and a longer context needs a bigger KV cache. A model whose configuration already has YaRN does not need it."],
-  reserve: ["Activation reserve",
-    "The GPU memory the engine keeps free for its working data: the largest prompt step, the largest image and the CUDA graphs. By default the engine measures it when it starts, which is the safe choice.",
-    "Set it by hand only to test: less than the measured value gives a bigger KV cache, but a long prompt or a large image can then run out of memory and stop the engine. The plan warns when the value is below its estimate."],
-  sampling: ["Sampling",
-    "How the engine picks each token of a reply. Each request uses these values unless it gives its own (the fields of the OpenAI API: temperature, top_p, presence_penalty, frequency_penalty, and of vLLM: top_k, min_p, repetition_penalty). The fields show the values of the model's generation_config.json; a value that it does not give shows the value that changes nothing.",
-    "Model's values puts the model's values back. The model card often gives other values for other uses, for example for answers without thinking."],
-  temperature: ["Temperature",
-    "Divides the logits before the engine picks a token. Below 1, the most likely tokens become more likely; above 1, less likely. 0: the engine always picks the most likely token (greedy).",
-    "Use the model card's value."],
-  topp: ["Top-p",
-    "The engine picks only from the most likely tokens whose probabilities add up to this value. At the right end of the slider it is off (1: all tokens).",
-    "Use the model card's value."],
-  topk: ["Top-k",
-    "The engine picks only from this many of the most likely tokens. At the left end of the slider it is off (0: all tokens).",
-    "Use the model card's value."],
-  minp: ["Min-p",
-    "The engine drops the tokens whose probability is below this share of the most likely token's probability. At the left end of the slider it is off (0).",
-    "Use the model card's value."],
-  presence: ["Presence penalty",
-    "Subtracted from the logit of each token that is already in the reply (the prompt does not count), over the whole reply, as in vLLM. 0: off. A positive value makes the model use new words; a negative value makes it repeat. Range -2 to 2.",
-    "The Qwen model cards give 0 to 2 against replies that repeat without end; a higher value can mix languages into a reply."],
-  frequency: ["Frequency penalty",
-    "Subtracted from the logit of each token once for each time that it is already in the reply (the prompt does not count). 0: off. Range -2 to 2.",
-    "Use the model card's value."],
-  repetition: ["Repetition penalty",
-    "For each token of the prompt and the reply, divides a positive logit by this value and multiplies a negative logit by it. 1: off. Above 1, the model repeats less.",
-    "Use the model card's value. It counts the prompt too: with a long prompt it makes almost every common token less likely."],
-  penwin: ["Penalty window",
-    "The presence, frequency and repetition penalties count only the last this many tokens of the reply. Whole reply (the left end of the slider): they count the whole reply, as in vLLM and SGLang. llama.cpp counts the last 64 tokens by default. A request's own penalty_window takes the place of this value.",
-    "Over a long reply, penalties that count the whole reply grow until most common words are penalized, and the model can start to list rare words without end. A window keeps the penalty on recent repetition only. In seventy's tests with Qwen4-35B-A3B, 64 ended such word lists soonest, kept repeat loops as rare as the whole reply did, and did not change exact copies of code."],
-  thinkbudget: ["Thinking budget",
-    "When the thinking of a reply reaches this many tokens, the engine ends it: it adds a short sentence and the end tag of the thinking, and the model goes on with its answer or tool call. Off (the left end of the slider): no limit. A request's own thinking_budget takes the place of this value. Only chat requests with thinking on use it.",
-    "It stops thinking that repeats one sentence without end. Set it above the longest thinking that your work needs: in seventy's agent tests with Qwen4-35B-A3B, the thinking of normal replies stayed below 12,000 tokens, so 16,384 is a safe start."],
-  maxtok: ["Default reply limit",
-    "The most tokens of a reply when a request does not give max_tokens. No limit (the left end of the slider): a reply can go on until the context is full.",
-    "Set a limit if your apps do not send max_tokens and you want to stop replies that run on, for example 8192."],
-  entries: ["Prefix cache entries",
-    "How many earlier prompts (with their replies) the prefix cache keeps for each stream, besides the prompts that run now. A new request that starts with one of them reads it from the cache instead of computing it again.",
-    "Each entry takes one state slot of GPU memory (as a stream does). More entries help when many different long prompts come back often; fewer leave a bigger KV cache. Automatic (the left end of the slider): 3 for each stream, fewer (down to 1) when they would take more than a tenth of the memory and the prefix cache in host memory is on, or when they leave no room for the KV cache; fewer than 1 only when even that leaves no room."],
-  hostcache: ["Prefix cache in host memory",
-    "Prompts that the prefix cache must take off the GPUs (when the KV cache is full, or when there are more conversations than saved prompts) move to the computer's RAM instead of being dropped, and so does a stream that has to wait for memory. When the conversation comes back, the GPU copies its prompt back in a fraction of a second instead of reading it again, which takes minutes for long prompts.",
-    "It starts at a quarter of the RAM that is free. The engine locks this RAM while it runs, so other programs cannot use it."],
-  ctk: ["More chat template options",
-    "Options for the model's chat template in every request, as a JSON object, when the model's template reads them. For example {\"reasoning_effort\": \"medium\"}: Qwen3.8 templates take xhigh (their default), medium or low. For models with a Reasoning effort field above, set the effort there. Thinking by default and the thinking of earlier turns are set above.",
-    "None sends no options. A request's own chat_template_kwargs take the place of these. Choose None if you are not sure."],
-  profile: ["Expert profile",
-    "With experts in host memory, the experts that the model uses most stay on the GPU. The profile says which ones those are. Built-in profile: the profile built into seventy for the model (Inkling 2 Mini, Qwen3.8-Flash-Next and its Coder). The other models have none: Expert number order keeps the experts with the lowest numbers on the GPU.",
-    "My profile file: the path of a profile file with your own counts (select Check). The engine adds the counts of each run to the file when it stops, so the profile learns from your own prompts."],
-  expertcache: ["GPU expert cache",
-    "With CPU computes the host experts, the GPU's share of the experts can be a cache of the experts that the last tokens used. The GPU computes the experts of the cache with the CPU's numerics, and the computer's RAM keeps a copy of each of them, so decoding is faster. Automatic: on where prompts of every size measured as fast as without the cache. Replies repeat at one setting; On and Off can differ where two tokens are almost tied. When the free RAM cannot hold the copies, the engine starts without the cache and says so.",
-    "Measured on one V100, prompt speed with the cache against without at 2K / 32K / 128K / 240K tokens, and decoding: Mistral 5 Nano (Mistral's checkpoint, 60 % of the experts in host memory) +20.6 / +34.6 / +39.1 / +13.5 %, decoding +76 to +110 %, RAM 44.6 instead of 26.8 GiB: Automatic on. Inkling 2 Mini UD-IQ2_XXS (50 %) -0.1 / -0.3 / 0.0 / 0.0 %, decoding +26 to +58 %: on. Inkling 2 Mini NVFP4 -0.1 / -0.1 / -0.4 / -0.3 %, decoding +18 to +37 %: off. Qwen4-35B-A3B NVFP4 +1.0 / -0.6 / -0.6 / +0.5 %, decoding +63 to +76 %: off. Qwen4-35B-A3B Q4_K_M +0.6 / -1.0 / -0.8 / -0.1 %, decoding +28 to +58 %: off. MiniCPM5 Q4_K_M +3.6 / -1.1 / -0.1 / -0.2 %, decoding +45 to +67 %: off. On is worth it when decoding speed matters more than up to 1.1 % of prompt speed."],
-  prefetch: ["Expert prefetch",
-    "With experts in host memory, a decoding step copies each host expert that it needs over PCIe before it computes it. With prefetch, each MoE layer predicts the experts of the layer two layers later (that layer's router on its own input) and copies the most likely host experts into spare GPU slots on a side stream, while the layers in between compute. A step uses a copy only when it is complete and needed; it never waits for one. Each step gives the same bits as without prefetch. With Repeatable replies, the replies are also the same. Without it, the engine selects plain or verify steps by their measured times; this selection can change, and then a reply can change.",
-    "The spare slots come from the expert cache (no extra GPU memory), so fewer experts stay cached between steps. Steps of up to 16 rows only. Decoding with prefetch 2 against off, with MTP, 2K to 240K tokens of context, 25 or 50 % of the experts in host memory: Qwen4-35B-A3B NVFP4 on one V100, 1.7 % slower to 1.9 % faster (75 %: 5 % slower to 1.3 % faster); Qwen4-35B-A3B UD-Q4_K_XL (GGUF) on one V100, 5 to 11 % slower; Qwen3.8 Flash-Next NVFP4 on four V100s, 9 to 19 % slower. Thus off by default."],
-  images: ["Images per request",
-    "The most images that one request can contain. Each image adds hundreds to thousands of prompt tokens.",
-    "0 refuses requests with images."],
-  videos: ["Videos per request",
-    "The most videos that one request can contain. A video is many frames, so it uses many tokens.",
-    "0 refuses requests with videos."],
-  pixels: ["Largest image",
-    "Larger images are made smaller to this number of pixels before the model sees them (1,000,000 pixels is about 1000 × 1000). Fewer pixels give fewer tokens and faster answers, but less detail.",
-    "The engine keeps memory free to read the largest image: for Qwen models about 0.06 GiB per million pixels on one GPU (about 1 GiB at their limit of 16.8 million). A smaller limit, for example 4,000,000, gives that memory to the KV cache. Model limit (the right end) uses the model's own limit."],
-  name: ["Served model name",
-    "The name that programs put in the \"model\" field of their API requests. It starts as the name of the selected model; change it if your programs ask for another name.",
-    "Set a short name if your apps expect one, for example qwen3.8-27b."],
-  graphs: ["CUDA graphs",
-    "The engine records the GPU work of a decoding step once and then replays it, which removes most of the CPU work for each token. Decoding is much faster with it.",
-    "Turn it off only to look for a problem: the engine then starts a little sooner, but decodes much more slowly."],
-  prefix: ["Prefix cache",
-    "Keeps recent prompts with their replies. A new request that starts with all of a saved prompt (for example the next turn of the same chat) skips reading that part again, so its reply starts much sooner. A new chat with the same system prompt but a different first message does not reuse it: the engine reads the whole prompt again.",
-    "It keeps up to 3 more states for each stream in GPU memory. Turn it off for a bigger KV cache if every prompt is different."],
-  model: ["Model", "The model to serve. The list has the models of this machine (Models page); a model that seventy cannot serve says why and cannot be chosen."],
-  draft: ["Drafter", "A drafter guesses several tokens ahead; the model checks all the guesses in one step and keeps the ones that it agrees with, so a step can make several tokens. It never changes the answers.",
-    "The model's own MTP layer needs no download. A DFlash2 or DSpark drafter is a small model of its own (Models page). None: each step makes one token for each stream."],
-  gpus: ["GPUs", "The GPUs that the model is split over (tensor parallel). More GPUs give more memory for conversations and faster replies.",
-    "A model runs only on the GPU counts that its layers split over; the note under the GPUs lists them."],
-  host: ["Listen on", "Who can reach the API port. This machine only: programs on this machine. The network: every machine that reaches this one; set an API key then. In a container, the port that docker run -p publishes decides it."],
-  port: ["API port", "The port of the OpenAI-compatible API (for example http://this-machine:8000/v1)."],
-  apikey: ["API key", "With a key, only programs that send it (Authorization: Bearer KEY) can use the API. The panel passes the key to the engine in its environment, never on the command line."],
-  sampmode: ["Sampling values", "How the engine picks each token of a reply. The model's values come from its generation_config.json or its model card. My values: the sliders below, for every request that does not send its own."],
-  thinking: ["Thinking by default", "When it is on, the model writes out its reasoning before the answer: better answers to hard questions, more tokens and time.",
-    "Each request can still turn it on or off (chat_template_kwargs: enable_thinking)."],
+  maxlen: ["Maximum context per request", "The longest conversation one request can have, prompt and reply together."],
+  seqs: ["Concurrent streams", "How many requests the engine works on at the same time, while other requests wait."],
+  util: ["GPU memory budget", "The share of each GPU's memory that seventy may use. Lower it only when another program needs these GPUs."],
+  prefill: ["Prompt tokens per step", "How much of a new prompt the engine reads in one step. Larger values read long prompts faster."],
+  ngram: ["N-gram table", "Where the large table of Qwen4 and Flash-Next models stays: host memory is the fastest, the file needs the least memory."],
+  kv: ["KV cache format", "How the engine stores the memory of each conversation. The 8-bit formats hold about twice the tokens of FP16."],
+  think: ["Thinking by default", "When it is on, the model thinks before it answers. A request can still turn it on or off."],
+  effort: ["Reasoning effort", "How much the model thinks before it answers, when a request does not say."],
+  loop: ["Loop passes", "Runs the middle layers of the model more than once for each token, for hard problems."],
+  preserve: ["Keep the thinking of earlier turns", "Keeps the model's earlier thinking in the conversation, so that agents get faster turns."],
+  mtp: ["Draft tokens per step", "How many tokens the model's MTP layer guesses ahead in each step."],
+  mtpexperts: ["Experts of the MTP layer", "2-bit stores the experts of the MTP layer in less GPU memory."],
+  q8: ["Dense weights in 8-bit blocks", "Stores the 16-bit weights in 8-bit blocks, in half the GPU memory."],
+  nanofp8: ["Nano's 16-bit weights in FP8", "Stores the 16-bit weights of Mistral 5 Nano in FP8, in about 1.3 GB less GPU memory."],
+  mxfp8rows: ["MXFP8 weights with one scale per row", "Uses one scale for each row of the MXFP8 weights instead of one for each 32 values."],
+  repeatable: ["Repeatable replies", "A seeded or greedy request gets the same reply whatever else runs, a little slower."],
+  int8: ["GGUF products with 8-bit activations", "Rounds the inputs of the GGUF experts to 8 bits, which is faster for some models."],
+  yarn: ["Longer context with YaRN", "Lets the model read contexts longer than its own limit."],
+  reserve: ["Activation reserve", "The GPU memory that the engine keeps free for its largest step."],
+  temperature: ["Temperature", "Lower values pick the most likely tokens more often. 0 always picks the most likely token."],
+  topp: ["Top-p", "Picks only from the most likely tokens whose chances add up to this value."],
+  topk: ["Top-k", "Picks only from this many of the most likely tokens."],
+  minp: ["Min-p", "Drops the tokens that are much less likely than the most likely one."],
+  presence: ["Presence penalty", "Makes words that are already in the reply less likely. Higher values stop endless repeats."],
+  frequency: ["Frequency penalty", "Makes a word less likely each time that it repeats in the reply."],
+  repetition: ["Repetition penalty", "Makes the words of the prompt and the reply less likely to repeat. 1 is off."],
+  penwin: ["Penalty window", "The penalties count only the last this many tokens of the reply."],
+  thinkbudget: ["Thinking budget", "Ends the model's thinking after this many tokens, and the model then answers."],
+  maxtok: ["Default reply limit", "The longest reply when a request does not set its own limit."],
+  entries: ["Saved prompts per stream", "How many earlier prompts the prefix cache keeps for each stream."],
+  hostcache: ["Prefix cache in host memory", "Keeps saved prompts in host memory, so that long conversations come back fast."],
+  ctk: ["More chat template options", "Extra options for the model's chat template, as a JSON object, for every request."],
+  profile: ["Expert profile", "Tells the engine which experts the model uses most, so that those stay on the GPU."],
+  expertcache: ["GPU expert cache", "Keeps the experts that the last tokens used on the GPU, for faster decoding."],
+  prefetch: ["Expert prefetch", "Copies the experts that the next layers will likely need to the GPU ahead of time."],
+  images: ["Images per request", "The most images that one request can contain."],
+  videos: ["Videos per request", "The most videos that one request can contain."],
+  pixels: ["Largest image", "Larger images are made smaller to this many pixels before the model reads them."],
+  name: ["Served model name", "The model name that programs send in their API requests."],
+  graphs: ["CUDA graphs", "Makes decoding much faster: turn it off only to look for a problem."],
+  prefix: ["Prefix cache", "Keeps recent prompts, so that the next turn of a conversation starts sooner."],
+  model: ["Model", "The model to serve, from the models on this machine."],
+  draft: ["Drafter", "A drafter guesses tokens ahead, so that each step can make several tokens."],
+  gpus: ["GPUs", "The GPUs that the model runs on: more GPUs give more memory and faster replies."],
+  host: ["Listen on", "Who can reach the API: this machine only, or every machine on the network."],
+  port: ["API port", "The port of the API."],
+  apikey: ["API key", "With a key, only programs that send it can use the API."],
+  sampmode: ["Sampling values", "How the engine picks each token of a reply, when a request does not send its own values."],
+  thinking: ["Thinking", "How the model thinks before it answers, when a request does not say."],
+  offload: ["Experts in host memory", "Keeps this share of the experts in host memory, so that the model fits on fewer GPUs."],
+  disk: ["Experts on disk", "Reads this share of the experts from the disk when needed, for models larger than the RAM."],
+  visionprec: ["Vision tower precision", "FP32 reads images more exactly, but takes 3 to 5 times as long."],
+  cpuexperts: ["CPU computes the host experts", "The CPU computes the experts that stay in host memory, which makes decoding faster."],
 });
 TIPS.sampling = TIPS.sampmode;
-TIP_MAKERS.vision = () => {
-  const m = curModel(), d = (m && m.details) || {};
-  if (m && !d.vision) return ["Vision tower", "This model has no vision tower: it reads text only, so this option does nothing."];
-  const n = Math.max(1, S().gpus.length);
-  const size = d.vision_bytes ? ` For this model it is about ${fmt.gib(d.vision_bytes)}${n > 1 ? `, ${fmt.gib(d.vision_bytes / n)} on each of the ${n} GPUs` : ""}.` : "";
-  return ["Vision tower", `The part of the model that reads images${d.video === false ? "" : " and videos"}. Turn it off to run the model as text only: the memory of its weights goes to the KV cache instead.` + size,
-    "This helps most on a single GPU, where every gigabyte counts. Requests with images or videos are then refused."];
-};
-TIPS.visionprec = ["Vision tower precision",
-  "How the vision tower computes. FP16 (the default) multiplies in FP16 and adds in FP32: Mistral 5 Nano's image embeddings are 1.7 to 3.2 % off an exact FP32 tower on photos and charts, closer than Mistral's own BF16 numerics (7.2 to 8.1 % off). FP32 does all of it in FP32: 0.02 % off, and the output on 1 to 4 GPUs is within 0.02 % of each other (FP16: 0.6 to 2.4 % apart). A reply can still change with the GPU count where two tokens are almost tied, as with text prompts: the model's own sums run in another order.",
-  "FP32 takes 3 to 5 times as long to read an image (one V100: 0.54 s instead of 0.12 s for a 0.3-megapixel photo, 7.2 s instead of 1.4 s for the largest image, 1540 × 1540; three V100s: 3.0 s instead of 0.9 s for that image) and up to 0.4 GiB more memory per GPU while it reads one (0.08 GiB on 4 GPUs). A Q8_0 vision projector file (ggml-org's) takes twice the memory in FP32: 6.6 GB instead of 3.3 GB, divided over the GPUs. Mistral 5 Nano only."];
+TIPS.vision = ["Vision tower", "The part of the model that reads images: off gives its memory to conversations."];
 /* Why the vision tower precision FP32 does not apply to settings s of the model with details d (--vision-precision
    fp32: the families of details.vision_precisions), or null. */
 function visionPrecisionBlock(s, d) {
@@ -184,39 +86,14 @@ function visionPrecisionBlock(s, d) {
   if (!s.vision) return "On with the vision tower (above).";
   return null;
 }
-TIPS.cpuexperts = ["CPU computes the host experts",
-  "With experts in host memory, the GPU copies each expert that a token needs from RAM over PCIe. With this switch on, the CPU computes those experts in RAM while the GPU computes the experts in its own memory. Only in decoding steps: prompt steps still read the experts over PCIe. The CPU uses the weights and number formats of the GPU's kernels; only the order of the sums differs, which can change a reply where two tokens are almost tied.",
-  "Measured on one V100 and two 8-core Xeon Gold 6244 (28 GB/s of memory bandwidth), one stream, all experts in host memory (100 %, --expert-offload 1): Mistral 5 Nano UD-IQ2_XXS 32 to 33 tok/s with the switch on, 21 with it off. With a smaller share, the experts on the GPU of a Nano GGUF build are a cache of the experts that the last tokens used. Other programs that use the CPU make decoding slower. GGUF builds of Mistral 5 Nano, Qwen4-35B-A3B, MiniCPM5 and Inkling 2, NVFP4 checkpoints of Qwen4-35B-A3B and Inkling 2, and Mistral's checkpoint of Mistral 5 Nano. On several GPUs the engine of each GPU computes its own experts on its own share of the CPU cores.",
-  "The CPU takes a layer only when the CPU kernels have its expert types and the GPU reads them as stored. Layers with other types stay on the GPU path; the note under the switch names the types of the selected build. A build with no such layer cannot use the switch."];
-TIP_MAKERS.maxlen = () => {
-  const m = curModel(), d = (m && m.details) || {};
-  const [title, what, memory] = TIPS.maxlen;
-  if (!m) return TIPS.maxlen;
-  const own = d.max_context || 262144, p = START.plan;
-  const where = d.max_context_yarn ? "with the YaRN of its configuration" : "natively";
-  const limit = own >= MILLION_CONTEXT ? `This model reads ${fmt.int(own)} tokens ${where} (Model limit).`
-    : `This model reads ${fmt.int(own)} tokens ${where} (Model limit). 1M with YaRN sets YaRN to ${+(MILLION_CONTEXT / own).toFixed(2)} times, for ${fmt.int(MILLION_CONTEXT)} tokens.`;
-  const kv = p && p.kv_tokens ? ` With these settings the KV cache holds ${fmt.int(p.kv_tokens)} tokens: one request at the full context needs ${fmt.int(p.max_model_len)}.` : "";
-  return [title, what, limit + kv, memory];
-};
-TIP_MAKERS.offload = () => {
-  const m = curModel(), d = (m && m.details) || {};
-  if (!d.offload) return ["Experts in host memory", d.moe
-    ? "This model's experts cannot stay in host memory, so this option does nothing."
-    : "Only mixture-of-experts models have experts. This model is dense, so this option does nothing."];
-  return ["Experts in host memory",
-    "A mixture-of-experts model uses only a few of its experts for each token. This keeps that share of each GPU's experts in the computer's RAM instead of GPU memory: the least used ones by the model's expert profile, or the ones with the highest numbers for a model without one. The GPU memory it frees goes to the KV cache, or lets the model run on GPUs that are too small for it. It works for experts in every format: NVFP4, MXFP4, FP8, BF16, FP16 and GGUF (also with GGUF products with 8-bit activations); the answers are the same as with all experts on the GPU.",
-    "When a token needs an expert that is in RAM, the GPU copies it first, so decoding gets slower as the share grows (Flash-Next on 4 GPUs with MTP: about 141 tok/s at 0 %, 128 at 10 %, 110 at 25 %). Use the smallest share that fits."];
-};
-
 /* Why the CPU cannot compute the experts in host memory with settings s of the model with details d (--expert-compute
    cpu), or null when it can. */
 function cpuExpertsBlock(s, d) {
   if (!d.moe) return "This model is dense: it has no experts.";
-  if (!d.cpu_experts_family) return "Mistral 5 Nano, Qwen4-35B-A3B, MiniCPM5 and Inkling 2 have this option; this model does not.";
-  if (!d.cpu_experts) return "Only GGUF builds and NVFP4 or MXFP4 checkpoints of this model have this option (with other checkpoints the experts would be twice in RAM).";
+  if (!d.cpu_experts_family) return "This model does not have this option.";
+  if (!d.cpu_experts) return "Only GGUF builds and NVFP4 or MXFP4 checkpoints of this model have this option.";
   const layers = d.cpu_expert_layers;
-  if (layers && !layers.cpu) return `The experts of this build are ${listJoin(layers.refused)}: the CPU kernels do not take them, so they stay on the GPU path.`;
+  if (layers && !layers.cpu) return `The CPU cannot compute the ${listJoin(layers.refused)} experts of this build.`;
   if (!(START.inv && START.inv.cpu_experts)) return "This CPU does not have AVX2, FMA, F16C and BMI2.";
   if (!(s.expert_offload > 0)) return "On with experts in host memory (above).";
   return null;
@@ -255,19 +132,12 @@ function expertCacheBlock(s, d) {
 /* Why Experts on disk does not apply to settings s of the model with details d (--expert-disk), or null. */
 function diskBlock(s, d) {
   if (!d.expert_disk_family) return "Only the mixture-of-experts models of Qwen, MiniCPM5, Mistral 5 Nano and Inkling 2 have this option.";
-  if (d.expert_disk_types && d.expert_disk_types.length) return `The ${listJoin(d.expert_disk_types)} experts of this build load converted, and this option reads the experts from the model files as stored.`;
-  if (!d.expert_disk && d.expert_disk_csf) return "This checkpoint keeps the block scales of its NVFP4 experts CSF-coded, and this option reads the experts from the model files as stored.";
+  if (d.expert_disk_types && d.expert_disk_types.length) return `This option cannot read the ${listJoin(d.expert_disk_types)} experts of this build from its files.`;
+  if (!d.expert_disk && d.expert_disk_csf) return "This option cannot read the experts of this checkpoint from its files.";
   if (!d.expert_disk) return d.expert_disk_nvfp4 ? `Only GGUF builds and ${d.expert_disk_nvfp4} checkpoints of this model have this option.` : "Only the GGUF builds of this model have this option.";
   if (!(s.expert_offload > 0)) return "On with experts in host memory (above).";
   return null;
 }
-TIP_MAKERS.disk = () => {
-  const p = START.plan || {}, s = S();
-  const now = s.expert_disk > 0 && p.disk_experts ? ` With these settings: ${fmt.gib(p.host_experts)} of experts in RAM (${fmt.gib(p.host_staging)} of it the buffer of one layer), ${fmt.gib(p.disk_experts)} read from the model files.` : "";
-  return ["Experts on disk",
-    "For models larger than the computer's RAM. Of the experts in host memory (above), this share stays in the model files: the RAM keeps the rest, the most used first, and a buffer of one layer. When a token needs an expert that is not in RAM, seventy reads it from the disk, without the page cache and without writing to the disk. The replies are the same as with all of these experts in RAM. When the CPU computes the experts in host memory (above), it reads them from the buffer of the layer; Mistral 5 Nano then keeps its whole GPU share of the experts on the GPU, without the GPU expert pool." + now,
-    "Decoding is as fast as the disk reads the experts: an NVMe SSD reads several GB/s, a SATA SSD about 0.5 GB/s (two SATA SSDs in RAID 1 read 0.70 to 0.78 GB/s with several reads in flight, measured). Prompt steps read every expert of a layer that is not in RAM. Use the smallest share that fits the RAM; keep the model on a local SSD, not on a network share."];
-};
 
 /* Why expert prefetch does not apply to settings s of the model with details d, or null. */
 function prefetchBlock(s, d) {
@@ -285,14 +155,8 @@ function int8Block(s, d) {
 }
 const NANO_FP8_NA = "Only Mistral's checkpoint of Mistral 5 Nano has 16-bit weights with FP8 scales.";
 function nanoFp8Block(s, d) { return d.fp8_masters ? null : NANO_FP8_NA; }
-const MXFP8_NA = "Only checkpoints with MXFP8 weights (for example Qwen3.8 Flash-Next) have this option.";
+const MXFP8_NA = "Only checkpoints with MXFP8 weights have this option.";
 function mxfp8Block(s, d) { return d.mxfp8_values ? null : MXFP8_NA; }
-/* The notes under the KV cache format: FP16; INT8; INT8 for a model whose default is INT8 per 32 (its measured
-   effect); INT8 per 32. */
-const KV_NOTES = ["The exact values; half the conversation memory of INT8.",
-  "Twice the conversation memory of FP16; a very small effect on answers.",
-  "Twice the conversation memory of FP16; each attention layer's output moves by about 1.4 to 1.7 %.",
-  "About 1.9 times the tokens of FP16 (4 % fewer than INT8); one scale per 32 values, so a few large values coarsen only their own group."];
 /* The pill labels of the KV cache formats. */
 const KV_LABELS = { int8: "INT8", int8g32: "INT8 per 32", fp16: "FP16" };
 
@@ -543,21 +407,17 @@ function streamSteps(most) {
   if (out[out.length - 1] !== most) out.push(most);
   return out;
 }
-/* A field: its head (label, tip, Guided tag), its control and its notes. opts.alts: the other texts that the first
-   note takes in other states of the page; they hold its room (hidden), so that no click changes the field's height. */
+/* A field: its head (label, tip, Guided tag) and its control. The page shows labels only: a text note of the field
+   (its state, or why it does not apply) is the last sentence of its help text. Warnings (opts.warn) and notes that are
+   elements (status lines, links) show under the control. */
 function fieldEl(f, ctl, note, opts = {}) {
-  const head = el("div", { class: "field-head" }, el("span", { class: "field-label", id: `lbl-${f.id}` }, f.label), f.tip ? tipButton(f.tip, f.label) : "");
+  const list = (Array.isArray(note) ? note : [note]).filter(Boolean);
+  const text = list.filter((n) => !(n instanceof Node));
+  const said = opts.warn ? "" : text.join(" ");
+  const head = el("div", { class: "field-head" }, el("span", { class: "field-label", id: `lbl-${f.id}` }, f.label), f.tip ? tipButton(f.tip, f.label, said) : "");
   if (opts.tag) head.append(opts.tag);
-  const list = Array.isArray(note) ? note : [note];
-  const make = (n, cls) => (n instanceof Node ? n : el("div", { class: "field-note" + (opts.warn ? " warn" : "") + cls }, n));
-  let notes = list.filter(Boolean).map((n) => make(n, ""));
-  if (opts.alts) {
-    const first = list[0] ? notes.shift() : el("div", { class: "field-note" });
-    const room = opts.alts.filter((t) => t && t !== list[0]).map((t) => make(t, " ghost"));
-    room.forEach((g) => g.setAttribute("aria-hidden", "true"));
-    notes = [el("div", { class: "note-stack" }, first, ...room), ...notes];
-  }
-  return el("div", { class: "field" + (opts.na ? " na" : "") + (f.wide ? " wide" : ""), "data-field": f.id }, head, ctl, ...notes);
+  const shown = [...(opts.warn ? text.map((n) => el("div", { class: "field-note warn" }, n)) : []), ...list.filter((n) => n instanceof Node)];
+  return el("div", { class: "field" + (opts.na ? " na" : "") + (f.wide ? " wide" : ""), "data-field": f.id }, head, ctl, ...shown);
 }
 const fmtInt = (v) => fmt.int(v);
 const fmtNum = (d) => (v) => (+v).toFixed(d);
@@ -574,9 +434,7 @@ const FIELDS = [
     const sel = el("select", { "aria-labelledby": "lbl-model", "data-key": "model" }, ...list.map((m) => el("option", { value: m.path, selected: m.path === s.model ? true : null, disabled: !m.ok || null },
       `${m.name.split("/").pop()}${m.size ? `, ${fmt.gb(m.size)}` : ""}${m.ok ? "" : ": cannot serve"}`)));
     sel.addEventListener("change", () => { setModel(sel.value); renderStart(); schedulePlan(); });
-    const m = curModel(), d = (m && m.details) || {};
-    const facts = m ? [d.family_name, `${d.layers} layers`, aboutTarget(d).replace(/\.$/, "")].filter(Boolean).join(", ") + "." : "";
-    return [sel, [facts, el("a", { class: "field-note link", href: "#models/installed" }, "More models on the Models page")]];
+    return [sel, el("a", { class: "field-note link", href: "#models/installed" }, "More models")];
   } },
   { id: "draft_model", g: "model", label: "Drafter", tip: "draft", render(s, d, set) {
     const m = curModel();
@@ -588,59 +446,47 @@ const FIELDS = [
     const label = (v, t) => (names.get(t) > 1 && v !== "mtp" ? `${t} (${modelName(v).split("/").pop()})` : t);
     opts.push(["", "None"]);
     const ctl = pillsEl(opts.map(([v, t]) => [v, label(v, t)]), s.draft_model || "", (v) => set("draft_model", v || null), "Drafter", { "data-key": "draft_model" });
-    const noteOf = (v) => {
-      const dr = drafters().find((x) => x.path === v);
-      const method = dr && dr.details ? dr.details.method : null;
-      return v === "mtp" ? `The model's ${d.mtp_name || "MTP layer"} drafts the tokens${d.mtp_tokens_fixed && d.mtp_tokens ? ` (${d.mtp_tokens} per step)` : ""}; no download.`
-        : v ? `The ${drafterLabel(dr && dr.details)} drafts the tokens.${method === "DSpark" ? " It gives a confidence for each draft, and the engine checks only as many as pay off." : ""}${dr && dr.details && dr.details.note ? " " + dr.details.note : ""}`
-          : "Each step makes one token for each stream.";
-    };
-    const others = drafters().filter((x) => x.ok && !fitsTarget(x, m)).length;
-    return [ctl, [noteOf(s.draft_model), others ? `${others} other drafter${others > 1 ? "s" : ""} on this machine fit${others > 1 ? "" : "s"} other models.` : ""],
-      { alts: opts.map(([v]) => noteOf(v)) }];
+    return [ctl];
   } },
   { id: "mtp_tokens", g: "model", label: "Draft tokens per step", tip: "mtp", render(s, d, set) {
     const why = mtpTokensBlock(s, d);
     return [sliderEl({ key: "mtp_tokens", label: "Draft tokens per step", min: 1, max: 7, value: why ? d.mtp_tokens ?? 4 : s.mtp_tokens ?? d.mtp_tokens ?? 4, disabled: !!why,
       onInput: (v, live) => set("mtp_tokens", v === (d.mtp_tokens ?? null) ? null : v, live) }),
-    why || `The model's own count: ${d.mtp_tokens ?? 4}.`, { na: !!why, alts: [mtpTokensBlock({ ...s, draft_model: null }, d), `The model's own count: ${d.mtp_tokens ?? 4}.`] }];
+    why || `The model's own count is ${d.mtp_tokens ?? 4}.`, { na: !!why }];
   } },
   { id: "mtp_experts", g: "model", label: "Experts of the MTP layer", tip: "mtpexperts", render(s, d, set) {
     const why = mtpExpertsBlock(s, d);
     return [pillsEl([["model", "As in the model file"], ["q2_0", "2-bit (Q2_0)", why]], why ? "model" : s.mtp_experts, (v) => set("mtp_experts", v), "Experts of the MTP layer", { "data-key": "mtp_experts" }),
-      why || (s.mtp_experts === "q2_0" ? "The MTP layer's experts take about a quarter of the memory of 8 bits." : "The MTP layer's experts load as the file stores them."),
-    { na: !!why, alts: [mtpExpertsBlock({ ...s, draft_model: null }, d), "The MTP layer's experts take about a quarter of the memory of 8 bits.", "The MTP layer's experts load as the file stores them."] }];
+      why || "", { na: !!why }];
   } },
   { id: "loop_passes", g: "model", label: "Loop passes", tip: "loop", render(s, d, set) {
     const a = modelAdapter(), ok = !!(a && a.installed);
     const opts = [[1, "Off"], ...[2, 3, 4].map((n) => [n, String(n), a && a.max_passes && n > a.max_passes ? `The adapter takes at most ${a.max_passes} passes.` : null])];
     const ctl = pillsEl(opts, ok ? s.loop_passes : 1, (v) => setValues({ loop_passes: v, loop_adapter: v > 1 ? a.path : null }), "Loop passes", { "data-key": "loop_passes" });
-    const m = curModel();
-    const other = ok && a.base && m && !`${m.name} ${m.path}`.toLowerCase().includes(a.base.toLowerCase());
-    const note = ok ? `Adapter ${a.repo}${a.passes ? `; its own count is ${a.passes} passes` : ""}.${other ? ` It was trained for ${a.base}; with this model the results can differ.` : ""}`
-      : a ? el("div", { class: "field-note" }, "Download the loop adapter on the Models page to use it. ", el("a", { href: "#models/recommended/qwen" }, "Open the Qwen models"))
+    const note = ok ? (a.passes ? `The adapter's own count is ${a.passes} passes.` : "")
+      : a ? el("a", { class: "field-note link", href: "#models/recommended/qwen" }, "Get the loop adapter")
         : START.readErrors.catalog ? el("div", { class: "field-note bad-ink" }, `The catalog of loop adapters cannot be read: ${START.readErrors.catalog}`) : "Only models with a loop adapter have loop passes.";
     return [ctl, note, { na: !ok }];
   } },
   { id: "dense_q8", g: "model", label: "Dense weights in 8-bit blocks", tip: "q8", render(s, d, set) {
     const gguf = d.weights === "gguf";
     return [switchEl({ "aria-labelledby": "lbl-dense_q8", "data-key": "dense_q8", disabled: gguf || null }, s.dense_q8 && !gguf, (v) => set("dense_q8", v)),
-      gguf ? "GGUF weights are already in blocks." : "Half the memory of the BF16 projections; answers are not exact.", { na: gguf }];
+      gguf ? "GGUF weights are already in blocks." : "", { na: gguf }];
   } },
   { id: "gguf_int8", g: "model", label: "GGUF products with 8-bit activations", tip: "int8", render(s, d, set) {
     const why = int8Block(s, d);
     return [switchEl({ "aria-labelledby": "lbl-gguf_int8", "data-key": "gguf_int8", disabled: why ? true : null }, s.gguf_int8 && !why, (v) => set("gguf_int8", v)),
-      why || "Faster on some shapes; answers are not exact.", { na: !!why, alts: ["Only GGUF models have this option.", "Faster on some shapes; answers are not exact."] }];
+      why || "", { na: !!why }];
   } },
   { id: "nano_fp8", g: "model", label: "Nano's 16-bit weights in FP8", tip: "nanofp8", render(s, d, set) {
-    const why = nanoFp8Block(s, d), on = "About 1.3 GB less GPU memory; answers are not exact.";
+    const why = nanoFp8Block(s, d);
     return [switchEl({ "aria-labelledby": "lbl-nano_fp8", "data-key": "nano_fp8", disabled: why ? true : null }, s.nano_fp8 && !why, (v) => set("nano_fp8", v)),
-      why || (s.nano_fp8 ? on : "The 16-bit weights stay as stored: exact."), { na: !!why, alts: [NANO_FP8_NA, on, "The 16-bit weights stay as stored: exact."] }];
+      why || "", { na: !!why }];
   } },
   { id: "mxfp8_rows", g: "model", label: "MXFP8 weights with one scale per row", tip: "mxfp8rows", render(s, d, set) {
-    const why = mxfp8Block(s, d), on = "One scale per row; answers are not exact.";
+    const why = mxfp8Block(s, d);
     return [switchEl({ "aria-labelledby": "lbl-mxfp8_rows", "data-key": "mxfp8_rows", disabled: why ? true : null }, s.mxfp8_rows && !why, (v) => set("mxfp8_rows", v)),
-      why || (s.mxfp8_rows ? on : "One scale per 32 values, as stored: exact."), { na: !!why, alts: [MXFP8_NA, on, "One scale per 32 values, as stored: exact."] }];
+      why || "", { na: !!why }];
   } },
   { id: "ngram_table", g: "model", label: "N-gram table", tip: "ngram", render(s, d, set) {
     const has = (d.streams || 1) > 1;
@@ -672,57 +518,36 @@ const FIELDS = [
     const ok = d.kv_dtypes || ["int8", "fp16"];
     const why = `This model runs only with the ${ok.map((x) => KV_LABELS[x] || x).join(" or ")} KV cache.`;
     return [pillsEl(Object.entries(KV_LABELS).map(([v, t]) => [v, t, ok.includes(v) ? null : why]), s.kv_cache_dtype, (v) => set("kv_cache_dtype", v), "KV cache format", { "data-key": "kv_cache_dtype" }),
-      ok.length < 2 ? why : s.kv_cache_dtype === "fp16" ? KV_NOTES[0] : s.kv_cache_dtype === "int8g32" ? KV_NOTES[3] : d.kv_default === "int8g32" ? KV_NOTES[2] : KV_NOTES[1],
-      { alts: KV_NOTES }];
+      ""];
   } },
   { id: "expert_offload", g: "gpus", label: "Experts in host memory", tip: "offload", render(s, d, set) {
     const ok = !!d.offload;
     const ctl = sliderEl({ key: "offload", label: "Experts in host memory", min: 0, max: 100, step: 5, value: Math.round((s.expert_offload || 0) * 100), ends: { min: "None" }, format: (v) => `${v} %`, disabled: !ok,
       onInput: (v, live) => set("expert_offload", (v || 0) / 100, live) });
-    return [ctl, ok ? "The least used share of the experts stays in the computer's RAM; decoding gets slower as it grows." : d.moe ? "This model's experts cannot move to host memory." : "This model is dense: it has no experts.", { na: !ok }];
+    return [ctl, ok ? "" : d.moe ? "This model's experts cannot move to host memory." : "This model is dense: it has no experts.", { na: !ok }];
   } },
   { id: "expert_compute", g: "gpus", label: "CPU computes the host experts", tip: "cpuexperts", render(s, d, set) {
     const why = cpuExpertsBlock(s, d), layers = d.cpu_expert_layers;
-    const part = layers && layers.cpu < layers.moe ? ` It takes ${layers.cpu} of the ${layers.moe} expert layers of this build: the ${listJoin(layers.refused)} experts of the others stay on the GPU path.` : "";
-    const drafter = START.base && START.base.draft_model ? " Turning it on sets the automatic drafter to None: a verify"
-      + " step makes the CPU read about 2.3 times the experts of a plain step (Mistral 5 Nano with its MTP layer: 7"
-      + " to 35 % slower on one V100)." : "";
-    const ok = "In decoding steps the CPU computes the experts in host memory; prompt steps still read them over"
-      + " PCIe." + part + drafter;
-    const alts = [ok, ...[0, 0.5].map((x) => cpuExpertsBlock({ ...s, expert_offload: x }, d))];
+    const ok = START.base && START.base.draft_model ? "Turning it on sets the automatic drafter to None." : "";
     return [switchEl({ "aria-labelledby": "lbl-expert_compute", "data-key": "expert_compute", disabled: why ? true : null }, s.expert_compute === "cpu" && !why,
-      (v) => setCpuExperts(v, set)), why || ok, { na: !!why, alts }];
+      (v) => setCpuExperts(v, set)), why || ok, { na: !!why }];
   } },
   { id: "expert_cache", g: "gpus", label: "GPU expert cache", tip: "expertcache", render(s, d, set) {
-    const why = expertCacheBlock(s, d), v = why ? "auto" : s.expert_cache || "auto";
-    const autoOn = "Automatic: on for this model. The GPU computes the experts that the last tokens used; RAM keeps a copy of each.";
-    const autoOff = "Automatic: off for this model. On decodes faster; some prompt sizes measured up to 1.1 % slower.";
-    const words = {
-      auto: d.cpu_expert_layers && d.cpu_expert_layers.cache_auto ? autoOn : autoOff,
-      on: "On: the GPU computes the experts that the last tokens used, and RAM keeps a copy of each. Faster decoding.",
-      off: "Off: the GPU computes its share of the experts with its own kernels; no copies in RAM.",
-    };
+    const why = expertCacheBlock(s, d), v = why ? "auto" : s.expert_cache || "auto", layers = d.cpu_expert_layers;
     const pills = pillsEl([["auto", "Automatic"], ["on", "On", why], ["off", "Off", why]], v, (x) => set("expert_cache", x),
       "GPU expert cache", { "data-key": "expert_cache" });
-    return [pills, why || words[v], { na: !!why, alts: [words.on, words.off, autoOn, autoOff,
-      expertCacheBlock({ ...s, expert_compute: "gpu" }, d), expertCacheBlock({ ...s, expert_compute: "cpu", expert_disk: 0.5 }, d)] }];
+    return [pills, why || (v !== "auto" ? "" : layers && layers.cache_auto ? "Automatic is on for this model." : "Automatic is off for this model."), { na: !!why }];
   } },
   { id: "expert_disk", g: "gpus", label: "Experts on disk", tip: "disk", render(s, d, set) {
     const why = diskBlock(s, d), v = why ? 0 : s.expert_disk || 0;
     const opts = [[0, "Off"], [0.25, "25 %", why], [0.5, "50 %", why], [0.75, "75 %", why], [1, "All", why]];
-    const ok = v > 0 ? "This share of the experts in host memory stays in the model files and is read from the disk as used."
-      : "All experts in host memory stay in RAM.";
-    const alts = ["This share of the experts in host memory stays in the model files and is read from the disk as used.", "All experts in host memory stay in RAM.",
-      diskBlock({ ...s, expert_offload: 0 }, d)];
-    return [pillsEl(opts, v, (x) => set("expert_disk", x), "Experts on disk", { "data-key": "expert_disk" }), why || ok, { na: !!why, alts }];
+    return [pillsEl(opts, v, (x) => set("expert_disk", x), "Experts on disk", { "data-key": "expert_disk" }), why || "", { na: !!why }];
   } },
   { id: "expert_prefetch", g: "gpus", label: "Expert prefetch", tip: "prefetch", render(s, d, set) {
     const why = prefetchBlock(s, d), v = why ? 0 : s.expert_prefetch || 0;
-    const on = (n) => `Copies the ${n} host expert${n > 1 ? "s" : ""} per layer that the router predicts, ahead of each decoding step. Each step keeps its bits.`;
-    const off = "Off: each decoding step copies the host experts it needs when it needs them.";
     const pills = pillsEl([[0, "Off"], [1, "1"], [2, "2"], [4, "4"]].map(([x, t]) => [x, t, x && why ? why : null]), v, (x) => set("expert_prefetch", x),
       "Expert prefetch", { "data-key": "expert_prefetch" });
-    return [pills, why || (v ? on(v) : off), { na: !!why, alts: [off, on(1), on(2), on(4), prefetchBlock({ ...s, expert_offload: 0 }, d), prefetchBlock({ ...s, expert_offload: 0.5, expert_disk: 0.5 }, d)] }];
+    return [pills, why || "", { na: !!why }];
   } },
   { id: "expert_profile", g: "gpus", label: "Expert profile", tip: "profile", render(s, d) {
     const why = !d.offload ? "Only models whose experts can stay in host memory have a profile." : !(s.expert_offload > 0) ? "On with experts in host memory (above)." : null;
@@ -738,13 +563,10 @@ const FIELDS = [
     const input = el("input", { type: "text", class: "grow", value: (pc && pc.input) || s.expert_profile || "", placeholder: "/path/to/profile", spellcheck: "false", disabled: mine ? null : true, "aria-labelledby": "lbl-expert_profile", "data-key": "expert_profile" });
     input.addEventListener("input", () => { START.profileCheck = { input: input.value.trim(), state: "unchecked" }; setValue("expert_profile", null); });
     const check = el("button", { class: "btn small", type: "button", disabled: mine ? null : true, onclick: () => checkProfile(input.value.trim()) }, "Check");
-    const base = d.builtin_profile ? "The model's built-in profile. For your own counts, select My profile file and give its path."
-      : "This model has no built-in profile: the experts with the lowest numbers stay on the GPU. For the most used ones, select My profile file and give its path.";
-    const words = why || (!mine ? base : !pc || !pc.input ? `Type the path of your profile file, then select Check. ${own} is used until then.`
-      : pc.state === "unchecked" ? `Not checked yet: select Check. ${own} is used until then.` : pc.state === "checking" ? "Checking…" : pc.message);
-    const alts = ["On with experts in host memory (above).", base,
-      `Type the path of your profile file, then select Check. ${own} is used until then.`, `Not checked yet: select Check. ${own} is used until then.`];
-    return [el("div", { class: "stack tight" }, pills, el("div", { class: "row" }, input, check)), words, { na: !!why, warn: mine && pc && pc.state === "bad", alts }];
+    const status = mine && pc && ["checking", "ok", "bad"].includes(pc.state)
+      ? el("div", { class: "field-note" + (pc.state === "bad" ? " warn" : "") }, pc.state === "checking" ? "Checking…" : pc.message) : "";
+    const words = why || (mine && (!pc || !pc.input) ? `Type the path of your profile file, then select Check. ${own} is used until then.` : "");
+    return [el("div", { class: "stack tight" }, pills, el("div", { class: "row" }, input, check)), [words, status], { na: !!why }];
   } },
   { id: "activation_reserve", g: "gpus", label: "Activation reserve", tip: "reserve", render(s, d, set) {
     const hand = s.activation_reserve !== null && s.activation_reserve !== undefined;
@@ -753,8 +575,7 @@ const FIELDS = [
       (v) => set("activation_reserve", v === "hand" ? Math.max(0.25, Math.round(planned * 4) / 4) : null), "Activation reserve", { "data-key": "activation_reserve" });
     const extra = sliderEl({ key: "reserve", label: "Activation reserve in GiB", min: 0.25, max: 16, step: 0.25, value: hand ? s.activation_reserve : Math.max(0.25, Math.round(planned * 4) / 4), format: (v) => `${(+v).toFixed(2)} GiB`, disabled: !hand,
       onInput: (v, live) => set("activation_reserve", v, live) });
-    const notes = ["Less than the measured value gives more conversation memory, but a long prompt or a large image can then stop the engine.", "The engine measures what its largest step needs and keeps exactly that free."];
-    return [el("div", { class: "stack tight" }, ctl, extra), notes[hand ? 0 : 1], { alts: notes }];
+    return [el("div", { class: "stack tight" }, ctl, extra), hand ? "Less than the measured value can stop the engine on a long prompt or a large image." : ""];
   } },
   { id: "max_model_len", g: "conv", label: "Maximum context per request", tip: "maxlen", render(s, d, set) {
     const c = contextChoice(s, d);
@@ -766,13 +587,13 @@ const FIELDS = [
     c.pills.forEach(([, , blocked, tip], i) => { if (!blocked) ctl.children[i].title = tip; });
     const extra = sliderEl({ key: "maxlen", label: "Maximum context per request in tokens", min: 4096, max: c.top, step: 4096, value: s.max_model_len, ends: { max: "Model limit" }, format: fmtInt, disabled: c.value !== "hand",
       onInput: (v, live) => set("max_model_len", v, live) });
-    return [el("div", { class: "stack tight" }, ctl, extra), `The model's limit: ${fmt.int(c.top)} tokens.`];
+    return [el("div", { class: "stack tight" }, ctl, extra), `The model's limit is ${fmt.int(c.top)} tokens.`];
   } },
   { id: "yarn_factor", g: "conv", label: "Longer context with YaRN", tip: "yarn", render(s, d, set) {
     const why = d.yarn_problem ? cap(d.yarn_problem) + "." : null;
     return [sliderEl({ key: "yarn", label: "YaRN factor", min: 1, max: 8, step: 0.25, value: why ? null : s.yarn_factor, ends: { min: "Off" }, format: (v) => `${(+v).toFixed(2).replace(/\.?0+$/, "")} ×`, disabled: !!why,
       onInput: (v, live) => { set("yarn_factor", v, live); if (!live) renderStart(); } }),
-    why || (s.yarn_factor > 1 ? `Up to ${fmt.int(yarnTop(d, s.yarn_factor))} tokens.` : ""), { na: !!why, alts: [`Up to ${fmt.int(yarnTop(d, 8))} tokens.`] }];
+    why || (s.yarn_factor > 1 ? `Up to ${fmt.int(yarnTop(d, s.yarn_factor))} tokens.` : ""), { na: !!why }];
   } },
   { id: "max_num_seqs", g: "conv", label: "Concurrent streams", tip: "seqs", render(s, d, set) {
     const hand = s.max_num_seqs !== null && s.max_num_seqs !== undefined;
@@ -784,9 +605,7 @@ const FIELDS = [
     const most = Math.max(1, fits, now);
     const extra = sliderEl({ key: "seqs", label: "Concurrent streams", min: 1, max: most, values: streamSteps(most),
       value: now, disabled: !hand, onInput: (v, live) => set("max_num_seqs", Math.round(v), live) });
-    const auto = (n) => `The engine starts the most streams, up to ${AUTO_STREAMS}, that keep one request at the full context (when 2 or more do), else that leave a KV cache of at least ${fmt.int(AUTO_KV_TOKENS)} tokens on each GPU${n ? `: ${n} with these settings` : ""}.`;
-    const notes = ["Each stream keeps a state in GPU memory: more streams leave a smaller KV cache.", auto(planned)];
-    return [el("div", { class: "stack tight" }, ctl, extra), notes[hand ? 0 : 1], { alts: [notes[0], auto(AUTO_STREAMS)] }];
+    return [el("div", { class: "stack tight" }, ctl, extra), !hand && planned ? `Automatic starts ${planned} streams with these settings.` : ""];
   } },
   { id: "prefill_budget", g: "conv", label: "Prompt tokens per step", tip: "prefill", render(s, d, set) {
     return [sliderEl({ key: "prefill", label: "Prompt tokens per step", min: 512, max: 32768, step: 512, value: s.prefill_budget, format: fmtInt, onInput: (v, live) => set("prefill_budget", v, live) })];
@@ -801,7 +620,7 @@ const FIELDS = [
   { id: "cache_entries", g: "conv", label: "Saved prompts per stream", tip: "entries", render(s, d, set) {
     const per = s.cache_entries ? Math.max(1, Math.round(s.cache_entries / streamsOf(s))) : 0;
     return [sliderEl({ key: "entries", label: "Saved prompts per stream", min: 0, max: 8, value: per, ends: { min: "Automatic" }, disabled: !s.prefix_cache,
-      onInput: (v, live) => set("cache_entries", v ? v * streamsOf(s) : 0, live) }), s.prefix_cache ? "" : "On with the prefix cache.", { na: !s.prefix_cache, alts: ["On with the prefix cache."] }];
+      onInput: (v, live) => set("cache_entries", v ? v * streamsOf(s) : 0, live) }), s.prefix_cache ? "" : "On with the prefix cache.", { na: !s.prefix_cache }];
   } },
   { id: "host_cache_gib", g: "conv", label: "Prefix cache in host memory", tip: "hostcache", render(s, d, set) {
     const v = s.host_cache_gib, mode = v === 0 ? "off" : v === null || v === undefined ? "auto" : "hand";
@@ -810,29 +629,25 @@ const FIELDS = [
     const extra = sliderEl({ key: "hostcache", label: "Prefix cache in host memory in GiB", min: 1, max: hostTotalGib(), value: mode === "hand" ? v : Math.max(1, quarterGib()), format: (x) => `${x} GiB`, disabled: !s.prefix_cache || mode !== "hand",
       onInput: (x, live) => set("host_cache_gib", x, live) });
     return [el("div", { class: "stack tight" + (s.prefix_cache ? "" : " is-na") }, ctl, extra), s.prefix_cache ? "The engine locks this RAM while it runs." : "On with the prefix cache.",
-      { na: !s.prefix_cache, alts: ["The engine locks this RAM while it runs.", "On with the prefix cache."] }];
+      { na: !s.prefix_cache }];
   } },
   { id: "cuda_graphs", g: "conv", label: "CUDA graphs", tip: "graphs", render(s, d, set) {
-    return [switchEl({ "aria-labelledby": "lbl-cuda_graphs", "data-key": "cuda_graphs" }, s.cuda_graphs, (v) => set("cuda_graphs", v)), s.cuda_graphs ? "" : "Decoding is much slower without them.",
-      { alts: ["Decoding is much slower without them."] }];
+    return [switchEl({ "aria-labelledby": "lbl-cuda_graphs", "data-key": "cuda_graphs" }, s.cuda_graphs, (v) => set("cuda_graphs", v)), s.cuda_graphs ? "" : "Decoding is much slower without them."];
   } },
   { id: "repeatable", g: "conv", label: "Repeatable replies", tip: "repeatable", render(s, d, set) {
-    const why = repeatableBlock(s, d), on = "Seeded and greedy replies stay the same whatever runs beside them; slower.";
-    const off = "Seeded and greedy replies can change with the other requests.";
+    const why = repeatableBlock(s, d);
     return [switchEl({ "aria-labelledby": "lbl-repeatable", "data-key": "repeatable", disabled: why ? true : null }, s.repeatable && !why, (v) => set("repeatable", v)),
-      why || (s.repeatable ? on : off), { na: !!why, alts: [on, off, ...Object.keys(d.repeatable || {}).map((kv) => repeatableBlock({ ...s, kv_cache_dtype: kv }, d))] }];
+      why || "", { na: !!why }];
   } },
   { id: "thinking", g: "think", label: "Thinking", tip: "thinking", render(s, d, set) {
     const mode = thinkingMode();
     if (mode === "effort" && d.efforts) {
       const e = d.efforts, def = e.default || "";
       const opts = e.values.map((v) => [v === def ? "" : v, v === def ? `${v} (the model's default)` : v]);
-      return [pillsEl(opts, s.reasoning_effort || "", (v) => set("reasoning_effort", v || null), "Reasoning effort", { "data-key": "reasoning_effort" }),
-        "How much the model thinks when a request does not say. A request can still set its own (reasoning_effort)."];
+      return [pillsEl(opts, s.reasoning_effort || "", (v) => set("reasoning_effort", v || null), "Reasoning effort", { "data-key": "reasoning_effort" })];
     }
-    if (mode === "always") return [el("div", { class: "small ink2" }, "This model always thinks; its chat format has no switch.")];
-    return [pillsEl([[true, "On"], [false, "Off"]], s.thinking !== false, (v) => set("thinking", v), "Thinking by default", { "data-key": "thinking" }),
-      "A request can still turn it on or off (enable_thinking)."];
+    if (mode === "always") return [el("div", { class: "small ink2" }, "Always on"), "This model always thinks."];
+    return [pillsEl([[true, "On"], [false, "Off"]], s.thinking !== false, (v) => set("thinking", v), "Thinking by default", { "data-key": "thinking" })];
   } },
   { id: "thinking_budget", g: "think", label: "Thinking budget", tip: "thinkbudget", render(s, d, set) {
     return [sliderEl({ key: "thinkbudget", label: "Thinking budget", min: 0, max: 65536, step: 512, value: s.thinking_budget || 0, ends: { min: "No limit" }, format: fmtInt,
@@ -863,8 +678,7 @@ const FIELDS = [
       if (v) set("chat_template_kwargs", v, true); else setValue("chat_template_kwargs", null);
     });
     input.addEventListener("change", () => renderStart());
-    const notes = ["The panel sends no options of its own.", "Type a JSON object; the panel sends no options until it is one.", "A JSON object for every request, for options that the model's chat template reads."];
-    return [el("div", { class: "stack tight" }, pills, input), notes[!mine ? 0 : bad ? 1 : 2], { warn: bad, alts: notes }];
+    return [el("div", { class: "stack tight" }, pills, input), bad ? "Type a JSON object." : "", { warn: bad }];
   } },
   { id: "sampling", g: "sampling", label: "Sampling values", tip: "sampmode", wide: true, render(s, d, set) {
     const mine = SAMPLING_KEYS.some((k) => s[k] !== null && s[k] !== undefined);
@@ -881,8 +695,7 @@ const FIELDS = [
       sliderEl({ key: k, label, min, max, step, value: mine ? s[k] ?? ms[k] ?? SAMPLING_OFF[k] : ms[k] ?? SAMPLING_OFF[k], ends: end ? { [end]: "Off" } : null, format: step < 1 ? fmtNum(2) : String, disabled: !mine,
         onInput: (v, live) => set(k, v === null ? SAMPLING_OFF[k] : v, live) }))));
     const differs = SAMPLING_KEYS.filter((k) => !same(s[k] ?? SAMPLING_OFF[k], ms[k] ?? SAMPLING_OFF[k]));
-    const notes = [`From ${src}: the sliders show them. A request can still send its own.`, `${SAMPLING_KEYS.length} values differ from ${src}.`];
-    return [el("div", { class: "stack tight" }, ctl, rows), !mine ? notes[0] : differs.length ? `${differs.length} value${differs.length > 1 ? "s differ" : " differs"} from ${src}.` : `The same as ${src}.`, { alts: notes }];
+    return [el("div", { class: "stack tight" }, ctl, rows), !mine ? `The model's values come from ${src}.` : differs.length ? `${differs.length} value${differs.length > 1 ? "s differ" : " differs"} from ${src}.` : `The same as ${src}.`];
   } },
   { id: "penalty_window", g: "sampling", label: "Penalty window", tip: "penwin", render(s, d, set) {
     return [sliderEl({ key: "penwin", label: "Penalty window", min: 0, max: 4096, step: 32, value: s.penalty_window || 0, ends: { min: "Whole reply" }, format: fmtInt,
@@ -891,38 +704,34 @@ const FIELDS = [
   { id: "vision", g: "vision", label: "Vision tower", tip: "vision", render(s, d, set) {
     const has = !!d.vision;
     return [switchEl({ "aria-labelledby": "lbl-vision", "data-key": "vision", disabled: !has || null }, has && s.vision, (v) => set("vision", v)),
-      has ? (s.vision ? `Reads images${d.video === false ? "" : " and video"}.` : "Text only: the vision weights' memory goes to conversations.") : "This model reads text only.",
-      { na: !has, alts: has ? [`Reads images${d.video === false ? "" : " and video"}.`, "Text only: the vision weights' memory goes to conversations."] : null }];
+      has ? "" : "This model reads text only.", { na: !has }];
   } },
   { id: "vision_precision", g: "vision", label: "Vision tower precision", tip: "visionprec", render(s, d, set) {
     const why = visionPrecisionBlock(s, d);
-    const notes = ["FP16 products, FP32 sums: about 3 % off the exact embeddings.", "All in FP32: 0.02 % off; an image takes 3 to 5 times as long."];
     return [pillsEl([["fp16", "FP16"], ["fp32", "FP32", why]], why ? "fp16" : s.vision_precision, (v) => set("vision_precision", v), "Vision tower precision", { "data-key": "vision_precision" }),
-      why || (s.vision_precision === "fp32" ? notes[1] : notes[0]),
-      { na: !!why, alts: [visionPrecisionBlock({ ...s, vision: false }, d), ...notes] }];
+      why || "", { na: !!why }];
   } },
   { id: "max_images_per_request", g: "vision", label: "Images per request", tip: "images", render(s, d, set) {
     const on = !!d.vision && s.vision;
-    return [sliderEl({ key: "images", label: "Images per request", min: 0, max: 64, value: s.max_images_per_request, disabled: !on, onInput: (v, live) => set("max_images_per_request", v ?? 0, live) }), "", { na: !on }];
+    return [sliderEl({ key: "images", label: "Images per request", min: 0, max: 64, value: s.max_images_per_request, disabled: !on, onInput: (v, live) => set("max_images_per_request", v ?? 0, live) }), visionOff(s, d), { na: !on }];
   } },
   { id: "max_videos_per_request", g: "vision", label: "Videos per request", tip: "videos", render(s, d, set) {
     const on = !!d.vision && s.vision;
-    return [sliderEl({ key: "videos", label: "Videos per request", min: 0, max: 16, value: s.max_videos_per_request, disabled: !on, onInput: (v, live) => set("max_videos_per_request", v ?? 0, live) }), "", { na: !on }];
+    return [sliderEl({ key: "videos", label: "Videos per request", min: 0, max: 16, value: s.max_videos_per_request, disabled: !on, onInput: (v, live) => set("max_videos_per_request", v ?? 0, live) }), visionOff(s, d), { na: !on }];
   } },
   { id: "max_image_pixels", g: "vision", label: "Largest image", tip: "pixels", render(s, d, set) {
     const on = !!d.vision && s.vision;
     return [sliderEl({ key: "pixels", label: "Largest image in pixels", min: 262144, max: 16777216, step: 262144, value: s.max_image_pixels, ends: { max: "Model limit" }, format: fmtInt, disabled: !on,
-      onInput: (v, live) => set("max_image_pixels", v, live) }), on ? "Larger images are made smaller to this many pixels." : "", { na: !on, alts: ["Larger images are made smaller to this many pixels."] }];
+      onInput: (v, live) => set("max_image_pixels", v, live) }), visionOff(s, d), { na: !on }];
   } },
   { id: "host", g: "access", label: "Listen on", tip: "host", render(s, d, set) {
     return [pillsEl([["127.0.0.1", "This machine only"], ["0.0.0.0", "The network"]], s.host, (v) => set("host", v), "Listen on", { "data-key": "host" }),
-      s.host === "0.0.0.0" && !s.api_key ? "Any machine that reaches this one can use the API: set an API key." : "",
-      { warn: true, alts: ["Any machine that reaches this one can use the API: set an API key."] }];
+      s.host === "0.0.0.0" && !s.api_key ? "Set an API key: every machine on the network can use the API." : "", { warn: true }];
   } },
   { id: "port", g: "access", label: "API port", tip: "port", render(s, d, set) {
     const input = el("input", { type: "number", min: 1, max: 65535, value: s.port, class: "port", "aria-labelledby": "lbl-port", "data-key": "port" });
     input.addEventListener("change", () => { const v = Math.round(+input.value); if (v >= 1 && v <= 65535) set("port", v); else input.value = s.port; });
-    return [input, `The API: http://${s.host === "0.0.0.0" ? location.hostname : "127.0.0.1"}:${s.port}/v1`];
+    return [input, `The API address is http://${s.host === "0.0.0.0" ? location.hostname : "127.0.0.1"}:${s.port}/v1.`];
   } },
   { id: "api_key", g: "access", label: "API key", tip: "apikey", render(s, d, set) {
     const on = !!s.api_key || START.keyOn;
@@ -935,9 +744,7 @@ const FIELDS = [
     const row = el("div", { class: "row" }, input,
       el("button", { class: "btn small", type: "button", disabled: on ? null : true, onclick: () => { START.showKey = !START.showKey; renderStart(); } }, START.showKey ? "Hide" : "Show"),
       el("button", { class: "btn small", type: "button", disabled: on ? null : true, onclick: () => { START.showKey = true; set("api_key", newApiKey()); } }, "New key"));
-    const notes = ["Programs send it as Authorization: Bearer KEY. The panel keeps it in the file api_key of its home folder, which only your user can read, to start the engine again after a crash or when the panel starts.",
-      "Any program that reaches the port can use the API. A key goes in the file api_key of the panel's home folder, which only your user can read."];
-    return [el("div", { class: "stack tight" }, ctl, row), notes[on ? 0 : 1], { alts: notes }];
+    return [el("div", { class: "stack tight" }, ctl, row)];
   } },
   { id: "served_model_name", g: "access", label: "Served model name", tip: "name", render(s, d, set) {
     const own = (curModel() && curModel().name.split("/").pop()) || "";
@@ -951,6 +758,8 @@ const FIELDS = [
     return [el("div", { class: "stack tight" }, ctl, input)];
   } },
 ];
+/* Why a field of images does not apply: the vision tower is off, or the model reads text only. */
+function visionOff(s, d) { return !d.vision ? "This model reads text only." : !s.vision ? "On with the vision tower." : ""; }
 function listWords(items) { return items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} or ${items[items.length - 1]}`; }
 
 /* A new API key, made in the browser at once: "sk-" and 24 random bytes in base64url (as POST /api/api_key makes it). */
@@ -1097,14 +906,13 @@ function wygView(s, p) {
       el("span", { class: "bar" }, el("i", { style: `width:${Math.max(1.5, (e / c.ctx) * 100)}%` })), el("span", { class: "v" }, fmt.short(e)));
   });
   return el("div", { class: "wyg" }, el("div", { class: "wyg-head" }, "Room for each conversation ", el("small", {}, "when all are busy")),
-    el("div", { class: "ladder", role: "img", "aria-label": `Room for each conversation: ${n} at once, ${fmt.int(c.each)} tokens each` }, ...rows),
-    el("div", { class: "wyg-cap" }, el("span", {}, `Yours: ${n} at once.`), el("span", {}, `Longest: ${fmt.int(c.ctx)}.`)));
+    el("div", { class: "ladder", role: "img", "aria-label": `Room for each conversation: ${n} at once, ${fmt.int(c.each)} tokens each` }, ...rows));
 }
 function memBar(p) {
   const parts = [
-    [p.weights_source === "estimate" ? "Weights (estimate)" : "Weights", p.weights, "s1"], [p.measured ? "CUDA and buffers" : "CUDA and buffers (estimate)", p.overhead, "s2"],
-    [p.reserve_measured ? "Activation reserve (measured)" : "Activation reserve", p.reserve, "s3"], ["Request state", p.state, "s4"],
-    ["KV cache (conversations)", p.kv, "s5"],
+    ["Weights", p.weights, "s1"], ["CUDA and buffers", p.overhead, "s2"],
+    ["Activation reserve", p.reserve, "s3"], ["Request state", p.state, "s4"],
+    ["KV cache", p.kv, "s5"],
   ].filter(([, v]) => v > 0);
   const total = p.gpu_bytes;
   const bar = el("div", { class: "membar", role: "img", "aria-label": "Memory of one GPU: " + parts.map(([n, v]) => `${n} ${fmt.gib(v)}`).join(", ") });
@@ -1116,36 +924,33 @@ function memBar(p) {
 /* Plan warnings that the facts above the memory bar already say in plain words. */
 const CAPACITY_WARNINGS = [/^the KV cache holds [\d,]+ tokens, less than one request/, /streams at full context need/];
 function planSource(p) {
-  return p.measured ? "Measured on an earlier start." : p.weights_source === "probe" ? "Weights measured by a probe of the model on one GPU."
-    : p.probe === "running" ? "Measuring the weights on one GPU (a few seconds to a minute)…"
-      : p.probe === "waiting" ? "Weights estimated from the file sizes; the measurement waits for a chosen GPU that no other program uses."
-        : p.probe && p.probe.startsWith("failed: does not fit") ? `The memory check found that the model ${p.probe.slice(8).split(":")[0]}.`
-          : p.probe && p.probe.startsWith("failed") ? `Weights estimated from the file sizes (the probe ${p.probe}).` : "Weights estimated from the file sizes.";
+  return p.measured ? "Measured at an earlier start." : p.weights_source === "probe" ? "Weights measured on one GPU."
+    : p.probe === "running" ? "Measuring the weights on one GPU…" : "Estimated from the file sizes.";
 }
+/* What you get in labelled facts: whether the plan fits (a pill; its tooltip says how many conversations reach the
+   full context and the host memory that the start takes), the context of each request and the streams. */
 function sideFacts(s, p) {
-  const c = capacity(s, p), out = [];
-  if (c.allFull) out.push(`All ${c.streams} can reach the full ${fmt.int(c.ctx)} tokens at the same time.`);
-  else if (c.fullAtOnce >= 1) out.push(`With all ${c.streams} long at once, each gets ${fmt.int(c.each)} tokens. ${c.fullAtOnce === 1 ? "Only one" : `Up to ${c.fullAtOnce}`} can reach the full ${fmt.int(c.ctx)} at the same time; after that, new requests wait.`);
-  else out.push(`Memory holds ${fmt.int(c.total)} tokens, so one conversation stops at ${fmt.int(c.total)} tokens, before the limit of ${fmt.int(c.ctx)}.`);
-  if (!p.measured && p.kv_tokens_high) out.push(`Estimate before a first start: ${fmt.int(p.kv_tokens)} to ${fmt.int(p.kv_tokens_high)} KV tokens per GPU. Measured starts left ${fmt.gib(p.overhead_least)} to ${fmt.gib(p.overhead)} for CUDA and buffers (${p.overhead_basis}); this plan counts the most. The first start measures it.`);
-  const d = details();
-  if (s.draft_model) {
-    const dr = drafters().find((x) => x.path === s.draft_model);
-    const name = s.draft_model === "mtp" ? d.mtp_name || "MTP layer" : drafterLabel(dr && dr.details);
-    out.push(s.expert_compute === "cpu" && !cpuExpertsBlock(s, d)
-      ? `${name} on with CPU computes the host experts: a verify step makes the CPU read about 2.3 times the experts`
-        + " of a plain step, so replies are slower than without a drafter (Mistral 5 Nano with its MTP layer: 7 to 35 %"
-        + " on one V100)."
-      : `${name} on: faster replies, the same answers.`);
-  }
+  const c = capacity(s, p);
+  const full = c.allFull ? `All ${c.streams} can reach the full ${fmt.int(c.ctx)} tokens at the same time.`
+    : c.fullAtOnce >= 1 ? `${c.fullAtOnce === 1 ? "One" : `Up to ${c.fullAtOnce}`} of ${c.streams} can reach the full ${fmt.int(c.ctx)} tokens at the same time.`
+      : `One conversation can reach ${fmt.int(c.total)} of the ${fmt.int(c.ctx)} tokens.`;
   const host = (p.host_table || 0) + (p.host_experts || 0) + (p.host_buffers || 0) + (p.host_cache || 0);
-  if (host) out.push(`Host RAM: ${fmt.gib(host)} (${[p.host_table ? `n-gram tables ${fmt.gib(p.host_table)}` : "", p.host_experts ? `experts ${fmt.gib(p.host_experts - (p.host_expert_cache || 0))}` : "", p.host_expert_cache ? `copies of the GPU expert cache ${fmt.gib(p.host_expert_cache)}` : "", p.host_buffers ? `engine buffers ${fmt.gib(p.host_buffers)}` : "", p.host_cache ? `prefix cache up to ${fmt.gib(p.host_cache)}` : ""].filter(Boolean).join(", ")}) of ${fmt.gib(p.ram_available)} free.`);
-  if (p.ngram_bytes && p.ngram_mode && p.ngram_mode !== "preload") {
-    const how = p.ngram_mode === "stream" ? "streamed from the model file for each step" : "read from the model file as used";
-    const why = s.ngram_table === "auto" ? ": the free host memory has no room to copy it next to the rest of this start" : "";
-    out.push(`N-gram table (${fmt.gib(p.ngram_bytes)}) ${how}${why}. A copy in host memory is the fastest; keep the model on a local disk.`);
-  }
-  return out;
+  const title = full + (host ? ` It uses ${fmt.gib(host)} of the ${fmt.gib(p.ram_available)} of free host memory.` : "");
+  const pill = c.fullAtOnce >= 1 ? el("span", { class: "cell yes", title }, "Yes") : el("span", { class: "cell tight", title }, "With little room");
+  return el("dl", { class: "facts-grid wyg-facts" }, el("dt", {}, "Fits"), el("dd", {}, pill),
+    el("dt", {}, "Context per request"), el("dd", {}, `${fmt.int(c.ctx)} tokens`),
+    el("dt", {}, "Streams"), el("dd", {}, `${c.streams} at once`));
+}
+/* The line of a start that reads its n-gram table from the model file, or "" when the start copies it. */
+function ngramNote(s, p) {
+  if (!p.ngram_bytes || !p.ngram_mode || p.ngram_mode === "preload") return "";
+  const how = p.ngram_mode === "stream" ? "is streamed from the model file for each step" : "is read from the model file as used";
+  return `The n-gram table (${fmt.gib(p.ngram_bytes)}) ${how}${s.ngram_table === "auto" ? ": host memory has no room for a copy" : ""}.`;
+}
+/* A plan warning on the page: its first clause; the rest is its tooltip. */
+function warnEl(w) {
+  const [head, ...rest] = w.split("; ");
+  return el("div", { class: "msg warn", title: rest.length ? cap(rest.join(". ")) + "." : null }, el("span", {}, cap(head) + "."));
 }
 function startBar(ok) {
   const live = state && ["starting", "ready", "stopping"].includes(state.status.state);
@@ -1173,21 +978,20 @@ function renderSide() {
   const pick = START.blockedPick;
   let inner;
   if (m && pick) inner = el("div", { class: "stack" }, el("div", { class: "msg bad" }, el("span", {}, el("b", {}, "This cannot start. "), cap(pick.reason) + ".")),
-    el("p", { class: "small ink2 flat" }, `Your choice in ${SLOT_TITLES[pick.slot].toLowerCase()} stays selected; choose another one to start.`), startBar(false));
-  else if (!m) inner = el("div", { class: "stack" }, el("p", { class: "ink2 flat" }, "Nothing to plan yet. Once a model is installed, this shows how many conversations of what length fit, and the memory of each GPU."), startBar(false));
+    el("p", { class: "small ink2 flat" }, `Choose another ${SLOT_TITLES[pick.slot].toLowerCase()} to start.`), startBar(false));
+  else if (!m) inner = el("div", { class: "stack" }, el("p", { class: "ink2 flat" }, "Nothing to plan yet."), startBar(false));
   else if (!guidedFresh() && START.guidedError) inner = el("div", { class: "stack" }, el("div", { class: "msg bad" }, el("span", {}, el("b", {}, "The Guided choices failed. "), START.guidedError)), startBar(false));
   else if (START.planError) inner = el("div", { class: "stack" }, el("div", { class: "msg bad" }, el("span", {}, el("b", {}, "The plan failed. "), START.planError)), startBar(false));
   else if (!p) inner = el("div", { class: "stack" }, el("p", { class: "muted flat" }, "Planning…"), startBar(false));
   else if (p.errors.length || !p.kv_tokens) inner = el("div", { class: "stack" }, ...p.errors.map((e) => el("div", { class: "msg bad" }, el("span", {}, el("b", {}, "This cannot start. "), cap(e) + "."))), startBar(false));
   else {
-    inner = el("div", { class: "stack wyg-stack" }, wygView(s, p),
-      el("ul", { class: "facts" }, ...sideFacts(s, p).map((t) => el("li", {}, t))),
-      ...p.warnings.filter((w) => !CAPACITY_WARNINGS.some((r) => r.test(w))).map((w) => el("div", { class: "msg warn" }, el("span", {}, cap(w) + "."))),
+    inner = el("div", { class: "stack wyg-stack" }, sideFacts(s, p), wygView(s, p),
+      ...[...p.warnings.filter((w) => !CAPACITY_WARNINGS.some((r) => r.test(w))), ngramNote(s, p)].filter(Boolean).map(warnEl),
       el("div", {}, el("div", { class: "xsmall muted mem-title", title: planSource(p) }, `Memory of one GPU (${fmt.gib(p.gpu_bytes)})`), memBar(p)),
-      p.weights_source === "estimate" && p.probe === "none" ? el("div", { class: "row small ink2" }, "The weights are an estimate from the file sizes.",
-        el("button", { class: "btn small", type: "button", disabled: START.probeAsked || null, onclick: measureWeights }, "Measure them on a free GPU (about a minute)")) : "",
-      p.weights_source === "estimate" && p.probe && p.probe.startsWith("failed") && !p.probe.startsWith("failed: does not fit") ? el("div", { class: "row small ink2" }, `The measurement of the weights ${p.probe}.`,
-        el("button", { class: "btn small", type: "button", disabled: START.probeAsked || null, onclick: measureWeights }, "Measure again on a free GPU (about a minute)")) : "",
+      p.weights_source === "estimate" && p.probe === "none" ? el("div", { class: "row" },
+        el("button", { class: "btn small", type: "button", title: "The weights are an estimate from the file sizes. A measurement takes about a minute on a free GPU.", disabled: START.probeAsked || null, onclick: measureWeights }, "Measure the weights")) : "",
+      p.weights_source === "estimate" && p.probe && p.probe.startsWith("failed") && !p.probe.startsWith("failed: does not fit") ? el("div", { class: "row" },
+        el("button", { class: "btn small", type: "button", title: `The last measurement ${p.probe}.`, disabled: START.probeAsked || null, onclick: measureWeights }, "Measure the weights again")) : "",
       startBar(true));
   }
   const meta = m ? `${m.name.split("/").pop()} on ${s.gpus.length} GPU${s.gpus.length > 1 ? "s" : ""}` : "";
@@ -1531,8 +1335,7 @@ function guidedView() {
   const main = [];
   const note = overridesNote();
   if (note) main.push(note);
-  main.push(el("section", { class: "section" }, el("div", { class: "section-body pad-top" }, sentenceEl(false),
-    el("p", { class: "sentence-hint" }, START.open ? `Choosing ${SLOT_TITLES[START.open].toLowerCase()}. Select another underlined part to change it.` : "Select an underlined part to change it."))));
+  main.push(el("section", { class: "section" }, el("div", { class: "section-body pad-top" }, sentenceEl(false))));
   if (START.open && SLOTS.includes(START.open)) main.push(trayEl(START.open));
   return main;
 }
@@ -1557,7 +1360,7 @@ function guidedSetupSection() {
     el("div", {}, el("h2", { class: "box-title" }, `Overrides (${ids.length})`), ids.length
       ? el("div", { class: "row overrides" }, ...ids.map((k) => el("span", { class: "chip-over" }, `${SET_LABELS[k] || fieldLabelOf(k)}: ${valueText(k, s) ?? s[k]} (${GUIDED}: ${wait ? "…" : valueText(k, base) ?? base[k]})`,
         el("button", { type: "button", "aria-label": `Remove the override of ${SET_LABELS[k] || fieldLabelOf(k)}`, onclick: () => { delete START.over[k]; renderStart(); schedulePlan(); } }, "×"))))
-      : el("div", { class: "small muted overrides" }, `None. Change any setting below to override the profile. Overrides stay when you switch to ${GUIDED}, and ${GUIDED} lists them.`))));
+      : el("div", { class: "small muted overrides" }, "None"))));
 }
 const FIELD_KEYS = { thinking: ["thinking", "reasoning_effort"] };
 /* The tag of a field that a Guided slot sets: "Change it in Guided", or the override with Remove. Before the model's
@@ -1571,11 +1374,11 @@ function fieldTag(fid) {
   const over = keys.filter((k) => k in START.over);
   if (over.length) {
     const k = over[0];
-    return el("span", { class: "tag-over" }, `Override; ${GUIDED}: ${wait ? "…" : valueText(k, START.base) ?? START.base[k]}`,
+    return el("span", { class: "tag-over" }, `Override (${GUIDED}: ${wait ? "…" : valueText(k, START.base) ?? START.base[k]})`,
       el("button", { type: "button", onclick: () => { for (const x of keys) delete START.over[x]; renderStart(); schedulePlan(); } }, "Remove"));
   }
   return el("button", { type: "button", class: "tag", disabled: wait || null, title: wait ? "Reading the choices of this model…" : `Set by ${GUIDED}: ${sentenceParts(S())[slot].text}`,
-    onclick: () => { START.open = slot; go("start/guided"); } }, `Change it in ${GUIDED}`);
+    onclick: () => { START.open = slot; go("start/guided"); } }, GUIDED);
 }
 
 /* ---------- the page ---------- */
@@ -1604,7 +1407,7 @@ function renderStart() {
   setNoModel(!ready);
   const mode = START.mode;
   const modes = segEl([["guided", GUIDED], ["advanced", "Advanced"]], mode, (k) => go(`start/${k}`), "Mode");
-  const sub = mode === "guided" ? "Choose outcomes; the panel picks the settings." : `Every setting, on top of your ${GUIDED} choices.`;
+  const sub = "";
   const empty = [notReady(), el("section", { class: "section dim" }, el("div", { class: "section-body pad-top" }, greySentence(), el("p", { class: "sentence-hint" }, "The choices open once a model is installed.")))];
   const main = el("div", { class: "col-main" + (mode === "advanced" && ready ? " stack tight" : "") }, ...(!ready ? (mode === "guided" ? empty : [notReady()]) : mode === "guided" ? guidedView() : renderAdvanced()));
   const READ_WHAT = { downloads: "the downloads", catalog: "the catalog (first model, loop adapters)", plans: "the plans of each GPU count" };

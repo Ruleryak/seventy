@@ -191,8 +191,8 @@ def test_the_plan_and_the_engine_choose_one_mode_for_flash_next(flash_next_path,
 
 
 def test_the_start_page_says_how_the_table_is_read():
-    """The plan's facts on the Start page name a table that the start reads from its file, why Automatic did not copy
-    it, and that a copy in host memory is the fastest; a preloaded table gets no such line."""
+    """What you get on the Start page names a table that the start reads from its file and why Automatic did not copy
+    it. A preloaded table gets no such line."""
     import json
     import re
     import shutil
@@ -206,21 +206,17 @@ def test_the_start_page_says_how_the_table_is_read():
         pytest.skip("no node to run the page's rule")
     web = Path(planner.__file__).parent / "webui"
     fmt = re.search(r"const fmt = \{.*?\n\};\n", (web / "app.js").read_text(), re.S).group(0)
-    facts = re.search(r"function sideFacts\(s, p\) \{.*?\n\}\n", (web / "start.js").read_text(), re.S).group(0)
-    stubs = ("function capacity() { return { allFull: true, streams: 8, ctx: 262144 }; }\n"
-             "function details() { return {}; }\n")
+    facts = re.search(r"function ngramNote\(s, p\) \{.*?\n\}\n", (web / "start.js").read_text(), re.S).group(0)
+    stubs = ""
     cases = {"auto": ({"ngram_table": "auto"}, {"ngram_mode": "mapped"}),
              "hand": ({"ngram_table": "stream"}, {"ngram_mode": "stream"}),
              "copy": ({"ngram_table": "auto"}, {"ngram_mode": "preload", "host_table": FN_TABLE})}
     plans = {k: (s, {**p, "ngram_bytes": FN_TABLE}) for k, (s, p) in cases.items()}
-    calls = "".join(f"out[{json.dumps(k)}] = sideFacts({json.dumps(s)}, {json.dumps(p)});\n"
+    calls = "".join(f"out[{json.dumps(k)}] = ngramNote({json.dumps(s)}, {json.dumps(p)});\n"
                     for k, (s, p) in plans.items())
     script = fmt + stubs + facts + "const out = {};\n" + calls + "console.log(JSON.stringify(out));\n"
     got = json.loads(subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout)
-    line = [f for f in got["auto"] if f.startswith("N-gram table")]
-    assert line == ["N-gram table (27 GiB) read from the model file as used: the free host memory has no room to "
-                    "copy it next to the rest of this start. A copy in host memory is the fastest; keep the model on a "
-                    "local disk."], got["auto"]
-    assert any(f.startswith("N-gram table (27 GiB) streamed from the model file for each step. A copy")
-               for f in got["hand"])
-    assert not any(f.startswith("N-gram table") for f in got["copy"])
+    assert got["auto"] == ("The n-gram table (27 GiB) is read from the model file as used: host memory has no room "
+                           "for a copy.")
+    assert got["hand"] == "The n-gram table (27 GiB) is streamed from the model file for each step."
+    assert got["copy"] == ""

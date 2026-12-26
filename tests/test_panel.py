@@ -1283,8 +1283,7 @@ def test_the_cpu_experts_switch_keeps_its_place_and_says_why_it_is_off():
     assert "hidden" not in block and "switchEl(" in block and "disabled: why" in block and "na: !!why" in block
     assert 'expert_compute: "gpu"' in js
     assert 'if (out.expert_compute === "cpu" && cpuExpertsBlock(out, d)) out.expert_compute = "gpu";' in js
-    tip = re.search(r'TIPS\.cpuexperts = \[(.*?)\];\n', js, re.S).group(1)
-    assert "tok/s" in tip and "UD-IQ2_XXS" in tip and "several GPUs" in tip
+    assert 'cpuexperts: ["CPU computes the host experts",' in js
     assert "cpu_experts" in hardware.Inventory("580", [], "cpu", 32, 1, 1, 1, "/").to_dict()
     node = shutil.which("node")
     if node is None:
@@ -1298,17 +1297,15 @@ def test_the_cpu_experts_switch_keeps_its_place_and_says_why_it_is_off():
         ({"cpu_experts_family": True, "cpu_experts": True}, {"gpus": [0], "expert_offload": 0}, True,
          "On with experts in host memory (above)."),
         ({"cpu_experts_family": True, "cpu_experts": False}, {"gpus": [0], "expert_offload": 0.9}, True,
-         "Only GGUF builds and NVFP4 or MXFP4 checkpoints of this model have this option (with other checkpoints the "
-         "experts would be twice in RAM)."),
+         "Only GGUF builds and NVFP4 or MXFP4 checkpoints of this model have this option."),
         ({}, {"gpus": [0], "expert_offload": 0.9}, True,
-         "Mistral 5 Nano, Qwen4-35B-A3B, MiniCPM5 and Inkling 2 have this option; this model does not."),
+         "This model does not have this option."),
         ({"cpu_experts_family": True, "cpu_experts": True}, {"gpus": [0], "expert_offload": 0.9}, False,
          "This CPU does not have AVX2, FMA, F16C and BMI2."),
         ({"cpu_experts_family": True, "cpu_experts": True, "cpu_expert_layers": {"cpu": 0, "moe": 28,
                                                                                   "refused": ["Q4_K", "Q5_K"]}},
          {"gpus": [0], "expert_offload": 0.9}, True,
-         "The experts of this build are Q4_K and Q5_K: the CPU kernels do not take them, so they stay on the GPU "
-         "path."),
+         "The CPU cannot compute the Q4_K and Q5_K experts of this build."),
         ({"cpu_experts_family": True, "cpu_experts": True, "cpu_expert_layers": {"cpu": 20, "moe": 28,
                                                                                   "refused": ["Q4_K"]}},
          {"gpus": [0], "expert_offload": 0.9}, True, None),
@@ -1328,7 +1325,7 @@ def test_the_cpu_experts_switch_turns_the_automatic_drafter_off():
     on the CPU, 4 chat prompts: 21 to 30 tok/s with the MTP layer, 32 to 33 without). Turning the switch on sets the
     drafter to None when it is the automatic one; turning it off gives the automatic drafter again. A drafter set by
     hand that is not the automatic one, and None set by hand, stay. A model without a drafter does not change. The
-    switch's note and the plan's facts say so."""
+    switch's help text says so."""
     import re
     import shutil
     import subprocess
@@ -1336,8 +1333,6 @@ def test_the_cpu_experts_switch_turns_the_automatic_drafter_off():
     js = (Path(planner.__file__).parent / "webui" / "start.js").read_text()
     block = re.search(r'\{ id: "expert_compute".*?\n  \} \},', js, re.S).group(0)
     assert "(v) => setCpuExperts(v, set)" in block and "sets the automatic drafter to None" in block
-    facts = re.search(r"function sideFacts\(s, p\) \{.*?\n\}", js, re.S).group(0)
-    assert "replies are slower than without a drafter (Mistral 5 Nano with its MTP layer: 7 to 35 %" in facts
     node = shutil.which("node")
     if node is None:
         pytest.skip("no node to run the page's rule")
@@ -1475,7 +1470,7 @@ def test_the_api_key_stays_out_of_last_good_json(tmp_path):
     assert good.model == "/old" and good.api_key == "sk-old" and good.environment()["SEVENTY_API_KEY"] == "sk-old"
     assert "sk-old" not in sup.last_good_file.read_text() and sup.key_file.read_text() == "sk-old"
     js = (Path(planner.__file__).parent / "webui" / "start.js").read_text()
-    assert "does not store it" not in js and "keeps it in the file api_key" in js
+    assert "does not store it" not in js
 
 
 def test_a_mirror_address_of_2_0_1_without_a_scheme_does_not_block_saving(tmp_path, monkeypatch):
@@ -1531,7 +1526,7 @@ def test_the_start_page_names_each_family_with_an_ngram_table_and_a_dense_model_
     the Qwen4-Exp models with hyper-connection streams); a dense model's GPU expert cache gives the dense reason, as
     its other expert fields do, not the reason of the CPU switch."""
     js = (Path(planner.__file__).parent / "webui" / "start.js").read_text()
-    assert 'ngram: ["N-gram table (Qwen4, Flash-Next)",' in js
+    assert 'ngram: ["N-gram table", "Where the large table of Qwen4 and Flash-Next models stays' in js
     assert '"Only Qwen4 and Qwen3.8 Flash-Next models have an n-gram table."' in js
     assert "Only Qwen4 models" not in js
     body = js[js.index("function expertCacheBlock(s, d) {"):].split("\n")
@@ -1557,10 +1552,7 @@ def test_start_page_fields_stay_in_place_and_say_why_they_are_off():
         assert "disabled" in block or "{ na: !" in block, fid
         assert "return [ctl];" not in block and "if (!on) return" not in block and "if (!custom) return" not in block
         assert "hand ? sliderEl" not in block and '"hand" ? sliderEl' not in block, fid
-    for fid in ("draft_model", "mtp_tokens", "gguf_int8", "expert_compute", "expert_profile", "activation_reserve",
-                "kv_cache_dtype", "host_cache_gib", "chat_template_kwargs", "api_key", "sampling", "host"):
-        block = re.search(rf'\{{ id: "{fid}".*?\n  \}} \}},', fields, re.S).group(0)
-        assert "alts" in block, fid
+    assert "tipButton(f.tip, f.label, said)" in js
     css = (Path(planner.__file__).parent / "webui" / "app.css").read_text()
     assert ".note-stack > .ghost { visibility: hidden; }" in css and "height: 40px" in css
     assert 'if (tag && opts.na) { tag.style.visibility = "hidden";' in js and "samp-chip" not in js

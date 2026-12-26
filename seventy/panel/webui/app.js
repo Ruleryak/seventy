@@ -174,11 +174,13 @@ function pageHead(title, sub, actions) {
     actions ? el("div", { class: "page-actions" }, actions) : "");
 }
 
-function tipButton(key, label) {
-  return el("button", { type: "button", class: "tip", "data-tip": key, "aria-label": `About ${label}`, "aria-expanded": "false" }, "?");
+function tipButton(key, label, note) {
+  return el("button", { type: "button", class: "tip", "data-tip": key, "data-note": note || null, "aria-label": `About ${label}`, "aria-expanded": "false" }, "?");
 }
 
 /* ---------- help popouts: the "?" buttons of every page ---------- */
+/* Each help text is [title, text]: one paragraph of at most two short sentences. A field adds the one sentence of its
+   current state (data-note of its button). */
 const TIPS = {
 };
 const TIP_MAKERS = {};
@@ -192,7 +194,7 @@ function showTip(btn, pin) {
   const t = tipContent(btn.dataset.tip);
   if (!t) return;
   if (tipFor && tipFor !== btn) tipFor.setAttribute("aria-expanded", "false");
-  tipPop.replaceChildren(el("strong", {}, t[0]), ...t.slice(1).map((p) => el("p", {}, p)));
+  tipPop.replaceChildren(el("strong", {}, t[0]), el("p", {}, [...t.slice(1), btn.dataset.note].filter(Boolean).join(" ")));
   tipPop.hidden = false;
   tipFor = btn;
   tipPinned = !!pin;
@@ -774,26 +776,17 @@ function renderMachine(inv) {
     el("thead", {}, el("tr", {}, el("th", {}, "NVLink"), ...ids.map((i) => el("th", { class: "num" }, "GPU " + i)))),
     el("tbody", {}, ...inv.gpus.map((g) => el("tr", {}, el("th", {}, "GPU " + g.id), ...ids.map((j) => el("td", { class: "num" }, j === g.id ? "–" : g.links ? String(g.links[j] || 0) : "?")))))) : "";
   const unknown = inv.gpus.filter((g) => !g.links).map((g) => g.id);
-  const note = unknown.length ? `Links between each pair of GPUs. NVML could not read the links of GPU ${unknown.join(", ")} (?).` : "Links between each pair of GPUs.";
-  $("machine").replaceChildren(facts, links, ids.length > 1 ? el("div", { class: unknown.length ? "field-note bad-ink" : "field-note" }, note) : "");
+  const note = unknown.length ? `The links of GPU ${unknown.join(", ")} cannot be read.` : "";
+  $("machine").replaceChildren(facts, links, note ? el("div", { class: "field-note bad-ink" }, note) : "");
 }
 /* The download source: two pills and the address field, always shown; the field is disabled unless "Custom mirror" is
    selected, so that no click moves the page. A click selects at once; Save keeps the choice. */
 const SOURCE_PILLS = [["huggingface", "Hugging Face"], ["custom", "Custom mirror"]];
 let downloadSource = "huggingface";
 Object.assign(TIPS, {
-  source: ["Download source",
-    "Where the panel checks, searches and downloads models. Hugging Face: huggingface.co.",
-    "Custom mirror: a server that answers as the Hub does, for example a caching mirror on your network. A mirror can lack search; the Models page then offers a search of huggingface.co for the names only. When the HF_ENDPOINT variable is set, its address shows here until you save another one.",
-    "The address field is for a custom mirror only: select Custom mirror to change it. The panel keeps the address when you select Hugging Face."],
-  autostarts: ["Automatic starts",
-    "Both switches start the last good engine: the last settings that became ready. Each switch works without the other.",
-    "When the panel starts: the panel starts that engine when the panel itself starts.",
-    "After a crash: the panel starts that engine 5 seconds after a crash, also after a crash of an engine that you started yourself. When the engine that crashed never became ready, the last good engine starts in its place."],
-  gpusize: ["GPU size",
-    "Each GPU counts as a GPU of this size, as nvidia-smi shows it: the plans, the Models page and every engine start. The engine gets the size less 288 MiB, the memory that CUDA does not show, as its limit (the engine option --gpu-memory), and never uses more.",
-    "Whole GPU (the right end): each GPU's own size. A smaller size leaves the rest of each GPU to other programs, or shows how a model runs on smaller GPUs. The next start uses the saved size; a running engine keeps its own.",
-    "When the panel starts with seventy panel --gpu-memory, that size applies and this slider is off."],
+  source: ["Download source", "Where the panel finds and downloads models. A custom mirror is a server on your network that answers as Hugging Face does."],
+  autostarts: ["Automatic starts", "Both switches start the last engine that worked. Each switch works without the other."],
+  gpusize: ["GPU size", "The panel and the engine use at most this much memory of each GPU. Whole GPU uses all of it."],
 });
 /* The GPU size of the Settings page: a slider from 2 GiB to the smallest GPU's own size (its right end: the whole
    GPU, saved as none). seventy panel --gpu-memory sets it instead: the slider is then off and shows that size. */
@@ -802,7 +795,7 @@ function renderGpuSize() {
   const fixed = gpuSizeFixed !== null && gpuSizeFixed !== undefined;
   $("s-gpusize").replaceChildren(sliderEl({ key: "gpusize", label: "GPU size", min: 2, max: gpuSizeMax, step: 1, value: fixed ? Math.min(gpuSizeFixed, gpuSizeMax) : gpuSize,
     ends: { max: "Whole GPU" }, format: (v) => `${v} GiB`, disabled: fixed, onInput: (v) => { gpuSize = v; } }));
-  $("s-gpusize-note").textContent = fixed ? `Set to ${gpuSizeFixed} GiB by seventy panel --gpu-memory.` : "The plans and the next engine start use the saved size.";
+  $("s-gpusize-label").querySelector("button.tip").dataset.note = fixed ? `It is set to ${gpuSizeFixed} GiB when the panel starts.` : "";
 }
 function renderSource() {
   $("s-source").replaceChildren(pillsEl(SOURCE_PILLS, downloadSource, (v) => { downloadSource = v; renderSource(); if (v === "custom") $("s-endpoint").focus(); }, "Download source", { "aria-labelledby": "s-source-label" }));
@@ -824,7 +817,9 @@ async function loadSettings() {
   gpuSize = p.gpu_size && p.gpu_size < gpuSizeMax ? p.gpu_size : null;
   gpuSizeFixed = p.gpu_size_fixed ?? null;
   renderGpuSize();
-  $("about").textContent = `seventy ${state ? state.version : ""} · control panel${!state ? "" : !state.network ? " · this machine only" : state.token_required ? " · open to the network (UI token required)" : " · open to the network"}`;
+  $("about").replaceChildren(el("dl", { class: "facts-grid flat" }, el("dt", {}, "Version"), el("dd", {}, `seventy ${state ? state.version : ""}`),
+    el("dt", {}, "Program"), el("dd", {}, "Control panel"),
+    el("dt", {}, "Panel access"), el("dd", {}, !state ? "" : !state.network ? "This machine only" : state.token_required ? "The network, with a UI token" : "The network")));
   renderMachine(inv);
 }
 $("btn-save").addEventListener("click", async () => {

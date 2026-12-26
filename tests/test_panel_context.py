@@ -78,7 +78,7 @@ def test_the_context_field_keeps_its_pills_and_slider_in_place():
     assert 'el("div", { class: "stack tight" }, ctl, extra)' in block
     assert "ctl.children[i].title = tip" in block
     assert "yarn_factor: c.factor" in block and "{ max_model_len: null, yarn_factor: null }" in block
-    assert "TIP_MAKERS.maxlen = () =>" in js
+    assert "`The model's limit is ${fmt.int(c.top)} tokens.`" in block
 
 
 def _configs() -> tuple[dict, dict]:
