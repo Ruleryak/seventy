@@ -956,7 +956,7 @@ function startBar(ok) {
   const live = state && ["starting", "ready", "stopping"].includes(state.status.state);
   const failed = !guidedFresh() && START.guidedError;
   const busy = START.recalc.plan || !guidedFresh();
-  const btn = el("button", { class: "btn primary big", type: "button", id: "btn-start", disabled: !ok || live || busy || START.starting || null, onclick: startEngine }, START.starting ? "Starting…" : "Start engine");
+  const btn = el("button", { class: "btn primary big", type: "button", id: "btn-start", disabled: !ok || live || busy || START.starting || null, onclick: startEngine }, START.starting ? [spinEl(), "Starting…"] : "Start engine");
   const why = live ? "An engine is running: stop it first (top right)." : failed ? "Waits for Guided choices that work." : busy ? "Waits for the new numbers." : START.startError || "";
   return el("div", { class: "startbar" }, btn, why ? el("span", { class: "small " + (START.startError ? "bad-ink" : "muted"), role: "alert" }, why) : "");
 }
@@ -982,14 +982,16 @@ function renderSide() {
   else if (!m) inner = el("div", { class: "stack" }, el("p", { class: "ink2 flat" }, "Nothing to plan yet."), startBar(false));
   else if (!guidedFresh() && START.guidedError) inner = el("div", { class: "stack" }, el("div", { class: "msg bad" }, el("span", {}, el("b", {}, "The Guided choices failed. "), START.guidedError)), startBar(false));
   else if (START.planError) inner = el("div", { class: "stack" }, el("div", { class: "msg bad" }, el("span", {}, el("b", {}, "The plan failed. "), START.planError)), startBar(false));
-  else if (!p) inner = el("div", { class: "stack" }, el("p", { class: "muted flat" }, "Planning…"), startBar(false));
+  else if (!p) inner = el("div", { class: "stack" }, el("p", { class: "muted flat" }, busyEl("Planning…")), startBar(false));
   else if (p.errors.length || !p.kv_tokens) inner = el("div", { class: "stack" }, ...p.errors.map((e) => el("div", { class: "msg bad" }, el("span", {}, el("b", {}, "This cannot start. "), cap(e) + "."))), startBar(false));
   else {
     inner = el("div", { class: "stack wyg-stack" }, sideFacts(s, p), wygView(s, p),
       ...[...p.warnings.filter((w) => !CAPACITY_WARNINGS.some((r) => r.test(w))), ngramNote(s, p)].filter(Boolean).map(warnEl),
       el("div", {}, el("div", { class: "xsmall muted mem-title", title: planSource(p) }, `Memory of one GPU (${fmt.gib(p.gpu_bytes)})`), memBar(p)),
       p.weights_source === "estimate" && p.probe === "none" ? el("div", { class: "row" },
-        el("button", { class: "btn small", type: "button", title: "The weights are an estimate from the file sizes. A measurement takes about a minute on a free GPU.", disabled: START.probeAsked || null, onclick: measureWeights }, "Measure the weights")) : "",
+        el("button", { class: "btn small", type: "button", title: "The weights are an estimate from the file sizes. A measurement takes about a minute on a free GPU.", disabled: START.probeAsked || null, onclick: measureWeights },
+          ...(START.probeAsked ? [spinEl(), "Measuring the weights…"] : ["Measure the weights"]))) : "",
+      p.probe === "running" || p.probe === "waiting" ? el("div", { class: "row" }, busyEl(p.probe === "running" ? "Measuring the weights…" : "Waiting for a free GPU…")) : "",
       p.weights_source === "estimate" && p.probe && p.probe.startsWith("failed") && !p.probe.startsWith("failed: does not fit") ? el("div", { class: "row" },
         el("button", { class: "btn small", type: "button", title: `The last measurement ${p.probe}.`, disabled: START.probeAsked || null, onclick: measureWeights }, "Measure the weights again")) : "",
       startBar(true));
@@ -1285,7 +1287,7 @@ function trayEl(slot) {
   if (slot === "model") {
     for (const m of targets()) {
       const rows = (START.countPlans[m.path] || {}).rows;
-      const pips = rows ? fitPips(rows) : "";
+      const pips = rows ? fitPips(rows) : busyEl("Planning…");
       const d = m.details || {};
       const facts = `${fmt.gb(m.size)}, ${d.moe ? "mixture of experts" : "dense"}, ${mediaWords(d)}, up to ${fmt.short(d.max_context)} tokens.`;
       list.append(optEl(m.path === s.model, modelPhrase(m), m.ok ? facts : null, null, null,
@@ -1334,9 +1336,9 @@ function fieldLabelOf(key) {
 /* Before the first Guided choices of the model arrive: the sentence of the chosen profile in the same place and size,
    its parts not yet selectable, so the page does not move when the choices arrive. */
 function guidedPending() {
-  if (!START.profile) return [el("section", { class: "section" }, el("div", { class: "section-body pad-top" }, el("p", { class: "muted flat" }, "Reading the choices…")))];
+  if (!START.profile) return [el("section", { class: "section" }, el("div", { class: "section-body pad-top" }, el("p", { class: "muted flat" }, busyEl("Reading the choices…"))))];
   return [el("section", { class: "section" }, el("div", { class: "section-body pad-top" }, sentenceEl(false, { wait: true }),
-    el("p", { class: "sentence-hint" }, START.guidedError ? "The choices cannot be read; the side panel says why." : "Reading the choices of this model…")))];
+    el("p", { class: "sentence-hint" }, START.guidedError ? "The choices cannot be read. The side panel says why." : busyEl("Reading the choices of this model…"))))];
 }
 function guidedView() {
   if (!START.guided) return guidedPending();

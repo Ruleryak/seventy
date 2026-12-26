@@ -21,7 +21,7 @@ function gpuCount() { return Math.max(1, Math.min(8, (MODELS.inv && MODELS.inv.g
 /* One cell of a GPU column, from a row of /api/models/plans or of the catalog (shipped facts). */
 function fitCell(row) {
   if (!row || !row.state && MODELS.readErrors.plans) return el("span", { class: "cell no", title: `The plans cannot be read: ${MODELS.readErrors.plans}` }, "not read");
-  if (!row.state) return el("span", { class: "cell na", title: "Planning…" }, "…");
+  if (!row.state) return el("span", { class: "cell na", title: "Planning…" }, spinEl());
   const kind = ["split", "unknown"].includes(row.state) ? "na" : row.state;
   const tokens = row.tokens ? `${fmt.short(row.tokens)} tokens` : "";
   const text = ["yes", "tight", "ram"].includes(row.state) ? tokens || "Fits" : row.state === "no" ? "No" : row.state === "unknown" ? "?" : "–";
@@ -40,7 +40,7 @@ function fitPips(rows) {
 const HOST_WORDS = { yes: "Fits in the free host memory", tight: "Fits, with little host memory left for the rest", no: "Needs more host memory than is free" };
 function hostText(h) { return h.most - h.least > 2 ** 30 ? `${fmt.gib(h.least)} to ${fmt.gib(h.most)}` : fmt.gib(h.most); }
 function hostCell(h) {
-  if (h === "loading") return MODELS.readErrors.plans ? el("span", { class: "cell no", title: `The plans cannot be read: ${MODELS.readErrors.plans}` }, "not read") : el("span", { class: "cell na" }, "…");
+  if (h === "loading") return MODELS.readErrors.plans ? el("span", { class: "cell no", title: `The plans cannot be read: ${MODELS.readErrors.plans}` }, "not read") : el("span", { class: "cell na", title: "Planning…" }, spinEl());
   if (!h) return el("span", { class: "cell na", title: "No GPU count of this machine runs the build." }, "–");
   const text = hostText(h);
   const counts = h.rows.map((r) => `${r.gpus} GPU${r.gpus > 1 ? "s" : ""} ${fmt.gib(r.host)}`).join(", ");
@@ -165,8 +165,8 @@ function watchCheck(id, onStep) {
 }
 async function startDownload(key, body, btn) {
   const id = Math.random().toString(36).slice(2);
-  if (btn) { btn.disabled = true; btn.textContent = "Checking…"; }
-  const stop = watchCheck(id, (p) => { if (btn && p && p.error) btn.textContent = "Checking (progress not read)"; else if (btn && p && p.total) btn.textContent = `Checking ${p.done} of ${p.total}`; });
+  if (btn) { btn.disabled = true; btn.replaceChildren(spinEl(), "Checking…"); }
+  const stop = watchCheck(id, (p) => { if (btn && p && p.error) btn.replaceChildren(spinEl(), "Checking (progress not read)"); else if (btn && p && p.total) btn.replaceChildren(spinEl(), `Checking ${p.done} of ${p.total}`); });
   delete MODELS.errors[key];
   try { await api("/api/downloads", { body: { ...body, check_id: id } }); }
   catch (e) { MODELS.errors[key] = e.message; }
@@ -326,7 +326,7 @@ function updateControl(m) {
       el("div", { class: "xsmall ink2" }, d.total ? `Update: ${fmt.gb(d.done)} of ${fmt.gb(d.total)}` : "Update: starting…"),
       el("div", { class: "meter-thin" }, el("div", { style: `width:${(share * 100).toFixed(1)}%` })));
   }
-  if (u.busy) return el("button", { ...base, disabled: true }, "Checking…");
+  if (u.busy) return el("button", { ...base, disabled: true }, spinEl(), "Checking…");
   if (u.error) return el("button", { ...base, title: `The check failed: ${sentence(u.error)} Click to check again.`, onclick: check }, "Check again");
   if (u.result && u.result.state === "incomplete") {
     const miss = u.result.missing;
@@ -446,7 +446,7 @@ function confirmRow(m, short) {
     notes.push(next ? `Start uses this model now; it then chooses ${modelName(next.name).split("/").pop()}.` : "Start uses this model now; it then has no model.");
   }
   const confirm = el("button", { class: "btn danger solid", type: "button", disabled: MODELS.removing || null, onclick: () => doRemove(m, label, action) },
-    MODELS.removing ? "Removing…" : action === "unlist" ? "Remove from the list" : `Remove and free ${fmt.gb(freed)}`);
+    MODELS.removing ? [spinEl(), "Removing…"] : action === "unlist" ? "Remove from the list" : `Remove and free ${fmt.gb(freed)}`);
   return box(el("h3", {}, `Remove ${label}?`), ...what, ...notes.map((t) => el("p", {}, t)),
     el("p", { class: "strong ink" }, freed ? `Frees ${fmt.gb(freed)}.${free !== null ? ` The disk then has ${fmt.gb(free + freed)} free.` : ""}` : "Frees no disk space."),
     el("div", { class: "row" }, confirm, close));
@@ -629,16 +629,16 @@ function findPage() {
   const endpoint = (state && state.download_endpoint) || "https://huggingface.co";
   const boxes = el("div", { class: "cols-3 find-boxes" },
     sectionEl("f-check", el("span", { class: "row" }, "Check a Hub repository", tipButton("findcheck", "Check a Hub repository")), el("div", { class: "stack tight" },
-      el("div", { class: "row" }, input("find-repo", f.checkRepo, "Repository", "owner/name", runCheck), el("button", { class: "btn primary", type: "button", onclick: () => runCheck($("find-repo").value) }, "Check")),
+      el("div", { class: "row" }, input("find-repo", f.checkRepo, "Repository", "owner/name", runCheck), el("button", { class: "btn primary", type: "button", disabled: f.busy ? true : null, onclick: () => runCheck($("find-repo").value) }, "Check")),
       headerReadsPill()), { collapsible: false }),
     sectionEl("f-folder", el("span", { class: "row" }, "Import a folder", tipButton("findfolder", "Import a folder")), el("div", { class: "stack tight" },
-      el("div", { class: "row" }, input("find-folder", f.folderPath, "Folder", "/path/to/models", runFolder), el("button", { class: "btn", type: "button", onclick: () => runFolder($("find-folder").value) }, "Check")),
+      el("div", { class: "row" }, input("find-folder", f.folderPath, "Folder", "/path/to/models", runFolder), el("button", { class: "btn", type: "button", disabled: f.busy ? true : null, onclick: () => runFolder($("find-folder").value) }, "Check")),
       dirs.length ? el("div", { class: "added-dirs" }, el("div", { class: "xsmall ink2" }, "Added folders:"),
         ...dirs.map((d) => el("div", { class: "row added-dir" }, el("span", { class: "mono grow" }, d), el("button", { class: "btn small quiet", type: "button", onclick: () => removeFolder(d), "aria-label": `Remove ${d}` }, "Remove")))) : ""), { collapsible: false }),
     sectionEl("f-search", el("span", { class: "row" }, "Search the Hub", tipButton("findsearch", "Search the Hub")), el("div", { class: "stack tight" },
-      el("div", { class: "row" }, input("find-query", f.query, "Search words", "MiniCPM5", runSearch), el("button", { class: "btn", type: "button", onclick: () => runSearch($("find-query").value) }, "Search"))), { collapsible: false }));
+      el("div", { class: "row" }, input("find-query", f.query, "Search words", "MiniCPM5", runSearch), el("button", { class: "btn", type: "button", disabled: f.busy ? true : null, onclick: () => runSearch($("find-query").value) }, "Search"))), { collapsible: false }));
   let body;
-  if (f.busy) body = el("div", { class: "empty" }, el("p", { id: "find-busy" }, f.busy));
+  if (f.busy) body = el("div", { class: "empty" }, el("p", { class: "busy-inline", role: "status" }, spinEl(), el("span", { id: "find-busy" }, f.busy)));
   else if (f.error) body = el("div", { class: "section-pad" }, el("div", { class: "msg bad" }, el("span", {}, el("b", {}, "It did not work. "), f.error)));
   else if (f.view === "check" && f.check) body = modelsTable(checkRows(f.check), "Check of the repository");
   else if (f.view === "folder" && f.folder) body = modelsTable(folderRows(f.folder), "Check of the folder");

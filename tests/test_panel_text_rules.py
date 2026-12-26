@@ -60,6 +60,7 @@ TITLE_CASES = {
     "with its model": "With Its Model",
     "draft tokens per step": "Draft Tokens per Step",
     "1.5 tok/s": "1.5 tok/s",
+    "reading the headers (2 of 8)… 3 s": "Reading the Headers (2 of 8)… 3 s",
     "Start with this": "Start with This",
 }
 

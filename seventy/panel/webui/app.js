@@ -174,9 +174,11 @@ function toggleButton(sec, id, title, meta, onToggle, bodyId) {
    tabs, table heads, badges and legend labels. Sentences (help texts, messages, notes) keep sentence case. The page
    code writes labels in sentence case; LABEL_SELECTOR names the label elements, and the observer converts their own
    text when they enter the page or change. A word that has a capital letter, a digit or a symbol (a unit, a format,
-   a model name) stays as written; small words stay lower case unless they come first or last. */
+   a model name) stays as written, and so do units of time (s, ms, min, h); small words stay lower case unless they come
+   first or last. */
 const SMALL_WORDS = new Set(["a", "an", "the", "and", "but", "or", "nor", "for", "of", "in", "on", "at", "to", "by",
   "per", "with", "from", "as", "vs"]);
+const UNIT_WORDS = new Set(["s", "ms", "min", "h"]);
 function titleCase(text) {
   const parts = text.split(/(\s+)/);
   const words = parts.map((p, i) => (i % 2 ? null : p)).filter((p) => p);
@@ -186,14 +188,14 @@ function titleCase(text) {
     seen += 1;
     const edge = seen === 1 || seen === words.length;
     const m = p.match(/^([^A-Za-z0-9]*)([a-z][a-z'’-]*)([^A-Za-z0-9]*)$/);
-    if (!m || (!edge && SMALL_WORDS.has(m[2]))) return p;
+    if (!m || UNIT_WORDS.has(m[2]) || (!edge && SMALL_WORDS.has(m[2]))) return p;
     return m[1] + m[2].split("-").map((w) => (w ? w.charAt(0).toUpperCase() + w.slice(1) : w)).join("-") + m[3];
   }).join("");
 }
 const LABEL_SELECTOR = ["h1", "h2", "h3", "th", "dt", ".field-label", ".pill", ".seg button", ".tabs-page button",
   ".badge", ".btn", ".tag", ".tag-over", ".gname", ".gsub", ".iname", ".legend-fit", ".cell.span", ".nav a",
   ".nav-util a", ".status-chip", ".memlegend span", ".ladder-row > span:first-child", ".wyg-head", ".wyg-head small",
-  ".mem-title", ".tip-pop strong", ".opt .on", ".section-meta", ".section-toggle > span", "h2 > .row", ".check-rows label", ".recalc-label",
+  ".mem-title", ".tip-pop strong", ".opt .on", ".section-meta", ".section-toggle > span", "h2 > .row", ".check-rows label", ".recalc-label", ".busy-inline", "#find-busy",
   "a.field-note.link"].join(", ");
 function titleLabel(n) {
   for (const t of n.childNodes) if (t.nodeType === Node.TEXT_NODE && /[a-z]/.test(t.data)) {
@@ -216,6 +218,9 @@ new MutationObserver((list) => {
 }).observe(document.documentElement, { childList: true, subtree: true, characterData: true });
 titleLabels(document.body);
 
+/* The sign of an action that runs: a spinner and a short status in Title Case ("Reading Headers…"). */
+function spinEl() { return el("i", { class: "spin", "aria-hidden": "true" }); }
+function busyEl(text) { return el("span", { class: "busy-inline", role: "status" }, spinEl(), text); }
 function pageHead(title, sub, actions) {
   return el("div", { class: "page-head" }, el("h1", {}, title), sub ? el("span", { class: "page-sub" }, sub) : "",
     actions ? el("div", { class: "page-actions" }, actions) : "");
@@ -869,8 +874,10 @@ async function loadSettings() {
   renderMachine(inv);
 }
 $("btn-save").addEventListener("click", async () => {
-  const saved = $("s-saved");
+  const saved = $("s-saved"), btn = $("btn-save");
   saved.classList.remove("bad-ink");
+  btn.disabled = true;
+  saved.replaceChildren(busyEl("Saving…"));
   try {
     await api("/api/prefs", { body: { instance_name: $("s-name").value, download_source: downloadSource, hf_endpoint: $("s-endpoint").value.trim(), autostart: $("s-autostart").checked, auto_restart: $("s-restart").checked, check_headers: $("s-headers").checked,
       ...(gpuSizeFixed === null ? { gpu_size: gpuSize } : {}) } });
@@ -879,7 +886,7 @@ $("btn-save").addEventListener("click", async () => {
     saved.textContent = `Not saved: ${e.message}.`;
     if (downloadSource === "custom") $("s-endpoint").focus();
     return;
-  }
+  } finally { btn.disabled = false; }
   saved.textContent = "Saved.";
   setTimeout(() => (saved.textContent = ""), 2000);
   refreshState();
