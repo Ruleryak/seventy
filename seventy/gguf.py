@@ -92,11 +92,29 @@ def tensor_problems(tensors) -> list[str]:
     return out
 
 
+GGML_MAX_DIMS = 4
+"""The dimensions of every ggml tensor (ne)."""
+
+
+def ggml_dims(dims: tuple[int, ...]) -> tuple[int, ...]:
+    """The dimensions of a GGUF tensor as its file gives them (fastest first). Some writers store each tensor with all
+    GGML_MAX_DIMS dimensions of ggml (a norm of 256 values as 256 x 1 x 1 x 1, the MTP file of dealignai's
+    Qwen4-35B-A3B-UNCENSORED-GGUF and unsloth's NemoChonk files): for those, the dimensions of 1 after the last larger
+    one are ggml's padding, not dimensions (ggml_n_dims; llama.cpp reads the two forms as the same tensor). A tensor
+    with fewer dimensions keeps them all: the converter writes a [1, n] weight as n x 1 (a confidence head)."""
+    if len(dims) != GGML_MAX_DIMS:
+        return tuple(dims)
+    n = len(dims)
+    while n > 1 and dims[n - 1] == 1:
+        n -= 1
+    return tuple(dims[:n])
+
+
 @dataclass(frozen=True)
 class Tensor:
-    """One tensor of a GGUF file: dims with the fastest first (ggml ne), the type name, and its raw blocks as a
-    uint8 array [rows, bytes per row] (memory-mapped, read-only pages: mapped.bytes_of) where rows is the product of
-    dims[1:]."""
+    """One tensor of a GGUF file: dims with the fastest first (ggml ne, ggml_dims), the type name, and its raw blocks
+    as a uint8 array [rows, bytes per row] (memory-mapped, read-only pages: mapped.bytes_of) where rows is the product
+    of dims[1:]."""
 
     name: str
     dims: tuple[int, ...]
@@ -190,7 +208,7 @@ def read_header(head: bytes, strings: bool = True) -> tuple[dict, list[tuple[str
     tensors = []
     for _ in range(n_tensors):
         name = h.string()
-        dims = tuple(h.take("Q") for _ in range(h.take("I")))
+        dims = ggml_dims(tuple(h.take("Q") for _ in range(h.take("I"))))
         tensors.append((name, dims, TYPE_NAMES.get(h.take("I"))))
         h.take("Q")
     return metadata, tensors
@@ -224,7 +242,7 @@ class GGUFFile:
         infos = []
         for _ in range(n_tensors):
             name = h.string()
-            dims = tuple(h.take("Q") for _ in range(h.take("I")))
+            dims = ggml_dims(tuple(h.take("Q") for _ in range(h.take("I"))))
             infos.append((name, dims, h.take("I"), h.take("Q")))
         align = int(self.metadata.get("general.alignment", 32))
         start = -(-h.pos // align) * align

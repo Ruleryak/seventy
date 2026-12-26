@@ -92,6 +92,28 @@ def test_reader_and_split_files(tmp_path):
     assert b.shape == (2, 64) and np.array_equal(b[0], np.tile([-0.5, 0.0, 0.5, 1.0], 16))
 
 
+def test_the_padding_of_tensors_stored_with_all_4_ggml_dimensions_is_not_dimensions(tmp_path):
+    """A writer that stores each tensor with all 4 dimensions of ggml (a norm of 8 values as 8 x 1 x 1 x 1) gives the
+    same dims, shapes and values as one that stores ggml_n_dims of them, in GGUFFile and in read_header (llama.cpp
+    reads the two forms as the same tensor). A dimension of 1 before a larger one stays, and so does the last
+    dimension of 1 of a tensor with fewer than 4 dimensions (the converter's n x 1 for a [1, n] weight)."""
+    w = np.arange(64, dtype=np.float32).reshape(2, 32)
+    q = random_blocks("Q8_0", 2 * 3, 4)
+    norm = np.arange(8, dtype=np.float32)
+    tensors = [("a.weight", (32, 2, 1, 1), "F32", w.tobytes()), ("n.weight", (8, 1, 1, 1), "F32", norm.tobytes()),
+               ("e.weight", (32, 2, 3, 1), "Q8_0", q.tobytes()), ("c.weight", (1, 8, 1, 1), "F32", norm.tobytes()),
+               ("h.weight", (8, 1), "F32", norm.tobytes())]
+    write_gguf(tmp_path / "m.gguf", {"general.architecture": "qwen4exp"}, tensors)
+    want = {"a.weight": (32, 2), "n.weight": (8,), "e.weight": (32, 2, 3), "c.weight": (1, 8), "h.weight": (8, 1)}
+    g = gguf.GGUFFile(tmp_path / "m.gguf")
+    assert {n: t.dims for n, t in g.tensors.items()} == want
+    assert {n: dims for n, dims, _ in gguf.read_header((tmp_path / "m.gguf").read_bytes())[1]} == want
+    np.testing.assert_array_equal(g.tensors["a.weight"].dequantize(), w)
+    np.testing.assert_array_equal(g.tensors["n.weight"].dequantize(), norm)
+    assert g.tensors["e.weight"].dequantize().shape == (3, 2, 32)
+    assert g.tensors["c.weight"].shape == (8, 1) and g.tensors["h.weight"].shape == (1, 8)
+
+
 def test_known_blocks():
     d = np.array([0.25], np.float16).view(np.uint8)
     nl = np.concatenate((d, np.arange(16, dtype=np.uint8) | (np.arange(16, dtype=np.uint8)[::-1] << 4)))[None]
@@ -368,12 +390,13 @@ def test_dense_weights_stay_in_blocks(tmp_path):
     assert ckpt.gguf_part(p + "linear_attn.in_proj_qkv", cols=(0, 48)) is None
 
 
-@pytest.mark.parametrize("where", ["", "MTP/"])
-def test_checkpoint_reads_a_separate_mtp_file(tmp_path, where):
+@pytest.mark.parametrize("where,padded", [("", False), ("MTP/", False), ("", True)])
+def test_checkpoint_reads_a_separate_mtp_file(tmp_path, where, padded):
     """A separate MTP file (llama.cpp's nextn layer as the last block) in the folder, or in its MTP subfolder as in
     unsloth's repositories, gives the mtp.* tensors: eh_proj as fc_embedding and fc_hidden, the first hyper-connection
     products as their mix and injection rows, the norms without the + 1, the experts as GGUF blocks. has_mtp sees it;
-    the main file is still the model."""
+    the main file is still the model. padded: the file stores each tensor with all 4 dimensions of ggml (as the MTP
+    file of dealignai's Qwen4-35B-A3B-UNCENSORED-GGUF does); it reads the same."""
     from seventy.config import has_mtp
 
     rng = np.random.default_rng(2)
@@ -393,6 +416,8 @@ def test_checkpoint_reads_a_separate_mtp_file(tmp_path, where):
     tensors = [(f"blk.1.{k}", tuple(reversed(v.shape)), t, v.tobytes()) for k, (v, t) in raw.items()]
     tensors.append(("blk.1.ffn_gate_exps.weight", (32, h, 3), "Q8_0", experts.tobytes()))
     tensors.append(("output.weight", (h, 4), "F32", np.zeros((4, h), np.float32).tobytes()))
+    if padded:
+        tensors = [(name, dims + (1,) * (4 - len(dims)), t, b) for name, dims, t, b in tensors]
     (tmp_path / where).mkdir(exist_ok=True)
     _write_meta(tmp_path / f"{where}mtp-m.gguf", {"general.architecture": "qwen4exp", "qwen4exp.block_count": 2,
                                                   "qwen4exp.nextn_predict_layers": 1, "qwen4exp.embedding_length": h,
@@ -408,6 +433,8 @@ def test_checkpoint_reads_a_separate_mtp_file(tmp_path, where):
     np.testing.assert_allclose(got["mtp.pre_fc_norm_embedding.weight"], enorm, rtol=1e-6, atol=1e-6)
     np.testing.assert_array_equal(got["mtp.layers.0.self_attn.q_proj.weight"], q)
     assert ckpt.shape("mtp.fc_hidden.weight") == (h, h)
+    assert ckpt.shape("mtp.pre_fc_norm_embedding.weight") == (h,)
+    assert ckpt.out_rows("mtp.fc_hidden") == h
     np.testing.assert_array_equal(ckpt.rows("mtp.fc_embedding.weight", 2, 5).numpy(), eh[2:5, :h])
     assert ckpt.experts("mtp.layers.0.mlp.experts")["gate"].type == "Q8_0"
     assert not any(n.startswith("model.") and "lm_head" in n for n in ckpt.names("mtp."))

@@ -594,14 +594,11 @@ class NemoChonkGGUF:
 
     @staticmethod
     def _dequantize(t: Tensor) -> np.ndarray:
-        """FP32 values of a GGUF tensor in its PyTorch shape without its outer dimensions of 1 (on the GPU for large
-        block-quantized tensors when the kernel library is there)."""
+        """FP32 values of a GGUF tensor in its PyTorch shape (gguf.ggml_dims: no outer dimensions of 1; on the GPU for
+        large block-quantized tensors when the kernel library is there)."""
         from .gguf import GGUFCheckpoint
 
-        shape = t.shape
-        while len(shape) > 1 and shape[0] == 1:
-            shape = shape[1:]
-        return GGUFCheckpoint._dequantize(t).reshape(shape)
+        return GGUFCheckpoint._dequantize(t)
 
     def _restore(self, name: str) -> np.ndarray:
         raw, suffix = self.names_map[name]
@@ -702,10 +699,7 @@ class NemoChonkGGUF:
         dequantization)."""
         entry = self.names_map.get(name)
         if entry is not None and not entry[1].startswith("conv_"):
-            shape = self.raw[entry[0]].shape
-            while len(shape) > 1 and shape[0] == 1:
-                shape = shape[1:]
-            return tuple(shape)
+            return tuple(self.raw[entry[0]].shape)
         return tuple(self._value(name).shape)
 
     def rows(self, name: str, start: int, stop: int):
@@ -737,7 +731,7 @@ class NemoChonkGGUF:
         if entry is None or entry[1].startswith("conv_"):
             return None
         t = self.raw[entry[0]]
-        return None if t.type in ("F32", "F16", "BF16") or len(t.dims) != 2 and t.dims[2] != 1 else t.type
+        return None if t.type in ("F32", "F16", "BF16") or len(t.dims) != 2 else t.type
 
     def gguf_part(self, module: str, rows: tuple[int, int] | None = None, cols: tuple[int, int] | None = None):
         """Rows and columns [start, stop) of a linear module's weight in its GGUF blocks, rows in the checkpoint's
