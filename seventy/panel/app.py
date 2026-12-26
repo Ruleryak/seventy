@@ -567,8 +567,15 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         return {"state": "started", "check": result, "download": d.to_dict()}
 
     def removal_args() -> tuple:
-        running = [d["repo"] for d in downloads.list() if d["state"] in ("queued", "running")]
-        return home / "models", prefs.load()["model_dirs"], model_users(), running
+        """removal.plan's arguments after the path: the panel's model folder, the added folders, the models in use and
+        the repositories that the queued and running downloads use (a GGUF download's base model, MTP and vision
+        projector repositories too)."""
+        running = []
+        for d in downloads.list():
+            if d["state"] in ("queued", "running"):
+                g = d.get("gguf") or {}
+                running += [d["repo"], g.get("base")] + [(g.get(k) or {}).get("repo") for k in ("mtp", "mmproj")]
+        return home / "models", prefs.load()["model_dirs"], model_users(), [r for r in running if r]
 
     @app.post("/api/models/remove-plan")
     async def model_remove_plan(body: dict):

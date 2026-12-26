@@ -124,6 +124,11 @@ API server process ──requests/tokens──────┘
   what a build needs in host memory with the free memory.
 - Remove (`seventy/panel/removal.py`) deletes only model folders and cache repositories, never an added folder, a
   folder above one or a link, and not while the engine, the saved settings or a download uses the model.
+- GGUF build parts (`models.part_of`): a GGUF download puts the base model's configuration and tokenizer (and an
+  MTP file of another repository) into the cache. Such a cache repository is a part of the builds that link to it,
+  not a model: the Installed tab shows it as a line of each build. Remove of the last build that links to it takes
+  it, Remove of the repository alone is refused, and Remove of a base model that is installed with its weights
+  keeps the files that builds link to.
 - Updates (`seventy/panel/updates.py`, `seventy update-model`): the hash of each cached file is its blob name, so the
   check reads no model file. The update downloads the changed files into a staging folder, checks each hash, then
   moves the snapshot in one rename; a failure changes nothing. `seventy/inuse.py` locks keep updates and engines

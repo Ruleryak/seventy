@@ -88,8 +88,8 @@ def gguf_folder(panel: Path, name: str, links: dict[str, Path], source: str) -> 
 
 def test_a_gguf_folder_takes_only_its_own_files(cache, tmp_path):
     """Deleting a GGUF variant removes its link folder, its variant file in the cache and that file's snapshot
-    entry; the projector file that the other variant links to and the base model's files stay. Deleting the last
-    variant removes the GGUF repository."""
+    entry; the projector file and the base model's files that the other variant links to stay. Deleting the last
+    variant removes the GGUF repository and the base model's files (a part of the GGUF builds only)."""
     files = {"m-Q4.gguf": b"4" * 400, "m-Q8.gguf": b"8" * 800, "mmproj-F16.gguf": b"p" * 50}
     g = cache_repo(cache, "org/m-GGUF", {REV1: files})
     base = cache_repo(cache, "org/m", {REV1: {"config.json": b"{}", "tokenizer.json": b"[]"}})
@@ -101,13 +101,14 @@ def test_a_gguf_folder_takes_only_its_own_files(cache, tmp_path):
     q8 = gguf_folder(panel, "m-GGUF-Q8", {"m-Q8.gguf": gs / "m-Q8.gguf", **shared}, "org/m-GGUF\nQ8\n")
     p = removal.plan(str(q4), panel, [])
     assert p["kind"] == "gguf" and p["repo"] == "org/m-GGUF" and p["bytes"] == len("org/m-GGUF\nQ4\n") + 400
-    assert any("mmproj" in k for k in p["keep"]) and "2 files of org/m" in p["keep"]
+    assert any("mmproj" in k for k in p["keep"])
+    assert "2 files of org/m (another model folder links to them)" in p["keep"]
     removal.execute(str(q4), "delete", panel, [])
     assert not q4.exists() and not (g / "snapshots" / REV1 / "m-Q4.gguf").exists()
     assert (q8 / "mmproj-F16.gguf").read_bytes() == b"p" * 50 and (q8 / "m-Q8.gguf").read_bytes() == b"8" * 800
     assert (q8 / "config.json").read_bytes() == b"{}"
     removal.execute(str(q8), "delete", panel, [])
-    assert not g.exists() and (base / "snapshots" / REV1 / "config.json").exists()
+    assert not g.exists() and not base.exists()
 
 
 def test_an_added_folder_can_leave_the_list_or_be_deleted(cache, tmp_path):

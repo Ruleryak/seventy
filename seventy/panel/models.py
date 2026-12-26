@@ -50,6 +50,10 @@ class ModelInfo:
     size: int
     reasons: list[str] = field(default_factory=list)
     details: dict = field(default_factory=dict)
+    parts: list[dict] = field(default_factory=list)
+    """The repositories of the Hugging Face cache other than its own GGUF repository that the folder links to (scan):
+    {"repo", "files": the folder's links into it, "bytes": the size of their files, "own": the repository holds a
+    model of its own (own_weights), "shared": the number of other model folders that link into it}."""
 
 
 GPU_COUNTS = (1, 2, 3, 4, 8)
@@ -444,6 +448,99 @@ def cache_snapshot(repo: Path) -> Path | None:
     found = sorted((s for s in snaps if s.is_dir()), key=lambda s: s.stat().st_mtime, reverse=True)
     checkpoints = [s for s in found if is_checkpoint(s)]
     return next((s for s in checkpoints if not incomplete_files(s)), checkpoints[0] if checkpoints else None)
+
+
+WEIGHT_SUFFIXES = (".safetensors", ".gguf", ".bin", ".pt", ".pth")
+"""The endings of the names of weight files (own_weights)."""
+
+
+def folder_links(dirs) -> dict[Path, list[str]]:
+    """{resolved target: [the model folders that link to it]} of the links in the folders that the Models page lists
+    from dirs (the panel's own model folder and the added folders): each folder and the folders in it, one level, as
+    scan reads them. The links in the subfolders of a model folder count (a GGUF folder's tokenizer-compat); the
+    subfolders of an added folder itself are model folders, not its own subfolders. The Hugging Face cache, a folder
+    in it and a folder that holds it give no links (the cache's snapshot entries are links to its blobs), and neither
+    does a folder that cannot be read."""
+    out: dict[Path, list[str]] = {}
+    cache = hub_cache().resolve()
+    for d in dirs or ():
+        base = Path(d).expanduser()
+        try:
+            folders = [base, *(c for c in sorted(base.iterdir()) if c.is_dir())] if base.is_dir() else []
+        except OSError:
+            continue
+        for folder in folders:
+            where = folder.resolve()
+            if where == cache or cache in where.parents or where in cache.parents:
+                continue
+            try:
+                found = []
+                for f in folder.iterdir():
+                    if f.is_symlink():
+                        found.append(f)
+                    elif f.is_dir() and folder != base:
+                        found += [x for x in f.rglob("*") if x.is_symlink()]
+            except OSError:
+                continue
+            for f in found:
+                users = out.setdefault(Path(os.path.realpath(f)), [])
+                if str(folder) not in users:
+                    users.append(str(folder))
+    return out
+
+
+def repo_links(repo_dir: Path, links: dict[Path, list[str]]) -> dict[Path, list[str]]:
+    """The part of links (folder_links) whose targets are in the cache repository repo_dir (models--OWNER--NAME)."""
+    root = repo_dir.resolve()
+    return {t: f for t, f in links.items() if root in t.parents}
+
+
+def own_weights(repo_dir: Path, links: dict[Path, list[str]]) -> bool:
+    """Whether a snapshot of the cache repository repo_dir holds a weight file (WEIGHT_SUFFIXES) that no model folder
+    of links (folder_links) links to: the repository holds a model of its own."""
+    snaps = repo_dir / "snapshots"
+    for f in snaps.rglob("*") if snaps.is_dir() else ():
+        if f.name.endswith(WEIGHT_SUFFIXES) and Path(os.path.realpath(f)) not in links:
+            return True
+    return False
+
+
+def part_of(repo_dir: Path, links: dict[Path, list[str]]) -> list[str]:
+    """The model folders (of links: folder_links) whose part the cache repository repo_dir is: the folders that link
+    to its files, when it holds no weights of its own (own_weights); empty when no model folder links into it or it
+    holds a model of its own. Examples: the base model's configuration and tokenizer files that a GGUF download puts
+    into the cache for its GGUF folder, and an MTP file of another repository. The Models page lists such a
+    repository with the folders that use it, never as a model of its own, and a removal of the repository itself is
+    refused (panel.removal)."""
+    users = sorted({f for fs in repo_links(repo_dir, links).values() for f in fs})
+    return [] if not users or own_weights(repo_dir, links) else users
+
+
+def _folder_parts(cache: Path, links: dict[Path, list[str]]) -> dict[str, list[dict]]:
+    """{resolved model folder: its ModelInfo.parts} of the model folders of links (folder_links)."""
+    root = cache.resolve()
+    uses: dict[str, dict[Path, list[Path]]] = {}
+    for target, folders in links.items():
+        try:
+            top = target.relative_to(root).parts[0]
+        except (ValueError, IndexError):
+            continue
+        if top.startswith("models--"):
+            for f in folders:
+                uses.setdefault(str(Path(f).resolve()), {}).setdefault(root / top, []).append(target)
+    out: dict[str, list[dict]] = {}
+    for folder, repos in uses.items():
+        source = gguf_source(Path(folder))
+        for repo_dir, targets in sorted(repos.items()):
+            repo = repo_dir.name[len("models--"):].replace("--", "/")
+            if source is not None and source[0] == repo:
+                continue
+            users = {f for fs in repo_links(repo_dir, links).values() for f in fs}
+            out.setdefault(folder, []).append({
+                "repo": repo, "files": len(targets), "bytes": sum(t.stat().st_size for t in targets if t.is_file()),
+                "own": own_weights(repo_dir, links),
+                "shared": len({str(Path(u).resolve()) for u in users} - {folder})})
+    return out
 
 
 def check_expert_profile(path: str, model: str) -> dict:
@@ -1655,12 +1752,17 @@ def is_checkpoint(p: Path) -> bool:
 
 def scan(extra_dirs: list[str] = (), gpu_bytes: int = 0, gpu_count: int = 0) -> list[ModelInfo]:
     """Every checkpoint folder in the Hugging Face cache and in extra_dirs (and their subfolders, one level), checked
-    with this machine's smallest GPU and GPU count (check). Each drafter's details["targets"] lists the targets of
-    the scan that it fits (memory.drafter_problems, the rule of the engine)."""
+    with this machine's smallest GPU and GPU count (check). A cache repository that is a part of model folders
+    (part_of: a GGUF build's base model files) is not a model of the scan: the parts of each model folder are in its
+    ModelInfo.parts. Each drafter's details["targets"] lists the targets of the scan that it fits
+    (memory.drafter_problems, the rule of the engine)."""
     folders: list[Path] = []
     cache = hub_cache()
+    links = folder_links(extra_dirs)
     if cache.is_dir():
         for repo in sorted(cache.glob("models--*")):
+            if part_of(repo, links):
+                continue
             snap = cache_snapshot(repo)
             folders += [snap] if snap is not None else []
     for d in extra_dirs:
@@ -1678,6 +1780,9 @@ def scan(extra_dirs: list[str] = (), gpu_bytes: int = 0, gpu_count: int = 0) -> 
             out.append(info)
             if cfg is not None and info.ok:
                 configs[info.path] = cfg
+    parts = _folder_parts(cache, links) if links else {}
+    for m in out:
+        m.parts = parts.get(str(Path(m.path).resolve()), [])
     for d in out:
         if d.kind == "drafter" and d.ok:
             d.details["targets"] = [path for path, cfg in configs.items() if not drafter_problems(cfg, d.path)]

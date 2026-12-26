@@ -33,8 +33,9 @@ the hash of each file against the check. Only when every file of every repositor
   only it uses (huggingface_hub's delete strategy), unless a model folder of the Models page links to one of these
   blobs: then the old revision stays;
 - a panel GGUF folder: each link of a changed file points to the new file (each link changes in one step). An old
-  blob that no model folder of the Models page links to and that no snapshot that the Models page lists
-  (models.is_checkpoint) uses leaves the cache, with the entries of old revisions that point to it.
+  blob that no model folder of the Models page links to and that no snapshot that the Models page lists uses
+  (models.is_checkpoint, in a repository that is no part of model folders: models.part_of) leaves the cache, with
+  the entries of old revisions that point to it.
 
 A failed fetch removes the staging folder and changes nothing else: the old folder stays on the Models page, and the
 update can run again. A gone file stays as it is.
@@ -52,7 +53,8 @@ import os
 from pathlib import Path
 
 from .. import inuse
-from .models import GGUF_SOURCE, gguf_source, hub_cache, hub_error, incomplete_files, is_checkpoint
+from .models import (GGUF_SOURCE, folder_links, gguf_source, hub_cache, hub_error, incomplete_files, is_checkpoint,
+                     part_of)
 
 STAGING = ".seventy-update"
 """The folder of a cache repository where an update downloads its files and makes its new snapshot folder; it exists
@@ -261,19 +263,8 @@ def _link(pointer: Path, blob: Path, relative: bool = True) -> None:
 
 def _folder_links(dirs) -> set[Path]:
     """The resolved targets of the links in the model folders that the Models page lists from dirs (the panel's
-    own model folder and the added folders: each folder and the folders in it, one level, as models.scan)."""
-    out: set[Path] = set()
-    for d in dirs or ():
-        base = Path(d).expanduser()
-        if not base.is_dir():
-            continue
-        for folder in [base, *(c for c in base.iterdir() if c.is_dir())]:
-            for f in folder.iterdir():
-                if f.is_symlink():
-                    out.add(Path(os.path.realpath(f)))
-                elif f.is_dir() and folder != base:
-                    out.update(Path(os.path.realpath(x)) for x in f.rglob("*") if x.is_symlink())
-    return out
+    own model folder and the added folders: models.folder_links)."""
+    return set(folder_links(dirs))
 
 
 def stage_dir(cache: Path, repo: str) -> Path:
@@ -490,9 +481,12 @@ def _drop_revision(cache: Path, repo_dir: Path, revision: str, link_dirs) -> tup
 
 
 def _drop_blobs(cache: Path, repo_dir: Path, blobs: set[Path], link_dirs) -> list[Path]:
-    """Delete the old blobs that no model folder of link_dirs links to and no listed snapshot (models.is_checkpoint)
-    uses, with the snapshot entries that point to them; remove the snapshot folders that are left empty."""
-    used = _folder_links(link_dirs)
+    """Delete the old blobs that no model folder of link_dirs links to and no listed snapshot uses
+    (models.is_checkpoint, in a repository that is no part of model folders: models.part_of), with the snapshot
+    entries that point to them; remove the snapshot folders that are left empty."""
+    links = folder_links(link_dirs)
+    used = set(links)
+    part = bool(part_of(repo_dir, links))
     entries = _entries(repo_dir)
     out = []
     for blob in sorted(b.resolve() for b in blobs):
@@ -500,7 +494,7 @@ def _drop_blobs(cache: Path, repo_dir: Path, blobs: set[Path], link_dirs) -> lis
             continue
         pointing = [e for _, _, e in entries if Path(os.path.realpath(e)) == blob]
         snaps = {repo_dir / "snapshots" / Path(e).relative_to(repo_dir / "snapshots").parts[0] for e in pointing}
-        if any(is_checkpoint(s) for s in snaps):
+        if not part and any(is_checkpoint(s) for s in snaps):
             continue
         for e in pointing:
             e.unlink(missing_ok=True)

@@ -357,6 +357,19 @@ function updateControl(m) {
   return el("button", { ...base, title: UPDATE_IDLE, onclick: check }, "Check for updates");
 }
 
+/* The quiet lines under a model folder for the cache repositories that it links to (m.parts): the base model's
+   configuration and tokenizer that a GGUF download put into the cache, an MTP file of another repository. They are a
+   part of the build, not models of their own: the Installed tab has no row for them. */
+function partLines(m) {
+  return (m.parts || []).map((p) => {
+    const files = `${p.files} file${p.files === 1 ? "" : "s"} of ${p.repo}`;
+    const shared = p.shared ? `; ${p.shared} other model folder${p.shared === 1 ? " links" : "s link"} to ${p.repo} too` : "";
+    const title = p.own ? `${p.repo} is a model of its own on this machine. Remove of this build keeps its files, and Remove of ${p.repo} keeps the files that this build links to.`
+      : `The download of this build put these files into the Hugging Face cache (the base model's configuration and tokenizer, or an MTP file of another repository). Remove of this build removes them too, unless another model folder links to them${shared}.`;
+    return el("div", { class: "iabout xsmall muted", title }, p.own ? `Also uses ${files}, a model of its own on this machine.`
+      : `Also uses ${files} in the Hugging Face cache (${fmt.gb(p.bytes)}${p.shared ? `, shared with ${p.shared} other model${p.shared === 1 ? "" : "s"}` : ""}).`);
+  });
+}
 function removeButton(m) {
   return el("button", { class: "btn small danger", type: "button", "aria-expanded": String(MODELS.confirm === m.path), onclick: () => openRemove(m.path) }, "Remove");
 }
@@ -369,12 +382,12 @@ function installedRow(m, list) {
   if (m.kind === "drafter") {
     rows.push(itemRow({ sub: true, name: drafterLabel(d), tags: [m.ok ? el("span", { class: "badge ok" }, "Ready") : el("span", { class: "badge bad" }, "Cannot serve"), saved],
       repo: m.name, about: (m.ok ? aboutDrafter(d, list) : sentence(m.reasons.join("; "))) + " " + whereText(m.path),
-      size: fmt.gb(m.size), span: "used with its model, on the model's GPUs", bad: !m.ok,
+      size: fmt.gb(m.size), span: "used with its model, on the model's GPUs", bad: !m.ok, extra: partLines(m),
       action: el("div", { class: "acts" }, el("span", { class: "row" }, removeButton(m)), updateControl(m)) }));
   } else if (!m.ok) {
     const again = repo && !MODELS.downloads.some((x) => x.repo === repo && ["queued", "running"].includes(x.state));
     rows.push(itemRow({ bad: true, name: short, tags: [el("span", { class: "badge bad" }, "Cannot serve"), saved], repo: repo || m.path,
-      about: sentence(m.reasons.join("; ")) + " " + whereText(m.path), size: fmt.gb(m.size), span: "cannot start",
+      about: sentence(m.reasons.join("; ")) + " " + whereText(m.path), size: fmt.gb(m.size), span: "cannot start", extra: partLines(m),
       action: el("span", { class: "row" }, again ? el("button", { class: "btn small", type: "button", onclick: (e) => startDownload(m.path, { repo, force: true }, e.currentTarget) }, "Download again") : "", removeButton(m)) }));
   } else rows.push(readyRow(m, list, short, repo, saved));
   if (MODELS.confirm === m.path) rows.push(confirmRow(m, short));
@@ -429,8 +442,9 @@ function confirmRow(m, short) {
   const freed = files ? p.bytes : 0;
   const free = MODELS.inv ? MODELS.inv.disk_free : null;
   const path = (x) => el("span", { class: "path" }, x);
-  const what = p.kind === "cache" ? [el("p", {}, `Deletes the entry of ${p.repo} in the Hugging Face cache, with every file and snapshot in it (${p.revisions.length} revision${p.revisions.length > 1 ? "s" : ""}):`), path(p.delete[0])]
-    : p.kind === "gguf" ? [el("p", {}, "Deletes the folder that the panel made for this GGUF build, and the files of its repository that no other model uses:"), path(p.delete[0])]
+  const what = p.kind === "cache" && p.keep.length ? [el("p", {}, `Deletes the files of ${p.repo} in the Hugging Face cache, except the files that other model folders link to:`), path(p.delete[0])]
+    : p.kind === "cache" ? [el("p", {}, `Deletes the entry of ${p.repo} in the Hugging Face cache, with every file and snapshot in it (${p.revisions.length} revision${p.revisions.length > 1 ? "s" : ""}):`), path(p.delete[0])]
+    : p.kind === "gguf" ? [el("p", {}, "Deletes the folder that the panel made for this GGUF build, and the files in the Hugging Face cache that no other model uses (its GGUF files, and the base model's configuration and tokenizer that its download put there):"), path(p.delete[0])]
       : [pillsEl([["list", "Remove from the list"], ["files", "Delete the files", p.delete_blocked ? cap(p.delete_blocked) + "." : null]], MODELS.removeMode, (v) => { MODELS.removeMode = v; renderModels(); }, "What to remove"),
         MODELS.removeMode === "list" ? el("p", {}, `seventy stops reading the folder `, path(p.unlist.folder), ` (${p.unlist.models} model${p.unlist.models === 1 ? "" : "s"}). The files stay where they are.`)
           : el("p", {}, "Deletes the folder and everything in it: ", path(p.delete[0]), ". seventy did not make this folder, so check that nothing else needs it."),
@@ -460,7 +474,7 @@ function readyRow(m, list, short, repo, saved) {
   const rows = plan && plan.rows ? plan.rows : Array.from({ length: gpuCount() }, (_, i) => ({ gpus: i + 1 }));
   return itemRow({ name: short, tags: [el("span", { class: "badge ok" }, "Ready"), saved], repo: repo || m.path,
     about: `${aboutTarget(d)} ${whereText(m.path)}${planDrafter(plan && plan.draft_model, d, list)}${plan && plan.drafter_error ? ` ${sentence(plan.drafter_error)}` : ""}`, size: fmt.gb(m.size), rows,
-    host: plan && plan.rows ? plan.host || null : "loading",
+    host: plan && plan.rows ? plan.host || null : "loading", extra: partLines(m),
     action: el("div", { class: "acts" }, el("span", { class: "row" }, el("button", { class: "btn small", type: "button", onclick: () => startWith(m.path) }, "Start with this"), removeButton(m)),
       updateControl(m)) });
 }
