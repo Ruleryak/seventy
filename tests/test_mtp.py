@@ -142,3 +142,18 @@ def test_the_first_qwen4_mtp_layer_is_recognized(monkeypatch):
     assert mtp_exp.first_qwen4_mtp(ckpt)
     ckpt.tensor = lambda name: first.float() * 1.001
     assert not mtp_exp.first_qwen4_mtp(ckpt)
+
+
+def test_a_router_with_more_rows_than_the_layer_s_experts_is_cut_to_them():
+    """moe.MoE._load_router keeps the router rows of the num_experts experts that the layer loads: ggml-org's MTP file
+    of Flash-Next has 512 experts, ISTA-DASLab's Coder build 256 (the MTP layer loads 256). Before, the MTP layer kept
+    all 512 rows: it routed over the first 256 logits, and its decode steps read the shared expert's gate from column
+    256 of the FP16 gates (moe.MoE._logits), the logit of the router's row 256."""
+    from seventy.model import moe
+
+    router, gate = torch.randn(512, 64), torch.randn(1, 64)
+    ckpt = types.SimpleNamespace(tensor=lambda name: router if name.endswith(".gate.weight") else gate)
+    layer = object.__new__(moe.MoE)
+    layer.cfg = types.SimpleNamespace(num_experts=256)
+    layer._load_router(ckpt, "mtp.layers.0.mlp", "cpu")
+    assert torch.equal(layer.router, router[:256]) and torch.equal(layer.shared_gate, gate)

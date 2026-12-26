@@ -356,34 +356,29 @@ class QwenFamily(Family):
 
     def gguf_mtp_bytes(self, path) -> int:
         """Family.gguf_mtp_bytes, or 0 when the model files hold the MTP layer (checkpoint_bytes counts it there). The
-        routed experts of an MTP file with more experts than the model (ggml-org's file of Flash-Next, 512, with
-        ISTA-DASLab's Coder build, 256: gguf.config_overrides) count as many experts as the model has: moe.MoE loads
-        that many of them and routes over them. The Coder build on one GPU: the drafter took 1.47 GB (2.1.0 engine
-        start), the file's experts count 2.68 GB."""
-        from ..config import is_gguf_folder
-        from ..gguf import config_overrides
+        routed experts and the router rows of an MTP file with more experts than the model (ggml-org's file of
+        Flash-Next, 512, with ISTA-DASLab's Coder build, 256: gguf.config_overrides) count as many experts as the
+        model has: moe.MoE loads that many of them and cuts its router to them (MoE._load_router). The Coder build on
+        one GPU: the drafter took 1.47 GB (2.1.0 engine start), the file's experts count 2.68 GB."""
         from ..memory import gguf_gpu_bytes
 
-        if not is_gguf_folder(path) or self._nextn_inside(path):
-            return 0
-        tensors = self._gguf_mtp_layer(path)
-        if not tensors:
-            return 0
-        count = config_overrides(path).get("num_experts")
-        tensors = [(n, tuple(dims[:2]) + (count,) if n.endswith("_exps.weight") and count and len(dims) == 3
-                    and dims[2] > count else dims, kind) for n, dims, kind in tensors]
-        return gguf_gpu_bytes(tensors, False, self.gguf_fp16_names, fp16_keep=self.gguf_fp16_keep)[0]
+        tensors = self._gguf_mtp_file(path)
+        return gguf_gpu_bytes(tensors, False, self.gguf_fp16_names, fp16_keep=self.gguf_fp16_keep)[0] if tensors else 0
 
-    def gguf_mtp_experts(self, path) -> int | None:
-        """The routed experts of the MTP layer that a GGUF folder gives (_gguf_mtp_layer: the rows of its router), or
-        None without one. moe.MoE keeps its whole router (FP16, with the FP16 copy of the gates: use_fp16_gates)."""
+    def _gguf_mtp_file(self, path) -> list:
+        """The tensors (name, dims, type) of the MTP layer of a separate MTP file of a GGUF folder (_gguf_mtp_layer;
+        [] when the model files hold the layer or there is no such file), with the routed experts and the router
+        rows of the model's count of experts (gguf.config_overrides) as moe.MoE loads them."""
         from ..config import is_gguf_folder
+        from ..gguf import config_overrides
 
-        if path is None or not is_gguf_folder(path):
-            return None
-        rows = [dims[1] for n, dims, _ in self._gguf_mtp_layer(path) if n.endswith(".ffn_gate_inp.weight")
-                and len(dims) == 2]
-        return int(rows[0]) if rows else None
+        if path is None or not is_gguf_folder(path) or self._nextn_inside(path):
+            return []
+        tensors = self._gguf_mtp_layer(path)
+        count = config_overrides(path).get("num_experts") if tensors else None
+        return [(n, tuple(dims[:2]) + (count,) if n.endswith("_exps.weight") and count and len(dims) == 3
+                 and dims[2] > count else (dims[0], count) if n.endswith(".ffn_gate_inp.weight") and count
+                 and len(dims) == 2 and dims[1] > count else dims, kind) for n, dims, kind in tensors]
 
     def gguf_mtp_layer_bytes(self, path) -> int:
         """The MTP layer inside the model files (_nextn_inside) as memory.gguf_gpu_bytes keeps it. Unsloth's
@@ -501,8 +496,8 @@ class QwenFamily(Family):
 
     def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False, routed: int | None = None) -> int:
         """Family.weight_growth, the parts that every GPU holds in full: each MoE layer's router and its FP16 copy with
-        the shared expert's gate for the decode product (moe.MoE.use_fp16_gates: rows padded to 32; the MTP layer's
-        with the rows of its own router: gguf_mtp_experts); the fullest GPU's part beyond an equal share where the
+        the shared expert's gate for the decode product (moe.MoE.use_fp16_gates: rows padded to 32); the fullest GPU's
+        part beyond an equal share where the
         split is not even (uneven_bytes); the vision tower as the GPUs keep it (vision_growth); the padded rows and the
         row factors of NVFP4 GEMM weights (nvfp4_gemm_growth); for the models without hyper-connections the norms of
         the layers, of the attention heads and of the Gated DeltaNet output in FP32 (the files count 2 bytes a value);
@@ -524,11 +519,9 @@ class QwenFamily(Family):
         attention = sum(1 for k in t.layer_types if k == "full_attention") + (1 if mtp else 0)
         out = 0
         if t.is_moe:
-            for rows, count in ((t.num_experts, t.num_layers), (self.gguf_mtp_experts(path) or t.num_experts,
-                                                                  1 if mtp else 0)):
-                router = rows * t.hidden_size * fp16
-                gates = -(-(rows + 1) // 32) * 32 * t.hidden_size * fp16
-                out += count * (router - router // tp + gates)
+            router = t.num_experts * t.hidden_size * fp16
+            gates = -(-(t.num_experts + 1) // 32) * 32 * t.hidden_size * fp16
+            out += layers * (router - router // tp + gates)
         out += self.uneven_bytes(cfg, path, tp, mtp, routed) + self.vision_growth(cfg, path, tp)
         out += self.nvfp4_gemm_growth(cfg, path, tp)
         if t.exp is None:
@@ -607,7 +600,9 @@ class QwenFamily(Family):
         files count 2 bytes a value), the routed experts
         (split.balanced: 171 of 512 on 3 GPUs; memory.routed_expert_bytes), the columns of the shared expert and of
         the dense MLP (split.MLP_ALIGN units) and the rows of the output head and the embedding (split.VOCAB_ALIGN
-        units). Without mtp, not the MTP layer's tensors. Not the vision tower (vision_growth; the names of a GGUF
+        units). Without mtp, not the MTP layer's tensors; with mtp, also those of a separate GGUF MTP file
+        (_gguf_mtp_file: Flash-Next Coder's MTP drafter on 3 and 4 GPUs keeps all query heads of its KV head, 8.3
+        and 9.1 MB above the estimate without them). Not the vision tower (vision_growth; the names of a GGUF
         vision projector file are like those of the layers: Qwen4-35B-A3B's ffn_up, ffn_down and attn_qkv, 0.75 GB,
         counted 0.27 GB below the GPU's share on 2 GPUs). Without a folder (the catalog), from the shapes at 2 bytes
         a value, the routed experts from routed when given. Qwen3.8 Flash-Next FP4 on 3 GPUs: 0.15 GiB (experts
@@ -630,6 +625,15 @@ class QwenFamily(Family):
             experts = routed_expert_bytes(path) if t.is_moe else 0
             if mtp and t.is_moe:
                 experts += counted_bytes(path, lambda n: n.startswith(tuple(self.mtp_prefixes)) and ".experts." in n)
+            own = self._gguf_mtp_file(path) if mtp else []
+            if own:
+                from ..memory import gguf_gpu_bytes
+
+                count = lambda keep: gguf_gpu_bytes([x for x in own if keep(x[0])], False, self.gguf_fp16_names,
+                                                    fp16_keep=self.gguf_fp16_keep)[0]
+                files = {part: files[part] + count(lambda n, rx=rx: rx.search(n) is not None)
+                         for part, rx in SPLIT_PARTS.items()}
+                experts += count(lambda n: n.endswith("_exps.weight")) if t.is_moe else 0
         else:
             attention = sum(1 for k in t.layer_types if k == "full_attention") + (1 if mtp else 0)
             gdn = sum(1 for k in t.layer_types if k != "full_attention")
@@ -668,7 +672,7 @@ class QwenFamily(Family):
             if experts:
                 e0, e1 = balanced(t.num_experts, tp, rank)
                 out += experts * (e1 - e0) / t.num_experts
-            return out
+            return out + self.gguf_dense_split_bytes(cfg, path, tp, rank, mtp)
 
         even = sum(files.values()) + experts
         return int(max(extra(rank) for rank in range(tp)) - even / tp)
@@ -723,6 +727,62 @@ class QwenFamily(Family):
             return out
 
         return max(kept(rank) for rank in range(tp))
+
+    def gguf_dense_split_bytes(self, cfg, path, tp: int, rank: int, mtp: bool = False) -> int:
+        """What rank of tp GPUs keeps beyond its share of the files' bytes (the share of uneven_bytes) of the GGUF
+        projections that split by input columns where their blocks do not split (gguf.GGUFCheckpoint.gguf_part: the
+        Gated DeltaNet output projection takes whole groups of the value heads of a key head, the attention output
+        and the down projections whole blocks): model.layers.Linear keeps those columns in FP16; and the FP16 rows b
+        and a of the Gated DeltaNet input projection of a file that stores them as F32, F16 or BF16 (Flash-Next GGUF
+        builds: ssm_beta, ssm_alpha), padded to 32 rows (kernels.DenseWeight). ISTA-DASLab's Flash-Next Coder IQ1_M
+        on 3 GPUs: each GPU owns 16 of the 48 value heads (groups of 3), so the 36 output projections are FP16, 230
+        MB beyond the share of their K-quant blocks, and its 36 rows b and a are padded from 36 to 64 (5.2 MB); 2.1.0
+        engine starts on 2, 3 and 4 GPUs were 4.0, 235 and 1.7 MB above the estimate without these terms. 0 on one
+        GPU and for other folders."""
+        from ..config import is_gguf_folder
+        from ..gguf import BLOCKS, FLOAT_TYPES, header, model_files
+        from ..split import MLP_ALIGN, balanced, head_split
+
+        if tp == 1 or path is None or not is_gguf_folder(path):
+            return 0
+        t = cfg.text
+        a = head_split(t.num_heads, t.num_kv_heads, rank, tp)
+        a = a.narrow() if t.exp is None else a
+        cols = {"attn_output": (a.own[0] * t.head_dim, a.own[1] * t.head_dim)}
+        if t.gdn_v_heads:
+            g = head_split(t.gdn_v_heads, t.gdn_k_heads, rank, tp)
+            cols["ssm_out"] = (g.own[0] * t.gdn_v_dim, g.own[1] * t.gdn_v_dim)
+        for kind, size in (("ffn_down_shexp", t.shared_expert_intermediate_size), ("ffn_down", t.intermediate_size)):
+            if size:
+                cols[kind] = balanced(size, tp, rank, MLP_ALIGN)
+        names = re.compile(r"^blk\.(\d+)\.(attn_output|ssm_out|ffn_down_shexp|ffn_down)\.weight$")
+        layers = t.num_layers + (1 if mtp else 0)
+        out = 0
+        for f in model_files(path)[0]:
+            for name, dims, kind, nbytes in header(f).tensors:
+                m = names.match(name)
+                if not m or int(m.group(1)) >= layers or kind in FLOAT_TYPES or kind not in BLOCKS or len(dims) != 2:
+                    continue
+                (c0, c1), values, k = cols[m.group(2)], BLOCKS[kind][0], dims[0]
+                if m.group(2) == "ssm_out":
+                    group, keys = t.gdn_v_heads // t.gdn_k_heads * t.gdn_v_dim, t.gdn_k_heads
+                    g0, g1 = c0 // group, c1 // group
+                    whole = not (c0 % group or c1 % group) and not any(
+                        (r * keys + g0) * t.gdn_v_dim % values or (r * keys + g1) * t.gdn_v_dim % values
+                        for r in range(t.gdn_v_heads // t.gdn_k_heads))
+                else:
+                    whole = not (c0 % values or c1 % values)
+                if c1 > c0 and not whole:
+                    out += 2 * dims[1] * (c1 - c0) - nbytes * (c1 - c0) // k
+        if t.gdn_v_heads:
+            gates = {kind for f in model_files(path)[0] for name, _, kind, _ in header(f).tensors
+                     if re.match(r"^blk\.\d+\.ssm_(alpha|beta)\.weight$", name)}
+            if gates and gates <= set(FLOAT_TYPES):
+                g = head_split(t.gdn_v_heads, t.gdn_k_heads, rank, tp)
+                rows = 2 * (g.heads[1] - g.heads[0])
+                gdn = sum(1 for kind in t.layer_types if kind != "full_attention")
+                out += gdn * (-(-rows // 32) * 32 - rows) * t.hidden_size * 2
+        return out
 
     def vision_growth(self, cfg, path, tp: int = 1) -> int:
         """What the fullest of tp GPUs keeps of the vision tower (model.vision.VisionTower: FP16 weights, the
@@ -827,12 +887,12 @@ def hc_work_bytes(cfg) -> int:
     return (max(split, mma) // 4 + 4) * 4 + max(groups, 64) * 4
 
 
-EXP_SMALL_BYTES = 1 << 20
+EXP_SMALL_BYTES = 5 << 19
 """GPU bytes on each GPU beyond the other terms of QwenFamily.weight_growth of a Qwen4-Exp model: the small tensors
 that its layers keep in FP32 (the attention layers' query and key norms, the Gated DeltaNet norms, A_log and dt_bias;
-the files count 2 bytes a value) and the allocator's 512-byte blocks of every tensor. Unsloth's Qwen4-35B-A3B
-UD-Q4_K_XL measured 0.20, 0.35 and 0.44 MB on 1, 2 and 4 GPUs (2.1.0 engine starts); 1 MiB also holds a build
-with twice as many tensors."""
+the files count 2 bytes a value) and the allocator's 512-byte blocks of every tensor. 2.1.0 engine starts measured
+0.20, 0.32 and 0.38 MB on 1, 2 and 4 GPUs (unsloth's Qwen4-35B-A3B UD-Q4_K_XL) and 0.63, 2.10, 1.46 and 1.24 MB on
+1 to 4 GPUs (ISTA-DASLab's Flash-Next Coder IQ1_M); 2.5 MiB is the most of them rounded up to a half MiB."""
 
 
 EXP_GRAPHS_BASE = 67 << 20

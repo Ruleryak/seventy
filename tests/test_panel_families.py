@@ -2434,23 +2434,29 @@ def test_the_qwen4_gguf_estimate_with_its_mtp_layer_holds_the_fullest_gpu(gpus, 
     assert weights + drafter <= estimate <= (weights + drafter) * 1.003, (estimate - weights - drafter) / 2**20
 
 
-def test_the_flash_next_coder_estimate_with_the_mtp_file_holds_its_start():
+@pytest.mark.parametrize("gpus, offload, weights, drafter", [
+    (1, 0.25, 24_636_949_504, 1_469_948_416), (2, 0.0, 16_078_889_984, 769_788_416),
+    (3, 0.0, 11_650_741_248, 544_887_296), (4, 0.0, 8_912_920_576, 429_021_696)])
+def test_the_flash_next_coder_estimate_with_the_mtp_file_holds_its_start(gpus, offload, weights, drafter):
     """ISTA-DASLab's Flash-Next Coder GGUF IQ1_M keeps 256 of each layer's 512 experts (gguf.config_overrides);
-    ggml-org's MTP file of Flash-Next has 512: moe.MoE loads 256 of them and routes over them, and keeps the whole
-    router. The weights estimate of a first plan with the MTP drafter and a quarter of the experts in host memory
-    (memory.start_weights, QwenFamily.gguf_mtp_bytes, gguf_mtp_experts) holds the weights and the drafter that the
-    start on one V100 32 GB measured (GET /info, 2026-12-25: 24,636,949,504 and 1,472,569,856 bytes) and is at most
-    0.3 % above them. Before, it counted the MTP file's 512 experts: 1,278 MiB above. SEVENTY_TEST_FLASH_NEXT_CODER:
-    the model folder with its MTP file (the GGUF headers are enough)."""
+    ggml-org's MTP file of Flash-Next has 512: moe.MoE loads 256 of them and cuts the router to them. The weights
+    estimate of a first plan with the MTP drafter (memory.start_weights; QwenFamily.gguf_mtp_bytes, uneven_bytes with
+    the MTP file, gguf_dense_split_bytes) holds the weights and the drafter of the first GPU (GET /info) and is at
+    most 0.3 % above them. Starts of the 2.1.0 code: 2 GPUs 2026-12-26 with the cut router; 1 GPU at
+    --expert-offload 0.25 (2026-12-25), 3 and 4 GPUs (2026-12-25) with the whole router, their drafter less the
+    2,621,440 bytes that the cut saves (the 2-GPU starts with and without it). Before, the estimate counted the MTP
+    file's 512 experts (1,246 MiB above on 1 GPU), and on 3 GPUs it was 235 MB below the weights (the Gated DeltaNet
+    output projections in FP16: gguf_dense_split_bytes). SEVENTY_TEST_FLASH_NEXT_CODER: the model folder with its
+    MTP file (the GGUF headers are enough)."""
     import os
 
     folder = os.environ.get("SEVENTY_TEST_FLASH_NEXT_CODER")
     if not folder:
         pytest.skip("set SEVENTY_TEST_FLASH_NEXT_CODER to the model folder")
     cfg = load_config(folder)
-    total, _ = memory.offload_split(folder, cfg, 1, 0.25)
-    estimate = memory.start_weights(cfg, total, 1, folder, True)
-    measured = 24_636_949_504 + 1_472_569_856
+    total, _ = memory.offload_split(folder, cfg, gpus, offload)
+    estimate = memory.start_weights(cfg, total, gpus, folder, True)
+    measured = weights + drafter
     assert measured <= estimate <= measured * 1.003, (estimate - measured) / 2**20
 
 

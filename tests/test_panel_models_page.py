@@ -539,9 +539,10 @@ def test_the_catalog_of_the_flash_next_coder_counts_its_experts_and_its_mtp_draf
     """The catalog estimate of ISTA-DASLab's Flash-Next Coder GGUF IQ1_M (256 of each layer's 512 experts: the fact
     config_overrides) with its MTP drafter (ggml-org's MTP file: the engine loads 256 of its 512 experts, the fact
     mtp_size) and a quarter of the experts in host memory counts the weights and the drafter that its start on one
-    V100 32 GB measured (GET /info, 2026-12-25: 24,636,949,504 and 1,472,569,856 bytes) and at most 0.3 % more.
-    Before, it took the base model's 512 experts and the drafter of all 512 of the MTP file: the weights 1,042 MiB
-    below and the drafter 1,240 MiB above the start."""
+    V100 32 GB measured (GET /info, 2026-12-25: 24,636,949,504 and 1,472,569,856 bytes, the drafter with the whole
+    router of the MTP file; the cut router takes 2,621,440 bytes less) and at most 0.3 % more. Before, it took the
+    base model's 512 experts and the drafter of all 512 of the MTP file: the weights 1,042 MiB below and the drafter
+    1,240 MiB above the start."""
     seen = {}
     real = planner.kv_plan
 
@@ -555,7 +556,7 @@ def test_the_catalog_of_the_flash_next_coder_counts_its_experts_and_its_mtp_draf
     cfg, used = seen[1]
     assert cfg.text.num_experts == 256
     estimate = used - planner.overhead_guess(cfg, 1, "mtp", cfg.text.max_context).most
-    measured = 24_636_949_504 + 1_472_569_856
+    measured = 24_636_949_504 + 1_472_569_856 - 2_621_440
     assert measured <= estimate <= measured * 1.003, (estimate - measured) / 2**20
 
 
