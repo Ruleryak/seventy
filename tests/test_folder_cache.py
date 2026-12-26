@@ -63,6 +63,21 @@ def test_a_change_of_a_file_runs_the_count_again(folder):
     assert size(folder) == 73 and len(runs) == 4
 
 
+def test_a_change_of_a_seventy_setting_runs_the_count_again(folder, monkeypatch):
+    """A count can read a setting of the environment (memory.fp8_experts reads SEVENTY_FP8_EXPERTS): a new value of
+    a variable that starts with SEVENTY_ gives another key, and the earlier value gets its kept result again. Other
+    variables do not count."""
+    size, runs = counting()
+    monkeypatch.delenv("SEVENTY_FP8_EXPERTS", raising=False)
+    assert size(folder) == 72 and len(runs) == 1
+    monkeypatch.setenv("SEVENTY_FP8_EXPERTS", "0")
+    assert size(folder) == 72 and len(runs) == 2
+    monkeypatch.setenv("OTHER_SETTING", "1")
+    assert size(folder) == 72 and len(runs) == 2
+    monkeypatch.delenv("SEVENTY_FP8_EXPERTS")
+    assert size(folder) == 72 and len(runs) == 2
+
+
 def test_the_state_reads_links_and_a_file_path(folder, tmp_path):
     """A link to a weight file counts with the size and time of its target (a Hugging Face snapshot links to its
     blobs); a file path has the state of the file; no path, None."""

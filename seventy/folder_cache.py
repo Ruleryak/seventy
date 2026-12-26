@@ -22,6 +22,15 @@ FOLDER_STATE_DEPTH = 3
 FOLDER_CACHE_SIZE = 1024
 """The results that each count of per_folder_state keeps (the least recently used go first)."""
 
+SETTINGS_PREFIX = "SEVENTY_"
+"""The prefix of the environment variables that counts can read (memory.fp8_experts reads SEVENTY_FP8_EXPERTS, the
+expert pool and cache settings change them in a start): their values are a part of each key of per_folder_state."""
+
+
+def settings_state() -> tuple:
+    """The environment variables that start with SETTINGS_PREFIX, with their values, sorted by name."""
+    return tuple(sorted((k, os.environ[k]) for k in os.environ if k.startswith(SETTINGS_PREFIX)))
+
 
 def folder_state(path: str | Path) -> tuple:
     """The state of the files of a model folder: (name in the folder, size, time of change, inode) of each file in
@@ -109,10 +118,11 @@ _FOLDER_CACHES: list[_Kept] = []
 
 def per_folder_state(fn):
     """fn, a count from the files of the model folder given as its argument path, computed once per state of the
-    folder's files (folder_state) and arguments (with their defaults): each plan of the panel needs the same counts
-    many times (the GPU counts, the shares of experts in host memory, the Guided choices), and each count reads every
-    tensor name of the checkpoint. A dict result is given as a copy. Arguments that cannot be hashed skip the cache;
-    an error is not kept (the next call runs fn again). clear_folder_caches empties every such cache."""
+    folder's files (folder_state), arguments (with their defaults) and settings in the environment (settings_state):
+    each plan of the panel needs the same counts many times (the GPU counts, the shares of experts in host memory, the
+    Guided choices), and each count reads every tensor name of the checkpoint. A dict result is given as a copy.
+    Arguments that cannot be hashed skip the cache; an error is not kept (the next call runs fn again).
+    clear_folder_caches empties every such cache."""
     sig = inspect.signature(fn)
     kept = _Kept()
 
@@ -125,7 +135,8 @@ def per_folder_state(fn):
             hash(key)
         except TypeError:
             return fn(*args, **kwargs)
-        got = kept.get((folder_state(bound.arguments["path"]), key), lambda: fn(*bound.args, **bound.kwargs))
+        got = kept.get((folder_state(bound.arguments["path"]), settings_state(), key),
+                       lambda: fn(*bound.args, **bound.kwargs))
         return dict(got) if isinstance(got, dict) else got
 
     cached.cache_clear = kept.clear
