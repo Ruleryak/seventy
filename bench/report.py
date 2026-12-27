@@ -451,6 +451,26 @@ def chart(kind: str, run: dict, prev: dict | None, theme: str, width: int, heigh
                 hits.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="13" fill="transparent" tabindex="0" '
                             f'data-tip="{html.escape("|".join(lines))}"/>')
     if len(cur) > 1:
+        polys = {s: [(px(c), py(m)) for c, m, *_ in pts] for s, pts in cur.items()}
+        last_x = max(px(pts[-1][0]) for pts in cur.values())
+
+        def crossings(s, ly, x):
+            """The y of each other series' line under the end label of series s at height ly (the label's box:
+            from x + 13 to its end, 9 px above and below ly)."""
+            x0, x1 = x + 13, x + 20 + 7.6 * len(stream_name(s))
+            hit = []
+            for other, pl in polys.items():
+                if other == s:
+                    continue
+                for (xa, ya), (xb, yb) in zip(pl, pl[1:]):
+                    lo, hi = max(xa, x0), min(xb, x1)
+                    if lo > hi:
+                        continue
+                    y_lo, y_hi = (ya + (yb - ya) * (xx - xa) / (xb - xa) if xb != xa else ya for xx in (lo, hi))
+                    if min(y_lo, y_hi) <= ly + 9 and max(y_lo, y_hi) >= ly - 9:
+                        hit.append((y_lo + y_hi) / 2)
+            return hit
+
         ends = sorted(((py(pts[-1][1]), px(pts[-1][0]), s) for s, pts in cur.items()), key=lambda e: e[0])
         ys = [e[0] for e in ends]
         for _ in range(50):
@@ -459,6 +479,25 @@ def chart(kind: str, run: dict, prev: dict | None, theme: str, width: int, heigh
                     shift = (17 - (ys[i] - ys[i - 1])) / 2
                     ys[i - 1] -= shift
                     ys[i] += shift
+        spans = [(x + 13, x + 20 + 7.6 * len(stream_name(s))) for _, x, s in ends]
+        for i, (y, x, s) in enumerate(ends):
+            # A series that ends before the others: its label must not sit on another series' line. It goes to
+            # the nearest height above or below where no line crosses it and no label beside it is within 17 px
+            # (the side away from the line first).
+            hit = crossings(s, ys[i], x) if x < last_x - 1 else []
+            if not hit:
+                continue
+            first = -1 if sum(hit) / len(hit) >= ys[i] else 1
+            beside = [ys[k] for k in range(len(ends)) if k != i and spans[k][0] < spans[i][1]
+                      and spans[i][0] < spans[k][1]]
+            for d in range(2, 120, 2):
+                ly = next((ys[i] + side * d for side in (first, -first)
+                           if top + 8 <= ys[i] + side * d <= top + ph - 4
+                           and not crossings(s, ys[i] + side * d, x)
+                           and all(abs(ys[i] + side * d - b) >= 17 for b in beside)), None)
+                if ly is not None:
+                    ys[i] = ly
+                    break
         for (y, x, s), ly in zip(ends, ys):
             lx = x + 16
             if abs(ly - y) > 2:

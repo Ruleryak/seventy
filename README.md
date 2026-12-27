@@ -233,6 +233,42 @@ from the prefix cache. To measure your own GPUs, see "Speed charts" in [docs/DEV
 <img alt="Qwen3.8-27B: prefill speed" src="docs/images/speed-27b-prefill-light.svg"></picture>
 </details>
 
+<details>
+<summary><b>Mistral 5 Nano</b> (MXFP4 experts, MTP)</summary>
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/speed-mistral-5-nano-total-dark.svg">
+<img alt="Mistral 5 Nano: total decode speed" src="docs/images/speed-mistral-5-nano-total-light.svg"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/speed-mistral-5-nano-stream-dark.svg">
+<img alt="Mistral 5 Nano: decode speed per stream" src="docs/images/speed-mistral-5-nano-stream-light.svg"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/speed-mistral-5-nano-prefill-dark.svg">
+<img alt="Mistral 5 Nano: prefill speed" src="docs/images/speed-mistral-5-nano-prefill-light.svg"></picture>
+</details>
+
+<details>
+<summary><b>Inkling 2 Mini</b> (NVFP4, DFlash2)</summary>
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/speed-inkling-2-mini-total-dark.svg">
+<img alt="Inkling 2 Mini: total decode speed" src="docs/images/speed-inkling-2-mini-total-light.svg"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/speed-inkling-2-mini-stream-dark.svg">
+<img alt="Inkling 2 Mini: decode speed per stream" src="docs/images/speed-inkling-2-mini-stream-light.svg"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/speed-inkling-2-mini-prefill-dark.svg">
+<img alt="Inkling 2 Mini: prefill speed" src="docs/images/speed-inkling-2-mini-prefill-light.svg"></picture>
+</details>
+
+<details>
+<summary><b>MiniCPM5-15B-A2.5B</b> (BF16, DSpark)</summary>
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/speed-minicpm5-15b-a2.5b-total-dark.svg">
+<img alt="MiniCPM5-15B-A2.5B: total decode speed" src="docs/images/speed-minicpm5-15b-a2.5b-total-light.svg">
+</picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/speed-minicpm5-15b-a2.5b-stream-dark.svg">
+<img alt="MiniCPM5-15B-A2.5B: decode speed per stream" src="docs/images/speed-minicpm5-15b-a2.5b-stream-light.svg">
+</picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/speed-minicpm5-15b-a2.5b-prefill-dark.svg">
+<img alt="MiniCPM5-15B-A2.5B: prefill speed" src="docs/images/speed-minicpm5-15b-a2.5b-prefill-light.svg">
+</picture>
+</details>
+
 ## Credits
 
 seventy uses methods from these projects. Each source file names the project at the code that uses it.

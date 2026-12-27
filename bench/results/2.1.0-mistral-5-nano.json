@@ -1,0 +1,89 @@
+{
+  "format": 1,
+  "method": 4,
+  "token_count": "exact: the server's usage counts in every stream chunk (stream_options continuous_usage_stats)",
+  "release": "2.1.0",
+  "key": "mistral-5-nano",
+  "name": "2.1.0",
+  "note": "Mistral 5 Nano MXFP4, MTP drafter",
+  "commit": "75e147a",
+  "date": "2026-12-27T06:31Z",
+  "setup": {
+    "gpus": "4 x Tesla V100-SXM2-32GB",
+    "power_limit": "250 W",
+    "tensor_parallel": 4,
+    "server_version": "2.1.0",
+    "model": "nano-official",
+    "drafter": "mtp",
+    "kv_cache": "int8",
+    "thinking": true,
+    "output_tokens": 1024,
+    "sampling": {
+      "temperature": 1.0,
+      "top_p": 1.0,
+      "min_p": 0.005
+    },
+    "prompt": "Python standard library source code"
+  },
+  "omitted": [
+    {
+      "context": 512000,
+      "streams": 8,
+      "charts": [
+        "total",
+        "stream"
+      ],
+      "why": "8 streams at 512,000 tokens of context need more KV cache than the server has (4.10M against 2.31M tokens), so that cell is not measured.",
+      "note": "needs 4.10M KV tokens, the server has 2.31M"
+    },
+    {
+      "context": 1000000,
+      "streams": 4,
+      "charts": [
+        "total",
+        "stream"
+      ],
+      "why": "4 streams at 1,000,000 tokens of context need more KV cache than the server has (4.00M against 2.31M tokens), so that cell is not measured.",
+      "note": "needs 4.00M KV tokens, the server has 2.31M"
+    },
+    {
+      "context": 1000000,
+      "streams": 8,
+      "charts": [
+        "total",
+        "stream"
+      ],
+      "why": "8 streams at 1,000,000 tokens of context need more KV cache than the server has (8.01M against 2.31M tokens), so that cell is not measured.",
+      "note": "needs 8.01M KV tokens, the server has 2.31M"
+    }
+  ],
+  "decode": [
+    {"context": 2000, "streams": 1, "per_stream": [197.6, 173.6, 223.9, 178.3], "total": [197.6, 173.6, 223.9, 178.3], "ttft_cached": [0.05, 0.05, 0.05, 0.049], "texts": ["e3e5c3acd8fa49ac", "4064f93ab96bdc7b", "2facde14faa3cf5d", "2869305355d95c02"], "steps": [{"plain": 1, "verify": 460, "drafted": 1383, "accepted": 561, "preempted": 0}, {"plain": 0, "verify": 527, "drafted": 1584, "accepted": 496, "preempted": 0}, {"plain": 0, "verify": 407, "drafted": 1224, "accepted": 616, "preempted": 0}, {"plain": 0, "verify": 511, "drafted": 1536, "accepted": 512, "preempted": 0}]},
+    {"context": 2000, "streams": 4, "per_stream": [155.7, 124.7, 150.7, 130.2], "total": [631.5, 497.4, 601.9, 520.8], "ttft_cached": [0.096, 0.089, 0.095, 0.097], "texts": ["1784b0f6950f6941", "343f72f372b63afe", "f0f3db8839250aef", "d9ee2bd6aacf389a"], "steps": [{"plain": 14, "verify": 1702, "drafted": 5118, "accepted": 2362, "preempted": 0}, {"plain": 57, "verify": 2082, "drafted": 6258, "accepted": 1896, "preempted": 0}, {"plain": 16, "verify": 1765, "drafted": 5307, "accepted": 2295, "preempted": 0}, {"plain": 51, "verify": 1986, "drafted": 5970, "accepted": 2004, "preempted": 0}]},
+    {"context": 2000, "streams": 8, "per_stream": [119.5, 102.9, 121.7, 107.1], "total": [929.4, 815.5, 962.6, 848.9], "ttft_cached": [0.091, 0.113, 0.108, 0.105], "texts": ["83535826cb96c987", "8f7f4551f6a1db57", "38a6805376cedb91", "a2695280a8399b78"], "steps": [{"plain": 67, "verify": 3573, "drafted": 10743, "accepted": 4477, "preempted": 0}, {"plain": 145, "verify": 4031, "drafted": 12117, "accepted": 3863, "preempted": 0}, {"plain": 56, "verify": 3434, "drafted": 10326, "accepted": 4638, "preempted": 0}, {"plain": 112, "verify": 3818, "drafted": 11478, "accepted": 4142, "preempted": 0}]},
+    {"context": 32000, "streams": 1, "per_stream": [179.9, 166.2, 265.5, 179.6], "total": [179.9, 166.2, 265.5, 179.6], "ttft_cached": [0.063, 0.065, 0.059, 0.063], "texts": ["435eb5ae799bcc19", "86229f4e37b0a737", "e55b00ac2a305f32", "5dd2a923313f8b90"], "steps": [{"plain": 1, "verify": 497, "drafted": 1494, "accepted": 524, "preempted": 0}, {"plain": 0, "verify": 541, "drafted": 1626, "accepted": 482, "preempted": 0}, {"plain": 0, "verify": 336, "drafted": 1011, "accepted": 687, "preempted": 0}, {"plain": 0, "verify": 499, "drafted": 1500, "accepted": 524, "preempted": 0}]},
+    {"context": 32000, "streams": 4, "per_stream": [133.4, 125.6, 161.7, 129.3], "total": [525.8, 504.0, 620.7, 515.5], "ttft_cached": [0.126, 0.14, 0.086, 0.107], "texts": ["aaa363976eb24e65", "cd2ddad00999ef06", "722ea7fc9e5317d0", "b40bfc63aa48fb76"], "steps": [{"plain": 26, "verify": 1929, "drafted": 5799, "accepted": 2111, "preempted": 0}, {"plain": 35, "verify": 2029, "drafted": 6099, "accepted": 1993, "preempted": 0}, {"plain": 0, "verify": 1644, "drafted": 4944, "accepted": 2448, "preempted": 0}, {"plain": 40, "verify": 1933, "drafted": 5811, "accepted": 2079, "preempted": 0}]},
+    {"context": 32000, "streams": 8, "per_stream": [97.6, 100.2, 131.9, 103.5], "total": [776.0, 795.2, 1019.2, 825.2], "ttft_cached": [0.133, 0.161, 0.141, 0.145], "texts": ["fd673db3d91599d2", "15dad5ecf8ad0652", "dbed21869187e123", "a3801976ee640e80"], "steps": [{"plain": 125, "verify": 4038, "drafted": 12138, "accepted": 3896, "preempted": 0}, {"plain": 148, "verify": 3907, "drafted": 11745, "accepted": 3988, "preempted": 0}, {"plain": 32, "verify": 3114, "drafted": 9366, "accepted": 5006, "preempted": 0}, {"plain": 125, "verify": 3771, "drafted": 11337, "accepted": 4163, "preempted": 0}]},
+    {"context": 100000, "streams": 1, "per_stream": [206.3, 162.7, 197.2, 187.0], "total": [206.3, 162.7, 197.2, 187.0], "ttft_cached": [0.095, 0.112, 0.088, 0.089], "texts": ["087a375af8ec75a6", "602a0318d46af4a5", "686b0e226ccc68ec", "54190b51b0c25818"], "steps": [{"plain": 0, "verify": 421, "drafted": 1266, "accepted": 602, "preempted": 0}, {"plain": 0, "verify": 536, "drafted": 1611, "accepted": 487, "preempted": 0}, {"plain": 0, "verify": 440, "drafted": 1323, "accepted": 583, "preempted": 0}, {"plain": 0, "verify": 463, "drafted": 1392, "accepted": 560, "preempted": 0}]},
+    {"context": 100000, "streams": 4, "per_stream": [148.1, 129.6, 140.4, 137.1], "total": [586.3, 515.7, 558.6, 546.2], "ttft_cached": [0.184, 0.243, 0.178, 0.142], "texts": ["f6033f79c1b70566", "9108f36cb53e89d4", "3c57471f0ee63f5b", "c1656a9b948f25f0"], "steps": [{"plain": 0, "verify": 1662, "drafted": 4998, "accepted": 2430, "preempted": 0}, {"plain": 23, "verify": 1882, "drafted": 5658, "accepted": 2164, "preempted": 0}, {"plain": 0, "verify": 1731, "drafted": 5205, "accepted": 2361, "preempted": 0}, {"plain": 0, "verify": 1778, "drafted": 5346, "accepted": 2314, "preempted": 0}]},
+    {"context": 100000, "streams": 8, "per_stream": [114.5, 96.4, 115.8, 103.2], "total": [906.6, 767.2, 909.7, 811.8], "ttft_cached": [0.23, 0.299, 0.221, 0.189], "texts": ["542ad7237ff494b0", "1a801c6a5e85987c", "2511f4954030ff32", "48009ba938b85ce3"], "steps": [{"plain": 16, "verify": 3287, "drafted": 9885, "accepted": 4865, "preempted": 0}, {"plain": 91, "verify": 3817, "drafted": 11475, "accepted": 4185, "preempted": 0}, {"plain": 0, "verify": 3231, "drafted": 9717, "accepted": 4953, "preempted": 0}, {"plain": 56, "verify": 3526, "drafted": 10602, "accepted": 4546, "preempted": 0}]},
+    {"context": 128000, "streams": 1, "per_stream": [198.5, 168.0, 220.7, 222.3], "total": [198.5, 168.0, 220.7, 222.3], "ttft_cached": [0.096, 0.194, 0.098, 0.097], "texts": ["ad772b4db7272f9e", "84d05754d8dd2441", "78d3edb213f0b9b3", "48d6aec50faa4d6c"], "steps": [{"plain": 0, "verify": 434, "drafted": 1305, "accepted": 589, "preempted": 0}, {"plain": 0, "verify": 513, "drafted": 1542, "accepted": 510, "preempted": 0}, {"plain": 0, "verify": 388, "drafted": 1167, "accepted": 635, "preempted": 0}, {"plain": 0, "verify": 385, "drafted": 1158, "accepted": 638, "preempted": 0}]},
+    {"context": 128000, "streams": 4, "per_stream": [141.9, 117.9, 154.1, 133.2], "total": [567.6, 472.9, 609.8, 526.6], "ttft_cached": [0.204, 0.353, 0.211, 0.178], "texts": ["5fda5ee1fb97f964", "6a73beb49fcf5aa7", "3df808d4fe0d1883", "88761492c588c492"], "steps": [{"plain": 0, "verify": 1677, "drafted": 5043, "accepted": 2415, "preempted": 0}, {"plain": 36, "verify": 1968, "drafted": 5916, "accepted": 2052, "preempted": 0}, {"plain": 0, "verify": 1537, "drafted": 4623, "accepted": 2555, "preempted": 0}, {"plain": 8, "verify": 1804, "drafted": 5424, "accepted": 2272, "preempted": 0}]},
+    {"context": 128000, "streams": 8, "per_stream": [107.1, 90.5, 114.1, 103.0], "total": [847.7, 736.4, 890.3, 810.1], "ttft_cached": [0.274, 0.406, 0.261, 0.254], "texts": ["9a27ec6cb8432ae8", "7c22db7fe66a4027", "cfdbbf72570773cf", "c6965b470c5f1778"], "steps": [{"plain": 15, "verify": 3412, "drafted": 10260, "accepted": 4742, "preempted": 0}, {"plain": 105, "verify": 3820, "drafted": 11484, "accepted": 4154, "preempted": 0}, {"plain": 0, "verify": 3182, "drafted": 9570, "accepted": 5002, "preempted": 0}, {"plain": 40, "verify": 3463, "drafted": 10413, "accepted": 4641, "preempted": 0}]},
+    {"context": 256000, "streams": 1, "per_stream": [182.5, 175.9, 239.8, 182.8], "total": [182.5, 175.9, 239.8, 182.8], "ttft_cached": [0.125, 0.142, 0.132, 0.116], "texts": ["11480b6597bf81db", "87b197c182d20514", "b53f6f0d5612e470", "72757749d2a7f42b"], "steps": [{"plain": 1, "verify": 414, "drafted": 1245, "accepted": 607, "preempted": 0}, {"plain": 0, "verify": 471, "drafted": 1416, "accepted": 552, "preempted": 0}, {"plain": 0, "verify": 342, "drafted": 1029, "accepted": 681, "preempted": 0}, {"plain": 0, "verify": 451, "drafted": 1356, "accepted": 572, "preempted": 0}]},
+    {"context": 256000, "streams": 4, "per_stream": [125.6, 109.0, 132.3, 112.9], "total": [504.7, 431.4, 511.6, 450.6], "ttft_cached": [0.264, 0.292, 0.249, 0.246], "texts": ["f1d73b6ec8c4c8f2", "b60ce4662820de5c", "d8226a9b5d912210", "fe75ea38ebb5b474"], "steps": [{"plain": 3, "verify": 1732, "drafted": 5208, "accepted": 2354, "preempted": 0}, {"plain": 0, "verify": 1880, "drafted": 5652, "accepted": 2212, "preempted": 0}, {"plain": 0, "verify": 1633, "drafted": 4911, "accepted": 2459, "preempted": 0}, {"plain": 0, "verify": 1897, "drafted": 5703, "accepted": 2195, "preempted": 0}]},
+    {"context": 256000, "streams": 8, "per_stream": [95.9, 80.6, 96.8, 87.2], "total": [757.4, 638.4, 764.6, 684.0], "ttft_cached": [0.4, 0.685, 0.362, 0.401], "texts": ["7b76b5e6430ea5a2", "dea0176bbac78496", "24eb450df17d8be4", "1e2f8ee0811b07e0"], "steps": [{"plain": 31, "verify": 3329, "drafted": 10011, "accepted": 4793, "preempted": 0}, {"plain": 102, "verify": 3874, "drafted": 11646, "accepted": 4106, "preempted": 0}, {"plain": 15, "verify": 3254, "drafted": 9786, "accepted": 4900, "preempted": 0}, {"plain": 40, "verify": 3552, "drafted": 10680, "accepted": 4552, "preempted": 0}]},
+    {"context": 512000, "streams": 1, "per_stream": [154.8, 157.2, 166.0, 170.9], "total": [154.8, 157.2, 166.0, 170.9], "ttft_cached": [0.193, 0.239, 0.202, 0.206], "texts": ["10dde709e9dee6b1", "f50e7b01bfe524fb", "274481f4f3ad63e6", "bf4e0d9fef6b6000"], "steps": [{"plain": 0, "verify": 496, "drafted": 1491, "accepted": 527, "preempted": 0}, {"plain": 0, "verify": 490, "drafted": 1473, "accepted": 533, "preempted": 0}, {"plain": 0, "verify": 456, "drafted": 1371, "accepted": 567, "preempted": 0}, {"plain": 0, "verify": 444, "drafted": 1335, "accepted": 579, "preempted": 0}]},
+    {"context": 512000, "streams": 4, "per_stream": [80.8, 92.6, 112.4, 101.3], "total": [411.2, 368.6, 449.5, 406.8], "ttft_cached": [39.482, 0.683, 0.41, 0.454], "texts": ["9e18cf5a6076b255", "f1be6506b4be6fd4", "adfc738cf9c8a631", "40ad5f4f26a8564f"], "steps": [{"plain": 5, "verify": 1839, "drafted": 5529, "accepted": 2245, "preempted": 0}, {"plain": 0, "verify": 1992, "drafted": 5988, "accepted": 2100, "preempted": 0}, {"plain": 0, "verify": 1626, "drafted": 4890, "accepted": 2466, "preempted": 0}, {"plain": 0, "verify": 1790, "drafted": 5382, "accepted": 2302, "preempted": 0}]},
+    {"context": 1000000, "streams": 1, "per_stream": [168.8, 144.1, 167.0, 147.5], "total": [168.8, 144.1, 167.0, 147.5], "ttft_cached": [0.266, 0.369, 0.338, 0.337], "texts": ["15f479818f5edf18", "93fd9d57f5f80225", "eac663d8fb0f349e", "07f08bdba0548e5b"], "steps": [{"plain": 0, "verify": 405, "drafted": 1218, "accepted": 618, "preempted": 0}, {"plain": 0, "verify": 474, "drafted": 1425, "accepted": 549, "preempted": 0}, {"plain": 0, "verify": 404, "drafted": 1215, "accepted": 619, "preempted": 0}, {"plain": 0, "verify": 450, "drafted": 1353, "accepted": 573, "preempted": 0}]}
+  ],
+  "prefill": [
+    {"context": 2000, "tokens_per_s": [8543, 8612, 8500, 8640, 8783, 8635, 8509, 8628]},
+    {"context": 32000, "tokens_per_s": [10490, 11657, 11555, 11561, 11602, 11581, 11564, 11588]},
+    {"context": 100000, "tokens_per_s": [11442, 11351, 11391, 11330, 11317, 11309, 11350, 11347]},
+    {"context": 128000, "tokens_per_s": [11307, 11233, 11207, 11171, 11140, 11211, 11188, 11214]},
+    {"context": 256000, "tokens_per_s": [10904, 10856, 10831, 10872, 10432, 10890, 10842, 10844]},
+    {"context": 512000, "tokens_per_s": [9356, 10055, 10045, 10050]},
+    {"context": 1000000, "tokens_per_s": [8448]}
+  ]
+}
