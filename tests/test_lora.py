@@ -477,3 +477,60 @@ def test_kernel_tables_follow_the_header():
         fields = re.findall(r"(\w+);", body)
         assert fields == [f[0] for f in kind._fields_], kind.__name__
         assert ctypes.sizeof(kind) == size
+
+
+def test_step_tables_follow_mixes_and_sources():
+    """A fused q/k/v Linear with two adapters (one on q and v, one on k), three mixes and rows without adapters: the
+    tables give each row x W^T plus the weighted terms of its own mix, placed at each source's columns; rows of a mix
+    form one range in row order; parts take u columns in stack order, then row_map order."""
+    from seventy import lora_mix
+
+    row_map = [("model.layers.0.self_attn.q_proj", 0, 24, 0), ("model.layers.0.self_attn.k_proj", 0, 8, 24),
+               ("model.layers.0.self_attn.v_proj", 0, 8, 32)]
+
+    def term(module, r, n, seed):
+        return lora.Term(f"layers.0.self_attn.{module}", "linear", "", rnd(r, 16, seed=seed), rnd(n, r, seed=seed + 1),
+                         0.5 * seed)
+
+    adapters = {"A": {t.module: t for t in (term("q_proj", 4, 24, 1), term("v_proj", 3, 8, 3))},
+                "B": {t.module: t for t in (term("k_proj", 5, 8, 5),)}}
+    parts_of = {k: lora_mix.linear_parts(row_map, None, v, "model.", "cpu") for k, v in adapters.items()}
+    mixes = {0: [("A", 1.0)], 1: [("A", 0.5), ("B", 2.0)], 2: [("B", 1.0)]}
+    row_mix = [1, None, 0, 1, 2, 0, None]
+    t = lora_mix.step_tables(row_mix, mixes, parts_of)
+    assert t.rows == [2, 5, 0, 3, 4] and t.max_rows == 2 and t.max_rank == 5
+    assert [(i.row_begin, i.row_end) for i in t.items] == [(0, 2), (2, 4), (4, 5)]
+    assert [p.u_col for p in t.parts] == [0, 4, 7, 11, 14, 19] and t.u_cols == 24
+    assert [p.y_col for p in t.parts] == [0, 32, 0, 32, 24, 24]
+    assert [p.scale for p in t.parts] == [0.5, 1.5, 0.25, 0.75, 5.0, 2.5]
+    x, y0 = rnd(7, 16, seed=9), rnd(7, 40, seed=10)
+    by_a = {p.a.data_ptr(): p for ps in parts_of.values() for p in ps}
+    by_b = {p.b_rows.data_ptr(): p.b_rows for ps in parts_of.values() for p in ps}
+    got = lora_mix.tables_reference(x, y0, t, by_a, by_b)
+    offsets = {"q_proj": 0, "k_proj": 24, "v_proj": 32}
+    for r, m in enumerate(row_mix):
+        want = y0[r].double().clone()
+        for key, w in mixes.get(m, []) if m is not None else []:
+            for name, tm in adapters[key].items():
+                o = offsets[name.rsplit(".", 1)[1]]
+                a16, b16 = tm.a.half().double(), tm.b.half().double()
+                want[o:o + tm.b.shape[0]] += w * tm.scale * ((x[r].double() @ a16.T) @ b16.T)
+        assert torch.allclose(got[r], want, atol=1e-9), r
+
+
+def test_linear_parts_follow_tensor_parallel_shards():
+    """Column-parallel shards take the B rows of their row ranges; row-parallel shards take A's input columns, and
+    their partial products add up to the whole product (the all-reduce of the base output sums them)."""
+    from seventy import lora_mix
+
+    t = lora.Term("layers.1.mlp.down_proj", "linear", "", rnd(4, 32), rnd(16, 4, seed=1), 2.0)
+    terms = {t.module: t}
+    rows = lora_mix.linear_parts([("layers.1.mlp.down_proj", 8, 16, 0)], None, terms, "", "cpu")[0]
+    assert torch.equal(rows.b_rows[:, :4].float(), t.b[8:16].half().float()) and rows.n == 8
+    x = rnd(3, 32, seed=2)
+    whole = (x.double() @ t.a.half().double().T) @ t.b.half().double().T
+    halves = 0
+    for c0, c1 in ((0, 16), (16, 32)):
+        p = lora_mix.linear_parts([("layers.1.mlp.down_proj", 0, 16, 0)], (c0, c1), terms, "", "cpu")[0]
+        halves = halves + (x[:, c0:c1].double() @ p.a.double().T) @ p.b_rows[:, :4].double().T
+    assert torch.allclose(halves, whole, atol=1e-9)
