@@ -26,7 +26,9 @@ class SamplingParams:
     think_end (0: no budget; the server sets thinking_close and think_end for requests whose thinking is on).
 
     tier and priority set when the request starts (seventy.engine.scheduler): tier -1 (OpenAI's service_tier
-    priority), 0 (normal) or 1 (flex) first, then priority (vLLM's priority field, lower first), then arrival."""
+    priority), 0 (normal) or 1 (flex) first, then priority (vLLM's priority field, lower first), then arrival.
+
+    lora_key: the prefix-cache key of the request's LoRA adapter stack (lora_mix.stack_key; empty without adapters)."""
 
     max_tokens: int = 256
     temperature: float = 1.0
@@ -72,6 +74,7 @@ class SamplingParams:
     repetition_detection: tuple[int, int, int] = ()
     cache_prompt: bool = True
     cache_salt: str = ""
+    lora_key: str = ""
     constraint: Constraint | None = None
     tier: int = 0
     priority: int = 0

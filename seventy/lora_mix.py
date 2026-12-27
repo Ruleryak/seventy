@@ -21,6 +21,12 @@ import torch
 from .ops import kernels
 
 
+def stack_key(stack: list[tuple[str, float]]) -> str:
+    """The prefix-cache key of an adapter stack [(adapter content SHA-256, weight)] in stack order (the kernels add
+    the parts in that order, so another order can give other bits); empty for an empty stack."""
+    return ";".join(f"{sha}:{float(w)!r}" for sha, w in stack)
+
+
 @dataclass
 class LinearPart:
     """One adapter source on a Linear: A FP16 [rank, in columns], B as FP16 rows [n, ld] (kernels.lora_b_rows), the

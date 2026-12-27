@@ -146,11 +146,14 @@ class Request:
 
     @property
     def key_tokens(self) -> list[int]:
-        """The prefix-cache key of the request's tokens: images by their content (cache_key); with a cache_salt, the
-        first token replaced by a negative number from the salt and that token (salt_tag), so that only requests of
-        the same salt share entries."""
+        """The prefix-cache key of the request's tokens: images by their content (cache_key); with a cache_salt or a
+        LoRA adapter stack (lora_key), the first token replaced by a negative number from both and that token
+        (salt_tag), so that only requests of the same salt and the same adapter stack share entries. Requests without
+        adapters keep the keys of the salt alone."""
         key = self.tokens if self.cache_key is None else self.cache_key + self.output
         salt = self.params.cache_salt
+        if self.params.lora_key:
+            salt = f"{salt}\0{self.params.lora_key}"
         if salt and key:
             key = [salt_tag(salt, key[0]), *key[1:]]
         return key

@@ -534,3 +534,23 @@ def test_linear_parts_follow_tensor_parallel_shards():
         p = lora_mix.linear_parts([("layers.1.mlp.down_proj", 0, 16, 0)], (c0, c1), terms, "", "cpu")[0]
         halves = halves + (x[:, c0:c1].double() @ p.a.double().T) @ p.b_rows[:, :4].double().T
     assert torch.allclose(halves, whole, atol=1e-9)
+
+
+def test_prefix_cache_key_folds_the_adapter_stack():
+    """Requests without adapters keep their keys; an adapter stack changes the first key token; the same stack gives
+    the same key, another order or weight another key."""
+    from seventy import lora_mix
+    from seventy.engine.sampling import SamplingParams
+    from seventy.engine.scheduler import Request, salt_tag
+
+    def key(salt="", stack=()):
+        r = Request("r", [11, 12, 13], SamplingParams(cache_salt=salt, lora_key=lora_mix.stack_key(list(stack))))
+        return r.key_tokens
+
+    assert key() == [11, 12, 13]
+    assert key("s") == [salt_tag("s", 11), 12, 13]
+    one = key(stack=[("aa", 1.0)])
+    assert one[0] < 0 and one[1:] == [12, 13] and one == key(stack=[("aa", 1.0)])
+    assert len({key(stack=[("aa", 1.0), ("bb", 0.5)])[0], key(stack=[("bb", 0.5), ("aa", 1.0)])[0],
+                key(stack=[("aa", 1.0), ("bb", 0.25)])[0], one[0], key("s", [("aa", 1.0)])[0]}) == 5
+    assert lora_mix.stack_key([]) == ""
