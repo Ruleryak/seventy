@@ -270,6 +270,41 @@ def test_minicpm5_gguf_copy_gives_peft_terms():
     same(want, got)
 
 
+def test_nano_names():
+    """Mistral 5 Nano: the Hugging Face port's block names and the GGUF blocks reach the consolidated checkpoint's
+    sublayers (pattern M-*EM-: blocks [M-] [*E] [M-], sublayers 0 1 | 2 3 | 4 5); the converter's update-major rows
+    of wk, wv and w_beta of the "M" mixers are put back; in_proj_qkv holds wq, wk and wv."""
+    nm = names("nemochonk", NANO)
+    heads, updates, dq, dv, r = 2, 3, 4, 2, 2
+    q, k, v = heads * dq, heads * updates * dq, heads * updates * dv
+    qkv_a, qkv_b = rnd(r, 16), rnd(q + k + v, r)
+    port = {"model.language_model.layers.2.self_attn.in_proj_qkv": (qkv_a, qkv_b),
+            "model.language_model.layers.2.mlp.up_proj": (rnd(r, 16, seed=1), rnd(32, r)),
+            "model.language_model.layers.1.mlp.fc1_latent_proj": (rnd(r, 16, seed=2), rnd(8, r)),
+            "model.language_model.layers.1.self_attn.q_proj": (rnd(r, 16, seed=3), rnd(16, r, seed=3))}
+    _, want = peft_plan({"r": r, "lora_alpha": 2}, port, nm)
+    assert set(want) == {("layers.4.attention.wq", ""), ("layers.4.attention.wk", ""), ("layers.4.attention.wv", ""),
+                         ("layers.5.ffn.ffn.w1", ""), ("layers.2.routed_expert_down_proj", ""),
+                         ("layers.2.attention.wq", "")}
+    native = {"layers.4.attention.wq": (qkv_a, qkv_b[:q]), "layers.4.attention.wk": (qkv_a, qkv_b[q:q + k]),
+              "layers.4.attention.wv": (qkv_a, qkv_b[q + k:]), "layers.5.ffn.ffn.w1": port[
+                  "model.language_model.layers.2.mlp.up_proj"], "layers.2.routed_expert_down_proj": port[
+                  "model.language_model.layers.1.mlp.fc1_latent_proj"], "layers.2.attention.wq": port[
+                  "model.language_model.layers.1.self_attn.q_proj"]}
+    _, by_native = peft_plan({"r": r, "lora_alpha": 2}, native, nm)
+    same(want, by_native)
+
+    def updates_first(w: torch.Tensor) -> torch.Tensor:
+        return w.reshape(heads, updates, -1, w.shape[1]).transpose(0, 1).reshape(w.shape)
+
+    g = {"blk.2.attn_q.weight": (qkv_a, qkv_b[:q]), "blk.2.attn_k.weight": (qkv_a, updates_first(qkv_b[q:q + k])),
+         "blk.2.attn_v.weight": (qkv_a, updates_first(qkv_b[q + k:])), "blk.2.ffn_up.weight": native[
+             "layers.5.ffn.ffn.w1"], "blk.1.ffn_latent_down.weight": native["layers.2.routed_expert_down_proj"],
+         "blk.1.attn_q.weight": native["layers.2.attention.wq"]}
+    _, got = gguf_plan("nemochonk", 2.0, g, nm, "nemochonk")
+    same(want, got)
+
+
 def test_gguf_refusals():
     nm = names("qwen", QWEN)
     ok = {"blk.0.attn_q.weight.lora_a": ((2, 16), "F16"), "blk.0.attn_q.weight.lora_b": ((24, 2), "F16")}

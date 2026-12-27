@@ -865,6 +865,72 @@ class NemoChonkFamily(Family):
         """The attention query heads and the GDP heads."""
         return [("attention heads", cfg.text.num_heads), ("GDP heads", cfg.text.family_config.gdp_heads)]
 
+    def lora_names(self, raw: dict):
+        """The LoRA names of Mistral 5 Nano: the names of the consolidated checkpoint (layers.S.attention.wq, S the
+        sublayer: lora.read's base layout), the names of the Hugging Face port (layers.B.self_attn.in_proj_qkv, B the
+        block; in_proj_qkv holds the rows of wq, wk and wv one after the other), and the GGUF names of gguf_nemochonk
+        (blk.B; the converter's update-major rows of wk, wv and w_beta of the "M" mixers put back)."""
+        from .. import gguf_nemochonk as gn
+        from ..lora import NameMap, head_order, table_places
+
+        params = raw.get("params") or raw
+        blocks = parse_blocks(params["hybrid_layer_pattern"], None, [])
+        gdp, moe = params["gdp"], params.get("moe") or {}
+        heads, updates = int(gdp["n_qk_heads"]), int(gdp["num_householder"])
+        q, k = heads * int(gdp["qk_head_dim"]), heads * updates * int(gdp["qk_head_dim"])
+        v = int(gdp["n_v_heads"]) * updates * int(gdp["v_head_dim"])
+        linear = ("attention.wq", "attention.wk", "attention.wv", "attention.wo", "attention.wo_gate",
+                  "attention.w_decay", "attention.w_beta", "attention.indexer.wq_b", "attention.indexer.wk",
+                  "attention.indexer.weights_proj", "ffn.ffn.w1", "ffn.ffn.w2", "shared_experts.w1",
+                  "shared_experts.w2", "routed_expert_down_proj", "routed_expert_up_proj")
+        native = {m: (m, "linear") for m in linear} | {"gate": ("gate", "router")}
+        ffn = ("ffn.ffn.w1", "ffn.ffn.w2")
+        mixers = {b.mixer_sublayer for b in blocks if b.mixer == "M"}
+
+        def sublayer(i: int, target: str) -> int | None:
+            if i >= len(blocks):
+                return None
+            return blocks[i].ffn_sublayer if target in ffn else blocks[i].mixer_sublayer
+
+        port = {"self_attn.q_proj": "attention.wq", "self_attn.k_proj": "attention.wk", "self_attn.v_proj":
+                "attention.wv", "self_attn.o_proj": "attention.wo", "self_attn.out_proj": "attention.wo",
+                "self_attn.in_proj_z": "attention.wo_gate", "mlp.up_proj": "ffn.ffn.w1", "mlp.down_proj": "ffn.ffn.w2",
+                "mlp.shared_experts.up_proj": "shared_experts.w1", "mlp.shared_experts.down_proj": "shared_experts.w2",
+                "mlp.fc1_latent_proj": "routed_expert_down_proj", "mlp.fc2_latent_proj": "routed_expert_up_proj"}
+
+        def port_splits(rest, pair):
+            if rest != "self_attn.in_proj_qkv":
+                return None
+            return [("attention.wq", "linear", 0, q), ("attention.wk", "linear", q, q + k),
+                    ("attention.wv", "linear", q + k, q + k + v)]
+
+        top = {"tok_embeddings": ("tok_embeddings", "embedding"), "output": ("output", "head"),
+               "mtp_linear": ("mtp_linear", "linear")}
+        by_native = table_places(native, {f"experts.{{e}}.{p}": ("experts", p) for p in ("w1", "w2")}, top,
+                                 mtp=("mtp_", "mtp_", None))
+        by_port = table_places({r: (t, "linear") for r, t in port.items()} | {"mlp.gate": ("gate", "router")},
+                               splits=port_splits, index=sublayer)
+
+        def peft(name, pair):
+            return by_native(name, pair) or by_port(name, pair)
+
+        tables = {k[:-7]: native[v[:-7]] for k, v in (gn.MIXER | gn.FFN).items()
+                  if k.endswith(".weight") and v.endswith(".weight") and v[:-7] in native}
+        orders = {"attention.wk": "updates", "attention.wv": "updates", "attention.w_beta": "updates"}
+        gguf_places = table_places(tables, {"ffn_up_exps": ("experts", "w1"), "ffn_down_exps": ("experts", "w2")},
+                                   {"token_embd": ("tok_embeddings", "embedding"), "output": ("output", "head")},
+                                   orders=orders, index=sublayer, mtp=(None, "mtp_", len(blocks)), suffix=".weight")
+
+        def order(place):
+            layer = int(place.module.split(".")[1]) if place.module.startswith("layers.") else -1
+            if layer not in mixers:
+                return None, None
+            rows = {"attention.wk": k, "attention.wv": v}.get(place.module.split(".", 2)[2], heads * updates)
+            return head_order(heads, rows // (heads * updates), updates), None
+
+        return NameMap(peft, gguf_places, prefixes=("model.language_model.", "model."),
+                       experts=int(moe.get("num_experts") or 0), order=order)
+
 
 def pixtral_max_tokens(unit: int, max_image_size: int, max_pixels: int | None) -> int:
     """The most image tokens of one image of a Pixtral tower (multimodal.PixtralSettings.max_tokens): a square of
@@ -901,5 +967,6 @@ SELECT_TOP = 2048
 """ops.dsa.TOP: the keys that each row selects."""
 SELECT_CAP = 65536
 """ops.dsa.SELECT_CAP: the candidate pairs per row of the selection workspace."""
+
 
 FAMILY = NemoChonkFamily()
