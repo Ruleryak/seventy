@@ -86,7 +86,7 @@ struct Spin {
 };
 
 /*
- * Push protocol (ar_norm_push_kernel). The data is its own flag: an empty slot holds the FP16 NaN 0x7f7f in every
+ * Push protocol (the ar_*_push_* kernels). The data is its own flag: an empty slot holds the FP16 NaN 0x7f7f in every
  * half, a sender writes its 16-byte packs straight into the receiver's slot, and the receiver spins on its own
  * slots until no half is 0x7f7f, then writes 0x7f7f back. A payload half equal to 0x7f7f is sent as the NaN 0x7e00.
  * There is no separate flag store and no fence, so a call costs one NVLink write latency per phase. This is the
@@ -435,123 +435,11 @@ __global__ void __launch_bounds__(kThreads) ar_norm_2shot_kernel(ArContext ctx, 
 }
 
 /*
- * ar_norm_push_kernel: the two-shot all-reduce and norm of ar_norm_2shot_kernel (same rows per home rank, same
- * rounding, same sharded residual) on the push protocol above. One block per row b; thread i handles 16-byte packs
- * i and i + 1024 of the row.
- *   1. Every rank writes its partial row b into slot `rank` of the home rank's phase-1 area.
- *   2. The home rank waits for its world slots, adds them in FP32 in rank order (rounded once to FP16), adds its
- *      residual row, writes the residual and the RMS-normed row, empties its slots, and writes the normed row (and,
- *      with gather_residual, the residual row) into every other rank's phase-2 area.
- *   3. Every other rank waits for the row(s) in its phase-2 area, copies them and empties the slots.
- */
-__global__ void __launch_bounds__(kThreads) ar_norm_push_kernel(ArContext ctx, half *out, half *residual,
-                                                                const half *x, const float *weight, int rows,
-                                                                int dim, float eps, int gather_residual) {
-  __shared__ float scratch[32];
-  const int b = blockIdx.x;
-  const uint32_t parity = ctx.push_epochs[b] & 1u;
-  const int64_t ps = push_slot_bytes(ctx.slot_bytes);
-  const int64_t p1 = push_p1_offset(ctx.world, ctx.slot_bytes) + parity * ctx.world * ps;
-  const int64_t p2 = push_p2_offset(ctx.world, ctx.slot_bytes) + parity * 2 * ps;
-  const int vec_per_row = dim / 8;
-  const int64_t slot_vecs = ps / static_cast<int64_t>(sizeof(uint4));
-  const int per = (rows + ctx.world - 1) / ctx.world;
-  const int home = b / per;
-  const bool mine = home == ctx.rank;
-  const int64_t row_off = static_cast<int64_t>(b) * vec_per_row;
-  const int64_t slot_off = static_cast<int64_t>(b) * (dim / 4);
-  const uint4 empty = make_uint4(kEmpty, kEmpty, kEmpty, kEmpty);
-
-  {
-    const uint4 *src = reinterpret_cast<const uint4 *>(x) + row_off;
-    uint4 *dst = reinterpret_cast<uint4 *>(ctx.buffers[home] + p1) + ctx.rank * slot_vecs + slot_off;
-#pragma unroll
-    for (int j = 0; j < kVecs; ++j) {
-      const int i = threadIdx.x + j * kThreads;
-      if (i < vec_per_row) st_vol(dst + i, escape(src[i]));
-    }
-  }
-  uint4 *res = residual != nullptr ? reinterpret_cast<uint4 *>(residual) + row_off : nullptr;
-  uint4 *dst = reinterpret_cast<uint4 *>(out) + row_off;
-  if (mine) {
-    uint4 *local = reinterpret_cast<uint4 *>(ctx.buffers[ctx.rank] + p1) + slot_off;
-    float r[kVecs][8];
-    uint4 rnew[kVecs];
-    float sumsq = 0.0f;
-#pragma unroll
-    for (int j = 0; j < kVecs; ++j) {
-      const int i = threadIdx.x + j * kThreads;
-      if (i >= vec_per_row) break;
-      float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-      for (int p = 0; p < ctx.world; ++p) {
-        float f[8];
-        unpack8(wait_full(local + p * slot_vecs + i, ctx), f);
-#pragma unroll
-        for (int k = 0; k < 8; ++k) acc[k] += f[k];
-      }
-      for (int p = 0; p < ctx.world; ++p) st_vol(local + p * slot_vecs + i, empty);
-      uint4 sum16 = pack8(acc);
-      unpack8(sum16, r[j]);
-      if (res != nullptr) {
-        float old[8];
-        unpack8(res[i], old);
-#pragma unroll
-        for (int k = 0; k < 8; ++k) r[j][k] += old[k];
-        sum16 = pack8(r[j]);
-        unpack8(sum16, r[j]);
-      }
-      rnew[j] = sum16;
-#pragma unroll
-      for (int k = 0; k < 8; ++k) sumsq += r[j][k] * r[j][k];
-    }
-    const float total = block_sum(sumsq, scratch);
-    const float inv = 1.0f / sqrtf(total / dim + eps);
-    const float4 *w4 = reinterpret_cast<const float4 *>(weight);
-#pragma unroll
-    for (int j = 0; j < kVecs; ++j) {
-      const int i = threadIdx.x + j * kThreads;
-      if (i >= vec_per_row) break;
-      const float4 wa = w4[2 * i], wb = w4[2 * i + 1];
-      const float w[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
-      float o[8];
-#pragma unroll
-      for (int k = 0; k < 8; ++k) o[k] = r[j][k] * inv * w[k];
-      const uint4 o16 = pack8(o);
-      dst[i] = o16;
-      if (res != nullptr) res[i] = rnew[j];
-      const uint4 o_esc = escape(o16), r_esc = escape(rnew[j]);
-      for (int p = 0; p < ctx.world; ++p) {
-        if (p == ctx.rank) continue;
-        uint4 *g = reinterpret_cast<uint4 *>(ctx.buffers[p] + p2) + slot_off;
-        st_vol(g + i, o_esc);
-        if (gather_residual) st_vol(g + slot_vecs + i, r_esc);
-      }
-    }
-  } else {
-    uint4 *g = reinterpret_cast<uint4 *>(ctx.buffers[ctx.rank] + p2) + slot_off;
-#pragma unroll
-    for (int j = 0; j < kVecs; ++j) {
-      const int i = threadIdx.x + j * kThreads;
-      if (i >= vec_per_row) break;
-      dst[i] = wait_full(g + i, ctx);
-      st_vol(g + i, empty);
-      if (gather_residual) {
-        const uint4 rv = wait_full(g + slot_vecs + i, ctx);
-        st_vol(g + slot_vecs + i, empty);
-        if (res != nullptr) res[i] = rv;
-      }
-    }
-  }
-  __syncthreads();
-  if (threadIdx.x == 0) ctx.push_epochs[b] += 1;
-}
-
-/*
  * ar_norm_push_all_kernel: the two-shot all-reduce and norm, with only the sum on the critical path: the home rank
  * of row b waits for its world slots,
  * adds them in FP32 in rank order, rounds once to FP16 and writes the sum into every other rank's phase-2 area at
  * once; then every rank adds the sum to its residual row, takes the RMS norm and writes both. Same rounding as
- * ar_norm_push_kernel (bitwise the same output), with the residual complete on every rank. Without weight, out is
+ * ar_norm_2shot_kernel (bitwise the same output), with the residual complete on every rank. Without weight, out is
  * the sum (plus the residual, which is then not written). Packs i and i + blockDim.x of the row per thread.
  */
 __global__ void __launch_bounds__(kThreads) ar_norm_push_all_kernel(ArContext ctx, half *out, half *residual,
@@ -762,7 +650,7 @@ __global__ void __launch_bounds__(kThreads) ar_norm_push_one_kernel(ArContext ct
 
 /*
  * ar_sum_push_kernel: two-shot FP32 all-reduce of [rows, dim] on the push protocol (FP32 words), one block per row
- * b, same home ranks as ar_norm_push_kernel. The home rank adds the world partial rows in rank order, as
+ * b, same home ranks as ar_norm_2shot_kernel. The home rank adds the world partial rows in rank order, as
  * ar_sum_f32_kernel does, so the result is bitwise the same, and sends the sum to every other rank.
  */
 __global__ void __launch_bounds__(kThreads) ar_sum_push_kernel(ArContext ctx, float *out, const float *x, int rows,
@@ -1365,11 +1253,7 @@ SEVENTY_API int seventy_ar_sum_f32(void *ctx_ptr, float *out, const float *x, in
   if (static_cast<int64_t>(rows) * dim * static_cast<int64_t>(sizeof(float)) > ctx->slot_bytes)
     return SEVENTY_ERR_INVALID_ARGUMENT;
   if (!aligned(x, 16) || !aligned(out, 16)) return SEVENTY_ERR_MISALIGNED;
-  static const bool flags = [] {
-    const char *v = getenv("SEVENTY_AR");
-    return v != nullptr && strcmp(v, "flags") == 0;
-  }();
-  if (!flags && rows <= kMaxBlocks)
+  if (rows <= kMaxBlocks)
     ar_sum_push_kernel<<<rows, kThreads, 0, stream>>>(*ctx, out, x, rows, dim);
   else
     ar_sum_f32_kernel<<<rows < kMaxBlocks ? rows : kMaxBlocks, kThreads, 0, stream>>>(*ctx, out, x, rows, dim);
@@ -1388,25 +1272,13 @@ SEVENTY_API int seventy_ar_norm_2shot(void *ctx_ptr, void *out, void *residual, 
   if (!aligned(x, 16) || !aligned(out, 16) || (residual != nullptr && !aligned(residual, 16)) ||
       (weight != nullptr && !aligned(weight, 16)))
     return SEVENTY_ERR_MISALIGNED;
-  static const bool flags = [] {
-    const char *v = getenv("SEVENTY_AR");
-    return v != nullptr && strcmp(v, "flags") == 0;
-  }();
-  static const bool home_norm = [] {
-    const char *v = getenv("SEVENTY_AR");
-    return v != nullptr && strcmp(v, "home") == 0;
-  }();
-  const bool push = !flags && static_cast<int64_t>(rows) * dim * static_cast<int64_t>(sizeof(float)) <=
-                                  push_slot_bytes(ctx->slot_bytes);
-  if (weight == nullptr && (!push || home_norm)) return SEVENTY_ERR_INVALID_ARGUMENT;
+  const bool push = static_cast<int64_t>(rows) * dim * static_cast<int64_t>(sizeof(float)) <=
+                    push_slot_bytes(ctx->slot_bytes);
+  if (weight == nullptr && !push) return SEVENTY_ERR_INVALID_ARGUMENT;
   if (!push)
     ar_norm_2shot_kernel<<<rows, kThreads, 0, stream>>>(*ctx, static_cast<half *>(out),
                                                         static_cast<half *>(residual), static_cast<const half *>(x),
                                                         weight, rows, dim, eps, gather_residual);
-  else if (home_norm)
-    ar_norm_push_kernel<<<rows, kThreads, 0, stream>>>(*ctx, static_cast<half *>(out),
-                                                       static_cast<half *>(residual), static_cast<const half *>(x),
-                                                       weight, rows, dim, eps, gather_residual);
   else {
     int threads = (dim / 8 + 31) / 32 * 32;
     if (threads > kThreads) threads = kThreads;

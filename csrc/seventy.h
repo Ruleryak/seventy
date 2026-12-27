@@ -698,10 +698,7 @@ SEVENTY_API int seventy_ar_norm(void *ctx, void *out, void *residual, const void
  * into world contiguous shards; the home rank of each row reduces it and sends the sum to every rank, and every rank
  * adds its residual and norms (up to 8 rows every rank instead sums all ranks' rows itself, in the same order: one
  * NVLink write per call, bitwise the same output). out and residual are complete on every rank (gather_residual is
- * ignored). Without
- * weight (may be null), out is the plain sum. SEVENTY_AR=home selects the previous kernel, where the home rank also
- * norms and the residual is updated only there unless gather_residual is set (weight then required). Same context
- * and limits as seventy_ar_norm.
+ * ignored). Without weight (may be null), out is the plain sum. Same context and limits as seventy_ar_norm.
  */
 SEVENTY_API int seventy_ar_norm_2shot(void *ctx_ptr, void *out, void *residual, const void *x, const float *weight,
                                       int rows, int dim, float eps, int gather_residual, cudaStream_t stream);

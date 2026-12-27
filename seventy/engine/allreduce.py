@@ -165,8 +165,7 @@ class CustomAllReduce:
         gather_max bytes."""
         n = x.numel() * x.element_size()
         row = x.shape[-1] * x.element_size() if last_dim and x.dim() else n
-        return (x.is_cuda and 0 < n <= self.gather_max and n % 4 == 0 and row % 4 == 0
-                and os.environ.get("SEVENTY_AR_GATHER") != "0")
+        return x.is_cuda and 0 < n <= self.gather_max and n % 4 == 0 and row % 4 == 0
 
     def gather(self, x: torch.Tensor, out: torch.Tensor | None = None, last_dim: bool = False) -> torch.Tensor:
         """The all-gather of x (any dtype, any bits) from every rank in one launch over peer memory
@@ -190,8 +189,8 @@ class CustomAllReduce:
              full_residual: bool = True):
         """(rms_norm(residual + all_reduce(x)) * weight, the new residual). FP16 rows with a residual take the
         two-shot kernel (faster than the one-shot kernel at every row count on V100), which updates the full
-        residual on every rank; with SEVENTY_AR=home it updates only this rank's shard of rows unless full_residual
-        is set, so callers keep treating the residual stream as sharded between calls."""
+        residual on every rank. Callers still treat the residual stream as sharded between calls and set
+        full_residual where they read all of it."""
         x = x.contiguous()
         out = torch.empty_like(x)
         if residual is not None and x.dtype == torch.float16:
@@ -226,7 +225,7 @@ class CustomAllReduce:
         rows = x.shape[0]
         if (x.dtype != torch.float16 or x.dim() != 2 or x.shape[1] != self.dim or not 0 < rows <= self.max_rows
                 or not x.is_contiguous() or not streams.is_contiguous() or tuple(streams.shape) != (rows, 3, self.dim)
-                or not 1 <= len(reads) <= 2 or os.environ.get("SEVENTY_AR") in ("home", "flags")):
+                or not 1 <= len(reads) <= 2):
             return None
         outs = [torch.empty(rows, self.dim, dtype=torch.float16, device=x.device) for _ in reads]
         (r1, n1), (r2, n2) = reads[0], reads[1] if len(reads) > 1 else (None, None)
@@ -248,8 +247,7 @@ class CustomAllReduce:
         if (x.dtype != torch.float16 or x.dim() != 2 or x.shape[1] != self.dim or not 0 < rows <= self.max_rows
                 or x.shape[0] != rows or not x.is_contiguous() or not streams.is_contiguous()
                 or tuple(streams.shape) != (rows, 3, self.dim) or sums.dtype != torch.float32
-                or not sums.is_contiguous() or lw % 8 or lw > self.dim // 2
-                or os.environ.get("SEVENTY_AR") in ("home", "flags")):
+                or not sums.is_contiguous() or lw % 8 or lw > self.dim // 2):
             return None
         out = torch.empty(rows, self.dim, dtype=torch.float16, device=x.device)
         z = torch.empty(rows, lw, dtype=torch.float16, device=x.device)
@@ -269,11 +267,7 @@ class CustomAllReduce:
             return out
         out = torch.empty_like(x)
         stream = torch.cuda.current_stream(x.device).cuda_stream
-        if os.environ.get("SEVENTY_AR") not in ("home", "flags"):
-            code = lib().seventy_ar_norm_2shot(self.ctx, out.data_ptr(), None, x.data_ptr(), None, x.shape[0],
-                                               x.shape[1], 0.0, 0, stream)
-        else:
-            code = lib().seventy_ar_norm(self.ctx, out.data_ptr(), None, x.data_ptr(), None, x.shape[0], x.shape[1],
-                                         0.0, stream)
+        code = lib().seventy_ar_norm_2shot(self.ctx, out.data_ptr(), None, x.data_ptr(), None, x.shape[0],
+                                           x.shape[1], 0.0, 0, stream)
         check("ar_reduce", code)
         return out
