@@ -24,8 +24,7 @@ draft probabilities, so the target's output distribution is unchanged whatever t
 drafter weights accept about as many drafts as FP16 ones.
 
 Tensor parallel: the layers split by heads and the MLP by its inner size, with FP32 all-reduces. fc splits by its
-input columns (each rank reads a quarter of the weight at TP4, then an FP32 all-reduce adds the parts;
-SEVENTY_DRAFTER_FC_SPLIT=0 keeps the whole weight on every rank).
+input columns (each rank reads a quarter of the weight at TP4, then an FP32 all-reduce adds the parts).
 
 Selector: the top-k tokens of each mask position (from the LM head), and edge scores
 score[l, p, c] = logit[l, c] + sum_r pred[token before (l, p)]_r * hidden[l]_r * succ[candidate (l, c)]_r,
@@ -171,7 +170,7 @@ class Drafter:
         with Checkpoint(path) as ckpt:
             fc = ckpt.tensor("fc.weight")
             f0, f1 = par.span(fc.shape[1], 64) if fc.shape[1] % 64 == 0 else (0, fc.shape[1])
-            if par.size == 1 or (f1 - f0) % 64 or os.environ.get("SEVENTY_DRAFTER_FC_SPLIT", "1") == "0":
+            if par.size == 1 or (f1 - f0) % 64:
                 f0, f1 = 0, fc.shape[1]
             self.fc_cols = (f0, f1)
             self.fc = to_device(_to_dtype(fc[:, f0:f1].contiguous(), dtype), device)
@@ -185,8 +184,7 @@ class Drafter:
             self.succ = to_device(_to_dtype(ckpt.tensor("candidate_selector.successor_codebook"), dtype), device)
         self.kv_all = torch.cat([layer.kv_w for layer in self.layers])
         self.cand_head = None
-        self.fused = (self.device.type == "cuda" and dtype == torch.float16 and cfg.head_dim == 128
-                      and os.environ.get("SEVENTY_DRAFTER_FUSED", "1") != "0")
+        self.fused = self.device.type == "cuda" and dtype == torch.float16 and cfg.head_dim == 128
         if self.device.type == "cuda" and dtype == torch.float16:
             from ..ops.kernels import DenseWeight, DenseWeightFP8
 

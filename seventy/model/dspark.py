@@ -29,8 +29,8 @@ drafts the next step verifies (seventy/engine/spec_graphs.py).
 
 Numerics and tensor parallel: as DFlash2. The residual stream stays in FP32, the tensor cores see FP16 inputs with
 FP32 outputs, and the layer weights and fc are FP8 E4M3 with one scale per output row (SEVENTY_DRAFTER_FP8=0 keeps
-them FP16). The candidates come from a copy of the target's LM head shard: FP8 by default, NVFP4 or the target's own
-head with SEVENTY_DSPARK_HEAD=nvfp4 or fp16. The layers split by heads and the MLP by its inner size.
+them FP16). The candidates come from a copy of the target's LM head shard: FP8 with FP8 drafter weights, else the
+target's own head. The layers split by heads and the MLP by its inner size.
 """
 
 from __future__ import annotations
@@ -171,7 +171,7 @@ class DSparkDrafter:
         with Checkpoint(path) as ckpt:
             fc = ckpt.tensor("fc.weight")
             f0, f1 = par.span(fc.shape[1], 64) if fc.shape[1] % 64 == 0 else (0, fc.shape[1])
-            if par.size == 1 or (f1 - f0) % 64 or os.environ.get("SEVENTY_DRAFTER_FC_SPLIT", "1") == "0":
+            if par.size == 1 or (f1 - f0) % 64:
                 f0, f1 = 0, fc.shape[1]
             self.fc_cols = (f0, f1)
             self.fc = to_device(_to_dtype(fc[:, f0:f1].contiguous(), dtype), device)
@@ -190,8 +190,7 @@ class DSparkDrafter:
                              f"{target.cfg.vocab_size}")
         self.kv_all = torch.cat([layer.kv_w for layer in self.layers])
         self.cand_head = None
-        self.fused = (self.device.type == "cuda" and dtype == torch.float16 and cfg.head_dim == 128
-                      and os.environ.get("SEVENTY_DRAFTER_FUSED", "1") != "0")
+        self.fused = self.device.type == "cuda" and dtype == torch.float16 and cfg.head_dim == 128
         if self.device.type == "cuda" and dtype == torch.float16:
             self._pack_weights()
         self.k_ring = self.v_ring = None
@@ -216,26 +215,17 @@ class DSparkDrafter:
                 if getattr(layer, name) is not None:
                     setattr(layer, name, pack(getattr(layer, name)))
         self.fc, self.kv_all = pack(self.fc), pack(self.kv_all)
-        self.cand_head = self._candidate_head(os.environ.get("SEVENTY_DSPARK_HEAD", "fp8" if self.fp8 else "fp16"))
+        self.cand_head = self._candidate_head("fp8" if self.fp8 else "fp16")
         torch.cuda.empty_cache()
 
     def _candidate_head(self, kind: str):
-        """The copy of the target's LM head shard that picks the candidates: "fp8" (FP8 E4M3, one scale per row),
-        "nvfp4" (the target's NVFP4 head, or an NVFP4 copy of its FP16 head) or "fp16" (None: the target's head)."""
-        from ..nvfp4 import GemmWeight
+        """The copy of the target's LM head shard that picks the candidates: "fp8" (FP8 E4M3, one scale per row) or
+        "fp16" (None: the target's head)."""
         from ..ops.kernels import DenseWeight, DenseWeightFP8
 
         head = self.target.lm_head_packed
-        if kind == "nvfp4" and isinstance(head, GemmWeight):
-            return head
-        if kind == "nvfp4" and isinstance(head, DenseWeight):
-            from .mtp import _nvfp4_head
-
-            return _nvfp4_head(head)
         if kind == "fp8" and isinstance(head, DenseWeight):
             return DenseWeightFP8.from_dense(head)
-        if kind not in ("fp8", "nvfp4", "fp16"):
-            raise ValueError(f"SEVENTY_DSPARK_HEAD is fp8, nvfp4 or fp16, not {kind!r}")
         return None
 
     def ring_bytes_per_slot(self) -> int:

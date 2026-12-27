@@ -18,9 +18,9 @@ the first draft; else the first draft is one pass over the last prompt row with 
 passes.
 
 The MTP layer's dense weights are rounded to NVFP4 for the NVFP4 GEMM (a quarter of the FP16 weight traffic of each
-draft pass; SEVENTY_MTP_NVFP4=0 keeps them FP16), and the drafts take the argmax of an NVFP4 copy of the target's LM
-head shard (SEVENTY_MTP_HEAD=fp16 uses the head itself). Greedy on the release prompts, the NVFP4 head accepts as many
-drafts as an FP8 copy and as an NVFP4 head whose top 32 candidates are scored again in FP16, and it is the fastest.
+draft pass), and the drafts take the argmax of an NVFP4 copy of the target's LM head shard. Greedy on the release
+prompts, the NVFP4 head accepts as many drafts as an FP8 copy and as an NVFP4 head whose top 32 candidates are
+scored again in FP16, and it is the fastest.
 
 The drafts are greedy: the draft distribution is one-hot, so lossless rejection sampling accepts a draft with the
 target's probability of it, and the output distribution stays the target's.
@@ -98,15 +98,14 @@ class MtpDrafter:
         with Checkpoint(Path(path)) as ckpt:
             if "mtp.fc.weight" not in ckpt:
                 raise ValueError(f"{path} has no MTP layer (mtp.fc.weight)")
-            q = os.environ.get("SEVENTY_MTP_NVFP4", "1") != "0"
-            self.fc = Linear(ckpt, [Source("mtp.fc")], dtype, device, quantize=q)
-            self.attn = AttentionLayer(t, ckpt, "mtp.layers.0.self_attn", par, dtype, device, False, quantize=q)
+            self.fc = Linear(ckpt, [Source("mtp.fc")], dtype, device, quantize=True)
+            self.attn = AttentionLayer(t, ckpt, "mtp.layers.0.self_attn", par, dtype, device, False, quantize=True)
             if t.is_moe:
                 from .moe import MoE
 
                 self.mlp = MoE(t, ckpt, "mtp.layers.0.mlp", par, dtype, device, False)
             else:
-                self.mlp = MLP(t, ckpt, "mtp.layers.0.mlp", par, dtype, device, False, quantize=q)
+                self.mlp = MLP(t, ckpt, "mtp.layers.0.mlp", par, dtype, device, False, quantize=True)
             self.input_norm = _norm_weight(ckpt, "mtp.layers.0.input_layernorm.weight", device, 1.0)
             self.post_norm = _norm_weight(ckpt, "mtp.layers.0.post_attention_layernorm.weight", device, 1.0)
             self.pre_e = _norm_weight(ckpt, "mtp.pre_fc_norm_embedding.weight", device, 1.0)
@@ -116,8 +115,7 @@ class MtpDrafter:
         self.attn.rope_scale = getattr(target, "rope_scale", 1.0)
         self.head = None
         if (self.device.type == "cuda" and dtype == torch.float16 and target.lm_head_packed is not None
-                and not isinstance(target.lm_head_packed, Linear)
-                and os.environ.get("SEVENTY_MTP_HEAD", "nvfp4") != "fp16"):
+                and not isinstance(target.lm_head_packed, Linear)):
             from ..nvfp4 import GemmWeight
 
             packed = target.lm_head_packed

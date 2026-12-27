@@ -600,7 +600,7 @@ class QwenFamily(Family):
         """What the MTP drafter keeps on the fullest of tp GPUs beyond an equal share of the MTP layer's file bytes:
         an NVFP4 copy of the GPU's rows of an LM head that the model keeps in FP16 (memory.head_in_fp16; model.mtp
         _nvfp4_head: half a byte per value and an E4M3 scale per 16 values, 9/16 bytes a value), and for the MTP
-        layer of a dense model (model.mtp.MtpDrafter: SEVENTY_MTP_NVFP4, on by default) its 16-bit projections in
+        layer of a dense model (model.mtp.MtpDrafter) its 16-bit projections in
         NVFP4: the input projection whole on every GPU, the attention and MLP projections split by heads and columns.
         Measured drafters (engine starts of the 2.1.0 code): Qwen3.8 27B QUASAR NVFP4 955,396,096 bytes on one GPU
         and 261,091,840 on 4 (the file share: 849,398,784 and 212,349,696); Flash-Next FP4-Local on one GPU at
@@ -614,7 +614,7 @@ class QwenFamily(Family):
         if head_in_fp16(cfg, path):
             v0, v1 = balanced(t.vocab_size, tp, 0, VOCAB_ALIGN)
             out += (v1 - v0) * t.hidden_size // 2 + (v1 - v0) * t.hidden_size // 16
-        if t.exp is not None or is_gguf_folder(path) or os.environ.get("SEVENTY_MTP_NVFP4", "1") == "0":
+        if t.exp is not None or is_gguf_folder(path):
             return out
         whole, split = self.mtp_projection_values(path)
         return out + whole * 9 // 16 - whole * 2 // tp + split * 9 // 16 // tp - split * 2 // tp
