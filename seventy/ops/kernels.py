@@ -1710,8 +1710,9 @@ def lora_add(y: torch.Tensor, u: torch.Tensor, parts: LoraParts) -> None:
                                              ctypes.addressof(parts.rs), parts.count, y.shape[0], _stream(y)))
 
 
-LORA_CHUNK = 256
-"""The values of k per chunk of seventy_lora_shrink: the sums of a row over k add per chunk, then in chunk order."""
+LORA_CHUNK = 1024
+"""The values of k per chunk of seventy_lora_shrink (4 sub-chunks of 256): the sums of a row over k add per chunk,
+then in chunk order."""
 
 
 class LoraShrinkItem(ctypes.Structure):
@@ -1778,10 +1779,11 @@ def lora_shrink(x: torch.Tensor, items: torch.Tensor, n_items: int, src: torch.T
 
 
 def lora_expand(y: torch.Tensor, u: torch.Tensor, parts: torch.Tensor, items: torch.Tensor, n_items: int,
-                dst: torch.Tensor, row_weight: torch.Tensor | None = None) -> None:
+                dst: torch.Tensor, row_weight: torch.Tensor | None = None, max_rows: int | None = None) -> None:
     """y[dst[t], y_col + c] += w * sum_p scale_p (u[dst[t], u_col_p ..] B_p) for the n_items expand items of the
     table items (lora_table) and their parts: FP16 or FP32 y with contiguous rows, FP32 u; w = row_weight[dst[t]] (FP32)
-    or 1."""
+    or 1. max_rows: the most rows of an item (default: all of dst); it sets the row tiles of the grid, every grid gives
+    the same bits."""
     if not y.is_cuda or y.dtype not in (torch.float16, torch.float32) or y.dim() != 2 or y.stride(1) != 1:
         raise ValueError("lora_expand: y must be an FP16 or FP32 CUDA matrix with contiguous rows")
     if not u.is_cuda or u.dtype != torch.float32 or u.dim() != 2 or u.stride(1) != 1:
@@ -1791,7 +1793,8 @@ def lora_expand(y: torch.Tensor, u: torch.Tensor, parts: torch.Tensor, items: to
         raise ValueError("lora_expand: row_weight must be an FP32 CUDA vector")
     check("lora_expand", lib().seventy_lora_expand(y.data_ptr(), y.stride(0), int(y.dtype == torch.float32),
                                                    u.data_ptr(), u.stride(0), parts.data_ptr(), items.data_ptr(),
-                                                   n_items, y.shape[1], dst.data_ptr(),
+                                                   n_items, y.shape[1], dst.shape[0] if max_rows is None else max_rows,
+                                                   dst.data_ptr(),
                                                    None if row_weight is None else row_weight.data_ptr(), _stream(y)))
 
 

@@ -66,11 +66,11 @@ def test_shrink_matches_fp64_and_is_row_invariant(k):
     assert torch.equal(alone[rs[5], :a.shape[0]], whole[rs[5], :a.shape[0]])
 
 
-def expand(y0, u, parts, items, dst, row_weight=None):
+def expand(y0, u, parts, items, dst, row_weight=None, max_rows=None):
     y = y0.clone()
     part_table = kernels.lora_table(parts, DEV)
     item_table = kernels.lora_table(items, DEV)
-    kernels.lora_expand(y, u, part_table, item_table, len(items), dst, row_weight)
+    kernels.lora_expand(y, u, part_table, item_table, len(items), dst, row_weight, max_rows)
     torch.cuda.synchronize()
     return y
 
@@ -78,7 +78,8 @@ def expand(y0, u, parts, items, dst, row_weight=None):
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
 def test_expand_stacks_and_fused_columns(dtype):
     """Mix 0: a stack of 3 adapters over one 96-column module; mix 1: a fused module of two sources (columns 0-63 and
-    64-95), 4 parts. Each part's scale applies to its own sum; the parts add in table order."""
+    64-95), 4 parts. Each part's scale applies to its own sum; the parts add in table order. A launch with one row
+    tile in the grid (max_rows 1) and one with three give the same bits."""
     rows, width = 40, 96
     u = torch.randn(rows, 200, generator=gen(2), device=DEV)
     bs = [half(r, n, seed=20 + i, scale=0.1) for i, (r, n) in enumerate([(16, 96), (33, 96), (1, 96), (8, 64),
@@ -101,6 +102,7 @@ def test_expand_stacks_and_fused_columns(dtype):
         ref[idx, yc:yc + b.shape[1]] += delta
     tol = 2e-3 if dtype == torch.float16 else 1e-5
     assert torch.allclose(y.double(), ref, rtol=tol, atol=tol * ref.abs().max().item())
+    assert torch.equal(expand(y0, u, parts, items, dst, weight, max_rows=1), y)
     one = expand(y0, u, parts, [kernels.LoraExpandItem(3, 7, 0, 1)], torch.tensor([mix1[7]], dtype=torch.int32,
                                                                                    device=DEV), weight)
     assert torch.equal(one[mix1[7]], y[mix1[7]])

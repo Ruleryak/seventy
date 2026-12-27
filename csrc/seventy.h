@@ -931,11 +931,12 @@ SEVENTY_API int seventy_lora_shrink(const void *x, int64_t x_ld, int k, const vo
 /*
  * y[dst[t], y_col + c] += w * sum_p scale_p sum_j u[dst[t], u_col_p + j] b_p[j, c] for the n_items expand items over
  * columns 0 .. n_cols - 1 (csrc/lora.cu): FP32 sums, FP16 y (y_fp32 0, one rounding) or FP32 y (y_fp32 1); w is
- * row_weight[dst[t]] or 1 without row_weight. Two items must not hold the same dst row for one column.
+ * row_weight[dst[t]] or 1 without row_weight; max_rows: the most rows of an item (it sets the row tiles of the grid;
+ * every grid gives the same bits). Two items must not hold the same dst row for one column.
  */
 SEVENTY_API int seventy_lora_expand(void *y, int64_t y_ld, int y_fp32, const void *u, int64_t u_ld,
-                                    const void *parts, const void *items, int n_items, int n_cols, const int *dst,
-                                    const float *row_weight, cudaStream_t stream);
+                                    const void *parts, const void *items, int n_items, int n_cols, int max_rows,
+                                    const int *dst, const float *row_weight, cudaStream_t stream);
 
 /*
  * u[dst[t], u_col + j] = a[j, tokens[src[t]]] for the shrink items of an embedding adapter (a FP16 [rank, vocab];
