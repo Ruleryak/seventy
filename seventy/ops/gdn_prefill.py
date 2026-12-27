@@ -11,13 +11,11 @@ normalized queries Q, values V, and state S at the chunk start:
 Everything that does not depend on S is computed for all chunks at once (FP32): by the gdn_prepare kernel when q,
 k and v are the column blocks of one convolution output (the model's layout), else by prepare() here in PyTorch
 (the reference for the kernel). The sequential part runs in seventy_gdn_chunk_scan: the state recurrence alone,
-4 blocks per value head, then the outputs of all chunks in parallel (SEVENTY_GDN_SCAN=single: one kernel, one
-block per value head, as before).
+4 blocks per value head, then the outputs of all chunks in parallel.
 """
 
 from __future__ import annotations
 
-import os
 
 import torch
 
@@ -93,7 +91,7 @@ def _fused_layout(q, k, v, g, beta) -> bool:
             and q.stride()[1:] == (d, 1) and k.stride() == q.stride() and v.stride() == (ld, d, 1) and ld % 2 == 0
             and k.data_ptr() == q.data_ptr() + hk * d * 2 and v.data_ptr() == q.data_ptr() + 2 * hk * d * 2
             and g.dtype == beta.dtype == torch.float32 and g.is_contiguous() and beta.is_contiguous()
-            and tuple(g.shape) == tuple(beta.shape) == (t, hv) and os.environ.get("SEVENTY_GDN_PREPARE") != "torch")
+            and tuple(g.shape) == tuple(beta.shape) == (t, hv))
 
 
 def prepare_fused(q, k, v, g, beta, query_start: list[int]):
@@ -136,15 +134,14 @@ def gated_delta_rule(q, k, v, g, beta, state, query_start, query_start_t, contex
     else:
         prep = prepare(q, k, v, g, beta, query_start)
     out = torch.empty(t, hv, d, dtype=torch.float16, device=v.device)
-    split = os.environ.get("SEVENTY_GDN_SCAN") != "single"
     nc = prep["chunks"]
-    hs = torch.empty(hv, nc, d, d, dtype=torch.float16, device=v.device) if split else None
-    vt = torch.empty(hv, nc, d, CHUNK, dtype=torch.float16, device=v.device) if split else None
+    hs = torch.empty(hv, nc, d, d, dtype=torch.float16, device=v.device)
+    vt = torch.empty(hv, nc, d, CHUNK, dtype=torch.float16, device=v.device)
     code = kernels.lib().seventy_gdn_chunk_scan(
         out.data_ptr(), state.data_ptr(), prep["w"].data_ptr(), prep["u"].data_ptr(), prep["gq"].data_ptr(),
         prep["p"].data_ptr(), prep["klt"].data_ptr(), prep["eg"].data_ptr(), prep["chunk_start"].data_ptr(),
         query_start_t.data_ptr(), context_lens_t.data_ptr(), state_slots_t.data_ptr(), len(query_start) - 1, hv,
-        nc, hs.data_ptr() if split else None, vt.data_ptr() if split else None, kernels._stream(v),
+        nc, hs.data_ptr(), vt.data_ptr(), kernels._stream(v),
     )
     kernels.check("gdn_chunk_scan", code)
     return out
