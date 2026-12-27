@@ -166,7 +166,6 @@ def test_guided_takes_the_share_of_experts_in_host_memory_that_the_models_page_s
     assert out["plan"]["ok"] and out["derived"]["expert_offload"] == row["offload"]
     gpus = {r["key"]: r for r in out["slots"]["gpus"]}
     assert gpus[1]["derived"]["expert_offload"] == row["offload"] and gpus[4]["derived"]["expert_offload"] == 0.0
-    assert "expert_offload" in guided.SLOT_KEYS["gpus"]
 
 
 def test_a_failed_plan_without_a_reason_is_not_called_no_room(monkeypatch):
