@@ -121,7 +121,6 @@ def _library() -> ctypes.CDLL:
                            "path") from None
     handle.seventy_cpu_experts_init.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int,
                                                 ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
-    handle.seventy_cpu_experts_add_layer.argtypes = [ctypes.c_int] * 6 + [ctypes.c_float, ctypes.c_int]
     handle.seventy_cpu_experts_region.argtypes = [ctypes.c_int] * 2 + [ctypes.POINTER(ctypes.c_void_p),
                                                                        ctypes.POINTER(ctypes.c_size_t)]
     handle.seventy_cpu_experts_region.restype = None
@@ -132,9 +131,6 @@ def _library() -> ctypes.CDLL:
                                                   ctypes.POINTER(ctypes.c_int)]
     handle.seventy_cpu_dot.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t, ctypes.c_int,
                                        ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
-    handle.seventy_cpu_experts_load.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int),
-                                                ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
-    handle.seventy_cpu_experts_run.argtypes = [ctypes.c_int] * 3 + [ctypes.c_void_p] * 4
     handle.seventy_cpu_experts_add_layer2.argtypes = [ctypes.c_int] * 9 + [ctypes.POINTER(ctypes.c_float),
                                                                            ctypes.c_int, ctypes.c_int]
     handle.seventy_cpu_experts_load2.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int),

@@ -788,16 +788,6 @@ __attribute__((visibility("default"))) int seventy_cpu_experts_add_layer2(int ac
     return static_cast<int>(g_layers.size()) - 1;
 }
 
-/* The layer of the latent MoE (Nano): seventy_cpu_experts_add_layer2 with the clamped squared ReLU, W1 = up rows of
-   up_type over `latent` values and `hidden` of them, sums per token. */
-__attribute__((visibility("default"))) int seventy_cpu_experts_add_layer(int up_type, int down_type, int experts,
-                                                                          int slots, int latent, int hidden,
-                                                                          float clamp, int mode) {
-    const float params[3] = {clamp, 1.0f, 1.0f};
-    return seventy_cpu_experts_add_layer2(kActRelu2, -1, up_type, down_type, 0, experts, slots, latent, hidden, params,
-                                          mode, 0);
-}
-
 /* Set the FP32 factor of each output row of projection proj (0 W1: the up rows, or the gate then the up rows, as
    in region 0; 1 down) for `count` held experts (ids experts[i]): alpha [count][rows], the GPU's per-row alpha of
    NVFP4 GEMM tiles without its factor 2^7. Returns 0, or -1 for an expert not held. */
@@ -851,16 +841,6 @@ __attribute__((visibility("default"))) int seventy_cpu_experts_load2(int layer, 
     for (int n = 0; n < kNodes; n++) copies[n] = std::thread(copy_halves, &L, n, count, slots.data(), s, strides);
     for (int n = 0; n < kNodes; n++) copies[n].join();
     return first;
-}
-
-/* seventy_cpu_experts_load2 of a latent MoE layer: up rows at up + i * up_stride, down rows at down + i *
-   down_stride. */
-__attribute__((visibility("default"))) int seventy_cpu_experts_load(int layer, int count, const int *experts,
-                                                                     const void *up, size_t up_stride,
-                                                                     const void *down, size_t down_stride) {
-    const void *src[kRegions] = {up, down, nullptr, nullptr, nullptr};
-    const size_t strides[kRegions] = {up_stride, down_stride, 0, 0, 0};
-    return seventy_cpu_experts_load2(layer, count, experts, src, strides);
 }
 
 /* After the last load: give the layer's host memory the MPOL_BIND policy of both nodes (keeps automatic NUMA
@@ -937,13 +917,6 @@ __attribute__((visibility("default"))) int seventy_cpu_experts_run2(int layer, i
         }
     }
     return done;
-}
-
-/* seventy_cpu_experts_run2 without scale factors (latent MoE layers). */
-__attribute__((visibility("default"))) int seventy_cpu_experts_run(int layer, int tokens, int k,
-                                                                    const uint16_t *latent, const int32_t *ids,
-                                                                    const float *weights, float *y) {
-    return seventy_cpu_experts_run2(layer, tokens, k, latent, ids, weights, nullptr, y);
 }
 
 /* The FP16 bits of the hidden values of a gated layer (act, mode, gate_cap, up_cap) for n gate and up products g, u
