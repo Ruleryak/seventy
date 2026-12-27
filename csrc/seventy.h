@@ -886,6 +886,65 @@ SEVENTY_API int seventy_lora_add_lanes(void *y, int64_t y_ld, const void *u, int
                                        int rows, cudaStream_t stream);
 
 /*
+ * Tables of the multi-adapter LoRA products (csrc/lora.cu), in device memory. A shrink item: one adapter part (or one
+ * routed expert of it) for the rows row_begin .. row_end - 1 of the row lists: a FP16 [rank, k] (rank 1 to 256), its
+ * ranks at u columns u_col ... An expand part: b FP16 [rank, n], its sums from u columns u_col .. times scale into y
+ * columns y_col .. y_col + n - 1 (y_col and n even). An expand item: the parts part_begin .. part_end - 1 (added in
+ * that order) for the rows row_begin .. row_end - 1 of dst. 24, 32 and 16 bytes.
+ */
+typedef struct SeventyLoraShrinkItem {
+  const void *a;
+  int32_t rank;
+  int32_t u_col;
+  int32_t row_begin;
+  int32_t row_end;
+} SeventyLoraShrinkItem;
+
+typedef struct SeventyLoraExpandPart {
+  const void *b;
+  float scale;
+  int32_t rank;
+  int32_t u_col;
+  int32_t y_col;
+  int32_t n;
+  int32_t reserved;
+} SeventyLoraExpandPart;
+
+typedef struct SeventyLoraExpandItem {
+  int32_t part_begin;
+  int32_t part_end;
+  int32_t row_begin;
+  int32_t row_end;
+} SeventyLoraExpandItem;
+
+/*
+ * u[dst[t], u_col + j] = sum_k x[src[t], k] a[j, k] in FP32 for the n_items shrink items (csrc/lora.cu): FP16 x
+ * (8-byte aligned, x_ld and k multiples of 4), FP32 u [.., u_ld]; max_rows: the most rows of an item, max_rank: the
+ * highest rank. Sums over k in chunks of 256 values, added in chunk order: bit-identical for each row whatever the
+ * other rows. ws: NULL, or FP32 [chunks][ws_rows][u_ld] for the split form (one block per chunk, for few rows; then a
+ * reduce launch). Rows of different items must not share u columns of one dst row.
+ */
+SEVENTY_API int seventy_lora_shrink(const void *x, int64_t x_ld, int k, const void *items, int n_items,
+                                    const int *src, const int *dst, int max_rows, int max_rank, void *u, int64_t u_ld,
+                                    void *ws, int64_t ws_rows, cudaStream_t stream);
+
+/*
+ * y[dst[t], y_col + c] += w * sum_p scale_p sum_j u[dst[t], u_col_p + j] b_p[j, c] for the n_items expand items over
+ * columns 0 .. n_cols - 1 (csrc/lora.cu): FP32 sums, FP16 y (y_fp32 0, one rounding) or FP32 y (y_fp32 1); w is
+ * row_weight[dst[t]] or 1 without row_weight. Two items must not hold the same dst row for one column.
+ */
+SEVENTY_API int seventy_lora_expand(void *y, int64_t y_ld, int y_fp32, const void *u, int64_t u_ld,
+                                    const void *parts, const void *items, int n_items, int n_cols, const int *dst,
+                                    const float *row_weight, cudaStream_t stream);
+
+/*
+ * u[dst[t], u_col + j] = a[j, tokens[src[t]]] for the shrink items of an embedding adapter (a FP16 [rank, vocab];
+ * csrc/lora.cu); a token outside 0 .. vocab - 1 gives 0.
+ */
+SEVENTY_API int seventy_lora_gather(const void *items, int n_items, int vocab, const int *tokens, const int *src,
+                                    const int *dst, void *u, int64_t u_ld, cudaStream_t stream);
+
+/*
  * Routed experts in GGUF block formats (csrc/gguf.cu; type: the GGML type id: Q4_0 2, Q4_1 3, Q5_0 6, Q5_1 7,
  * Q8_0 8, Q2_K 10, Q3_K 11, Q4_K 12, Q5_K 13, Q6_K 14, IQ2_XXS 16, IQ2_XS 17, IQ3_XXS 18, IQ1_S 19, IQ4_NL 20,
  * IQ3_S 21, IQ2_S 22, IQ4_XS 23, IQ1_M 29, MXFP4 39, NVFP4 40, Q2_0 42).

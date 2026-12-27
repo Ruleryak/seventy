@@ -461,3 +461,19 @@ def test_real_peft_and_gguf_copies_match():
                 want = (x @ t.a.double().transpose(-1, -2)) @ t.b.double().transpose(-1, -2) * t.scale
                 got = (x @ u.a.double().transpose(-1, -2)) @ u.b.double().transpose(-1, -2) * u.scale
                 assert float((want - got).norm() / want.norm()) < 1e-2, (folder.name, key)
+
+
+def test_kernel_tables_follow_the_header():
+    """The ctypes tables of the LoRA kernels (seventy.ops.kernels) have the fields of the C typedefs of
+    csrc/seventy.h in their order, with C's sizes (8-byte pointers, 4-byte numbers): 24, 32 and 16 bytes."""
+    import ctypes
+    import re
+
+    from seventy.ops import kernels
+
+    header = (Path(__file__).resolve().parents[1] / "csrc" / "seventy.h").read_text()
+    for kind, size in ((kernels.LoraShrinkItem, 24), (kernels.LoraExpandPart, 32), (kernels.LoraExpandItem, 16)):
+        body = re.search(rf"typedef struct Seventy{kind.__name__} {{(.*?)}}", header, re.S).group(1)
+        fields = re.findall(r"(\w+);", body)
+        assert fields == [f[0] for f in kind._fields_], kind.__name__
+        assert ctypes.sizeof(kind) == size
