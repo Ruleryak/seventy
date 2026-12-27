@@ -240,6 +240,68 @@ def test_identical_prompts_hit_under_slot_pressure():
     assert len(s.cache.entries) <= 8
 
 
+def test_sweep_runs_that_ask_other_tasks_on_the_same_code_reuse_their_prompts():
+    """The pattern of bench/sweep.py: each stream's prompt is sent once (1 token); then, for 1 and 4 streams, run r
+    asks task r on the same code: each stream's prompt is sent (1 token), then all streams together. Every request of
+    the timed part must reuse all but one prompt token, with a KV cache of about five prompts, so that the pre-sends
+    of a new task (whole prompts) evict. The runs of 1 stream match the branch snapshot before the task text; this
+    must not make the entries of the other tasks spare, else the 4-stream run of task 1 loses the prompt snapshot
+    that its pre-send reused just before (evicted before older entries) and computes the whole prompt again."""
+    s = Scheduler(num_blocks=700, block_size=16, num_slots=8 + 24, max_model_len=8192, prefill_budget=4096,
+                  max_running=8, cache_entries=24)
+    ids = iter(range(1000))
+
+    def prompt(stream: int, task: int) -> list[int]:
+        code = list(range(10_000 * (stream + 1), 10_000 * (stream + 1) + 2000))
+        return [1, 2, 3, 10 + stream] + code + [500 + 100 * task + k for k in range(25)] + [6, 7, 8]
+
+    def run(prompts: list[list[int]], max_tokens: int) -> None:
+        requests = [Request(f"r{next(ids)}", list(p), SamplingParams(max_tokens=max_tokens)) for p in prompts]
+        for r in requests:
+            s.add(r)
+        while any(r.status is not Status.FINISHED for r in requests):
+            run_step(s, s.schedule())
+
+    for stream in range(4):
+        run([prompt(stream, 0)], 1)
+    for streams in (1, 4):
+        for task in range(4):
+            prompts = [prompt(j, task) for j in range(streams)]
+            for p in prompts:
+                run([p], 1)
+            before = s.cache.hit_tokens
+            run(prompts, 16)
+            assert s.cache.hit_tokens - before == sum(len(p) - 1 for p in prompts), (streams, task)
+
+
+def test_a_new_conversation_after_a_shared_system_prompt_leaves_the_others_entries_as_they_are():
+    """Conversations that start with the same system prompt share a branch snapshot at its end. A new conversation
+    matches only that branch snapshot: the entries of the other conversations are other ways on from it, not
+    earlier states of the new request, so they do not become spare (spare entries leave before every other one). The
+    final entry of a turn whose prompt the next turn holds still becomes spare (the next turn left inside its
+    output)."""
+    s = Scheduler(num_blocks=2000, block_size=16, num_slots=8 + 12, max_model_len=8192, prefill_budget=4096,
+                  max_running=8, cache_entries=12)
+    system = list(range(1000, 1700))
+    turns = {}
+    for name, base in (("a", 5000), ("b", 6000), ("c", 7000)):
+        r = Request(name, system + list(range(base, base + 100)), SamplingParams(max_tokens=3))
+        s.add(r)
+        run_to_end(s, r)
+        turns[name] = r
+    branch = [e for e in s.cache.entries if e.branch]
+    assert [len(e.tokens) for e in branch] == [len(system) - 1]
+    others = [e for e in s.cache.entries if not e.branch and e.tokens[len(system)] in (5000, 6000)]
+    assert len(others) == 4 and not any(e.spare for e in others)
+    a = turns["a"]
+    nxt = Request("a2", a.prompt + [9, 9, 9], SamplingParams(max_tokens=3))
+    s.add(nxt)
+    run_to_end(s, nxt)
+    finals = [e for e in s.cache.entries if e.tokens[: len(a.prompt)] == a.prompt and len(e.tokens) > len(a.prompt)
+              and e.tokens[len(a.prompt)] != 9]
+    assert finals and all(e.diverged for e in finals)
+
+
 def test_prompt_logprobs_rows_per_step_are_capped():
     """Requests with prompt_logprobs get FP32 logits for every prompt row: all of them together take at most
     PROMPT_LOGPROBS_CHUNK rows per step, and other requests keep the rest of the budget."""

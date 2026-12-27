@@ -23,7 +23,9 @@ an entry than its longest match, its prefill also stops one token before the end
 there becomes a branch entry. The next prompt that starts the same way computes only its own rest. The point is one
 token before the end of the common start because the MTP drafter's keys of a prefill row take the next prompt token.
 A branch entry is never spare (neither a newer entry that extends it nor a request that goes on differently before its
-end makes it spare): it serves every way that goes on from it, and it leaves the cache by least recent use.
+end makes it spare): it serves every way that goes on from it, and it leaves the cache by least recent use, where the
+use of an entry that holds its KV blocks counts as its use too (PrefixCache.touch), so that it leaves after those
+entries.
 
 Host tier (optional, HostTier): an entry that eviction takes from the GPU, unless it is spare, moves to host blocks
 and a host slot (page-locked RAM, ModelCache.allocate_host) instead of being dropped; a sequence that is preempted
@@ -34,8 +36,12 @@ recently used.
 Eviction takes spare entries first, then the least recently used. An entry is spare when a newer entry extends it (a
 conversation's earlier turn; a snapshot only when a newer snapshot extends it: a final entry never supersedes the
 snapshot of its own prompt, which the next turn needs when it diverges inside the output), or when it diverged: a
-request matched a shorter entry with the same tokens at the start and went on differently (agent clients send the
-next turn without the model's earlier thinking, so the final entries of their turns never match again).
+request matched a shorter entry with the same tokens at the start, holds the entry's whole prompt and goes on
+differently inside the entry's output (agent clients send the next turn without the model's earlier thinking, so the
+final entries of their turns never match again). A request that goes on differently inside an entry's prompt (another
+question on the same code, another conversation after the same system prompt) does not make the entry spare: it is
+another way on from the shared start, not an earlier state of the request. The entry that a request reuses is not
+spare after that (it can be spare from an earlier request), so eviction takes it by least recent use.
 
 Priority: waiting requests start in the order of their tier (SamplingParams.tier: priority, normal, flex), then their
 priority (lower first), then their arrival. The order applies only to requests that have not started. A running
@@ -274,6 +280,9 @@ class CacheEntry:
     branch: bool = False
     owner: str | None = None
     """The id of the preempted request whose computed tokens this entry keeps (Scheduler._keep_as_entry)."""
+    prompt_len: int | None = None
+    """The number of leading tokens that were the prompt of the request that made the entry (the tokens after them
+    are its output tokens); None: all of its tokens (a snapshot, or a request that ended inside its prompt)."""
 
     @property
     def on_host(self) -> bool:
@@ -282,6 +291,20 @@ class CacheEntry:
     @property
     def spare(self) -> bool:
         return self.superseded or self.diverged
+
+    def left_in_output(self, tokens: list[int], start: int) -> bool:
+        """Whether tokens, which start with the first `start` tokens of this entry, hold all of its prompt tokens
+        (prompt_len): a request with these tokens then goes on differently only inside the entry's output."""
+        n = len(self.tokens) if self.prompt_len is None else self.prompt_len
+        return n <= start or common_prefix(tokens, self.tokens, n, start) == n
+
+
+def shares_blocks(e: CacheEntry, b: CacheEntry) -> bool:
+    """Whether GPU entry e holds the KV blocks of GPU entry b, which it extends: b has at least two blocks and e
+    holds the last one of b that is always full (the second last; only the last block of an entry can be partly
+    filled). An entry that started from b or from an entry made from b holds all full blocks of b."""
+    k = len(b.blocks) - 2
+    return k >= 0 and len(e.tokens) > len(b.tokens) and len(e.blocks) > k and e.blocks[k] == b.blocks[k]
 
 
 class _Node:
@@ -593,7 +616,7 @@ class HostTier(_IndexedList):
         self.spills.append(("spill", list(e.blocks), got))
         self.spills.append(("spill_slot", e.slot, slot))
         entry = CacheEntry(e.tokens, [], None, e.used, e.snapshot, e.superseded, e.diverged, got, slot, e.branch,
-                           e.owner)
+                           e.owner, e.prompt_len)
         if self._index is not None:
             self.index.add(entry)
         self._entries.append(entry)
@@ -706,7 +729,9 @@ class PrefixCache(_IndexedList):
     def lookup(self, tokens: list[int], accept=None) -> CacheEntry | None:
         """The entry with the longest token prefix of `tokens` (leaving at least one token to compute), on the GPU
         or in the host tier; the GPU entry when both have the same tokens. accept: only entries for which it gives
-        True (on both paths). Entries that extend it and are not branch entries become diverged. Each of the two
+        True (on both paths). The entry found becomes the most recently used (touch) and is not spare after the
+        call. Entries that extend it, are not branch entries and whose whole prompt `tokens` holds
+        (CacheEntry.left_in_output) become diverged. Each of the two
         passes scans the lists while that reads at most INDEX_FACTOR times the tokens (the first slices tokens for
         every shorter entry, the second the match for every longer entry that is not diverged or a branch entry),
         else it takes the indexes and compares the entries that are not in the trees yet (pending) as the scans do
@@ -739,29 +764,42 @@ class PrefixCache(_IndexedList):
             if saved:
                 self._credit = saved // CATCH_UP_SHARE
             return None
-        best.used = next(self.clock)
+        self.touch(best)
+        best.superseded = best.diverged = False
         m = len(best.tokens)
         if many and (scans := m * sum(1 for e in entries if len(e.tokens) > m and not e.diverged
                                       and not e.branch)) > INDEX_FACTOR * max(n, 1):
             last = best.tokens[m - 1] if m else None
             for index, path, _ in self._walks(tokens):
                 for e in index.extending(best.tokens, path):
-                    if not e.diverged and not e.branch:
+                    if not e.diverged and not e.branch and e.left_in_output(tokens, m):
                         e.diverged = True
                 for e in index.pending.values():
                     t = e.tokens
                     if len(t) > m and not e.diverged and not e.branch and (not m or t[m - 1] == last):
                         scans -= m
-                        if t[:m] == best.tokens:
+                        if t[:m] == best.tokens and e.left_in_output(tokens, m):
                             e.diverged = True
             saved += max(1, scans)
         else:
             for e in entries:
-                if len(e.tokens) > m and not e.diverged and not e.branch and e.tokens[:m] == best.tokens:
+                if (len(e.tokens) > m and not e.diverged and not e.branch and e.tokens[:m] == best.tokens
+                        and e.left_in_output(tokens, m)):
                     e.diverged = True
         if saved:
             self._credit = saved // CATCH_UP_SHARE
         return best
+
+    def touch(self, e: CacheEntry) -> None:
+        """Make e the most recently used entry, then the branch entries on the GPU whose KV blocks it shares (the
+        shortest last). A branch entry serves every way that goes on from it, so eviction takes it only after the
+        entries that go on from it. An entry that starts with the tokens of a branch entry but holds blocks of its
+        own (computed before that branch entry was made) does not make it more recent: the two hold separate copies
+        of those tokens, and the copy used least recently leaves first."""
+        e.used = next(self.clock)
+        forks = [b for b in self._entries if b.branch and b is not e and shares_blocks(e, b)]
+        for b in sorted(forks, key=lambda x: -len(x.tokens)):
+            b.used = next(self.clock)
 
     def find(self, tokens: list[int]) -> CacheEntry | None:
         """The entry with exactly these tokens."""
@@ -801,9 +839,11 @@ class PrefixCache(_IndexedList):
             x is not self.pinned and id(x) not in self.fresh for x in self._entries)
 
     def add(self, tokens: list[int], blocks: list[int], slot: int, snapshot: bool = False,
-            branch: bool = False, owner: str | None = None) -> bool:
+            branch: bool = False, owner: str | None = None, prompt_len: int | None = None) -> bool:
         """Keep blocks and slot as the entry of tokens. Returns False when the cache cannot keep it (no entries, or
-        a full cache whose entries are all pinned or fresh, room): blocks and slot are then given back."""
+        a full cache whose entries are all pinned or fresh, room): blocks and slot are then given back. prompt_len:
+        the leading tokens that were the request's prompt (CacheEntry.prompt_len; None: all of them); an entry with
+        the same tokens keeps the larger count."""
         if not self.max_entries:
             self.blocks.give(blocks)
             self.slots.give(slot)
@@ -817,10 +857,14 @@ class PrefixCache(_IndexedList):
                     break
         else:
             same = self.index.first_exact(tokens)
+        if prompt_len is not None and prompt_len >= n:
+            prompt_len = None
         if same is not None:
-            same.used = next(self.clock)
+            self.touch(same)
             same.snapshot = same.snapshot and snapshot
             same.branch = same.branch or branch
+            if same.prompt_len is not None:
+                same.prompt_len = None if prompt_len is None else max(same.prompt_len, prompt_len)
             self.blocks.give(blocks)
             self.slots.give(slot)
             return True
@@ -860,7 +904,8 @@ class PrefixCache(_IndexedList):
                 e.superseded = True
         while len(self._entries) >= self.max_entries and self.evict():
             pass
-        entry = CacheEntry(tokens, blocks, slot, next(self.clock), snapshot, branch=branch, owner=owner)
+        entry = CacheEntry(tokens, blocks, slot, next(self.clock), snapshot, branch=branch, owner=owner,
+                           prompt_len=prompt_len)
         if self._index is not None:
             index = self.index
             if walked is not None and walked[0] is index and not index.pending:
@@ -868,6 +913,7 @@ class PrefixCache(_IndexedList):
             else:
                 index.add(entry)
         self._entries.append(entry)
+        self.touch(entry)
         if budget:
             self._credit = 0
             self._catch_up(budget)
@@ -1090,7 +1136,7 @@ class Scheduler:
             return False
         keep = -(-r.computed // self.block_size)
         self.blocks.give(r.blocks[keep:])
-        self.cache.add(r.key_tokens[: r.computed], r.blocks[:keep], r.slot, owner=r.id)
+        self.cache.add(r.key_tokens[: r.computed], r.blocks[:keep], r.slot, owner=r.id, prompt_len=len(r.prompt))
         r.blocks, r.slot = [], None
         return True
 
@@ -1271,7 +1317,7 @@ class Scheduler:
         key = r.key_tokens[: r.computed]
         same = self.cache.find(key)
         if same is not None:
-            same.used = next(self.cache.clock)
+            self.cache.touch(same)
             same.branch = same.branch or branch
             return
         if not self.cache.room():
@@ -1352,7 +1398,7 @@ class Scheduler:
                 and not self._ends_in_image(r)):
             keep = -(-r.computed // self.block_size)
             self.blocks.give(r.blocks[keep:])
-            self.cache.add(r.key_tokens[: r.computed], r.blocks[:keep], r.slot)
+            self.cache.add(r.key_tokens[: r.computed], r.blocks[:keep], r.slot, prompt_len=len(r.prompt))
             r.blocks, r.slot = [], None
         else:
             self._release(r)

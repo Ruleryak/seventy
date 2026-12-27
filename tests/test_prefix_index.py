@@ -60,7 +60,7 @@ class OldHostTier:
         self.spills.append(("spill", list(e.blocks), got))
         self.spills.append(("spill_slot", e.slot, slot))
         self.entries.append(CacheEntry(e.tokens, [], None, e.used, e.snapshot, e.superseded, e.diverged, got, slot,
-                                       e.branch))
+                                       e.branch, prompt_len=e.prompt_len))
         self.stored += 1
         return True
 
@@ -106,12 +106,25 @@ class OldPrefixCache:
             if n < len(tokens) and (best is None or n > len(best.tokens)) and tokens[:n] == e.tokens:
                 best = e
         if best is not None:
-            best.used = next(self.clock)
+            self.touch(best)
+            best.superseded = best.diverged = False
             n = len(best.tokens)
             for e in self._all():
                 if len(e.tokens) > n and not e.diverged and not e.branch and e.tokens[:n] == best.tokens:
-                    e.diverged = True
+                    p = len(e.tokens) if e.prompt_len is None else e.prompt_len
+                    if tokens[:p] == e.tokens[:p]:
+                        e.diverged = True
         return best
+
+    def touch(self, e: CacheEntry) -> None:
+        """e, then the GPU branch entries whose full blocks it holds (the shortest last), become the most recently
+        used."""
+        e.used = next(self.clock)
+        forks = [b for b in self.entries if b.branch and b is not e and len(b.blocks) >= 2
+                 and len(e.tokens) > len(b.tokens) and len(e.blocks) >= len(b.blocks) - 1
+                 and e.blocks[len(b.blocks) - 2] == b.blocks[-2]]
+        for b in sorted(forks, key=lambda x: -len(x.tokens)):
+            b.used = next(self.clock)
 
     def find(self, tokens: list[int]) -> CacheEntry | None:
         """The entry with exactly these tokens."""
@@ -133,17 +146,21 @@ class OldPrefixCache:
         return best - 1 if need <= best < end else None
 
     def add(self, tokens: list[int], blocks: list[int], slot: int, snapshot: bool = False,
-            branch: bool = False) -> None:
+            branch: bool = False, prompt_len: int | None = None) -> None:
         if not self.max_entries:
             self.blocks.give(blocks)
             self.slots.give(slot)
             return
         n = len(tokens)
+        if prompt_len is not None and prompt_len >= n:
+            prompt_len = None
         for e in self.entries:
             if len(e.tokens) == n and e.tokens == tokens:
-                e.used = next(self.clock)
+                self.touch(e)
                 e.snapshot = e.snapshot and snapshot
                 e.branch = e.branch or branch
+                if e.prompt_len is not None:
+                    e.prompt_len = None if prompt_len is None else max(e.prompt_len, prompt_len)
                 self.blocks.give(blocks)
                 self.slots.give(slot)
                 return
@@ -157,7 +174,9 @@ class OldPrefixCache:
                     e.superseded = True
         while len(self.entries) >= self.max_entries:
             self.evict()
-        self.entries.append(CacheEntry(tokens, blocks, slot, next(self.clock), snapshot, branch=branch))
+        self.entries.append(CacheEntry(tokens, blocks, slot, next(self.clock), snapshot, branch=branch,
+                                       prompt_len=prompt_len))
+        self.touch(self.entries[-1])
 
     def evict(self) -> bool:
         """Free the GPU blocks and slot of one entry (spare first, then the least recently used); an entry that is
@@ -186,7 +205,7 @@ def _state(cache) -> tuple:
     in list order."""
     def row(e):
         return (tuple(e.tokens), tuple(e.blocks), e.slot, tuple(e.host_blocks), e.host_slot, e.used, e.snapshot,
-                e.superseded, e.diverged, e.branch)
+                e.superseded, e.diverged, e.branch, e.prompt_len)
     host = cache.host
     return ([row(e) for e in cache.entries], [row(e) for e in host.entries] if host else [],
             list(host.spills) if host else [])
@@ -236,9 +255,10 @@ def _tokens(rng: random.Random, docs: list[list[int]], alphabet: int) -> list[in
 @pytest.mark.parametrize("alphabet", [2, 3, 8])
 @pytest.mark.parametrize("seed", range(6))
 def test_the_index_gives_the_results_of_the_list_scans(monkeypatch, factor, alphabet, seed):
-    """Random adds (prompt snapshots, branch and final entries), lookups (with pinning and host fetches), finds,
-    branch points, evictions to the host tier and clears on the cache and on the list scans: equal results and
-    equal lists after every step, with tokens from alphabets of 2, 3 and 8 (many splits and joins of the tree). The
+    """Random adds (prompt snapshots, branch entries, final entries with prompts of random length), lookups (with
+    pinning and host fetches), finds, branch points, evictions to the host tier and clears on the cache and on the
+    list scans: equal results and equal lists after every step, with tokens from alphabets of 2, 3 and 8 (many splits
+    and joins of the tree). The
     same token list often goes to several calls in a row, with changes of the cache between them (the kept paths of
     the last list). The cache takes its indexes always (factor -1), never (10**9: it makes none), or when the scans
     would read more (the default: both during the run; the indexes take their pending entries then)."""
@@ -257,6 +277,7 @@ def test_the_index_gives_the_results_of_the_list_scans(monkeypatch, factor, alph
             tokens = _tokens(rng, docs, alphabet)
         if op == "add":
             snapshot, branch, nblocks = rng.random() < 0.4, rng.random() < 0.2, rng.randrange(1, 4)
+            prompt_len = None if snapshot or rng.random() < 0.3 else rng.randrange(len(tokens) + 1)
             for cache in caches:
                 blocks, slot = cache.blocks.take(nblocks), cache.slots.take()
                 if blocks is None or slot is None:
@@ -265,7 +286,7 @@ def test_the_index_gives_the_results_of_the_list_scans(monkeypatch, factor, alph
                     if slot is not None:
                         cache.slots.give(slot)
                     continue
-                cache.add(tokens, blocks, slot, snapshot, branch)
+                cache.add(tokens, blocks, slot, snapshot, branch, prompt_len=prompt_len)
         elif op == "lookup":
             got = [cache.lookup(tokens) for cache in caches]
             assert _where(new, got[0]) == _where(old, got[1])
