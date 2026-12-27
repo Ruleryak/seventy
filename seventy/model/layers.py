@@ -43,7 +43,6 @@ DENSE_Q8 = os.environ.get("SEVENTY_DENSE_Q8", "0") == "1"
 """With SEVENTY_DENSE_Q8=1 (engine option --dense-q8), the dense FP16 and BF16 projections on the GPU become Q8_0
 blocks when they load (one FP16 scale per 32 values, as GGUF's Q8_0), in the tiles of the Q8_0 kernel: half the
 memory and half the bytes that decoding reads; lossy (about as exact as a GGUF Q8_0 checkpoint)."""
-FP8_LINEAR = os.environ.get("SEVENTY_FP8_LINEAR", "1") != "0"
 MXFP8_ROWS = os.environ.get("SEVENTY_MXFP8_ROWS", "0") == "1"
 """MXFP8 modules (E4M3 values with a power-of-two scale per 32 inputs: Flash-Next's attention, Gated DeltaNet and
 shared experts) keep their block scales for the FP8 block GEMM (latent_moe.Fp8BlockWeight: exact). With
@@ -149,7 +148,7 @@ class Linear:
             self.out_features = (self.gemm.n if self.gguf is None
                                  else sum(_part_rows(w) for w, _, _ in self.gguf))
             return
-        if (not quantized[0] and on_gpu and FP8_LINEAR and self._fp8(ckpt, sources, device, cols)):
+        if (not quantized[0] and on_gpu and self._fp8(ckpt, sources, device, cols)):
             head = self.fp8.n if self.fp8 is not None else self.block.n
             self.out_features = head + (self.fp8_tail.n if self.fp8_tail is not None else 0)
             return

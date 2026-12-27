@@ -1141,7 +1141,6 @@ class DenseWeightFP8:
         return q.view(torch.float8_e4m3fn).to(torch.float16) * (2.0 ** -8)
 
 
-FP8_WK = os.environ.get("SEVENTY_DRAFTER_FP8_WK", "1") != "0"
 _COUNTERS: dict = {}
 
 
@@ -1222,13 +1221,6 @@ def row_variant():
         ROW_INVARIANT = saved
 
 
-DENSE_WK_SPLIT = os.environ.get("SEVENTY_DENSE_WK_SPLIT", "1") == "1"
-"""FP16 weights of fewer than 100 column tiles (3200 columns) with at most 64 rows take seventy_dense_gemm_wk: 4 warps
-per 32-column tile and k split over about 80 / tiles blocks (at most k / 256), the last block of a tile adding the
-partials, no reduce kernel; the split follows the weight only, so each row's sums are the same for any number of
-rows. Other shapes take the other dense_gemm kernels. 0: the other kernels everywhere (SEVENTY_DENSE_WK_SPLIT)."""
-
-
 def fp8_wk_config(m: int, tiles: int, ksteps: int) -> tuple[int, int] | None:
     """(warps per block, k splits) for seventy_dense_gemm_fp8_wk, or None where the block-staged kernel
     (seventy_dense_gemm_fp8) is faster: from 32 rows up on wide weights, where the warp-split kernel reads the
@@ -1241,10 +1233,13 @@ def fp8_wk_config(m: int, tiles: int, ksteps: int) -> tuple[int, int] | None:
 
 
 def dense_wk_splits(m: int, w: "DenseWeight | DenseWeightFP8") -> int | None:
-    """The k splits of dense_gemm's warp-split path (seventy_dense_gemm_wk with 4 warps, DENSE_WK_SPLIT) for m rows
-    and the weight w, or None when dense_gemm takes another kernel."""
+    """The k splits of dense_gemm's warp-split path (seventy_dense_gemm_wk with 4 warps) for m rows and the weight w,
+    or None when dense_gemm takes another kernel. FP16 weights of fewer than 100 column tiles (3200 columns) with at
+    most 64 rows take it: 4 warps per 32-column tile and k split over about 80 / tiles blocks (at most k / 256), the
+    last block of a tile adding the partials, no reduce kernel; the split follows the weight only, so each row's sums
+    are the same for any number of rows."""
     tiles = w.n_padded // 32
-    if not (DENSE_WK_SPLIT and not isinstance(w, DenseWeightFP8) and 0 < m <= 64 and tiles < 100 and w.k // 64 >= 4
+    if not (not isinstance(w, DenseWeightFP8) and 0 < m <= 64 and tiles < 100 and w.k // 64 >= 4
             and getattr(w, "counters", None) is not None):
         return None
     return max(1, min(round(80 / tiles), (w.k // 64) // 4))
@@ -1340,7 +1335,7 @@ def dense_gemm(x: torch.Tensor, w: "DenseWeight | DenseWeightFP8", out_fp32: boo
     out = out if out is not None else torch.empty(m, w.n, dtype=torch.float32 if out_fp32 else torch.float16,
                                                   device=x.device)
     rs = row_scale.data_ptr() if row_scale is not None else None
-    wk = fp8_config or (fp8_wk_config(mc, tiles, k // 64) if isinstance(w, DenseWeightFP8) and FP8_WK else None)
+    wk = fp8_config or (fp8_wk_config(mc, tiles, k // 64) if isinstance(w, DenseWeightFP8) else None)
     if isinstance(w, DenseWeightFP8) and wk is not None:
         warps, splits = wk
         need = lib().seventy_dense_gemm_fp8_wk_workspace(m, w.n_padded, splits)
@@ -2447,10 +2442,10 @@ def gguf_exact(kind: str, k: int, what: str, instead: str) -> bool:
     return False
 
 
-GGUF_SPLIT_ROWS = {"Q2_K": 16, "Q3_K": 16} if os.environ.get("SEVENTY_GGUF_SPLIT_ROWS", "1") != "0" else {}
+GGUF_SPLIT_ROWS = {"Q2_K": 16, "Q3_K": 16}
 """Dense products of these types with more activation rows than the value run in launches of that many rows: the
 kernel variants for 17 to 32 rows of these types spill registers (Q2_K at 32 rows: 196 us in one launch, 127 us in
-two). Each row keeps its bits. SEVENTY_GGUF_SPLIT_ROWS=0: one launch."""
+two). Each row keeps its bits."""
 
 
 GGUF_PAIR_STEPS = (2, 4, 8, 16, 32, 64, 128, 256, 512)
