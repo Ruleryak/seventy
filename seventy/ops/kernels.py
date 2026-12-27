@@ -1771,7 +1771,7 @@ def lora_shrink(x: torch.Tensor, items: torch.Tensor, n_items: int, src: torch.T
                 tickets: torch.Tensor | None = None) -> None:
     """u[dst[t], u_col + j] = sum_k x[src[t], k] A[j, k] in FP32 for the n_items shrink items of the table items
     (lora_table): FP16 x [.., k] with k a multiple of 4, FP32 u [.., >= max_rank]. ws: None, or FP32 [chunks, ws_rows,
-    u.stride(0)] (chunks = ceil(k / LORA_CHUNK)) with tickets, int32 [>= n_items, 32] zero (lora_tickets), for the
+    u.stride(0)] (chunks = ceil(k / LORA_CHUNK)) with tickets, int32 zero (lora_tickets(n_items, max_rows)), for the
     split form; both forms give the same bits and take one launch."""
     _expect(x, "x", torch.float16)
     _rows(src, "src")
@@ -1784,8 +1784,8 @@ def lora_shrink(x: torch.Tensor, items: torch.Tensor, n_items: int, src: torch.T
         if ws.dtype != torch.float32 or ws.dim() != 3 or ws.shape[0] < chunks or ws.shape[2] != u.stride(0) or \
                 not ws.is_contiguous():
             raise ValueError("lora_shrink: ws must be a contiguous FP32 [chunks, rows, u row stride] tensor")
-        if tickets is None or tickets.dtype != torch.int32 or tickets.numel() < 32 * n_items:
-            raise ValueError("lora_shrink: the split form needs int32 tickets [n_items, 32] (lora_tickets)")
+        if tickets is None or tickets.dtype != torch.int32 or tickets.numel() < 32 * n_items * -(-max_rows // 8):
+            raise ValueError("lora_shrink: the split form needs int32 tickets (lora_tickets(n_items, max_rows))")
         ws_ptr, ws_rows = ws.data_ptr(), ws.shape[1]
     check("lora_shrink", lib().seventy_lora_shrink(x.data_ptr(), x.stride(0), x.shape[1], items.data_ptr(), n_items,
                                                    src.data_ptr(), dst.data_ptr(), max_rows, max_rank, u.data_ptr(),
@@ -1793,9 +1793,10 @@ def lora_shrink(x: torch.Tensor, items: torch.Tensor, n_items: int, src: torch.T
                                                    None if tickets is None else tickets.data_ptr(), _stream(x)))
 
 
-def lora_tickets(n_items: int, device) -> torch.Tensor:
-    """The zero ticket counters of the split form of lora_shrink for n_items items (the kernel sets them back to 0)."""
-    return torch.zeros(n_items, 32, dtype=torch.int32, device=device)
+def lora_tickets(n_items: int, max_rows: int, device) -> torch.Tensor:
+    """The zero ticket counters of the split form of lora_shrink for n_items items of up to max_rows rows (the kernel
+    sets them back to 0)."""
+    return torch.zeros(n_items, -(-max_rows // 8), 32, dtype=torch.int32, device=device)
 
 
 def lora_expand(y: torch.Tensor, u: torch.Tensor, parts: torch.Tensor, items: torch.Tensor, n_items: int,

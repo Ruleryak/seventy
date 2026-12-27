@@ -923,8 +923,8 @@ typedef struct SeventyLoraExpandItem {
  * (8-byte aligned, x_ld and k multiples of 4), FP32 u [.., u_ld]; max_rows: the most rows of an item, max_rank: the
  * highest rank. Sums over k in chunks of 1024 values, added in chunk order: bit-identical for each row whatever the
  * other rows and the form. ws: NULL, or FP32 [chunks][ws_rows][u_ld] for the split form (one block per chunk, for
- * few rows) with tickets: int32 [n_items][32], zero before the first launch (the last block of each item and rank
- * group adds the chunk sums and sets its ticket back to 0). One launch either way. Rows of different items must not
+ * few rows) with tickets: int32 [n_items][ceil(max_rows / 8)][32], zero before the first launch (the last block of
+ * each item, row tile and rank group adds the chunk sums and sets its ticket back to 0). One launch either way. Rows of different items must not
  * share u columns of one dst row.
  */
 SEVENTY_API int seventy_lora_shrink(const void *x, int64_t x_ld, int k, const void *items, int n_items,

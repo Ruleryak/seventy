@@ -37,7 +37,7 @@ def shrink(x, adapters, rows, k, u_cols, split, max_rows=None):
     ws = tickets = None
     if split:
         ws = torch.full((-(-k // kernels.LORA_CHUNK), rows, u.shape[1]), math.nan, device=DEV)
-        tickets = kernels.lora_tickets(len(items), DEV)
+        tickets = kernels.lora_tickets(len(items), max_rows or max(len(rs) for _, rs in adapters), DEV)
     for _ in range(2 if split else 1):
         kernels.lora_shrink(x, table, len(items), src, src, max_rows or max(len(rs) for _, rs in adapters),
                             max(a.shape[0] for a, _ in adapters), u, ws, tickets)
