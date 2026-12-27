@@ -22,7 +22,7 @@ from .config import ModelConfig
 from .families import KV_FORMATS
 from .folder_cache import kept_once, per_folder_state
 
-from .split import MLP_ALIGN, VOCAB_ALIGN, balanced, kv_groups, max_head_split
+from .split import MLP_ALIGN, VOCAB_ALIGN, balanced, max_head_split
 
 KV_DTYPES = KV_FORMATS
 UNEVEN_MAX_GPUS = 4

@@ -70,7 +70,6 @@ def cmd_check_model(args: argparse.Namespace) -> int:
     weights, vision = cfg.quant.method, "yes" if cfg.vision else "no"
     if is_gguf_folder(args.path):
         from collections import Counter
-        from pathlib import Path
 
         from .gguf import folder_files, header
 

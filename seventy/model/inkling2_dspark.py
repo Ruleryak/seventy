@@ -45,7 +45,6 @@ Markov head (fold_w, fold_b) covers the whole vocabulary on every rank.
 from __future__ import annotations
 
 import json
-import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
