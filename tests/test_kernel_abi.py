@@ -59,6 +59,30 @@ def test_every_signature_has_the_parameters_of_its_c_function():
                                                f"{len(args)} argument types in SIGNATURES")
 
 
+
+def test_every_c_function_has_a_signature_of_its_types():
+    """Each SEVENTY_API function of csrc/ has an entry in SIGNATURES, and each pointer parameter (and the stream) is
+    a pointer there, each 64-bit integer a 64-bit integer: without argtypes, ctypes passes a Python int as a 32-bit C
+    int, which cuts an address above 4 GiB (seventy_expert_disk_sources got the disk tier's address that way and
+    crashed once the process heap had grown past 4 GiB)."""
+    import ctypes
+
+    from seventy.ops import _lib
+
+    found = prototypes()
+    missing = sorted(set(found) - set(_lib.SIGNATURES))
+    assert not missing, f"SEVENTY_API functions without a signature in seventy/ops/_lib.py: {', '.join(missing)}"
+    pointers = (ctypes.c_void_p, ctypes.c_char_p)
+    wrong = []
+    for name, (_, args) in _lib.SIGNATURES.items():
+        for i, (ctype, arg) in enumerate(zip(found[name], args)):
+            pointer = arg in pointers or (isinstance(arg, type) and issubclass(arg, ctypes._Pointer))
+            if ("*" in ctype or ctype == "cudaStream_t") and not pointer:
+                wrong.append(f"{name} parameter {i} ({ctype})")
+            elif ctype in ("int64_t", "size_t", "const int64_t", "const size_t") and arg is not ctypes.c_int64:
+                wrong.append(f"{name} parameter {i} ({ctype})")
+    assert not wrong, f"signatures whose types do not fit the C parameters: {', '.join(wrong)}"
+
 def test_changed_parameters_change_the_kernel_abi():
     """The functions of the record keep their parameter types while the ABI version stays."""
     record = json.loads(RECORD.read_text())
