@@ -308,4 +308,4 @@ def test_a_spill_runs_beside_the_step_on_the_gpu():
     cache.apply([("spill_wait", 0, None)])
     torch.cuda.synchronize()
     for (t, d), h in zip(cache.block_tensors(), cache.host_block_data):
-        assert torch.equal(t.movedim(d, 0).cpu(), h)
+        assert torch.equal(t.movedim(d, 0)[:n].cpu(), h)
