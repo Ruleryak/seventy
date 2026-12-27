@@ -64,11 +64,6 @@ def gumbel(key: torch.Tensor, position: torch.Tensor, token: torch.Tensor) -> to
     return (-torch.log(-torch.log(uniform(key, position, token).double()))).float()
 
 
-GUMBEL_MAX = 16.7
-"""More than the largest Gumbel number (u = 1 - 2^-24 gives 16.64): a token whose score plus this does not pass the best
-score cannot win (csrc/keyed.cuh skips its Gumbel number)."""
-
-
 BIG_ID = 2**62
 """An id above every token id (the tie break of pick takes the smallest id)."""
 

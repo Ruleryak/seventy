@@ -657,24 +657,13 @@ def apply_penalties(logits: torch.Tensor, counts: torch.Tensor, prompt: torch.Te
     check("apply_penalties", code)
 
 
-def apply_token_mask(logits: torch.Tensor, bits: torch.Tensor, mask_row: torch.Tensor) -> None:
-    """Grammar masks on FP32 logits [rows, width] of the whole vocabulary, in place: row r takes bits[mask_row[r]]
-    (int32 words; bit t % 32 of word t // 32 allows token t), its refused tokens get -inf; mask_row -1 leaves the row
-    (seventy.engine.constrain.apply_masks). bits and mask_row may be CPU tensors in pinned (mapped) host memory: the
-    kernel reads them there (constrain.MaskStage)."""
-    rows, width = logits.shape
-    if (logits.dtype != torch.float32 or logits.stride(1) != 1 or bits.dtype != torch.int32 or bits.stride(1) != 1
-            or mask_row.dtype != torch.int32 or not mask_row.is_contiguous() or mask_row.numel() != rows):
-        raise ValueError("apply_token_mask takes FP32 logits, int32 mask words and one int32 mask row per row")
-    code = lib().seventy_apply_token_mask(logits.data_ptr(), logits.stride(0), rows, width, bits.data_ptr(),
-                                          bits.stride(0), mask_row.data_ptr(), _stream(logits))
-    check("apply_token_mask", code)
-
-
 def apply_token_mask_host(logits: torch.Tensor, host: torch.Tensor, mask_rows: int, words: int) -> None:
-    """apply_token_mask with its inputs in one pinned host buffer, read where they are: host (int32, CPU, pinned) holds
-    mask_rows rows of `words` mask words and after them the mask row of each logits row (constrain.MaskStage). One
-    library call with the buffer's addresses: no tensor views of the buffer (each costs microseconds of host time)."""
+    """Grammar masks on FP32 logits [rows, width] of the whole vocabulary, in place (seventy_apply_token_mask): row r
+    takes the mask words of its mask row (int32; bit t % 32 of word t // 32 allows token t), its refused tokens get
+    -inf; mask row -1 leaves the row. The inputs stay in one pinned host buffer and the kernel reads them there: host
+    (int32, CPU, pinned) holds mask_rows rows of `words` mask words and after them the mask row of each logits row
+    (constrain.MaskStage). One library call with the buffer's addresses: no tensor views of the buffer (each costs
+    microseconds of host time)."""
     rows, width = logits.shape
     if (logits.dtype != torch.float32 or logits.stride(1) != 1 or not logits.is_cuda or host.dtype != torch.int32
             or host.is_cuda or host.numel() < mask_rows * words + rows or words < (width + 31) // 32):
@@ -1741,12 +1730,6 @@ def silu_mul(gate_up: torch.Tensor) -> torch.Tensor:
 MOE_ROWS_PER_SLOT = int(os.environ.get("SEVENTY_MOE_ROWS", "2"))
 
 
-def moe_max_slots(pairs: int, experts: int) -> int:
-    """Slots of a plan of `pairs` pairs over `experts` local experts: whole slots of MOE_ROWS_PER_SLOT pairs, plus
-    one partial slot per expert."""
-    return max(1, -(-pairs // MOE_ROWS_PER_SLOT) + min(experts, pairs))
-
-
 def moe_route(logits: torch.Tensor, k: int, renorm: bool,
               experts: int | None = None) -> tuple[torch.Tensor, torch.Tensor]:
     """(expert ids int32 [tokens, k], weights FP32 [tokens, k]) of router logits FP32 [tokens, >= experts] (the first
@@ -2172,23 +2155,6 @@ blocks in order. The traits GIQ2_XXST .. GIQ4_XST of csrc/gguf_gemv.cu read the 
 
 GGUF_EXPERT_TILED = {**GGUF_TILED, **GGUF_IQ_TILED}
 """GGUF types of routed experts that load as tiles (gguf_tile_k), and the tiled type names."""
-
-
-GGUF_IQ_SWIGLU_GRID = {"IQ2_XXS": 512, "IQ2_XS": 1024, "IQ2_S": 2048, "IQ3_XXS": 256, "IQ3_S": 512, "IQ1_S": 2048}
-"""The i-quant types whose fused gate, up and SwiGLU over 8-row tiles can run on gguf_iq_kernel (csrc/gguf_gemv.cu,
-iq_dual_type), with the 32-bit codebook entries that a block stages (the traits' kGrid)."""
-
-
-def gguf_iq_swiglu_fused(kind: str, k: int) -> bool:
-    """Whether gguf_gemv_swiglu over the 8-row tiles of kind with rows of k values runs on gguf_iq_kernel (the rule of
-    iq_decode in csrc/gguf_gemv.cu): a type of GGUF_IQ_SWIGLU_GRID, more than 4 steps of 256 values, an even step
-    count, and the staged activation rows (8 rows of iq_pitch(steps) 16-byte units), the codebook and the partial sums
-    within 48 KiB. Otherwise the general kernel reads the tiles."""
-    steps = k // 256
-    if kind not in GGUF_IQ_SWIGLU_GRID or k % 256 or steps <= 4 or steps % 2:
-        return False
-    pitch = 36 * steps + (2 - 4 * steps) % 8
-    return 8 * pitch * 16 + 4 * GGUF_IQ_SWIGLU_GRID[kind] + 4 * 8 * 16 * 4 <= 48 * 1024
 
 
 def _iq_perm(kind: str, nb: int, device) -> torch.Tensor:

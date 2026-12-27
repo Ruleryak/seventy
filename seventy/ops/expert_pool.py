@@ -452,15 +452,3 @@ def _host_view(address: int, size: int) -> torch.Tensor:
     """A uint8 CPU tensor over size bytes of host memory at address (the CPU store)."""
     buf = (ctypes.c_uint8 * size).from_address(address)
     return torch.frombuffer(buf, dtype=torch.uint8)
-
-
-def all_stats(device: torch.device | int = 0) -> tuple[int, int, int, int] | None:
-    """The sums of stats() over the layers of a device, or None without STATS."""
-    shared = _shared.get(torch.device(device).index or 0 if not isinstance(device, int) else device)
-    if shared is None or not STATS:
-        return None
-    tot = [0, 0, 0, 0]
-    for layer in shared.layers:
-        for i, v in enumerate(layer.stats()):
-            tot[i] += v
-    return tuple(tot)

@@ -36,7 +36,6 @@ row index (-1) per row and one step number (0: no wait) per step (seventy.engine
 
 from __future__ import annotations
 
-import json
 import os
 import sys
 from dataclasses import dataclass
@@ -776,8 +775,3 @@ def apply_masks(logits: torch.Tensor, rows: list[int], bits: np.ndarray, stage: 
     index = np.full(logits.shape[0], -1, dtype=np.int32)
     index[rows] = np.arange(len(rows), dtype=np.int32)
     stage.apply(logits, len(rows), index)
-
-
-def grammar_json(value) -> str:
-    """A JSON value as grammar text (Lark string literals and %json bodies take JSON)."""
-    return json.dumps(value, ensure_ascii=False)
