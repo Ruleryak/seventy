@@ -1261,11 +1261,6 @@ __global__ void __launch_bounds__(kGatherThreads) ar_gather_kernel(ArContext ctx
 }  // namespace
 }  // namespace seventy
 
-SEVENTY_API int64_t seventy_ar_buffer_bytes(int world, int64_t slot_bytes) {
-  using namespace seventy;
-  return gather_offset(world, slot_bytes) + gather_bytes(world);
-}
-
 SEVENTY_API int seventy_ar_alloc(int world, int64_t slot_bytes, void **ptr, void *handle) {
   using namespace seventy;
   if (world < 2 || world > kMaxRanks || slot_bytes <= 0 || slot_bytes % 32) return SEVENTY_ERR_INVALID_ARGUMENT;

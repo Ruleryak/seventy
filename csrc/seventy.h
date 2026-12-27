@@ -127,17 +127,9 @@ SEVENTY_API int seventy_gdn_commit_layers(void *conv_state, float *state, const 
  * qkv: FP16 [T, ld] = [q_proj (per head: query 256 | gate 256) | k_proj | v_proj]. positions: int64 [3, T]
  * (row stride pos_stride). inv_freq: FP32 [rotary_dim / 2]. rope_scale multiplies cos and sin (YaRN's attention
  * factor; 1 otherwise). section1, section2: the height and width sections of the interleaved multimodal rotary.
- */
-SEVENTY_API int seventy_attn_prep(void *q_out, void *k_cache, void *v_cache, float *k_scale, float *v_scale,
-                                  int kv_type, const void *qkv, int ld, const float *q_norm, const float *k_norm,
-                                  const int64_t *positions, int64_t pos_stride, const float *inv_freq,
-                                  float rope_scale, int section1, int section2, int rotary_dim, const int *slots,
-                                  int tokens, int hq, int hkv, int head_dim, float eps, cudaStream_t stream);
-
-/*
- * seventy_attn_prep with a split KV cache: the rank keeps the keys and values of the slots s with
- * s % kv_split == kv_part, at row s / kv_split of caches [blocks, block_size / kv_split, hkv, 256] (the ranks that
- * share a KV head each keep one share of its tokens). kv_split 1: seventy_attn_prep.
+ * A split KV cache (kv_split > 1): the rank keeps the keys and values of the slots s with s % kv_split == kv_part,
+ * at row s / kv_split of caches [blocks, block_size / kv_split, hkv, 256] (the ranks that share a KV head each keep
+ * one share of its tokens). kv_split 1: every slot, at row s.
  */
 SEVENTY_API int seventy_attn_prep_split(void *q_out, void *k_cache, void *v_cache, float *k_scale, float *v_scale,
                                         int kv_type, const void *qkv, int ld, const float *q_norm,
@@ -176,7 +168,7 @@ SEVENTY_API int64_t seventy_decode_attention_workspace(int tokens, int hq, int s
 
 /*
  * Causal attention for steps with few new tokens per sequence ((hq / hkv) * max_query_len <= 64), over the paged
- * caches (kv_type as in seventy_attn_prep), each sequence's cache split into `splits` equal ranges of blocks (so
+ * caches (kv_type as in seventy_attn_prep_split), each sequence's cache split into `splits` equal ranges of blocks (so
  * the launch does not depend on context lengths and can be captured in a CUDA graph), then merged and
  * multiplied by sigmoid(gate) (the gate half of each query head in qkv). out: FP16 [T, hq * 256]. block_tables:
  * int32 [num_seqs, table_width].
@@ -305,7 +297,7 @@ SEVENTY_API int seventy_gdp_finish(void *out, void *conv_state, const void *y, i
                                    int num_seqs, int tokens, int heads, int taps, cudaStream_t stream);
 
 /*
- * Prefill attention (head size 256) over the paged caches (kv_type as in seventy_attn_prep), causal, with the
+ * Prefill attention (head size 256) over the paged caches (kv_type as in seventy_attn_prep_split), causal, with the
  * output gate (see csrc/flash_attention.cu). tiles: int32 [num_tiles, 2] = (sequence, first new token of a
  * 64-token query tile). out: FP16 [T, hq * 256].
  */
@@ -679,15 +671,14 @@ SEVENTY_API int seventy_dspark_walk(int64_t *tokens, float *probs, const int64_t
 
 /*
  * Small-batch tensor-parallel all-reduce over peer GPU memory, fused with the residual add and RMS norm
- * (see csrc/allreduce.cu). seventy_ar_alloc allocates this rank's buffer of seventy_ar_buffer_bytes(world,
- * slot_bytes) bytes (slot_bytes a multiple of 32), prepares it, and returns its 64-byte CUDA IPC handle;
+ * (see csrc/allreduce.cu). seventy_ar_alloc allocates this rank's buffer for slots of slot_bytes bytes (a multiple
+ * of 32), prepares it, and returns its 64-byte CUDA IPC handle;
  * seventy_ar_open maps a peer's handle; seventy_ar_context builds the per-rank context from all ranks' buffer pointers
  * (in rank order).
  * seventy_ar_norm: s = all-reduce of x [rows, dim] (FP16, FP32 sum rounded once). With weight: residual += s
  * (FP16), out = rms_norm(residual) * weight (residual may be null: out = rms_norm(s) * weight). Without weight:
  * out = s. rows * dim * 2 must fit in slot_bytes. Every rank must make the same calls in the same order.
  */
-SEVENTY_API int64_t seventy_ar_buffer_bytes(int world, int64_t slot_bytes);
 SEVENTY_API int seventy_ar_alloc(int world, int64_t slot_bytes, void **ptr, void *handle);
 SEVENTY_API int seventy_ar_open(const void *handle, void **ptr);
 SEVENTY_API int seventy_ar_context(int rank, int world, void *const *buffers, int64_t slot_bytes, void **ctx_out);
@@ -865,10 +856,6 @@ SEVENTY_API int seventy_drafter_qk(void *q_out, void *k_ring, void *v_ring, cons
 SEVENTY_API int seventy_drafter_attention_groups(int heads, int kv_heads, int block);
 SEVENTY_API int seventy_drafter_attention_splits(int seqs, int kv_heads, int block, int window);
 SEVENTY_API int64_t seventy_drafter_attention_workspace(int seqs, int kv_heads, int splits);
-SEVENTY_API int seventy_drafter_attention(void *out, const void *q, const void *k_ring, const void *v_ring,
-                                          const int64_t *slots, const int64_t *starts, int seqs, int heads,
-                                          int kv_heads, int head_dim, int block, int window, int ring, float scale,
-                                          void *workspace, int64_t workspace_bytes, cudaStream_t stream);
 SEVENTY_API int seventy_drafter_attention_step(void *out, const void *q, const void *k_ring, const void *v_ring,
                                                const int64_t *slots, const int64_t *starts, int seqs, int heads,
                                                int kv_heads, int head_dim, int block, int window, int ring,
