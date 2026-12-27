@@ -305,6 +305,25 @@ def test_nano_names():
     same(want, got)
 
 
+def test_inkling_names():
+    nm = names("inkling2", INKLING)
+    r, e = 2, 4
+    a_gu, b_gu = rnd(e * r, 16), rnd(16, r * e)
+    port = {"model.language_model.layers.3.self_attn.q_proj.linear": (rnd(r, 16), rnd(24, r)),
+            "model.language_model.layers.3.self_attn.o_proj.gate_proj": (rnd(r, 16, seed=1), rnd(24, r, seed=1)),
+            "model.language_model.layers.3.mlp.experts.base_layer": (a_gu, b_gu)}
+    _, want = peft_plan({"r": r, "lora_alpha": 2}, port, nm)
+    assert set(want) == {("layers.3.attn.wq_du", ""), ("layers.3.attn.gate_attn", ""), ("layers.3.mlp.experts", "gate"),
+                         ("layers.3.mlp.experts", "up")}
+    a3 = a_gu.reshape(e, r, 16)
+    b3 = b_gu.reshape(16, r, e).permute(2, 0, 1)
+    g = {"blk.3.attn_q.weight": port["model.language_model.layers.3.self_attn.q_proj.linear"],
+         "blk.3.attn_gate.weight": port["model.language_model.layers.3.self_attn.o_proj.gate_proj"],
+         "blk.3.ffn_gate_up_exps.weight": (a3, b3)}
+    _, got = gguf_plan("inkling2_loop", 2.0, g, nm, "inkling2")
+    same(want, got)
+
+
 def test_gguf_refusals():
     nm = names("qwen", QWEN)
     ok = {"blk.0.attn_q.weight.lora_a": ((2, 16), "F16"), "blk.0.attn_q.weight.lora_b": ((24, 2), "F16")}

@@ -831,5 +831,40 @@ class Inkling2Family(Family):
         ic = cfg.text.family_config
         return [("attention heads", ic.num_heads), ("KV heads", ic.num_kv_heads)]
 
+    def lora_names(self, raw: dict):
+        """The LoRA names of Inkling 2: the names of the checkpoint (layers.N.attn.wq_du after model.llm.), the
+        names of the Hugging Face port (self_attn.q_proj.linear; the output gate self_attn.o_proj.gate_proj, as
+        llama.cpp's converter reads them), the GGUF names of gguf_inkling2, and the routed experts as gate, up and
+        down (the port's fused gate_up_proj and the GGUF ffn_gate_up_exps hold the gate rows, then the up rows)."""
+        from .. import gguf_inkling2
+        from ..lora import NameMap, table_places
+
+        t = raw.get("text_config") or raw
+        inter = int(t.get("intermediate_size") or 0)
+        linear = ("attn.wq_du", "attn.wk_dv", "attn.wv_dv", "attn.wo_ud", "attn.gate_attn", "attn.wr_du",
+                  "attn.attn_sink_proj")
+        native = {m: (m, "linear") for m in linear} | {"mlp.gate": ("mlp.gate", "router")}
+        port = {"self_attn.q_proj.linear": "attn.wq_du", "self_attn.k_proj.linear": "attn.wk_dv",
+                "self_attn.v_proj.linear": "attn.wv_dv", "self_attn.r_proj.linear": "attn.wr_du",
+                "self_attn.o_proj.linear": "attn.wo_ud", "self_attn.o_proj.gate_proj": "attn.gate_attn",
+                "self_attn.sink_proj": "attn.attn_sink_proj"}
+        fused = {"mlp.experts": "mlp.experts", "mlp.experts.base_layer": "mlp.experts"}
+        top = {"embed_tokens": ("embed", "embedding"), "embed": ("embed", "embedding"), "lm_head": ("unembed", "head"),
+               "unembed": ("unembed", "head")}
+        peft = table_places(native | {r: native[m] for r, m in port.items()}, top=top, fused=fused)
+        tables = {k[:-7]: native[v[:-7]] for k, v in gguf_inkling2._LAYER.items()
+                  if k.endswith(".weight") and v.endswith(".weight") and v[:-7] in native}
+
+        def splits(rest, pair):
+            if rest != "ffn_gate_up_exps":
+                return None
+            return [("mlp.experts", "experts", 0, inter, "gate"), ("mlp.experts", "experts", inter, 2 * inter, "up")]
+
+        gguf_places = table_places(tables, {"ffn_down_exps": ("mlp.experts", "down")},
+                                   {"token_embd": ("embed", "embedding"), "output": ("unembed", "head")},
+                                   splits=splits, suffix=".weight")
+        return NameMap(peft, gguf_places, prefixes=("model.language_model.", "model.llm.", "model.", "language_model."),
+                       experts=int(t.get("n_routed_experts") or 0), hidden=int(t["hidden_size"]), inter=inter)
+
 
 FAMILY = Inkling2Family()
