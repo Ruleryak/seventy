@@ -17,6 +17,12 @@ decode: requests of `context` prompt tokens that are already in the prefix cache
 per_stream is the output tokens/s of one request (first to last token), total the output tokens/s of all requests
 together while all of them run; each list has one value per run, and total has null for a run whose streams did not
 all run at the same time (results files before method 4 leave such runs out, so their total lists can be shorter).
+ttft_cached is the time to the first token of each run (the mean of its streams); the speed sheet shows the median of
+the runs. cached (results files from bench/sweep.py with prefix-cache counters) has one record per run: the server's
+prefix-cache hits, hit tokens and host hit tokens during the run and the prompt tokens of its streams. A run counts
+only when every stream reused all but the last token of its prompt from the prefix cache on the GPUs: report.py stops
+with an error on a results file with a record that shows another count (the sweep repeats such a run, so a file of a
+complete sweep has none). Older results files have no records.
 prefill: prompt tokens/s of one cold prompt.
 method: how the numbers were measured. 4 is bench/sweep.py with exact token counts (the server's usage counts in every
 stream chunk; token_count says so); 3 is bench/sweep.py from 1.9.3 to 2.0.1, the same runs with the tokens of each
@@ -109,9 +115,31 @@ keys: add a model here before its first sweep."""
 
 
 def load(folder: Path) -> list[dict]:
-    """All results files of a folder, oldest release first."""
-    runs = [json.loads(p.read_text()) for p in sorted(folder.glob("*.json"))]
+    """All results files of a folder, oldest release first (each one checked)."""
+    runs = [read(p) for p in sorted(folder.glob("*.json"))]
     return sorted(runs, key=lambda r: (r["date"], _version(r.get("release", ""))))
+
+
+def read(path: Path) -> dict:
+    """A results file. Stops with an error when a decode run's prefix-cache record (cached) shows that a stream did not
+    reuse all but the last token of its prompt from the prefix cache on the GPUs, or when a cell has records for
+    only some of its runs: such a run did not measure cached prompts."""
+    run = json.loads(path.read_text())
+    for c in run.get("decode", []):
+        records = c.get("cached")
+        if records is None:
+            continue
+        cell = f"{c['streams']} streams at {c['context']:,} tokens"
+        if len(records) != len(c.get("per_stream", [])):
+            raise SystemExit(f"{path}: {cell} has {len(records)} prefix-cache records for "
+                             f"{len(c.get('per_stream', []))} runs")
+        for i, r in enumerate(records):
+            want = r["prompt_tokens"] - c["streams"]
+            if r["hits"] != c["streams"] or r["hit_tokens"] != want or r["host_hit_tokens"]:
+                raise SystemExit(f"{path}: {cell}, run {i + 1}: {r['hits']} prefix-cache hits, {r['hit_tokens']:,} "
+                                 f"of {want:,} prompt tokens reused, {r['host_hit_tokens']:,} from host memory; the "
+                                 "run did not measure cached prompts (measure the cell again)")
+    return run
 
 
 def _version(release: str) -> tuple:
@@ -668,7 +696,7 @@ def run_block(run: dict, prev: dict | None, history: list[dict], latest: bool) -
                     + f'<td>{figure(t)}</td>'
                     + (f'<td>{change(t, cell(prev, c["context"], c["streams"], "total"))}</td>' if prev else "")
                     + (f'<td>{best_label(t, b_total.get(key), run["name"])}</td>' if history else "")
-                    + f'<td>{statistics.mean(c.get("ttft_cached") or [0]):.2f} s</td></tr>')
+                    + f'<td>{statistics.median(c.get("ttft_cached") or [0]):.2f} s</td></tr>')
     prow = []
     for c in (c for c in run.get("prefill", []) if c["tokens_per_s"]):
         v = statistics.mean(c["tokens_per_s"])
@@ -802,7 +830,7 @@ code{overflow-wrap:anywhere}
 generation of tokens. Per stream is the output rate of one request from its first to its last token. Total is the output
 rate of all requests together while all of them run (results made before bench/sweep.py add up the per-stream rates
 instead, which gives more when the streams start far apart). When a cell runs more than one time, the bar at a point shows the range of the
-runs.</p>
+runs. First token (cached) is the median of the runs.</p>
 <p>A release is compared only with earlier releases that were measured the same way. Change is against the release
 before it; best so far is the highest value of all those releases, so a gain after a larger loss still shows the
 gap to the best.</p>
@@ -887,7 +915,7 @@ def main() -> None:
                     help="compare two results files of the same cells run by run (speed ratio, same text or not)")
     args = ap.parse_args()
     if args.repeat:
-        print("\n".join(repeat(*(json.loads(p.read_text()) for p in args.repeat))))
+        print("\n".join(repeat(*(read(p) for p in args.repeat))))
         return
     runs = load(args.results)
     if not runs:

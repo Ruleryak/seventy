@@ -154,7 +154,9 @@ def test_a_run_records_the_hash_of_its_text_and_the_step_counters(server, monkey
 
     metrics = "\n".join(["# HELP seventy:spec_plain_steps_total x", "seventy:spec_plain_steps_total 12",
                          "seventy:spec_verify_steps_total 30", "seventy:spec_draft_tokens_total 210",
-                         "seventy:spec_accepted_tokens_total 95.0", "seventy:preemptions_total 0"])
+                         "seventy:spec_accepted_tokens_total 95.0", "seventy:preemptions_total 0",
+                         "seventy:prefix_cache_hits_total 8", "seventy:prefix_cache_hit_tokens_total 15992",
+                         "seventy:host_cache_hit_tokens_total 0"])
 
     class Reply:
         def __init__(self, text):
@@ -170,7 +172,8 @@ def test_a_run_records_the_hash_of_its_text_and_the_step_counters(server, monkey
             return False
 
     monkeypatch.setattr(sweep.urllib.request, "urlopen", lambda req, timeout=60: Reply(metrics))
-    assert sweep.counters(url, None) == {"plain": 12, "verify": 30, "drafted": 210, "accepted": 95, "preempted": 0}
+    assert sweep.counters(url, None) == {"plain": 12, "verify": 30, "drafted": 210, "accepted": 95, "preempted": 0,
+                                         "hits": 8, "hit_tokens": 15992, "host_hit_tokens": 0}
     monkeypatch.setattr(sweep.urllib.request, "urlopen", lambda req, timeout=60: Reply(metrics.split("\n", 2)[2]))
     with pytest.raises(sweep.SweepError, match="spec_plain_steps_total"):
         sweep.counters(url, None)

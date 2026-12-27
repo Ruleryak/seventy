@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from test_sweep_cached import cached_server
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -65,7 +66,7 @@ def _stub(sweep, monkeypatch, info: dict, apart: set, apart_runs: set = frozense
     monkeypatch.setattr(sweep, "request", request)
     monkeypatch.setattr(sweep, "Prompts", Prompts)
     monkeypatch.setattr(sweep, "commit", lambda: "test")
-    monkeypatch.setattr(sweep, "counters", lambda url, key: dict.fromkeys(sweep.STEP_COUNTERS, 0))
+    monkeypatch.setattr(sweep, "counters", cached_server(sweep, request))
 
 
 def _argv(monkeypatch, out: Path, contexts: str, streams: str = "1,4,8"):

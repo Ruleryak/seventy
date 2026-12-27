@@ -14,6 +14,11 @@ make a sweep run again (and the sweep of the next release, where the code did no
 Each run records a hash of the text of its streams (texts) and the server's step counters during the run (steps: decode
 rows without drafts, verify rows, draft tokens proposed and accepted, preemptions), so that two sweeps can be compared
 run by run (bench/report.py --repeat).
+A timed run counts only when the server's prefix-cache counters (/metrics) show that every stream reused all but the
+last token of its prompt from the prefix cache on the GPUs: one hit per stream, the prompt tokens minus one per stream
+reused, none of them copied back from host memory. A run that does not is not a measurement of cached prompts: the
+sweep says so, discards it and runs it again with its pre-sends (CACHE_ATTEMPTS), and stops when the run misses again.
+Each run records these counters (cached), and bench/report.py refuses a results file whose counters show a miss.
 Per stream is the output rate of one request from its first to its last token; total is the output rate of all requests
 together while all of them run. A run whose streams do not all run at the same time has no total (null in its place in
 the list, so that each list has one entry per run); the sweep says so. The sweep counts tokens exactly: each request
@@ -123,6 +128,17 @@ SAMPLE_SEEDS = (1009, 2027, 3049, 4073)
 sampling settings)."""
 
 
+CACHE_COUNTERS = {"hits": "prefix_cache_hits_total", "hit_tokens": "prefix_cache_hit_tokens_total",
+                  "host_hit_tokens": "host_cache_hit_tokens_total"}
+"""The server counters (/metrics, prefix seventy:) that show which prompt tokens a run reused from the prefix cache:
+requests that reused an entry, the prompt tokens they reused, and those of them copied back from host memory."""
+
+CACHE_ATTEMPTS = 2
+"""The attempts of a timed run whose prompts were not all in the prefix cache. The pre-sends of the second attempt
+compute the prompt that was missing again, so a miss in it too shows that the server does not keep the prompts of the
+cell (an engine defect, or a cache that cannot hold them), and the sweep stops."""
+
+
 class SweepError(Exception):
     """A request that the sweep cannot count exactly: an error event, a stream without usage counts, or a reply of
     another length than asked."""
@@ -202,17 +218,34 @@ in these (or in their text) did not compute the same thing."""
 
 
 def counters(url: str, key: str | None) -> dict:
-    """The STEP_COUNTERS of the server now."""
+    """The STEP_COUNTERS and CACHE_COUNTERS of the server now."""
     req = urllib.request.Request(url + "/metrics", headers={"Authorization": f"Bearer {key}"} if key else {})
     with urllib.request.urlopen(req, timeout=60) as r:
         found = {}
         for line in r.read().decode().splitlines():
             name, _, value = line.partition(" ")
             found[name] = value
-    missing = [v for v in STEP_COUNTERS.values() if "seventy:" + v not in found]
+    names = {**STEP_COUNTERS, **CACHE_COUNTERS}
+    missing = [v for v in names.values() if "seventy:" + v not in found]
     if missing:
         raise SweepError(f"/metrics of the server has no {', '.join(missing)}")
-    return {k: int(float(found["seventy:" + v])) for k, v in STEP_COUNTERS.items()}
+    return {k: int(float(found["seventy:" + v])) for k, v in names.items()}
+
+
+def cache_record(res: list[dict], before: dict, after: dict) -> dict:
+    """The prefix-cache counters of a timed run (CACHE_COUNTERS, as differences) and the prompt tokens of its
+    streams."""
+    return {**{k: after[k] - before[k] for k in CACHE_COUNTERS}, "prompt_tokens": sum(r["prompt"] for r in res)}
+
+
+def cache_miss(record: dict, streams: int) -> str | None:
+    """None when the run of `streams` streams with this cache_record reused all but the last token of every prompt
+    from the prefix cache on the GPUs, else what the counters show instead."""
+    want = record["prompt_tokens"] - streams
+    if record["hits"] == streams and record["hit_tokens"] == want and record["host_hit_tokens"] == 0:
+        return None
+    return (f"{record['hits']} prefix-cache hits for {streams} streams, {record['hit_tokens']:,} of {want:,} prompt "
+            f"tokens reused, {record['host_hit_tokens']:,} of them from host memory")
 
 
 def run_text(res: list[dict]) -> str:
@@ -422,21 +455,33 @@ def main() -> None:
         for streams in cells:
             for rep in range(args.repeats):
                 run_msgs = [messages(bodies[j], j, args.seed, rep) for j in range(streams)]
-                for m in run_msgs:
-                    request(url, key, model, m, 1, think)
                 base = SAMPLE_SEEDS[rep % len(SAMPLE_SEEDS)] + 100_000 * (rep // len(SAMPLE_SEEDS))
-                before = counters(url, key)
-                res = together(lambda j: request(url, key, model, run_msgs[j], args.output_tokens, think, base + j),
-                               streams)
-                after = counters(url, key)
+                for attempt in range(1, CACHE_ATTEMPTS + 1):
+                    for m in run_msgs:
+                        request(url, key, model, m, 1, think)
+                    before = counters(url, key)
+                    res = together(lambda j: request(url, key, model, run_msgs[j], args.output_tokens, think,
+                                                     base + j), streams)
+                    after = counters(url, key)
+                    cached = cache_record(res, before, after)
+                    miss = cache_miss(cached, streams)
+                    if miss is None:
+                        break
+                    if attempt == CACHE_ATTEMPTS:
+                        raise SweepError(f"{streams} streams at {ctx:,} tokens, run {rep + 1}: the prompts were not "
+                                         f"in the prefix cache in {CACHE_ATTEMPTS} attempts ({miss})")
+                    print(f"context {ctx:>7,} streams {streams} run {rep + 1}: not every prompt was in the prefix "
+                          f"cache ({miss}); the run is not counted and runs again", flush=True)
+                cached["discarded"] = attempt - 1
                 if any(r["rate"] is None for r in res):
                     raise SweepError(f"a stream of {streams} at {ctx:,} tokens got all of its tokens in one chunk, so "
                                      "it has no rate")
                 total = total_rate(res)
                 cell = decode.setdefault((ctx, streams), {"per_stream": [], "total": [], "ttft_cached": [],
-                                                          "texts": [], "steps": []})
+                                                          "texts": [], "steps": [], "cached": []})
                 cell["texts"].append(run_text(res))
                 cell["steps"].append({k: after[k] - before[k] for k in STEP_COUNTERS})
+                cell["cached"].append(cached)
                 cell["per_stream"].append(round(statistics.mean(r["rate"] for r in res), 1))
                 cell["total"].append(round(total, 1) if total is not None else None)
                 cell["ttft_cached"].append(round(statistics.mean(r["ttft"] for r in res), 3))
@@ -445,7 +490,7 @@ def main() -> None:
                 print(f"context {ctx:>7,} streams {streams} run {rep + 1}: "
                       f"{cell['per_stream'][-1]:6.1f} tok/s per stream, {total_text}, "
                       f"first token {cell['ttft_cached'][-1]:.2f} s, text {cell['texts'][-1]}, "
-                      f"steps {cell['steps'][-1]}", flush=True)
+                      f"steps {cell['steps'][-1]}, cached {cell['cached'][-1]}", flush=True)
                 save()
             short = sum(t is None for t in decode[(ctx, streams)]["total"])
             if short:

@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from test_sweep_cached import cached_server
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -56,7 +57,7 @@ def test_a_stopped_sweep_keeps_its_finished_cells(tmp_path, monkeypatch):
     monkeypatch.setattr(sweep, "request", request)
     monkeypatch.setattr(sweep, "Prompts", Prompts)
     monkeypatch.setattr(sweep, "commit", lambda: "test")
-    monkeypatch.setattr(sweep, "counters", lambda url, key: dict.fromkeys(sweep.STEP_COUNTERS, 0))
+    monkeypatch.setattr(sweep, "counters", cached_server(sweep, request))
     out = tmp_path / "result.json"
     monkeypatch.setattr(sys, "argv", ["sweep.py", "--contexts", "2000,32000", "--streams", "1", "--repeats", "2",
                                       "--release", "9.9.9", "--key", "27b", "--gpus", "stub", "--power-limit",
