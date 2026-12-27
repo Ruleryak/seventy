@@ -241,7 +241,6 @@ function curModel() { return (START.models || []).find((m) => m.path === S().mod
 function details() { const m = curModel(); return (m && m.details) || {}; }
 function modelSampling() { return details().sampling || {}; }
 function thinkingMode() { return details().thinking || "switch"; }
-function modelIsGguf() { return details().weights === "gguf"; }
 function modelAdapter() {
   const d = details();
   return START.adapters.find((a) => a.fits && a.fits.layers === d.layers && a.fits.hidden === d.hidden
