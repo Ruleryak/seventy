@@ -17,7 +17,7 @@
 ```bash
 python3.12 -m venv ~/seventy-env &&
 ~/seventy-env/bin/python -m pip install \
-  "seventy @ https://github.com/Ruleryak/seventy/releases/download/v2.1.0/seventy-2.1.0-py3-none-manylinux_2_28_x86_64.whl" \
+  "seventy @ https://github.com/Ruleryak/seventy/releases/download/v2.1.1/seventy-2.1.1-py3-none-manylinux_2_28_x86_64.whl" \
   --extra-index-url https://download.pytorch.org/whl/cu129
 ```
 

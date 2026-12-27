@@ -62,13 +62,13 @@ A test that runs longer than 1800 seconds fails (`SEVENTY_TEST_TIMEOUT` sets the
    ```
    uv venv --python 3.12 ~/seventy-test-env &&
    uv pip install --python ~/seventy-test-env --torch-backend=cu129 \
-     "seventy[test,reference] @ https://github.com/Ruleryak/seventy/releases/download/v2.1.0/seventy-2.1.0-py3-none-manylinux_2_28_x86_64.whl"
+     "seventy[test,reference] @ https://github.com/Ruleryak/seventy/releases/download/v2.1.1/seventy-2.1.1-py3-none-manylinux_2_28_x86_64.whl"
    ```
 
 2. Get the tests of the same release:
 
    ```
-   git clone --depth 1 --branch v2.1.0 https://github.com/Ruleryak/seventy.git seventy-src
+   git clone --depth 1 --branch v2.1.1 https://github.com/Ruleryak/seventy.git seventy-src
    ```
 
 3. Install `objdump` (binutils: `sudo apt-get install -y binutils` or `sudo dnf install -y binutils`).
@@ -113,8 +113,8 @@ CUDACXX=/usr/local/cuda-12.9/bin/nvcc uv build --wheel
    other lengths; cells that do not fit are listed under `omitted`, and the sweep exits with code 3):
 
    ```
-   .venv/bin/python bench/sweep.py --url http://127.0.0.1:8000 --release 2.1.0 --key 27b \
-     --out bench/results/2.1.0-27b.json
+   .venv/bin/python bench/sweep.py --url http://127.0.0.1:8000 --release 2.1.1 --key 27b \
+     --out bench/results/2.1.1-27b.json
    ```
 
    A timed run counts only when the server's prefix-cache counters show that every prompt came from the prefix cache
