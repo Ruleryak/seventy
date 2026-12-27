@@ -359,5 +359,57 @@ class MiniCPM5Family(Family):
             return 0
         return int(0.96 * moe_gguf_pair_bytes(cfg, rows, tp)) if gguf else rows * cfg.text.hidden_size * 10
 
+    def lora_names(self, raw: dict):
+        """The LoRA names of the MiniCPM5 models (and of the llama family's dense models): the Hugging Face module
+        names, the GGUF names of gguf_minicpm5, the experts in all three layouts. In minicpm5_moe GGUF files attn_q
+        and attn_gate hold the query and gate rows of each head of q_proj (joined again per head); in llama GGUF
+        files the rows of attn_q and attn_k are in llama.cpp's rotary order (put back)."""
+        import numpy as np
+        import torch
+
+        from .. import gguf_minicpm5
+        from ..lora import NameMap, table_places
+
+        llama = (raw.get("model_type") or "") == "llama"
+        heads, kv, d = int(raw["num_attention_heads"]), int(raw["num_key_value_heads"]), int(raw["head_dim"])
+        linear = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.gate_proj",
+                  "mlp.up_proj", "mlp.down_proj", "mlp.shared_experts.gate_proj", "mlp.shared_experts.up_proj",
+                  "mlp.shared_experts.down_proj")
+        targets = {m: (m, "linear") for m in linear} | {"mlp.gate": ("mlp.gate", "router")}
+        gguf_linear = {k[:-7]: targets[v[:-7]] for k, v in gguf_minicpm5._LAYER.items()
+                       if k.endswith(".weight") and v[:-7] in targets}
+        joins = {}
+        if llama:
+            gguf_linear["attn_q"] = targets["self_attn.q_proj"]
+        else:
+            joins = {"attn_q": ("self_attn.q_proj", "linear", 0, 2), "attn_gate": ("self_attn.q_proj", "linear", 1, 2)}
+
+        def rotary(n: int) -> np.ndarray:
+            i = np.arange(n * d)
+            return i // d * d + 2 * (i % (d // 2)) + (i % d) // (d // 2)
+
+        def join(module, parts):
+            if not module.endswith("self_attn.q_proj") or len(parts) != 2:
+                return None
+            both = torch.cat(parts, dim=-2)
+            rows = both.shape[-2]
+            i = np.arange(rows)
+            order = (i // d) % 2 * (rows // 2) + i // (2 * d) * d + i % d
+            return both[..., torch.as_tensor(order), :]
+
+        def order(place):
+            return rotary(heads if place.order == "rope_q" else kv), None
+
+        experts = {f"mlp.experts.{{e}}.{p}_proj": ("mlp.experts", p) for p in ("gate", "up", "down")}
+        top = {"embed_tokens": ("embed_tokens", "embedding"), "lm_head": ("lm_head", "head")}
+        fused = {"mlp.experts": "mlp.experts", "mlp.experts.base_layer": "mlp.experts"}
+        peft = table_places(targets, experts, top, fused)
+        gguf_places = table_places(gguf_linear, {f"ffn_{p}_exps": ("mlp.experts", p) for p in ("gate", "up", "down")},
+                                   {"token_embd": ("embed_tokens", "embedding"), "output": ("lm_head", "head")},
+                                   joins=joins, suffix=".weight",
+                                   orders={"self_attn.q_proj": "rope_q", "self_attn.k_proj": "rope_k"} if llama else {})
+        return NameMap(peft, gguf_places, experts=int(raw.get("n_routed_experts") or 0), hidden=int(raw["hidden_size"]),
+                       inter=int(raw.get("moe_intermediate_size") or 0), join=join, order=order)
+
 
 FAMILY = MiniCPM5Family()

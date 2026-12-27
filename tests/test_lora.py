@@ -244,6 +244,32 @@ def test_qwen_merged_gguf_tensors_split():
     assert idx.rank == 2 and idx.b.shape == (12, 2) and torch.equal(idx.a, a1)
 
 
+def test_minicpm5_gguf_copy_gives_peft_terms():
+    """minicpm5_moe: the converter stores the query and gate rows of each head of q_proj as attn_q and attn_gate;
+    llama: the converter permutes the rows of q_proj and k_proj (LlamaModel.permute)."""
+    d, heads, kv, r = 4, 4, 2, 2
+    q_a, q_b, k_a, k_b = rnd(r, 16), rnd(2 * heads * d, r), rnd(r, 16, seed=1), rnd(kv * d, r)
+    nm = names("minicpm5", MINICPM5)
+    _, want = peft_plan({"r": r, "lora_alpha": 2}, {"model.layers.2.self_attn.q_proj": (q_a, q_b),
+                                                    "model.layers.2.self_attn.k_proj": (k_a, k_b)}, nm)
+    per_head = q_b.reshape(heads, 2, d, r)
+    g = {"blk.2.attn_q.weight": (q_a, per_head[:, 0].reshape(-1, r)),
+         "blk.2.attn_gate.weight": (q_a, per_head[:, 1].reshape(-1, r)), "blk.2.attn_k.weight": (k_a, k_b)}
+    _, got = gguf_plan("minicpm5_moe", 2.0, g, nm, "minicpm5")
+    same(want, got)
+
+    def permute(w: torch.Tensor, n: int) -> torch.Tensor:
+        return w.reshape(n, 2, w.shape[0] // n // 2, *w.shape[1:]).swapaxes(1, 2).reshape(w.shape)
+
+    nm = names("llama", LLAMA)
+    q_b = rnd(heads * d, r)
+    _, want = peft_plan({"r": r, "lora_alpha": 2}, {"model.layers.0.self_attn.q_proj": (q_a, q_b),
+                                                    "model.layers.0.self_attn.k_proj": (k_a, k_b)}, nm)
+    g = {"blk.0.attn_q.weight": (q_a, permute(q_b, heads)), "blk.0.attn_k.weight": (k_a, permute(k_b, kv))}
+    _, got = gguf_plan("llama", 2.0, g, nm, "llama")
+    same(want, got)
+
+
 def test_gguf_refusals():
     nm = names("qwen", QWEN)
     ok = {"blk.0.attn_q.weight.lora_a": ((2, 16), "F16"), "blk.0.attn_q.weight.lora_b": ((24, 2), "F16")}
