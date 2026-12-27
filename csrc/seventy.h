@@ -888,8 +888,9 @@ SEVENTY_API int seventy_lora_add_lanes(void *y, int64_t y_ld, const void *u, int
 /*
  * Tables of the multi-adapter LoRA products (csrc/lora.cu), in device memory. A shrink item: one adapter part (or one
  * routed expert of it) for the rows row_begin .. row_end - 1 of the row lists: a FP16 [rank, k] (rank 1 to 256), its
- * ranks at u columns u_col ... An expand part: b FP16 [rank, n], its sums from u columns u_col .. times scale into y
- * columns y_col .. y_col + n - 1 (y_col and n even). An expand item: the parts part_begin .. part_end - 1 (added in
+ * ranks at u columns u_col ... An expand part: b FP16 [n, ld] with ld = rank rounded up to a multiple of 4 (8-byte
+ * aligned rows, the extra ranks zero), its sums from u columns u_col .. times scale into y columns y_col ..
+ * y_col + n - 1 (y_col and n even). An expand item: the parts part_begin .. part_end - 1 (added in
  * that order) for the rows row_begin .. row_end - 1 of dst. 24, 32 and 16 bytes.
  */
 typedef struct SeventyLoraShrinkItem {
@@ -920,17 +921,20 @@ typedef struct SeventyLoraExpandItem {
 /*
  * u[dst[t], u_col + j] = sum_k x[src[t], k] a[j, k] in FP32 for the n_items shrink items (csrc/lora.cu): FP16 x
  * (8-byte aligned, x_ld and k multiples of 4), FP32 u [.., u_ld]; max_rows: the most rows of an item, max_rank: the
- * highest rank. Sums over k in chunks of 256 values, added in chunk order: bit-identical for each row whatever the
- * other rows. ws: NULL, or FP32 [chunks][ws_rows][u_ld] for the split form (one block per chunk, for few rows; then a
- * reduce launch). Rows of different items must not share u columns of one dst row.
+ * highest rank. Sums over k in chunks of 1024 values, added in chunk order: bit-identical for each row whatever the
+ * other rows and the form. ws: NULL, or FP32 [chunks][ws_rows][u_ld] for the split form (one block per chunk, for
+ * few rows) with tickets: int32 [n_items][32], zero before the first launch (the last block of each item and rank
+ * group adds the chunk sums and sets its ticket back to 0). One launch either way. Rows of different items must not
+ * share u columns of one dst row.
  */
 SEVENTY_API int seventy_lora_shrink(const void *x, int64_t x_ld, int k, const void *items, int n_items,
                                     const int *src, const int *dst, int max_rows, int max_rank, void *u, int64_t u_ld,
-                                    void *ws, int64_t ws_rows, cudaStream_t stream);
+                                    void *ws, int64_t ws_rows, int *tickets, cudaStream_t stream);
 
 /*
- * y[dst[t], y_col + c] += w * sum_p scale_p sum_j u[dst[t], u_col_p + j] b_p[j, c] for the n_items expand items over
- * columns 0 .. n_cols - 1 (csrc/lora.cu): FP32 sums, FP16 y (y_fp32 0, one rounding) or FP32 y (y_fp32 1); w is
+ * y[dst[t], y_col + c] += w * sum_p scale_p sum_j u[dst[t], u_col_p + j] b_p[c, j] for the n_items expand items over
+ * columns 0 .. n_cols - 1 (csrc/lora.cu): tensor cores with u split into two FP16 halves per row (FP32-level accuracy),
+ * FP32 sums, FP16 y (y_fp32 0, one rounding) or FP32 y (y_fp32 1); w is
  * row_weight[dst[t]] or 1 without row_weight; max_rows: the most rows of an item (it sets the row tiles of the grid;
  * every grid gives the same bits). Two items must not hold the same dst row for one column.
  */

@@ -34,12 +34,16 @@ def shrink(x, adapters, rows, k, u_cols, split, max_rows=None):
         pos += len(rs)
     table = kernels.lora_table(items, DEV)
     u = torch.full((rows, max(c + a.shape[0] for (a, _), c in zip(adapters, u_cols))), math.nan, device=DEV)
-    ws = None
+    ws = tickets = None
     if split:
         ws = torch.full((-(-k // kernels.LORA_CHUNK), rows, u.shape[1]), math.nan, device=DEV)
-    kernels.lora_shrink(x, table, len(items), src, src, max_rows or max(len(rs) for _, rs in adapters),
-                        max(a.shape[0] for a, _ in adapters), u, ws)
+        tickets = kernels.lora_tickets(len(items), DEV)
+    for _ in range(2 if split else 1):
+        kernels.lora_shrink(x, table, len(items), src, src, max_rows or max(len(rs) for _, rs in adapters),
+                            max(a.shape[0] for a, _ in adapters), u, ws, tickets)
     torch.cuda.synchronize()
+    if split:
+        assert int(tickets.abs().sum()) == 0
     return u
 
 
@@ -79,14 +83,19 @@ def expand(y0, u, parts, items, dst, row_weight=None, max_rows=None):
 def test_expand_stacks_and_fused_columns(dtype):
     """Mix 0: a stack of 3 adapters over one 96-column module; mix 1: a fused module of two sources (columns 0-63 and
     64-95), 4 parts. Each part's scale applies to its own sum; the parts add in table order. A launch with one row
-    tile in the grid (max_rows 1) and one with three give the same bits."""
+    tile in the grid (max_rows 1) and one with three give the same bits. Rows of u near 1e20 and 1e-20 and a zero row
+    check the power-of-two row scale of the FP16 split (FP32 y: each row to 1e-5 of its own size)."""
     rows, width = 40, 96
     u = torch.randn(rows, 200, generator=gen(2), device=DEV)
+    u[3] *= 1e20
+    u[5] *= 1e-20
+    u[7] = 0.0
     bs = [half(r, n, seed=20 + i, scale=0.1) for i, (r, n) in enumerate([(16, 96), (33, 96), (1, 96), (8, 64),
                                                                           (64, 32), (8, 64), (16, 32)])]
     spec = [(0, 0, 0.5), (16, 0, 2.0), (49, 0, 1.0), (0, 0, 1.0), (8, 64, 0.25), (72, 0, 3.0), (80, 64, 1.5)]
-    parts = [kernels.LoraExpandPart(b.data_ptr(), s, b.shape[0], uc, yc, b.shape[1], 0) for b, (uc, yc, s) in
-             zip(bs, spec)]
+    rows_b = [kernels.lora_b_rows(b.T) for b in bs]
+    parts = [kernels.LoraExpandPart(rb.data_ptr(), s, b.shape[0], uc, yc, b.shape[1], 0) for b, rb, (uc, yc, s) in
+             zip(bs, rows_b, spec)]
     mix0, mix1 = list(range(0, rows, 2)), list(range(1, rows, 2))
     dst = torch.tensor(mix0 + mix1, dtype=torch.int32, device=DEV)
     items = [kernels.LoraExpandItem(0, 3, 0, len(mix0)), kernels.LoraExpandItem(3, 7, len(mix0), rows)]
@@ -101,7 +110,16 @@ def test_expand_stacks_and_fused_columns(dtype):
             delta = delta * weight[idx].double()[:, None]
         ref[idx, yc:yc + b.shape[1]] += delta
     tol = 2e-3 if dtype == torch.float16 else 1e-5
-    assert torch.allclose(y.double(), ref, rtol=tol, atol=tol * ref.abs().max().item())
+    big = torch.zeros(rows, dtype=torch.bool, device=DEV)
+    big[3] = True
+    if dtype == torch.float32:
+        for r in range(rows):
+            scale = ref[r].abs().max().item() or 1.0
+            assert torch.allclose(y[r].double(), ref[r], rtol=tol, atol=tol * scale), r
+    else:
+        assert torch.isinf(y[3]).any() or torch.allclose(y[3].double(), ref[3], rtol=tol)
+        keep = ~big
+        assert torch.allclose(y[keep].double(), ref[keep], rtol=tol, atol=tol * ref[keep].abs().max().item())
     assert torch.equal(expand(y0, u, parts, items, dst, weight, max_rows=1), y)
     one = expand(y0, u, parts, [kernels.LoraExpandItem(3, 7, 0, 1)], torch.tensor([mix1[7]], dtype=torch.int32,
                                                                                    device=DEV), weight)
@@ -135,11 +153,12 @@ def test_routed_experts_through_row_maps():
     order = sorted(pairs, key=lambda p: (p[1], p[2]))
     src = torch.tensor([p[0] for p in order], dtype=torch.int32, device=DEV)
     dst = torch.tensor([p[2] for p in order], dtype=torch.int32, device=DEV)
-    items, parts, eitems, pos = [], [], [], 0
+    items, parts, eitems, b_rows, pos = [], [], [], [], 0
     for e in range(experts):
         n = sum(1 for p in order if p[1] == e)
         items.append(kernels.LoraShrinkItem(a[e].data_ptr(), rank, 0, pos, pos + n))
-        parts.append(kernels.LoraExpandPart(b[e].data_ptr(), 0.5, rank, 0, 0, hidden, 0))
+        b_rows.append(kernels.lora_b_rows(b[e].T))
+        parts.append(kernels.LoraExpandPart(b_rows[-1].data_ptr(), 0.5, rank, 0, 0, hidden, 0))
         eitems.append(kernels.LoraExpandItem(e, e + 1, pos, pos + n))
         pos += n
     u = torch.full((tokens * top, rank), math.nan, device=DEV)

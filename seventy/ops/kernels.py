@@ -1725,8 +1725,9 @@ class LoraShrinkItem(ctypes.Structure):
 
 
 class LoraExpandPart(ctypes.Structure):
-    """An expand part of seventy_lora_expand (SeventyLoraExpandPart, 32 bytes): b, the address of FP16 B^T [rank, n];
-    its sums from u columns u_col .. times scale go to y columns y_col .. y_col + n - 1 (y_col and n even)."""
+    """An expand part of seventy_lora_expand (SeventyLoraExpandPart, 32 bytes): b, the address of FP16 B [n, ld] with
+    ld = rank rounded up to a multiple of 4 (lora_b_rows); its sums from u columns u_col .. times scale go to y columns
+    y_col .. y_col + n - 1 (y_col and n even)."""
 
     _fields_ = [("b", ctypes.c_void_p), ("scale", ctypes.c_float), ("rank", ctypes.c_int32),
                 ("u_col", ctypes.c_int32), ("y_col", ctypes.c_int32), ("n", ctypes.c_int32),
@@ -1739,6 +1740,15 @@ class LoraExpandItem(ctypes.Structure):
 
     _fields_ = [("part_begin", ctypes.c_int32), ("part_end", ctypes.c_int32), ("row_begin", ctypes.c_int32),
                 ("row_end", ctypes.c_int32)]
+
+
+def lora_b_rows(b: torch.Tensor) -> torch.Tensor:
+    """B [n, rank] as the FP16 [n, ld] rows that seventy_lora_expand reads: ld = rank rounded up to a multiple of 4, the
+    extra ranks zero, on b's device."""
+    n, rank = b.shape
+    out = torch.zeros(n, (rank + 3) // 4 * 4, dtype=torch.float16, device=b.device)
+    out[:, :rank] = b
+    return out
 
 
 def lora_table(entries: list, device) -> torch.Tensor:
@@ -1757,10 +1767,12 @@ def _rows(t: torch.Tensor, name: str) -> None:
 
 
 def lora_shrink(x: torch.Tensor, items: torch.Tensor, n_items: int, src: torch.Tensor, dst: torch.Tensor,
-                max_rows: int, max_rank: int, u: torch.Tensor, ws: torch.Tensor | None = None) -> None:
+                max_rows: int, max_rank: int, u: torch.Tensor, ws: torch.Tensor | None = None,
+                tickets: torch.Tensor | None = None) -> None:
     """u[dst[t], u_col + j] = sum_k x[src[t], k] A[j, k] in FP32 for the n_items shrink items of the table items
     (lora_table): FP16 x [.., k] with k a multiple of 4, FP32 u [.., >= max_rank]. ws: None, or FP32 [chunks, ws_rows,
-    u.stride(0)] (chunks = ceil(k / LORA_CHUNK)) for the split form; both forms give the same bits."""
+    u.stride(0)] (chunks = ceil(k / LORA_CHUNK)) with tickets, int32 [>= n_items, 32] zero (lora_tickets), for the
+    split form; both forms give the same bits and take one launch."""
     _expect(x, "x", torch.float16)
     _rows(src, "src")
     _rows(dst, "dst")
@@ -1772,10 +1784,18 @@ def lora_shrink(x: torch.Tensor, items: torch.Tensor, n_items: int, src: torch.T
         if ws.dtype != torch.float32 or ws.dim() != 3 or ws.shape[0] < chunks or ws.shape[2] != u.stride(0) or \
                 not ws.is_contiguous():
             raise ValueError("lora_shrink: ws must be a contiguous FP32 [chunks, rows, u row stride] tensor")
+        if tickets is None or tickets.dtype != torch.int32 or tickets.numel() < 32 * n_items:
+            raise ValueError("lora_shrink: the split form needs int32 tickets [n_items, 32] (lora_tickets)")
         ws_ptr, ws_rows = ws.data_ptr(), ws.shape[1]
     check("lora_shrink", lib().seventy_lora_shrink(x.data_ptr(), x.stride(0), x.shape[1], items.data_ptr(), n_items,
                                                    src.data_ptr(), dst.data_ptr(), max_rows, max_rank, u.data_ptr(),
-                                                   u.stride(0), ws_ptr, ws_rows, _stream(x)))
+                                                   u.stride(0), ws_ptr, ws_rows,
+                                                   None if tickets is None else tickets.data_ptr(), _stream(x)))
+
+
+def lora_tickets(n_items: int, device) -> torch.Tensor:
+    """The zero ticket counters of the split form of lora_shrink for n_items items (the kernel sets them back to 0)."""
+    return torch.zeros(n_items, 32, dtype=torch.int32, device=device)
 
 
 def lora_expand(y: torch.Tensor, u: torch.Tensor, parts: torch.Tensor, items: torch.Tensor, n_items: int,
