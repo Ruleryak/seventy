@@ -3167,6 +3167,13 @@ class PleStager:
                                                    paths, row_bytes)
         if not self.handle:
             raise RuntimeError(f"the n-gram table cannot be read from its files ({mode})")
+        _PLE_STAGERS.append(self)
+
+    def close(self) -> None:
+        """Free the stager and close its files (seventy_ple_stager_free), once; no staged read may be pending."""
+        if self.handle:
+            lib().seventy_ple_stager_free(self.handle)
+            self.handle = None
 
     def stage(self, ids: torch.Tensor, ids_host: torch.Tensor, h0: int, h1: int, staging: torch.Tensor,
               copy_ids: bool) -> None:
@@ -3187,6 +3194,16 @@ class PleStager:
         """End the process with code 70 and the reason on stderr at a failure, before a kernel reads the zeros
         (tensor-parallel workers: rank 0 then stops for the lost worker)."""
         lib().seventy_ple_stager_exit_on_failure(self.handle, 1)
+
+
+_PLE_STAGERS: list[PleStager] = []
+"""The PLE stagers of this process that are not closed yet (close_ple_stagers)."""
+
+
+def close_ple_stagers() -> None:
+    """Close every PLE stager of this process (engine shutdown, after its streams are synchronized)."""
+    while _PLE_STAGERS:
+        _PLE_STAGERS.pop().close()
 
 
 def ple_gate(key: torch.Tensor, value: torch.Tensor, h: torch.Tensor, norm_key: torch.Tensor,

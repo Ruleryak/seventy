@@ -141,6 +141,8 @@ def _library() -> ctypes.CDLL:
                                          ctypes.c_size_t, ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
     handle.seventy_cpu_experts_run2.argtypes = [ctypes.c_int] * 3 + [ctypes.c_void_p] * 5
     handle.seventy_cpu_unpack.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+    handle.seventy_cpu_experts_shutdown.argtypes = []
+    handle.seventy_cpu_experts_shutdown.restype = None
     _lib = handle
     return handle
 
@@ -225,6 +227,8 @@ def tensor_rank() -> tuple[int, int]:
 
 
 _started = False
+_LAYERS: list["CpuExpertLayer"] = []
+"""The CPU expert layers of this process (shutdown frees them)."""
 
 
 def start() -> None:
@@ -239,6 +243,21 @@ def start() -> None:
         raise RuntimeError(f"the CPU expert kernels cannot start workers on CPUs {cpus0} (NUMA node {numa0}) and "
                            f"{cpus1} (NUMA node {numa1})")
     _started = True
+
+
+def shutdown() -> None:
+    """Stop the CPU workers and free every CPU expert layer of this process (engine shutdown, after its streams are
+    synchronized): the page-locked regions are unlocked first, then the store frees them; start() then starts new
+    workers."""
+    global _started
+    while _LAYERS:
+        layer = _LAYERS.pop()
+        for ptr in layer._own_pins:
+            _runtime().cudaHostUnregister(ctypes.c_void_p(ptr))
+        layer._own_pins, layer._pinned, layer._views = [], [], {}
+    if _lib is not None:
+        _lib.seventy_cpu_experts_shutdown()
+    _started = False
 
 
 def dot(kind: str, rows: np.ndarray, x: torch.Tensor) -> torch.Tensor:
@@ -351,9 +370,11 @@ class CpuExpertLayer:
                                                           int(fused), experts, self.slots, latent, hidden, params,
                                                           mode, int(pairs))
         self._pinned: list[int] = []
+        self._own_pins: list[int] = []
         self._views: dict[int, torch.Tensor] = {}
         if self.id < 0:
             raise RuntimeError(f"cannot place {experts} experts of {gate_type}/{up_type}/{down_type} in host memory")
+        _LAYERS.append(self)
         self.held: list[int] = []
         self._jobs: dict = {}
         self._buffers = None
@@ -446,6 +467,7 @@ class CpuExpertLayer:
                 if err:
                     raise RuntimeError(f"cudaHostRegister of {size / 2**30:.2f} GiB failed ({err})")
                 self._pinned.append(ptr)
+                self._own_pins.append(ptr)
 
     def run(self, latent: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor,
             scales: torch.Tensor | None = None) -> torch.Tensor:

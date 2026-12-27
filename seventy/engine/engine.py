@@ -1585,7 +1585,9 @@ class Engine:
 
     def close(self) -> None:
         """Stop the workers. Every rank tears its process group down at the same time (NCCL needs that). With
-        --expert-profile, every rank first adds its expert counts to the profile file."""
+        --expert-profile, every rank first adds its expert counts to the profile file. Last, the PLE stagers close
+        their files and the CPU expert workers stop and free their layers, so that a new engine in this process
+        starts clean."""
         self._closing = True
         grammars = getattr(self, "_grammars", None)
         if grammars is not None:
@@ -1605,6 +1607,10 @@ class Engine:
             if p.is_alive():
                 p.terminate()
                 p.join(timeout=10)
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        kernels.close_ple_stagers()
+        cpu_experts.shutdown()
 
     def generate(self, prompts: list[list[int]], params: SamplingParams) -> list[list[int]]:
         """Run prompts to completion (offline use and tests). Returns the generated tokens of each prompt."""
