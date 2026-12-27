@@ -54,6 +54,11 @@ stream is never preempted for a request of a higher priority, and it decodes in 
 run out, the newest running stream is preempted (whatever its tier), and it resumes before every request that has not
 started, in arrival order. So the oldest stream is never preempted, and every stream that starts also finishes.
 Requests with the default tier and priority start in arrival order, as in a FIFO queue.
+
+Short requests first: while a prompt is prefilled in chunks, the waiting requests whose rest after their cache match
+fits in SHORT_SHARE of the step's prefill budget start before the running prompts take the budget, in the order of the
+queue (not with single_prefill). A request that finds its prompt in the prefix cache then gets its first token in the
+next step instead of after a long cold prefill (minutes at 1M tokens); the long prefill keeps the rest of every step.
 """
 
 from __future__ import annotations
@@ -243,6 +248,10 @@ class SlotAllocator:
 
 
 SNAPSHOT_MIN = 512
+SHORT_SHARE = 0.5
+"""The share of each step's prefill budget that waiting requests with a short rest (after their cache match) take
+before the running prompts while a prompt is prefilled in chunks (Scheduler._admit_short): a long prefill keeps at
+least the other half of every step."""
 PROMPT_LOGPROBS_CHUNK = memory.PROMPT_LOGPROBS_CHUNK
 """Most prompt tokens per step of all requests with prompt_logprobs together (memory.PROMPT_LOGPROBS_CHUNK, which
 the host-memory rule memory.host_logits_bytes also counts)."""
@@ -1246,7 +1255,7 @@ class Scheduler:
                     plan.decode.append(Work(r, r.computed, count, "all", tokens=[r.last_token] + r.draft))
                 else:
                     plan.decode.append(Work(r, r.computed, 1, "last"))
-        budget = self.prefill_budget
+        budget = self._admit_short(plan, self.prefill_budget)
         for r in [x for x in self.running if x.computed < x.length - 1]:
             if self.single_prefill and plan.prefill:
                 break
@@ -1254,41 +1263,10 @@ class Scheduler:
         while self.waiting and budget > 0 and len(self.running) < self.max_running:
             if self.single_prefill and plan.prefill:
                 break
-            r = self.waiting[0]
-            key = (r.key_tokens if r.computed == 0 and self.cache.max_entries and r.params.prompt_logprobs is None
-                   and r.params.cache_prompt else None)
-            accept = (lambda e, r=r: self.exact_entry(e, r)) if self.exact_reuse else None
-            entry = self.cache.lookup(key, accept) if key is not None else None
-            self.cache.pinned = entry
-            if entry is not None and entry.on_host:
-                self.cache.host.busy.add(id(entry))
-            slot = self._take_slot()
-            if slot is None:
-                self.cache.pinned = None
+            left = self._admit(plan, self.waiting[0], budget)
+            if left is None:
                 break
-            r.slot = slot
-            copies = self._reuse(r, entry)
-            self.cache.pinned = None
-            if not self._grow(r, min(r.length, r.computed + budget)):
-                self._release(r)
-                r.computed = 0
-                break
-            plan.copies += copies
-            self.waiting.popleft()
-            r.status = Status.RUNNING
-            self.running.append(r)
-            r.branch, r.grid_point = None, None
-            if self.exact_reuse and r.params.prompt_logprobs is not None:
-                r.cacheable = False
-            if key is not None and r.cacheable and len(r.prompt) >= SNAPSHOT_MIN:
-                r.branch = self.cache.branch_point(key, r.computed, len(r.prompt) - 1)
-                if self.exact_reuse:
-                    r.branch, r.grid_point = self._on_grid(r, r.branch), self._on_grid(r, len(r.prompt) - 1)
-                    if r.grid_point == len(r.prompt) - 1 or r.grid_point == r.branch:
-                        r.grid_point = None
-            if self.exact_reuse and r.computed == r.length - 1:
-                continue
-            budget = self._plan_prefill(plan, r, budget)
+            budget = left
         if self.running and plan.empty():
             self._unblock(plan, budget)
         if self.cache.host is not None:
@@ -1296,6 +1274,70 @@ class Scheduler:
         self.cache.fresh.clear()
         plan.preempted, self._preempted = self._preempted, []
         return plan
+
+    def _key(self, r: Request) -> list[int] | None:
+        """The prefix-cache key of a waiting request, None when it does not use the cache."""
+        return (r.key_tokens if r.computed == 0 and self.cache.max_entries and r.params.prompt_logprobs is None
+                and r.params.cache_prompt else None)
+
+    def _admit_short(self, plan: Plan, budget: int) -> int:
+        """While a prompt is prefilled in chunks (a running sequence inside its prompt), start first the waiting
+        requests whose rest after their cache match fits in what is left of SHORT_SHARE of the budget, in the order
+        of the queue: a request that finds its prompt in the cache (or a short prompt) does not wait for a long cold
+        prefill, which keeps the rest of every step. Not with single_prefill. Returns the budget left."""
+        if self.single_prefill or not any(x.computed < x.length - 1 for x in self.running):
+            return budget
+        share = int(budget * SHORT_SHARE)
+        for r in list(self.waiting):
+            if share <= 0 or len(self.running) >= self.max_running:
+                break
+            key = self._key(r)
+            entry = self.cache.lookup(key) if key is not None else None
+            if r.length - (len(entry.tokens) if entry is not None else r.computed) > share:
+                continue
+            left = self._admit(plan, r, share)
+            if left is None:
+                break
+            budget -= share - left
+            share = left
+        return budget
+
+    def _admit(self, plan: Plan, r: Request, budget: int) -> int | None:
+        """Start waiting request r: its cache match, slot and blocks, and its first prompt chunk within budget.
+        Returns the budget left, or None when r cannot start now (no slot or blocks)."""
+        key = self._key(r)
+        accept = (lambda e, r=r: self.exact_entry(e, r)) if self.exact_reuse else None
+        entry = self.cache.lookup(key, accept) if key is not None else None
+        self.cache.pinned = entry
+        if entry is not None and entry.on_host:
+            self.cache.host.busy.add(id(entry))
+        slot = self._take_slot()
+        if slot is None:
+            self.cache.pinned = None
+            return None
+        r.slot = slot
+        copies = self._reuse(r, entry)
+        self.cache.pinned = None
+        if not self._grow(r, min(r.length, r.computed + budget)):
+            self._release(r)
+            r.computed = 0
+            return None
+        plan.copies += copies
+        self.waiting.remove(r)
+        r.status = Status.RUNNING
+        self.running.append(r)
+        r.branch, r.grid_point = None, None
+        if self.exact_reuse and r.params.prompt_logprobs is not None:
+            r.cacheable = False
+        if key is not None and r.cacheable and len(r.prompt) >= SNAPSHOT_MIN:
+            r.branch = self.cache.branch_point(key, r.computed, len(r.prompt) - 1)
+            if self.exact_reuse:
+                r.branch, r.grid_point = self._on_grid(r, r.branch), self._on_grid(r, len(r.prompt) - 1)
+                if r.grid_point == len(r.prompt) - 1 or r.grid_point == r.branch:
+                    r.grid_point = None
+        if self.exact_reuse and r.computed == r.length - 1:
+            return budget
+        return self._plan_prefill(plan, r, budget)
 
     @property
     def capacity(self) -> int:

@@ -299,6 +299,38 @@ def test_an_entry_that_a_gpu_entry_covers_leaves_without_a_host_copy():
     assert cache.evict() and cache.evict() and len(host.entries) == 3 and not cache.entries
 
 
+def test_a_cached_request_does_not_wait_for_a_long_cold_prefill():
+    """A request whose prompt is in the prefix cache gets its first token in the step after it arrives while another
+    request prefills a long cold prompt in chunks (it took the whole budget of every step before), and the long
+    prompt's first token comes at most one step later than without it."""
+
+    def run(cached_too: bool) -> tuple[int, int | None]:
+        s = Scheduler(num_blocks=6000, block_size=16, num_slots=16, max_model_len=131072, prefill_budget=4096,
+                      max_running=8, cache_entries=8)
+        warm = Request("warm", list(range(1, 2001)), SamplingParams(max_tokens=1))
+        s.add(warm)
+        run_to_end(s, warm)
+        cold = Request("cold", list(range(100_000, 100_000 + 16 * 4096)), SamplingParams(max_tokens=1))
+        hot = Request("hot", list(range(1, 2001)), SamplingParams(max_tokens=1))
+        s.add(cold)
+        first = {}
+        for n in range(1, 100):
+            if n == 3 and cached_too:
+                s.add(hot)
+            run_step(s, s.schedule())
+            for r in (cold, hot):
+                if r.output and r.id not in first:
+                    first[r.id] = n
+            if cold.status is Status.FINISHED and (hot.status is Status.FINISHED or not cached_too):
+                break
+        return first["cold"], first.get("hot")
+
+    alone, _ = run(False)
+    cold, hot = run(True)
+    assert hot == 3, hot
+    assert cold <= alone + 1, (cold, alone)
+
+
 def test_a_new_conversation_after_a_shared_system_prompt_leaves_the_others_entries_as_they_are():
     """Conversations that start with the same system prompt share a branch snapshot at its end. A new conversation
     matches only that branch snapshot: the entries of the other conversations are other ways on from it, not
@@ -495,8 +527,9 @@ def _prefill_chunks(single: bool) -> list[list[tuple[str, int, int]]]:
 
 def test_single_prefill_takes_one_prompt_per_step_in_its_own_chunks():
     """With single_prefill (the row-invariant mode) each prefill step holds one request, and its chunks start at
-    multiples of the budget, as when the request is alone; by default the prompts share steps and the budget."""
-    assert _prefill_chunks(False) == [[("a", 0, 30), ("b", 0, 70)], [("b", 70, 80), ("c", 0, 20)], [("c", 20, 20)]]
+    multiples of the budget, as when the request is alone; by default the prompts share steps and the budget, and a
+    prompt that fits in SHORT_SHARE of the budget (c, 40 of 100) starts before b goes on with its chunks."""
+    assert _prefill_chunks(False) == [[("a", 0, 30), ("b", 0, 70)], [("c", 0, 40), ("b", 70, 60)], [("b", 130, 20)]]
     assert _prefill_chunks(True) == [[("a", 0, 30)], [("b", 0, 100)], [("b", 100, 50)], [("c", 0, 40)]]
 
 
