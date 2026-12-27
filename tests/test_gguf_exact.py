@@ -2,8 +2,8 @@
 rows (also split into 16-row launches, bit for bit) and on expert plans, the fused gate, up and SwiGLU
 (gguf_gemv_swiglu), and the prefill expert GEMM (gguf_moe_gemm) in each of its input and output orders; the Q4_K,
 Q5_K and Q6_K tiles (gguf_tile_k) on their kernel and, bit for bit as the GGUF rows, on the others; the planar
-repacks (gguf_planar, gguf_unplanar) and the Q8_0 and K-quant tiles (gguf_tile, gguf_untile, gguf_select,
-gguf_untile_k) round-trip."""
+repacks (gguf_planar, gguf_unplanar) and the Q8_0 and K-quant tiles (gguf_tile, gguf_untile, gguf_untile_k)
+round-trip."""
 
 import numpy as np
 import pytest
@@ -206,8 +206,8 @@ def test_q8_0_tiles_match_fp64_in_any_rows(n, k):
 
 
 def test_q8_0_tiles_round_trip():
-    """gguf_untile undoes gguf_tile, gguf_select takes rows in any order (several parts), and gguf_dequant reads the
-    tiles as the Q8_0 rows."""
+    """gguf_untile undoes gguf_tile (also for rows in any order), and gguf_dequant reads the tiles as the Q8_0
+    rows."""
     from seventy.ops import kernels
 
     n, k = 160, 192
@@ -217,13 +217,6 @@ def test_q8_0_tiles_round_trip():
     assert torch.equal(kernels.gguf_untile(t, k), w[0])
     order = torch.randperm(n, generator=torch.Generator().manual_seed(1)).cuda()
     assert torch.equal(kernels.gguf_untile(t, k, order[:40]), w[0][order[:40]])
-    old = kernels.GGUF_SELECT_ROWS
-    try:
-        kernels.GGUF_SELECT_ROWS = 64
-        picked = kernels.gguf_select(t, "Q8_0T", k, order)
-    finally:
-        kernels.GGUF_SELECT_ROWS = old
-    assert torch.equal(picked, kernels.gguf_tile(w[0][order], k))
     assert torch.equal(kernels.gguf_dequant(t, "Q8_0T", k), kernels.gguf_dequant(w[0], "Q8_0", k))
 
 
@@ -330,9 +323,9 @@ def test_dense_tiles_match_fp64(k):
             close(h, want[:m].half().double(), rtol=1e-3)
 
 
-def test_dense_tiles_untile_select_and_dequant_on_the_gpu():
-    """gguf_untile_k_gpu gives the GGUF rows of the tiles (as gguf_untile_k), gguf_dequant reads the tiles, and
-    gguf_select of tiles gives the tiles of the selected rows."""
+def test_dense_tiles_untile_and_dequant_on_the_gpu():
+    """gguf_untile_k_gpu gives the GGUF rows of the tiles (as gguf_untile_k), and gguf_dequant reads the
+    tiles."""
     from seventy.ops import kernels
 
     for kind in TILED:
@@ -342,8 +335,6 @@ def test_dense_tiles_untile_select_and_dequant_on_the_gpu():
         back, base = kernels.gguf_untile_k_gpu(tw, tk, k)
         assert base == kind and torch.equal(back, w[0])
         assert torch.equal(kernels.gguf_dequant(tw, tk, k), kernels.gguf_dequant(w[0], kind, k))
-        index = torch.randperm(n, generator=torch.Generator().manual_seed(1))[:64].cuda()
-        assert torch.equal(kernels.gguf_select(tw, tk, k, index), kernels.gguf_tile_k(w[0][index], kind))
 
 
 IQ = ["IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ1_S", "IQ1_M", "IQ4_XS"]
@@ -571,9 +562,9 @@ def test_iq_decode_weights_are_the_reference_values():
             assert torch.equal(got.T.cpu(), ref), (kind, wk)
 
 
-def test_iq_tiles_round_trip_select_and_dequant():
-    """gguf_untile_k (CPU and GPU) undoes gguf_tile_k of the i-quant types, gguf_dequant reads the tiles as the rows,
-    and gguf_select of tiles gives the tiles of the selected rows."""
+def test_iq_tiles_round_trip_and_dequant():
+    """gguf_untile_k (CPU and GPU) undoes gguf_tile_k of the i-quant types, and gguf_dequant reads the tiles as
+    the rows."""
     from seventy.ops import kernels
 
     for kind in IQ:
@@ -586,5 +577,3 @@ def test_iq_tiles_round_trip_select_and_dequant():
         back, base = kernels.gguf_untile_k_gpu(tw[1], tk, k)
         assert base == kind and torch.equal(back, w[1])
         assert torch.equal(kernels.gguf_dequant(tw[1], tk, k), kernels.gguf_dequant(w[1], kind, k))
-        index = torch.randperm(n, generator=torch.Generator().manual_seed(2))[:32].cuda()
-        assert torch.equal(kernels.gguf_select(tw[0], tk, k, index), kernels.gguf_tile_k(w[0][index], kind))

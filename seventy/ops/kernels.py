@@ -2280,29 +2280,6 @@ def gguf_untile_k_gpu(rows: torch.Tensor, kind: str, k: int) -> tuple[torch.Tens
     return out, next(b for b, t in GGUF_TILED.items() if t == kind)
 
 
-def gguf_select(rows: torch.Tensor, kind: str, k: int, index: torch.Tensor) -> torch.Tensor:
-    """The weight rows index (in that order) of GGUF rows of kind, in the same layout. Q8_0T tiles are taken apart
-    and tiled again GGUF_SELECT_ROWS rows at a time; K-quant tiles (GGUF_TILED) and i-quant tiles (GGUF_IQ_TILED)
-    are taken apart whole (index: a multiple of 32 or 8 rows)."""
-    if kind in GGUF_TILED.values() or kind in GGUF_IQ_TILED.values():
-        plain, base = gguf_untile_k_gpu(rows, kind, k)
-        out = plain.index_select(0, index)
-        del plain
-        for r in range(0, out.shape[0], GGUF_SELECT_ROWS):
-            out[r : r + GGUF_SELECT_ROWS] = gguf_tile_k(out[r : r + GGUF_SELECT_ROWS], base)
-        return out
-    if kind != "Q8_0T":
-        return rows.index_select(0, index).contiguous()
-    out = torch.empty(index.numel(), rows.shape[1], dtype=rows.dtype, device=rows.device)
-    for r in range(0, index.numel(), GGUF_SELECT_ROWS):
-        out[r : r + GGUF_SELECT_ROWS] = gguf_tile(gguf_untile(rows, k, index[r : r + GGUF_SELECT_ROWS]), k)
-    return out
-
-
-GGUF_SELECT_ROWS = 16384
-"""gguf_select of Q8_0T rows: rows per part (a multiple of 32)."""
-
-
 def gguf_unplanar(rows: torch.Tensor, kind: str, k: int) -> torch.Tensor:
     """The GGUF rows of rows (uint8 [..., rows, bytes]) repacked by gguf_planar (kind: the repacked type), and the
     original type."""
