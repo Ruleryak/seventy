@@ -1534,7 +1534,7 @@ def test_the_web_ui_names_only_elements_that_exist():
 
 
 def test_the_family_registry_loads_once_when_requests_come_together(monkeypatch):
-    """The panel scans in several threads at once (/api/models and /api/recommended): the registry imports each family
+    """The panel scans in several threads at once (/api/models and /api/catalog): the registry imports each family
     once, so that no architecture is listed twice."""
     import threading
 
