@@ -309,3 +309,29 @@ def test_a_spill_runs_beside_the_step_on_the_gpu():
     torch.cuda.synchronize()
     for (t, d), h in zip(cache.block_tensors(), cache.host_block_data):
         assert torch.equal(t.movedim(d, 0)[:n].cpu(), h)
+
+
+@pytest.mark.gpu
+def test_a_spill_on_the_side_stream_takes_no_gpu_memory_past_its_staging_buffer():
+    """The spill copies on the side stream gather every part of every block tensor through the one staging buffer,
+    also the tensors whose block index is not their first dimension: during the spill the GPU holds no more new memory
+    than that buffer and the block numbers."""
+    if not torch.cuda.is_available():
+        pytest.skip("no GPU")
+    from seventy.engine.cache import SPILL_STAGE_BYTES
+
+    n = 4096
+    cache = _cache("cuda", 0, n)
+    assert any(d != 0 for _, d in cache.block_tensors())
+    for t, _ in cache.block_tensors():
+        t.random_(-100, 100)
+    cache.allocate_host(n, 1)
+    torch.cuda.synchronize()
+    before = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    cache.apply([("spill", list(range(n)), list(range(n))), ("spill_end", 0, None)])
+    cache.apply([("spill_wait", 0, None)])
+    torch.cuda.synchronize()
+    assert torch.cuda.max_memory_allocated() - before <= SPILL_STAGE_BYTES + 8 * n
+    for (t, d), h in zip(cache.block_tensors(), cache.host_block_data):
+        assert torch.equal(t.movedim(d, 0)[:n].cpu(), h)
