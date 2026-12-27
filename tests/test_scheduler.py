@@ -274,6 +274,31 @@ def test_sweep_runs_that_ask_other_tasks_on_the_same_code_reuse_their_prompts():
             assert s.cache.hit_tokens - before == sum(len(p) - 1 for p in prompts), (streams, task)
 
 
+def test_an_entry_that_a_gpu_entry_covers_leaves_without_a_host_copy():
+    """An entry whose KV blocks another GPU entry holds up to at most SNAPSHOT_MIN tokens before its end leaves the
+    GPU without a copy to the host tier: the copy (all of its blocks, before the next step) would save at most
+    SNAPSHOT_MIN tokens of prefill. In the sweep pattern such a copy of a 512K-token prompt snapshot (3.8 GB on each
+    GPU) ran before the first step of a timed run and held back every first token. An entry with a longer tail, a
+    branch entry and an entry with blocks of its own still move to the host tier."""
+    from seventy.engine.scheduler import SNAPSHOT_MIN, BlockAllocator, HostTier, PrefixCache, SlotAllocator
+
+    blocks, slots, host = BlockAllocator(400), SlotAllocator(10), HostTier(400, 10, 16)
+    cache = PrefixCache(blocks, slots, 8, host)
+    doc = list(range(1000, 1000 + 16 * 40))
+    fork = blocks.take(40)
+    cache.add(doc, fork, slots.take(), snapshot=True, branch=True)
+    for tail in (29, SNAPSHOT_MIN + 16):
+        blocks.share(fork)
+        own = blocks.take(-(-(len(doc) + tail) // 16) - len(fork))
+        cache.add(doc + list(range(100_000 * tail, 100_000 * tail + tail)), fork + own, slots.take(), snapshot=True)
+    cache.add(list(range(9000, 9700)), blocks.take(44), slots.take())
+    order = sorted(cache.entries, key=lambda e: e.used)
+    assert [len(e.tokens) - len(doc) for e in order] == [29, SNAPSHOT_MIN + 16, 0, 700 - len(doc)]
+    assert cache.evict() and not host.spills and not host.entries
+    assert cache.evict() and len(host.entries) == 1 and len(host.entries[0].tokens) == len(doc) + SNAPSHOT_MIN + 16
+    assert cache.evict() and cache.evict() and len(host.entries) == 3 and not cache.entries
+
+
 def test_a_new_conversation_after_a_shared_system_prompt_leaves_the_others_entries_as_they_are():
     """Conversations that start with the same system prompt share a branch snapshot at its end. A new conversation
     matches only that branch snapshot: the entries of the other conversations are other ways on from it, not

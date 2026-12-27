@@ -31,7 +31,9 @@ Host tier (optional, HostTier): an entry that eviction takes from the GPU, unles
 and a host slot (page-locked RAM, ModelCache.allocate_host) instead of being dropped; a sequence that is preempted
 becomes an entry first, so it moves there too. A request whose longest match is a host entry gets GPU blocks and its
 slot filled from the host and computes only the rest. The host tier evicts spare entries first, then the least
-recently used.
+recently used. An entry that another GPU entry covers (PrefixCache.covered: it holds the entry's KV blocks up to at
+most SNAPSHOT_MIN tokens before its end) is dropped instead: a host copy is a copy of all of its blocks before the next
+step, and it would save at most SNAPSHOT_MIN tokens of prefill, the same limit under which no branch snapshot is made.
 
 Eviction takes spare entries first, then the least recently used. An entry is spare when a newer entry extends it (a
 conversation's earlier turn; a snapshot only when a newer snapshot extends it: a final entry never supersedes the
@@ -919,19 +921,28 @@ class PrefixCache(_IndexedList):
             self._catch_up(budget)
         return True
 
+    def covered(self, e: CacheEntry) -> bool:
+        """Whether another GPU entry holds the KV blocks of e (shares_blocks) and ends at most SNAPSHOT_MIN tokens
+        before it: a request with the tokens of e then reuses that entry and computes the rest. Not an entry that
+        keeps a preempted request's tokens (owner): with exact_reuse that request resumes only from its own entry."""
+        n = len(e.tokens)
+        return e.owner is None and any(b is not e and n - len(b.tokens) <= SNAPSHOT_MIN and shares_blocks(e, b)
+                                       for b in self._entries)
+
     def evict(self) -> bool:
         """Free the GPU blocks and slot of one entry (spare first, then the least recently used); an entry that is
-        not spare moves to the host tier if there is one."""
+        not spare moves to the host tier if there is one, unless another GPU entry covers it (covered)."""
         if not self._entries:
             return False
         candidates = [x for x in self._entries if x is not self.pinned and id(x) not in self.fresh]
         if not candidates:
             return False
         e = min(candidates, key=lambda x: (not x.spare, x.used))
+        keep = self.host is not None and not e.spare and not self.covered(e)
         if self._index is not None:
             self.index.remove(e)
         self._entries.remove(e)
-        if self.host is not None and not e.spare:
+        if keep:
             self.host.store(e)
         self.blocks.give(e.blocks)
         self.slots.give(e.slot)

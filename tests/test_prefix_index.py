@@ -187,8 +187,11 @@ class OldPrefixCache:
         if not candidates:
             return False
         e = min(candidates, key=lambda x: (not x.spare, x.used))
+        covered = any(b is not e and len(e.tokens) - len(b.tokens) <= scheduler.SNAPSHOT_MIN and len(b.blocks) >= 2
+                      and len(e.tokens) > len(b.tokens) and len(e.blocks) >= len(b.blocks) - 1
+                      and e.blocks[len(b.blocks) - 2] == b.blocks[-2] for b in self.entries)
         self.entries.remove(e)
-        if self.host is not None and not e.spare:
+        if self.host is not None and not e.spare and (e.owner is not None or not covered):
             self.host.store(e)
         self.blocks.give(e.blocks)
         self.slots.give(e.slot)
