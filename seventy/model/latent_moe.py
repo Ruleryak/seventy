@@ -1110,14 +1110,15 @@ class LatentMoE(moe.MoE):
 
     def finish(self, z: torch.Tensor, f: torch.Tensor) -> torch.Tensor:
         """This rank's partial output FP16 [T, H] from the normed latent z and the shared input f: up(z) + shared(f),
-        with the shared expert on a side stream in steps of up to 64 tokens (moe.SIDE_STREAM). With FUSED_ADD only its
-        first projection runs there; its second one adds up(z) in its own launch."""
-        if not (moe.SIDE_STREAM and f.is_cuda and f.shape[0] <= SMALL_TOKENS):
+        with the shared expert on a side stream in steps of up to 64 tokens. Only its first
+        projection runs there; its second one adds up(z) in its own launch (fp8_block_gemm addend, the same bits as
+        the FP16 sum)."""
+        if not (f.is_cuda and f.shape[0] <= SMALL_TOKENS):
             return self.up(z) + self.shared(f)
         cur = torch.cuda.current_stream(f.device)
         side = side_stream(f.device, 3)
         side.wait_stream(cur)
-        fused = FUSED_ADD and self.shared_w1 is not None and self.up_proj is not None
+        fused = self.shared_w1 is not None and self.up_proj is not None
         with torch.cuda.stream(side):
             shared = self.shared_w1(f, act=1, clamp=self.spec.clamp) if fused else self.shared(f)
         routed = self.up(z)

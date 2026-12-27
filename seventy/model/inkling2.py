@@ -51,7 +51,6 @@ short convolutions (keys, values, attention output, MLP output).
 from __future__ import annotations
 
 import math
-import os
 
 import torch
 
@@ -66,9 +65,6 @@ from ..upload import to_device
 from .layers import Linear, Source, _to_dtype
 from .qwen3_5 import Qwen35TextModel
 
-PREFILL_MMA = os.environ.get("SEVENTY_INKLING_PREFILL", "mma") != "group"
-"""Global layers attend in prefill steps on attention_hd.prefill_mma (128-token query tiles, the relative bias in the
-kernel); SEVENTY_INKLING_PREFILL=group keeps the groups of 21 tokens on seventy.ops.inkling.attention."""
 
 PREFIX = "model.llm."
 QUERY_CHUNK = 256
@@ -637,7 +633,7 @@ class Inkling2TextModel(Qwen35TextModel):
             if direct:
                 return ka.attention(q, kc, vc, ks, vs, qst, clt, rows, scale, rel, a.proj_t, sink, gate,
                                     block_tables=step.block_tables)
-            if PREFILL_MMA and attention_hd.fits(a.d):
+            if attention_hd.fits(a.d):
                 return attention_hd.prefill_mma(q, kc, vc, step.block_tables, step.query_start, qst, clt, scale, ks,
                                                 vs, (gate, gate.stride(0), a.d, 0), sink, rel, a.proj_t)
             g = ka.prefill_groups(step.query_start, step.context_lens, ka.MAX_ROWS * a.hkv // a.hq, q.device)

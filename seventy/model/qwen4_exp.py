@@ -42,7 +42,7 @@ from .layers import ACTIVE_LORA, Linear, Source, _to_dtype
 from ..split import balanced, head_split, kv_groups
 from .loop import loop_cd
 from .moe import MoE, join_prefetch, link_prefetch, link_prefill_stage
-from .qwen3_5 import (FINAL, GDN_COMMIT_LAYERS, AttentionLayer, GatedDeltaNetLayer, Qwen35TextModel,
+from .qwen3_5 import (FINAL, AttentionLayer, GatedDeltaNetLayer, Qwen35TextModel,
                       gguf_head, load_embedding)
 
 
@@ -101,9 +101,6 @@ def grouped_rms_norm(x: torch.Tensor, weight: torch.Tensor, group: int, eps: flo
     return f.view(x.shape[0], -1) * weight
 
 
-HC_SPLIT = os.environ.get("SEVENTY_HC_SPLIT", "1") == "1"
-"""Hyper-connections of 1 to 8 rows on the fused kernels with the sliced first product (seventy_hc_down_split);
-0: the unsliced one up to kernels.HC_ROWS rows, cuBLAS above (SEVENTY_HC_SPLIT)."""
 HC_Q8_FUSED_ROWS = 8
 """Most rows of a Q8_0 hyper-connection on the fused kernels with FP32 activations (seventy_hc_down_split_q8,
 seventy_hc_up_combine_q8; at most 8)."""
@@ -151,10 +148,9 @@ class HyperConnection:
             if pad:
                 first = torch.cat((first, first.new_zeros(pad, first.shape[1])))
             self.packed = (first.half().contiguous(), self.up.dense.half().contiguous())
-            if HC_SPLIT:
-                from ..ops import kernels
+            from ..ops import kernels
 
-                self.work = kernels.hc_split_work(device, self.used, first.shape[1])
+            self.work = kernels.hc_split_work(device, self.used, first.shape[1])
             self.down.dense = self.up.dense = None
             if self.inject is not None:
                 self.inject.dense = None
@@ -258,10 +254,10 @@ class HyperConnection:
 
     def __call__(self, h: torch.Tensor):
         """(block input [T, hidden] (FP16 on the GPU, FP32 on the CPU), injection weights [T, hc] FP32 or None) of the
-        streams h [T, hc x hidden] FP32. On the GPU (FP16 row-major weights, FP32 sums): for 1 to 8 rows (HC_SPLIT;
-        else kernels.HC_ROWS) all of it in two launches with FP32 activations (seventy_hc_down_split or seventy_hc_down,
-        seventy_hc_up_combine); else seventy_hc_norm, then cuBLAS tensor cores between seventy_hc_act and
-        seventy_hc_combine (mm_rows: in the row-invariant mode, launches of HC_LAUNCH_ROWS rows). The first
+        streams h [T, hc x hidden] FP32. On the GPU (FP16 row-major weights, FP32 sums): for 1 to 8 rows (with the
+        split workspace; else kernels.HC_ROWS) all of it in two launches with FP32 activations (seventy_hc_down_split
+        or seventy_hc_down, seventy_hc_up_combine); else seventy_hc_norm, then cuBLAS tensor cores between
+        seventy_hc_act and seventy_hc_combine (mm_rows: in the row-invariant mode, launches of HC_LAUNCH_ROWS rows). The first
         product's weight (the mix and injection rows) has zero rows up to a multiple of 8, so that cuBLAS takes its
         aligned kernels. GGUF Q8_0 weights: _call_q8."""
         if self.q8 is not None:
@@ -1180,7 +1176,7 @@ class Qwen4ExpTextModel(Qwen35TextModel):
             return self._forward_sp(step, cache, capture, top, x0, rope, slots)
         h = x0.repeat(1, e.hc_count)
         captured = {}
-        if stash is not None and self.gdn_params is not None and GDN_COMMIT_LAYERS:
+        if stash is not None and self.gdn_params is not None:
             stash["y_all"] = torch.empty(len(self.gdn_slot), h.shape[0], self.gdn[0].in_proj.out_features,
                                          dtype=torch.float16, device=h.device)
         ple_stash = [] if stash is not None else None

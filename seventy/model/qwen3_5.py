@@ -31,16 +31,9 @@ from ..upload import to_device
 
 RECURRENT_MAX_TOKENS = 32
 FINAL = -1
-GDN_COMMIT_LAYERS = os.environ.get("SEVENTY_GDN_COMMIT", "layers") != "loop"
-TOP_MERGE = os.environ.get("SEVENTY_TOP_MERGE", "1") != "0"
-"""On several GPUs, head_top merges the shards' top candidates after their all-gather in one launch (kernels.top_merge,
-the same order and values as the concatenation and topk); SEVENTY_TOP_MERGE=0: PyTorch steps and topk."""
 HEAD_ARGMAX = os.environ.get("SEVENTY_HEAD_ARGMAX", "1") != "0"
 """A draft head's NVFP4 logits (up to 64 rows) give head_top with k = 1 its argmax in one launch on their FP16 values
 (kernels.argmax_rows; the same value and id as the FP32 copy and topk); SEVENTY_HEAD_ARGMAX=0: the copy and topk."""
-EMBED_KERNEL = os.environ.get("SEVENTY_EMBED_KERNEL", "1") != "0"
-"""FP16 embedding tables on the GPU gather the rows of int64 token ids in one launch (kernels.embed_rows: the same
-bits as the indexing and mask steps); SEVENTY_EMBED_KERNEL=0: PyTorch indexing."""
 from .layers import ACTIVE_LORA, HadamardInput, Linear, Source, _to_dtype
 from .loop import loop_cd
 from .moe import join_prefetch
@@ -312,28 +305,22 @@ class Layer:
         self.post_norm = _norm_weight(ckpt, f"{p}.post_attention_layernorm.weight", device, 1.0)
 
 
-EMBED_HOST = os.environ.get("SEVENTY_EMBED_HOST", "1") == "1"
-"""A GGUF model's block-quantized embedding table stays in page-locked host memory (SEVENTY_EMBED_HOST): a step
-reads only its tokens' rows, through the same pointer, and the GPU memory goes to the KV cache."""
-
-
 def load_embedding(ckpt, module: str, v0: int, v1: int, dtype: torch.dtype, device) -> tuple:
     """(embed, embed_gguf): this rank's rows v0 .. v1 - 1 of the embedding table in dtype, or, for a GGUF checkpoint
     whose table is block-quantized and a GPU in FP16, (None, (its rows in GGUF blocks, type, hidden size)) for
-    kernels.gguf_gather, which dequantizes the rows of the tokens of each step: in page-locked host memory with
-    EMBED_HOST, else on the GPU."""
+    kernels.gguf_gather, which dequantizes the rows of the tokens of each step. The block-quantized table stays in
+    page-locked host memory: a step reads only its tokens' rows, through the same pointer, and the GPU memory goes to
+    the KV cache."""
     part = None
     if hasattr(ckpt, "gguf_part") and torch.device(device).type == "cuda" and dtype == torch.float16:
         part = ckpt.gguf_part(module, rows=(v0, v1))
     if part is not None and part[2] % 8 == 0 and part[2] // 8 <= 1024:
         data, kind, dim = part
-        if EMBED_HOST:
-            from .. import pinned
+        from .. import pinned
 
-            rows = pinned.empty(data.shape)
-            rows.numpy()[:] = data
-            return None, (rows, kind, dim)
-        return None, (to_device(torch.from_numpy(data), device), kind, dim)
+        rows = pinned.empty(data.shape)
+        rows.numpy()[:] = data
+        return None, (rows, kind, dim)
     return to_device(_to_dtype(ckpt.rows(f"{module}.weight", v0, v1), dtype), device), None
 
 
@@ -413,7 +400,7 @@ class Qwen35TextModel:
             if self.par.size == 1:
                 return out
             return self.par.all_reduce(out * ((ids >= v0) & (ids < v1))[:, None].to(self.dtype))
-        if (EMBED_KERNEL and ids.is_cuda and ids.dtype == torch.int64 and ids.dim() == 1 and self.embed.is_cuda
+        if (ids.is_cuda and ids.dtype == torch.int64 and ids.dim() == 1 and self.embed.is_cuda
                 and self.embed.dtype == torch.float16 and self.embed.is_contiguous() and self.embed.shape[1] % 8 == 0):
             from ..ops import kernels
 
@@ -556,7 +543,7 @@ class Qwen35TextModel:
         if self.par.size == 1:
             i = mine[:, kk:].view(torch.int32)
             return i[:, 0].long(), mine[:, :kk], i.long()
-        if TOP_MERGE and device_merge and self.par.size * kk <= 256:
+        if device_merge and self.par.size * kk <= 256:
             gathered = torch.empty(self.par.size * mine.shape[0], 2 * kk, dtype=torch.float32, device=mine.device)
             self.par.gather_into(gathered, mine)
             return kernels.top_merge(gathered.view(self.par.size, mine.shape[0], 2 * kk), kk)
@@ -592,7 +579,7 @@ class Qwen35TextModel:
         residual = h
         x = ops.rms_norm(h, self.layers[0].input_norm, t.rms_norm_eps)[0]
         captured = {}
-        if stash is not None and self.gdn_params is not None and GDN_COMMIT_LAYERS:
+        if stash is not None and self.gdn_params is not None:
             stash["y_all"] = torch.empty(len(self.gdn_slot), h.shape[0], self.gdn[0].in_proj.out_features,
                                          dtype=torch.float16, device=h.device)
         if self.loop is None:

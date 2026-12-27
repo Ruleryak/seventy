@@ -1030,10 +1030,6 @@ def join_prefetch(device) -> None:
         torch.cuda.current_stream(device).wait_stream(side_stream(device, PREFETCH_STREAM))
 
 
-SIDE_STREAM = os.environ.get("SEVENTY_SIDE_STREAM", "1") == "1"
-"""Decode steps run each MoE layer's shared expert on a side stream beside the routed experts (SEVENTY_SIDE_STREAM)."""
-
-
 def note_gpu_layout(kinds: tuple) -> None:
     """Report once per set of types that --expert-compute cpu leaves experts of these types to the GPU path (the CPU
     kernels do not have one of them; seventy.fallbacks, which /info lists)."""
@@ -2062,10 +2058,10 @@ class MoE:
         self.disk_pending = None
 
     def _shared_side(self, x: torch.Tensor):
-        """(the shared expert's output, join) for a decode step on the GPU: with SIDE_STREAM the shared expert runs on
-        the device's side stream, beside the router and the routed experts on the current stream (in a CUDA graph two
-        branches); join(shared) makes the current stream wait for it and returns it. Else both on the current stream."""
-        if not (SIDE_STREAM and x.is_cuda):
+        """(the shared expert's output, join) for a decode step: on the GPU the shared expert runs on the device's side
+        stream, beside the router and the routed experts on the current stream (in a CUDA graph two branches);
+        join(shared) makes the current stream wait for it and returns it. On the CPU both run on the current stream."""
+        if not x.is_cuda:
             return self.shared_down(ops.silu_mul(self.shared_gate_up(x))), lambda v: v
         cur = torch.cuda.current_stream(x.device)
         side = side_stream(x.device, 3)

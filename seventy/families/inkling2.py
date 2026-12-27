@@ -5,7 +5,7 @@ architecture.
 Cache layout: each layer visit has a cache index (config.LoopSpec.visit_index: the layer in the first pass, p * 1000 +
 layer in pass p of the loop core). A local visit keeps a windowed KV cache ("local", a ring of window + 64 rows per
 state slot), FP16 on CUDA (INT8 keys and values of the local visits put errors of 1 to 1.5 nats into a few early
-positions; FP16 keeps them under 0.3 nats); SEVENTY_INKLING_LOCAL_KV=kv gives the rings the engine's KV format. A
+positions; FP16 keeps them under 0.3 nats). A
 global visit keeps a paged KV cache ("global") in the engine's KV format (INT8 by default). Every visit keeps the last
 conv_kernel - 1 inputs of its four short convolutions, oldest first, in the activation dtype: "conv_k" and "conv_v"
 [KV heads x head size, 3], "conv_attn" and "conv_mlp" [hidden, 3] (the layout of the attention ops of
@@ -506,7 +506,7 @@ class Inkling2Family(Family):
         ic = text.family_config
         lags = ic.conv_kernel - 1
         local_dtype = KV_FORMAT
-        if device_type == "cuda" and os.environ.get("SEVENTY_INKLING_LOCAL_KV", "fp16") != "kv":
+        if device_type == "cuda":
             local_dtype = "float16"
         hidden = (StateSpec("conv_attn", (ic.hidden_size, lags), ACTIVATION, "window"),
                   StateSpec("conv_mlp", (ic.hidden_size, lags), ACTIVATION, "window"))
