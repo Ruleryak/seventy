@@ -16,6 +16,7 @@ import math
 import os
 import struct
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -464,58 +465,83 @@ def test_real_peft_and_gguf_copies_match():
 
 
 def test_kernel_tables_follow_the_header():
-    """The ctypes tables of the LoRA kernels (seventy.ops.kernels) have the fields of the C typedefs of
-    csrc/seventy.h in their order, with C's sizes (8-byte pointers, 4-byte numbers): 24, 32 and 16 bytes."""
+    """The LoRA part of the kernels (seventy.ops.kernels LoraPart and its numpy record LORA_PART_DTYPE) has the fields
+    of the C typedef SeventyLoraPart of csrc/seventy.h in their order, with C's sizes (8-byte pointers, 4-byte
+    numbers): 40 bytes."""
     import ctypes
     import re
 
     from seventy.ops import kernels
 
     header = (Path(__file__).resolve().parents[1] / "csrc" / "seventy.h").read_text()
-    for kind, size in ((kernels.LoraShrinkItem, 24), (kernels.LoraExpandPart, 32), (kernels.LoraExpandItem, 16)):
-        body = re.search(rf"typedef struct Seventy{kind.__name__} {{(.*?)}}", header, re.S).group(1)
-        fields = re.findall(r"(\w+);", body)
-        assert fields == [f[0] for f in kind._fields_], kind.__name__
-        assert ctypes.sizeof(kind) == size
+    body = re.search(r"typedef struct SeventyLoraPart {(.*?)}", header, re.S).group(1)
+    fields = re.findall(r"(\w+);", body)
+    assert fields == [f[0] for f in kernels.LoraPart._fields_] == list(kernels.LORA_PART_DTYPE.names)
+    assert ctypes.sizeof(kernels.LoraPart) == kernels.LORA_PART_DTYPE.itemsize == 40
+    for name, _ in kernels.LoraPart._fields_:
+        assert getattr(kernels.LoraPart, name).offset == kernels.LORA_PART_DTYPE.fields[name][1], name
 
 
-def test_step_tables_follow_mixes_and_sources():
-    """A fused q/k/v Linear with two adapters (one on q and v, one on k), three mixes and rows without adapters: the
-    tables give each row x W^T plus the weighted terms of its own mix, placed at each source's columns; rows of a mix
-    form one range in row order; parts take u columns in stack order, then row_map order."""
+def test_slot_blocks_and_step_tables_follow_mixes_and_sources():
+    """Two Linears (a fused q/k/v and an o_proj) and two adapters: a slot block gives each Linear's region the parts of
+    each adapter in stack order, then source order, with consecutive u columns and the weighted scales, and heads
+    (parts, rank groups); the FP64 model of the tables (lora_mix.reference) adds each row's own mix's terms at each
+    source's columns. The step table holds the rows of each slot in row order, slots in order."""
     from seventy import lora_mix
 
-    row_map = [("model.layers.0.self_attn.q_proj", 0, 24, 0), ("model.layers.0.self_attn.k_proj", 0, 8, 24),
-               ("model.layers.0.self_attn.v_proj", 0, 8, 32)]
+    qkv = [("model.layers.0.self_attn.q_proj", 0, 24, 0), ("model.layers.0.self_attn.k_proj", 0, 8, 24),
+           ("model.layers.0.self_attn.v_proj", 0, 8, 32)]
+    o = [("model.layers.0.self_attn.o_proj", 0, 16, 0)]
 
-    def term(module, r, n, seed):
-        return lora.Term(f"layers.0.self_attn.{module}", "linear", "", rnd(r, 16, seed=seed), rnd(n, r, seed=seed + 1),
+    def term(module, r, n, k, seed):
+        return lora.Term(f"layers.0.self_attn.{module}", "linear", "", rnd(r, k, seed=seed), rnd(n, r, seed=seed + 1),
                          0.5 * seed)
 
-    adapters = {"A": {t.module: t for t in (term("q_proj", 4, 24, 1), term("v_proj", 3, 8, 3))},
-                "B": {t.module: t for t in (term("k_proj", 5, 8, 5),)}}
-    parts_of = {k: lora_mix.linear_parts(row_map, None, v, "model.", "cpu") for k, v in adapters.items()}
+    adapters = {"A": {t.module: t for t in (term("q_proj", 4, 24, 16, 1), term("v_proj", 3, 8, 16, 3),
+                                            term("o_proj", 2, 16, 12, 7))},
+                "B": {t.module: t for t in (term("k_proj", 5, 8, 16, 5),)}}
+    layout = lora_mix.SlotLayout([SimpleNamespace(row_map=qkv), SimpleNamespace(row_map=o)])
+    assert [(s.index, s.offset, s.capacity) for s in layout.sites] == [(0, 0, 24), (1, 24, 8)] and layout.stride == 32
+    by_site = {k: {s.index: lora_mix.linear_parts(s.linear, v, "model.", "cpu") for s in layout.sites}
+               for k, v in adapters.items()}
     mixes = {0: [("A", 1.0)], 1: [("A", 0.5), ("B", 2.0)], 2: [("B", 1.0)]}
-    row_mix = [1, None, 0, 1, 2, 0, None]
-    t = lora_mix.step_tables(row_mix, mixes, parts_of)
-    assert t.rows == [2, 5, 0, 3, 4] and t.max_rows == 2 and t.max_rank == 5
-    assert [(i.row_begin, i.row_end) for i in t.items] == [(0, 2), (2, 4), (4, 5)]
-    assert [p.u_col for p in t.parts] == [0, 4, 7, 11, 14, 19] and t.u_cols == 24
-    assert [p.y_col for p in t.parts] == [0, 32, 0, 32, 24, 24]
-    assert [p.scale for p in t.parts] == [0.5, 1.5, 0.25, 0.75, 5.0, 2.5]
-    x, y0 = rnd(7, 16, seed=9), rnd(7, 40, seed=10)
-    by_a = {p.a.data_ptr(): p for ps in parts_of.values() for p in ps}
-    by_b = {p.b_rows.data_ptr(): p.b_rows for ps in parts_of.values() for p in ps}
-    got = lora_mix.tables_reference(x, y0, t, by_a, by_b)
-    offsets = {"q_proj": 0, "k_proj": 24, "v_proj": 32}
-    for r, m in enumerate(row_mix):
-        want = y0[r].double().clone()
-        for key, w in mixes.get(m, []) if m is not None else []:
+    blocks = {s: layout.block([(by_site[k], w) for k, w in m]) for s, m in mixes.items()}
+    parts, heads, widest = blocks[1]
+    assert widest == 12 and heads.tolist() == [[3, 3], [1, 1]]
+    assert parts["u_col"][:3].tolist() == [0, 4, 7] and parts["u_col"][24] == 0
+    assert parts["scale"][:3].tolist() == [0.25, 0.75, 5.0] and parts["scale"][24] == 1.75
+    assert parts["y_col"][:3].tolist() == [0, 32, 24] and parts["rank"][3:24].tolist() == [0] * 21
+    all_parts = np.concatenate([blocks[s][0] for s in range(3)])
+    all_heads = np.concatenate([blocks[s][1] for s in range(3)])
+    row_slots = [1, -1, 0, 1, 2, 0, -1]
+    entries, rows = lora_mix.step_entries(row_slots, 4)
+    assert entries.tolist() == [[0, 0, 2, 0], [1, 2, 4, 0], [2, 4, 5, 0], [0, 0, 0, 0]]
+    assert rows[:5].tolist() == [2, 5, 0, 3, 4]
+    x1, x2 = rnd(7, 16, seed=9).half(), rnd(7, 12, seed=11).half()
+    y1, y2 = rnd(7, 40, seed=10).half(), rnd(7, 16, seed=12)
+    tensors = {}
+    for ps_by in by_site.values():
+        for ps in ps_by.values():
+            for p in ps:
+                tensors[p.a.data_ptr()], tensors[p.b_rows.data_ptr()] = p.a, p.b_rows
+    got1 = lora_mix.reference(x1, y1, all_parts, all_heads, layout.sites[0], 2, 32, entries, rows, tensors)
+    got2 = lora_mix.reference(x2, y2, all_parts, all_heads, layout.sites[1], 2, 32, entries, rows, tensors)
+    offsets = {"q_proj": 0, "k_proj": 24, "v_proj": 32, "o_proj": 0}
+    for r, m in enumerate(row_slots):
+        want1, want2 = y1[r].double().clone(), y2[r].double().clone()
+        for key, w in mixes.get(m, []):
             for name, tm in adapters[key].items():
-                o = offsets[name.rsplit(".", 1)[1]]
+                short = name.rsplit(".", 1)[1]
+                x, want = (x2, want2) if short == "o_proj" else (x1, want1)
+                o0 = offsets[short]
                 a16, b16 = tm.a.half().double(), tm.b.half().double()
-                want[o:o + tm.b.shape[0]] += w * tm.scale * ((x[r].double() @ a16.T) @ b16.T)
-        assert torch.allclose(got[r], want, atol=1e-9), r
+                want[o0:o0 + tm.b.shape[0]] += w * tm.scale * ((x[r].double() @ a16.T) @ b16.T)
+        assert torch.allclose(got1[r], want1, atol=1e-9), r
+        assert torch.allclose(got2[r], want2, atol=1e-9), r
+    with pytest.raises(ValueError, match="at most 8 adapters"):
+        layout.block([(by_site["A"], 1.0)] * 9)
+    with pytest.raises(ValueError, match="at most 2 fit"):
+        lora_mix.step_entries([0, 1, 2], 2)
 
 
 def test_linear_parts_follow_tensor_parallel_shards():
@@ -525,13 +551,15 @@ def test_linear_parts_follow_tensor_parallel_shards():
 
     t = lora.Term("layers.1.mlp.down_proj", "linear", "", rnd(4, 32), rnd(16, 4, seed=1), 2.0)
     terms = {t.module: t}
-    rows = lora_mix.linear_parts([("layers.1.mlp.down_proj", 8, 16, 0)], None, terms, "", "cpu")[0]
+    rows = lora_mix.linear_parts(SimpleNamespace(row_map=[("layers.1.mlp.down_proj", 8, 16, 0)]), terms, "",
+                                 "cpu")[0]
     assert torch.equal(rows.b_rows[:, :4].float(), t.b[8:16].half().float()) and rows.n == 8
     x = rnd(3, 32, seed=2)
     whole = (x.double() @ t.a.half().double().T) @ t.b.half().double().T
     halves = 0
     for c0, c1 in ((0, 16), (16, 32)):
-        p = lora_mix.linear_parts([("layers.1.mlp.down_proj", 0, 16, 0)], (c0, c1), terms, "", "cpu")[0]
+        lin = SimpleNamespace(row_map=[("layers.1.mlp.down_proj", 0, 16, 0)], cols=(c0, c1))
+        p = lora_mix.linear_parts(lin, terms, "", "cpu")[0]
         halves = halves + (x[:, c0:c1].double() @ p.a.double().T) @ p.b_rows[:, :4].double().T
     assert torch.allclose(halves, whole, atol=1e-9)
 
@@ -554,3 +582,23 @@ def test_prefix_cache_key_folds_the_adapter_stack():
     assert len({key(stack=[("aa", 1.0), ("bb", 0.5)])[0], key(stack=[("bb", 0.5), ("aa", 1.0)])[0],
                 key(stack=[("aa", 1.0), ("bb", 0.25)])[0], one[0], key("s", [("aa", 1.0)])[0]}) == 5
     assert lora_mix.stack_key([]) == ""
+
+
+def test_linear_parts_follow_tiled_columns_and_find_linears():
+    """A GGUF Gated DeltaNet output projection with tile-major input columns (Linear.tiled) takes A's columns in that
+    order, as the loop adapters do; find_linears reaches Linears through attributes and lists once each."""
+    from seventy import lora_mix
+    from seventy.model.layers import Linear
+    from seventy.model.loop import tiled_columns
+
+    t = lora.Term("layers.0.linear_attn.out_proj", "linear", "", rnd(2, 24), rnd(8, 2, seed=1), 1.0)
+    lin = SimpleNamespace(row_map=[("layers.0.linear_attn.out_proj", 0, 8, 0)], tiled=(3, 2, 4))
+    p = lora_mix.linear_parts(lin, {t.module: t}, "", "cpu")[0]
+    assert torch.equal(p.a.float(), t.a[:, tiled_columns(3, 2, 4)].half().float())
+    a, b = object.__new__(Linear), object.__new__(Linear)
+    node = type("Node", (), {"__module__": "seventy.model.test"})
+    holder, layer, mixer = node(), node(), node()
+    mixer.in_proj, mixer.again, mixer.scale = a, a, rnd(3)
+    layer.mixer = mixer
+    holder.layers = [layer, {"mlp": b}]
+    assert lora_mix.find_linears(holder) == [a, b]

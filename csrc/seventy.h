@@ -886,22 +886,17 @@ SEVENTY_API int seventy_lora_add_lanes(void *y, int64_t y_ld, const void *u, int
                                        int rows, cudaStream_t stream);
 
 /*
- * Tables of the multi-adapter LoRA products (csrc/lora.cu), in device memory. A shrink item: one adapter part (or one
- * routed expert of it) for the rows row_begin .. row_end - 1 of the row lists: a FP16 [rank, k] (rank 1 to 256), its
- * ranks at u columns u_col ... An expand part: b FP16 [n, ld] with ld = rank rounded up to a multiple of 4 (8-byte
- * aligned rows, the extra ranks zero), its sums from u columns u_col .. times scale into y columns y_col ..
- * y_col + n - 1 (y_col and n even). An expand item: the parts part_begin .. part_end - 1 (added in
- * that order) for the rows row_begin .. row_end - 1 of dst. 24, 32 and 16 bytes.
+ * A part of the multi-adapter LoRA products (csrc/lora.cu), in device memory, 40 bytes: a FP16 [rank, k] (k: the
+ * launch's input width; for gather: the vocabulary; 8-byte aligned), b FP16 [n, ld] with ld = rank rounded up to a
+ * multiple of 4 (the extra ranks zero), rank 1 to 256, scale; the shrink writes u columns u_col .., the expand adds
+ * scale times the sums into y columns y_col .. y_col + n - 1 (y_col and n even).
+ * Tables of a launch: parts[index * parts_stride + p] for p < heads[index * heads_stride].x, heads int2 {parts, rank
+ * groups (the sum of ceil(rank / 8) over the parts, at most 256)}; the step table steps (int4 per entry, at most 64:
+ * table index, first, end, unused) gives each mix its rows first .. end - 1 of the row lists src (rows of x) and dst
+ * (rows of u and y). blocks: the fixed grid (each block takes every blocks-th unit of the step).
  */
-typedef struct SeventyLoraShrinkItem {
+typedef struct SeventyLoraPart {
   const void *a;
-  int32_t rank;
-  int32_t u_col;
-  int32_t row_begin;
-  int32_t row_end;
-} SeventyLoraShrinkItem;
-
-typedef struct SeventyLoraExpandPart {
   const void *b;
   float scale;
   int32_t rank;
@@ -909,45 +904,40 @@ typedef struct SeventyLoraExpandPart {
   int32_t y_col;
   int32_t n;
   int32_t reserved;
-} SeventyLoraExpandPart;
-
-typedef struct SeventyLoraExpandItem {
-  int32_t part_begin;
-  int32_t part_end;
-  int32_t row_begin;
-  int32_t row_end;
-} SeventyLoraExpandItem;
+} SeventyLoraPart;
 
 /*
- * u[dst[t], u_col + j] = sum_k x[src[t], k] a[j, k] in FP32 for the n_items shrink items (csrc/lora.cu): FP16 x
- * (8-byte aligned, x_ld and k multiples of 4), FP32 u [.., u_ld]; max_rows: the most rows of an item, max_rank: the
- * highest rank. Sums over k in chunks of 1024 values, added in chunk order: bit-identical for each row whatever the
- * other rows and the form. ws: NULL, or FP32 [chunks][ws_rows][u_ld] for the split form (one block per chunk, for
- * few rows) with tickets: int32 [n_items][ceil(max_rows / 8)][32], zero before the first launch (the last block of
- * each item, row tile and rank group adds the chunk sums and sets its ticket back to 0). One launch either way. Rows of different items must not
- * share u columns of one dst row.
+ * u[dst[t], u_col + j] = sum_k x[src[t], k] a[j, k] in FP32 for the parts of each step entry (csrc/lora.cu): x FP16
+ * [.., x_ld] (x_ld and k multiples of 4), FP32 u [.., u_ld]. Sums over k in chunks of 1024 values, added in chunk
+ * order: bit-identical for each row whatever the other rows, the grid and the form. ws: NULL (one block per unit), or
+ * FP32 [ceil(k / 1024)][ws_rows][u_ld] for the split form (grid: chunks x blocks; at most 64 rows per entry) with
+ * tickets: int32 [64][8][256], zero before the first launch (the last block of each unit adds the chunk sums and sets
+ * its ticket back to 0). The parts of an entry must not share u columns.
  */
-SEVENTY_API int seventy_lora_shrink(const void *x, int64_t x_ld, int k, const void *items, int n_items,
-                                    const int *src, const int *dst, int max_rows, int max_rank, void *u, int64_t u_ld,
-                                    void *ws, int64_t ws_rows, int *tickets, cudaStream_t stream);
+SEVENTY_API int seventy_lora_shrink(const void *parts, int64_t parts_stride, const void *heads, int64_t heads_stride,
+                                    const void *steps, int n_steps, const int *src, const int *dst, const void *x,
+                                    int64_t x_ld, int k, void *u, int64_t u_ld, void *ws, int64_t ws_rows,
+                                    int *tickets, int blocks, cudaStream_t stream);
 
 /*
- * y[dst[t], y_col + c] += w * sum_p scale_p sum_j u[dst[t], u_col_p + j] b_p[c, j] for the n_items expand items over
- * columns 0 .. n_cols - 1 (csrc/lora.cu): tensor cores with u split into two FP16 halves per row (FP32-level accuracy),
- * FP32 sums, FP16 y (y_fp32 0, one rounding) or FP32 y (y_fp32 1); w is
- * row_weight[dst[t]] or 1 without row_weight; max_rows: the most rows of an item (it sets the row tiles of the grid;
- * every grid gives the same bits). Two items must not hold the same dst row for one column.
+ * y[dst[t], y_col + c] += w * sum_p scale_p sum_j u[dst[t], u_col_p + j] b_p[c, j] for the parts of each step entry
+ * (csrc/lora.cu): tensor cores with u split into two FP16 halves per row (FP32-level accuracy), FP32 sums, one rounding
+ * into FP16 y or one add into FP32 y (y_fp32 1); y row stride y_ld even; w is row_weight[dst row], or 1 when
+ * row_weight is NULL. cols: the width of y that parts reach (it sets the grid with blocks; every grid gives the same
+ * bits).
  */
-SEVENTY_API int seventy_lora_expand(void *y, int64_t y_ld, int y_fp32, const void *u, int64_t u_ld,
-                                    const void *parts, const void *items, int n_items, int n_cols, int max_rows,
-                                    const int *dst, const float *row_weight, cudaStream_t stream);
+SEVENTY_API int seventy_lora_expand(const void *parts, int64_t parts_stride, const void *heads, int64_t heads_stride,
+                                    const void *steps, int n_steps, const int *dst, const void *u, int64_t u_ld,
+                                    void *y, int64_t y_ld, int y_fp32, const float *row_weight, int cols, int blocks,
+                                    cudaStream_t stream);
 
 /*
- * u[dst[t], u_col + j] = a[j, tokens[src[t]]] for the shrink items of an embedding adapter (a FP16 [rank, vocab];
- * csrc/lora.cu); a token outside 0 .. vocab - 1 gives 0.
+ * u[dst[t], u_col + j] = a[j, tokens[src[t]]] for the parts of each step entry of an embedding adapter (a FP16 [rank,
+ * vocab]; csrc/lora.cu); a token outside 0 .. vocab - 1 gives 0.
  */
-SEVENTY_API int seventy_lora_gather(const void *items, int n_items, int vocab, const int *tokens, const int *src,
-                                    const int *dst, void *u, int64_t u_ld, cudaStream_t stream);
+SEVENTY_API int seventy_lora_gather(const void *parts, int64_t parts_stride, const void *heads, int64_t heads_stride,
+                                    const void *steps, int n_steps, const int *tokens, const int *src, const int *dst,
+                                    int vocab, void *u, int64_t u_ld, int blocks, cudaStream_t stream);
 
 /*
  * Routed experts in GGUF block formats (csrc/gguf.cu; type: the GGML type id: Q4_0 2, Q4_1 3, Q5_0 6, Q5_1 7,

@@ -1,20 +1,25 @@
-"""The LoRA kernels (csrc/lora.cu) against FP64 references: shrink (both launch forms), expand into FP16 and FP32
-outputs with stacks of parts, the embedding gather, and routed experts through row maps. A row's result is
-bit-identical whatever the other rows of the launch and whichever launch form runs. Every output and workspace is
+"""The LoRA kernels (csrc/lora.cu) against FP64 references: shrink (both launch forms, several grids), expand into FP16
+and FP32 outputs with stacks of parts, the embedding gather, routed experts through row maps, and slot tables built by
+seventy.lora_mix replayed in a CUDA graph while the step table, the rows and a slot change. A row's result is
+bit-identical whatever the other rows of the launch and whichever launch form or grid runs. Every u and workspace is
 filled with NaN before each launch, so a value that a launch does not write shows."""
 
 from __future__ import annotations
 
 import math
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
+from seventy import lora, lora_mix
 from seventy.ops import kernels
 
 pytestmark = pytest.mark.gpu
 
 DEV = "cuda"
+U_LD = lora_mix.LORA_U_COLS
 
 
 def gen(seed: int) -> torch.Generator:
@@ -25,68 +30,100 @@ def half(*shape: int, seed: int, scale: float = 1.0) -> torch.Tensor:
     return (torch.randn(*shape, generator=gen(seed), device=DEV) * scale).half()
 
 
-def shrink(x, adapters, rows, k, u_cols, split, max_rows=None):
-    """Run lora_shrink for items [(a, rows of the item)] with the given row lists; u and ws start as NaN."""
-    src = torch.tensor([r for _, rs in adapters for r in rs], dtype=torch.int32, device=DEV)
-    items, pos = [], 0
-    for (a, rs), col in zip(adapters, u_cols):
-        items.append(kernels.LoraShrinkItem(a.data_ptr(), a.shape[0], col, pos, pos + len(rs)))
-        pos += len(rs)
-    table = kernels.lora_table(items, DEV)
-    u = torch.full((rows, max(c + a.shape[0] for (a, _), c in zip(adapters, u_cols))), math.nan, device=DEV)
+def tables(slots: dict[int, list[tuple]], stride: int = 8):
+    """Device tables of one projection: {index: [(a, b_rows, scale, rank, u_col, y_col, n)]} -> (parts, heads)."""
+    n_index = max(slots) + 1
+    parts = np.zeros(n_index * stride, dtype=kernels.LORA_PART_DTYPE)
+    heads = np.zeros((n_index, 2), dtype=np.int32)
+    for i, ps in slots.items():
+        for j, (a, b, s, r, uc, yc, n) in enumerate(ps):
+            parts[i * stride + j] = (0 if a is None else a.data_ptr(), 0 if b is None else b.data_ptr(), s, r, uc,
+                                     yc, n, 0)
+        heads[i] = (len(ps), sum((p[3] + 7) // 8 for p in ps))
+    return (torch.from_numpy(parts.view(np.uint8)).to(DEV), torch.from_numpy(heads.reshape(-1)).to(DEV))
+
+
+def step(row_index: list[int], capacity: int = 64):
+    """(entries, rows, n) on the GPU for rows whose row t uses table index row_index[t] (-1: none)."""
+    entries, rows = lora_mix.step_entries(row_index, capacity)
+    n = len({i for i in row_index if i >= 0})
+    return torch.from_numpy(entries).to(DEV), torch.from_numpy(rows).to(DEV), n
+
+
+def shrink(x, tabs, row_index, split, blocks, stride=8, src=None):
+    """lora_shrink into a NaN u [rows, U_LD]; the split form (NaN workspace) runs twice: its tickets must return to
+    0."""
+    parts, heads = tabs
+    entries, rows, n = step(row_index)
+    u = torch.full((len(row_index), U_LD), math.nan, device=DEV)
     ws = tickets = None
     if split:
-        ws = torch.full((-(-k // kernels.LORA_CHUNK), rows, u.shape[1]), math.nan, device=DEV)
-        tickets = kernels.lora_tickets(len(items), max_rows or max(len(rs) for _, rs in adapters), DEV)
+        ws = torch.full((-(-x.shape[1] // kernels.LORA_CHUNK), len(row_index), U_LD), math.nan, device=DEV)
+        tickets = kernels.lora_tickets(DEV)
     for _ in range(2 if split else 1):
-        kernels.lora_shrink(x, table, len(items), src, src, max_rows or max(len(rs) for _, rs in adapters),
-                            max(a.shape[0] for a, _ in adapters), u, ws, tickets)
+        kernels.lora_shrink(parts, 0, stride, heads, 0, 1, entries, n, rows if src is None else src, rows, x, u,
+                            blocks, ws, tickets)
     torch.cuda.synchronize()
     if split:
         assert int(tickets.abs().sum()) == 0
     return u
 
 
-@pytest.mark.parametrize("k", [64, 1000, 5120])
+@pytest.mark.parametrize("k", [64, 1000, 5120, 17408])
 def test_shrink_matches_fp64_and_is_row_invariant(k):
-    rows = 300
+    """Six mixes of one part (ranks 1 to 256) and one of three parts (consecutive u columns), 60 rows: FP64 match;
+    split form (grids of 1, 7 and 200 blocks per chunk) and one-block-per-unit form (1, 13 and 500 blocks) give the
+    same bits; a row alone gives the bits it has in the batch."""
+    rows = 60
     x = half(rows, k, seed=1)
     ranks = [1, 8, 16, 33, 64, 256]
-    adapters = [(half(r, k, seed=10 + i, scale=0.05), list(range(i, rows, len(ranks)))) for i, r in enumerate(ranks)]
-    cols = [0] * len(ranks)
-    whole = shrink(x, adapters, rows, k, cols, split=False)
-    split = shrink(x, adapters, rows, k, cols, split=True)
-    for a, rs in adapters:
-        r = a.shape[0]
-        idx = torch.tensor(rs, device=DEV)
-        ref = x[idx].double() @ a.double().T
-        got = whole[idx, :r].double()
-        assert torch.allclose(got, ref, rtol=1e-4, atol=1e-4 * ref.abs().max().item()), (k, r)
-        assert torch.equal(whole[idx, :r], split[idx, :r]), (k, r)
-    a, rs = adapters[3]
-    alone = shrink(x, [(a, rs[:1])], rows, k, [0], split=True)
-    assert torch.equal(alone[rs[0], :a.shape[0]], whole[rs[0], :a.shape[0]])
-    alone = shrink(x, [(a, rs[5:6])], rows, k, [0], split=False, max_rows=1)
-    assert torch.equal(alone[rs[5], :a.shape[0]], whole[rs[5], :a.shape[0]])
+    a = [half(r, k, seed=10 + i, scale=0.05) for i, r in enumerate(ranks)]
+    slots = {i: [(a[i], None, 1.0, r, 0, 0, 2)] for i, r in enumerate(ranks)}
+    slots[6] = [(a[2], None, 1.0, 16, 0, 0, 2), (a[3], None, 1.0, 33, 16, 0, 2), (a[0], None, 1.0, 1, 49, 0, 2)]
+    tabs = tables(slots)
+    row_index = [t % 8 if t % 8 < 7 else -1 for t in range(rows)]
+    runs = [shrink(x, tabs, row_index, split, blocks) for split, blocks in
+            ((True, 1), (True, 7), (True, 200), (False, 1), (False, 13), (False, 500))]
+    for i, ps in slots.items():
+        idx = torch.tensor([t for t in range(rows) if row_index[t] == i], device=DEV)
+        for pa, _, _, r, uc, _, _ in ps:
+            ref = x[idx].double() @ pa.double().T
+            got = runs[0][idx, uc:uc + r]
+            assert torch.allclose(got.double(), ref, rtol=1e-4, atol=1e-4 * ref.abs().max().item()), (k, i, r)
+            for other in runs[1:]:
+                assert torch.equal(other[idx, uc:uc + r], got), (k, i, r)
+    for t in (4, 6, 13):
+        alone = [-1] * rows
+        alone[t] = row_index[t]
+        cols = sum(p[3] for p in slots[row_index[t]])
+        for split in (True, False):
+            assert torch.equal(shrink(x, tabs, alone, split, 3)[t, :cols], runs[0][t, :cols]), t
 
 
-def expand(y0, u, parts, items, dst, row_weight=None, max_rows=None):
-    y = y0.clone()
-    part_table = kernels.lora_table(parts, DEV)
-    item_table = kernels.lora_table(items, DEV)
-    kernels.lora_expand(y, u, part_table, item_table, len(items), dst, row_weight, max_rows)
-    torch.cuda.synchronize()
-    return y
+def test_shrink_many_rows_one_block_per_unit():
+    """300 rows in 6 mixes of 50 (beyond the split form's 64): FP64 match, and grids of 1 and 1000 blocks agree."""
+    rows, k = 300, 1000
+    x = half(rows, k, seed=2)
+    ranks = [1, 8, 16, 33, 64, 256]
+    a = [half(r, k, seed=30 + i, scale=0.05) for i, r in enumerate(ranks)]
+    tabs = tables({i: [(a[i], None, 1.0, r, 0, 0, 2)] for i, r in enumerate(ranks)})
+    row_index = [t % 6 for t in range(rows)]
+    one, many = shrink(x, tabs, row_index, False, 1), shrink(x, tabs, row_index, False, 1000)
+    for i, r in enumerate(ranks):
+        idx = torch.tensor(list(range(i, rows, 6)), device=DEV)
+        ref = x[idx].double() @ a[i].double().T
+        assert torch.allclose(one[idx, :r].double(), ref, rtol=1e-4, atol=1e-4 * ref.abs().max().item()), r
+        assert torch.equal(one[idx, :r], many[idx, :r]), r
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
 def test_expand_stacks_and_fused_columns(dtype):
-    """Mix 0: a stack of 3 adapters over one 96-column module; mix 1: a fused module of two sources (columns 0-63 and
-    64-95), 4 parts. Each part's scale applies to its own sum; the parts add in table order. A launch with one row
-    tile in the grid (max_rows 1) and one with three give the same bits. Rows of u near 1e20 and 1e-20 and a zero row
-    check the power-of-two row scale of the FP16 split (FP32 y: each row to 1e-5 of its own size)."""
+    """Mix 3: a stack of 3 parts over one 96-column output; mix 7: two sources (columns 0-63 and 64-95), 4 parts. Each
+    part's scale applies to its own sum; the parts add in table order. Grids of 1 and 5 blocks give the same bits, and
+    so does a row alone. Rows of u near 1e20 and 1e-20 and a zero row check the power-of-two row scale of the FP16
+    split (FP32 y: each row to 1e-5 of its own size; FP32 y also takes row weights)."""
     rows, width = 40, 96
-    u = torch.randn(rows, 200, generator=gen(2), device=DEV)
+    u = torch.randn(rows, U_LD, generator=gen(2), device=DEV)
     u[3] *= 1e20
     u[5] *= 1e-20
     u[7] = 0.0
@@ -94,46 +131,51 @@ def test_expand_stacks_and_fused_columns(dtype):
                                                                           (64, 32), (8, 64), (16, 32)])]
     spec = [(0, 0, 0.5), (16, 0, 2.0), (49, 0, 1.0), (0, 0, 1.0), (8, 64, 0.25), (72, 0, 3.0), (80, 64, 1.5)]
     rows_b = [kernels.lora_b_rows(b.T) for b in bs]
-    parts = [kernels.LoraExpandPart(rb.data_ptr(), s, b.shape[0], uc, yc, b.shape[1], 0) for b, rb, (uc, yc, s) in
-             zip(bs, rows_b, spec)]
-    mix0, mix1 = list(range(0, rows, 2)), list(range(1, rows, 2))
-    dst = torch.tensor(mix0 + mix1, dtype=torch.int32, device=DEV)
-    items = [kernels.LoraExpandItem(0, 3, 0, len(mix0)), kernels.LoraExpandItem(3, 7, len(mix0), rows)]
+    entries = [(rb, s, b.shape[0], uc, yc, b.shape[1]) for b, rb, (uc, yc, s) in zip(bs, rows_b, spec)]
+    tabs = tables({3: [(None, rb, s, r, uc, yc, n) for rb, s, r, uc, yc, n in entries[:3]],
+                   7: [(None, rb, s, r, uc, yc, n) for rb, s, r, uc, yc, n in entries[3:]]})
+    row_index = [3 if t % 2 == 0 else 7 for t in range(rows)]
     y0 = torch.randn(rows, width, generator=gen(3), device=DEV).to(dtype)
     weight = torch.rand(rows, generator=gen(4), device=DEV) if dtype == torch.float32 else None
-    y = expand(y0, u, parts, items, dst, weight)
+
+    def run(blocks, index=row_index):
+        y = y0.clone()
+        e, r, n = step(index)
+        kernels.lora_expand(*tabs[:1], 0, 8, tabs[1], 0, 1, e, n, r, u, y, blocks, weight)
+        torch.cuda.synchronize()
+        return y
+
+    y = run(5)
     ref = y0.double().clone()
-    for (b, (uc, yc, s)), owner in zip(zip(bs, spec), [mix0] * 3 + [mix1] * 4):
-        idx = torch.tensor(owner, device=DEV)
+    for (b, (uc, yc, s)), owner in zip(zip(bs, spec), [0] * 3 + [1] * 4):
+        idx = torch.tensor(list(range(owner, rows, 2)), device=DEV)
         delta = s * (u[idx, uc:uc + b.shape[0]].double() @ b.double())
         if weight is not None:
             delta = delta * weight[idx].double()[:, None]
         ref[idx, yc:yc + b.shape[1]] += delta
     tol = 2e-3 if dtype == torch.float16 else 1e-5
-    big = torch.zeros(rows, dtype=torch.bool, device=DEV)
-    big[3] = True
     if dtype == torch.float32:
         for r in range(rows):
             scale = ref[r].abs().max().item() or 1.0
             assert torch.allclose(y[r].double(), ref[r], rtol=tol, atol=tol * scale), r
     else:
-        assert torch.isinf(y[3]).any() or torch.allclose(y[3].double(), ref[3], rtol=tol)
-        keep = ~big
+        keep = torch.ones(rows, dtype=torch.bool, device=DEV)
+        keep[3] = False
         assert torch.allclose(y[keep].double(), ref[keep], rtol=tol, atol=tol * ref[keep].abs().max().item())
-    assert torch.equal(expand(y0, u, parts, items, dst, weight, max_rows=1), y)
-    one = expand(y0, u, parts, [kernels.LoraExpandItem(3, 7, 0, 1)], torch.tensor([mix1[7]], dtype=torch.int32,
-                                                                                   device=DEV), weight)
-    assert torch.equal(one[mix1[7]], y[mix1[7]])
+    assert torch.equal(run(1), y)
+    alone = [-1] * rows
+    alone[9] = row_index[9]
+    assert torch.equal(run(2, alone)[9], y[9])
 
 
 def test_gather_takes_the_token_columns():
     vocab, rank, rows = 1000, 12, 9
     a = half(rank, vocab, seed=5)
     tokens = torch.tensor([3, 999, 0, 17, 3, -1, 1000, 42, 7], dtype=torch.int32, device=DEV)
-    src = torch.arange(rows, dtype=torch.int32, device=DEV)
-    table = kernels.lora_table([kernels.LoraShrinkItem(a.data_ptr(), rank, 4, 0, rows)], DEV)
+    parts, heads = tables({0: [(a, None, 1.0, rank, 4, 0, 2)]})
+    e, r, n = step([0] * rows)
     u = torch.full((rows, 20), math.nan, device=DEV)
-    kernels.lora_gather(table, 1, vocab, tokens, src, src, u)
+    kernels.lora_gather(parts, 0, 8, heads, 0, 1, e, n, tokens, r, r, vocab, u, 3)
     torch.cuda.synchronize()
     for t in range(rows):
         tok = int(tokens[t])
@@ -142,30 +184,111 @@ def test_gather_takes_the_token_columns():
 
 
 def test_routed_experts_through_row_maps():
-    """Pairs (token, expert): shrink reads the token's row and writes the pair's row; each expert is one item whose A
-    is that expert's slice of the stacked tensor; expand adds the pair-weighted down delta into FP32 rows."""
+    """Pairs (token, expert): shrink reads the token's row (src) and writes the pair's row (dst); each expert is one
+    table index whose A and B are that expert's slices; expand adds the pair-weighted delta into FP32 rows."""
     experts, rank, hidden, tokens, top = 6, 4, 128, 11, 2
     a = half(experts, rank, hidden, seed=6, scale=0.05)
-    b = half(experts, rank, hidden, seed=7, scale=0.1)
+    b = half(experts, hidden, rank, seed=7, scale=0.1)
+    b_rows = [kernels.lora_b_rows(b[e]) for e in range(experts)]
     x = half(tokens, hidden, seed=8)
     ids = torch.randint(0, experts, (tokens, top), generator=torch.Generator().manual_seed(9))
-    pairs = [(t, int(ids[t, s]), t * top + s) for t in range(tokens) for s in range(top)]
-    order = sorted(pairs, key=lambda p: (p[1], p[2]))
-    src = torch.tensor([p[0] for p in order], dtype=torch.int32, device=DEV)
-    dst = torch.tensor([p[2] for p in order], dtype=torch.int32, device=DEV)
-    items, parts, eitems, b_rows, pos = [], [], [], [], 0
-    for e in range(experts):
-        n = sum(1 for p in order if p[1] == e)
-        items.append(kernels.LoraShrinkItem(a[e].data_ptr(), rank, 0, pos, pos + n))
-        b_rows.append(kernels.lora_b_rows(b[e].T))
-        parts.append(kernels.LoraExpandPart(b_rows[-1].data_ptr(), 0.5, rank, 0, 0, hidden, 0))
-        eitems.append(kernels.LoraExpandItem(e, e + 1, pos, pos + n))
-        pos += n
-    u = torch.full((tokens * top, rank), math.nan, device=DEV)
-    kernels.lora_shrink(x, kernels.lora_table(items, DEV), experts, src, dst, tokens * top, rank, u)
     weight = torch.rand(tokens * top, generator=gen(10), device=DEV)
-    y0 = torch.zeros(tokens * top, hidden, device=DEV)
-    y = expand(y0, u, parts, eitems, dst, weight)
-    for t, e, p in pairs:
-        want = 0.5 * weight[p].double() * ((x[t].double() @ a[e].double().T) @ b[e].double())
-        assert torch.allclose(y[p].double(), want, rtol=1e-4, atol=1e-5), (t, e)
+    tabs = tables({e: [(a[e], b_rows[e], 0.5, rank, 0, 0, hidden)] for e in range(experts)})
+    pair_expert = ids.reshape(-1).tolist()
+    entries, dst, n = step(pair_expert)
+    src = (dst // top).to(torch.int32)
+    u = torch.full((tokens * top, U_LD), math.nan, device=DEV)
+    kernels.lora_shrink(*tabs[:1], 0, 8, tabs[1], 0, 1, entries, n, src, dst, x, u, 5)
+    y = torch.zeros(tokens * top, hidden, device=DEV)
+    kernels.lora_expand(*tabs[:1], 0, 8, tabs[1], 0, 1, entries, n, dst, u, y, 3, weight)
+    torch.cuda.synchronize()
+    for p, e in enumerate(pair_expert):
+        ref = 0.5 * weight[p].double() * ((x[p // top].double() @ a[e].double().T) @ b[e].double().T)
+        assert torch.allclose(y[p].double(), ref, rtol=1e-4, atol=1e-5), p
+
+
+def test_slot_tables_in_a_cuda_graph():
+    """Two projections (a fused q/k/v and an o) with slot tables from lora_mix.SlotLayout: one shrink and one expand
+    per projection captured in a CUDA graph with a step table of 8 entries for 16 rows. Replays with other rows,
+    other mixes and a slot written after the capture match the FP64 model of the tables (lora_mix.reference), and a
+    replay gives the bits of the same launches run without the graph."""
+    rows, hidden = 16, 256
+    lin1 = SimpleNamespace(row_map=[("m.layers.0.q", 0, 96, 0), ("m.layers.0.k", 0, 32, 96)])
+    lin2 = SimpleNamespace(row_map=[("m.layers.0.o", 0, 48, 0)])
+    layout = lora_mix.SlotLayout([lin1, lin2])
+    g = torch.Generator().manual_seed(1)
+    spec = {"A": [("q", 16, hidden, 96, 2.0), ("o", 8, 64, 48, 1.0)], "B": [("k", 33, hidden, 32, 0.5),
+                                                                          ("q", 1, hidden, 96, 1.0)]}
+    terms = {key: {f"layers.0.{m}": lora.Term(f"layers.0.{m}", "linear", "", torch.randn(r, kk, generator=g) * 0.05,
+                                              torch.randn(n, r, generator=g) * 0.1, s) for m, r, kk, n, s in sp}
+             for key, sp in spec.items()}
+    by_site = {key: {s.index: lora_mix.linear_parts(s.linear, t, "m.", DEV) for s in layout.sites} for key, t in
+               terms.items()}
+    tensors = {}
+    for parts in by_site.values():
+        for ps in parts.values():
+            for p in ps:
+                tensors[p.a.data_ptr()], tensors[p.b_rows.data_ptr()] = p.a, p.b_rows
+    slots, n_sites, stride = 4, len(layout.sites), layout.stride
+    host_parts = np.zeros(slots * stride, dtype=kernels.LORA_PART_DTYPE)
+    host_heads = np.zeros((slots * n_sites, 2), dtype=np.int32)
+    parts_dev = torch.zeros(slots * stride * kernels.LORA_PART_DTYPE.itemsize, dtype=torch.uint8, device=DEV)
+    heads_dev = torch.zeros(slots * n_sites * 2, dtype=torch.int32, device=DEV)
+
+    def write(slot, stack):
+        p, h, _ = layout.block([(by_site[k], w) for k, w in stack])
+        host_parts[slot * stride:(slot + 1) * stride], host_heads[slot * n_sites:(slot + 1) * n_sites] = p, h
+        parts_dev.copy_(torch.from_numpy(host_parts.view(np.uint8)))
+        heads_dev.copy_(torch.from_numpy(host_heads.reshape(-1)))
+
+    x1, x2 = half(rows, hidden, seed=11), half(rows, 64, seed=12)
+    base1, base2 = half(rows, 128, seed=13), half(rows, 48, seed=14)
+    y1, y2 = base1.clone(), base2.clone()
+    entries = torch.zeros(8, 4, dtype=torch.int32, device=DEV)
+    row_list = torch.zeros(rows, dtype=torch.int32, device=DEV)
+    u = torch.full((rows, U_LD), math.nan, device=DEV)
+    ws = torch.full((1, rows, U_LD), math.nan, device=DEV)
+    tickets = kernels.lora_tickets(DEV)
+
+    def launches():
+        for site, x, y in ((layout.sites[0], x1, y1), (layout.sites[1], x2, y2)):
+            kernels.lora_shrink(parts_dev, site.offset, stride, heads_dev, site.index, n_sites, entries, 8, row_list,
+                                row_list, x, u, 64, ws, tickets)
+            kernels.lora_expand(parts_dev, site.offset, stride, heads_dev, site.index, n_sites, entries, 8,
+                                row_list, u, y, 2)
+
+    def set_step(row_slots):
+        e, r = lora_mix.step_entries(row_slots, 8)
+        entries.copy_(torch.from_numpy(e))
+        row_list.copy_(torch.from_numpy(r[:rows]))
+        y1.copy_(base1)
+        y2.copy_(base2)
+        return e, r
+
+    write(0, [("A", 1.0)])
+    set_step([-1] * rows)
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        launches()
+    torch.cuda.current_stream().wait_stream(side)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        launches()
+    for row_slots, new in (([0 if t % 3 else -1 for t in range(rows)], None),
+                           ([t % 3 - 1 for t in range(rows)], (1, [("B", 1.0), ("A", 0.5)])),
+                           ([2 if t < 5 else 1 for t in range(rows)], (2, [("B", 2.0)]))):
+        if new is not None:
+            write(*new)
+        e, r = set_step(row_slots)
+        graph.replay()
+        torch.cuda.synchronize()
+        got = (y1.clone(), y2.clone())
+        for site, x, base, y in ((layout.sites[0], x1, base1, got[0]), (layout.sites[1], x2, base2, got[1])):
+            ref = lora_mix.reference(x, base, host_parts, host_heads, site, n_sites, stride, e, r, tensors)
+            tol = 2e-3 * max(1.0, ref.abs().max().item())
+            assert torch.allclose(y.double().cpu(), ref, rtol=2e-3, atol=tol), (row_slots, site.index)
+        set_step(row_slots)
+        launches()
+        torch.cuda.synchronize()
+        assert torch.equal(y1, got[0]) and torch.equal(y2, got[1]), row_slots

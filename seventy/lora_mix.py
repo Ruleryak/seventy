@@ -1,21 +1,22 @@
 """The LoRA terms of one Linear and the tables of one step for the LoRA kernels (csrc/lora.cu).
 
 A Linear (seventy.model.layers) stacks the row ranges of its sources (row_map: checkpoint module, first row, end row,
-output offset) and may take an input column range (cols, the shard of a row-parallel layer). linear_parts gives the
-parts of one adapter on such a Linear: for each source that the adapter changes, A restricted to the input columns
-and the source's rows of B, at the source's output offset. The same function serves every tensor-parallel shard.
+output offset) and may take an input column range (cols, the shard of a row-parallel layer) or tile-major input
+columns (tiled). linear_parts gives the parts of one adapter on such a Linear: for each source that the adapter
+changes, A restricted to the Linear's input columns in its order and the source's rows of B, at the source's output
+offset. The same function serves every tensor-parallel shard. find_linears finds the Linears of a model.
 
-A mix is an ordered stack of (adapter, weight) pairs; each row of a step uses one mix. step_tables gives the shrink
-items, the expand parts and items, and the row lists of one Linear for a step: the rows of each mix (in row order)
-form one range; each mix's parts take u columns one after the other (adapters in stack order, sources in row_map
-order). The order of the parts fixes the order of every row's sums, and it depends only on the row's mix, never on
-the other rows of the step.
+A mix is an ordered stack of (adapter, weight) pairs; each row of a step uses one mix, which holds a mix slot while
+rows use it. SlotLayout gives the slot tables that the kernels read: per slot, the parts of every hooked Linear (in
+stack order, then source order: that order fixes every row's sums and depends only on the row's mix, never on the other
+rows of the step). A step writes only its step table (step_entries): the rows of each slot.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
+import numpy as np
 import torch
 
 from .ops import kernels
@@ -40,18 +41,23 @@ class LinearPart:
     scale: float
 
 
-def linear_parts(row_map: list[tuple[str, int, int, int]], cols: tuple[int, int] | None, terms: dict, prefix: str,
-                 device) -> list[LinearPart]:
-    """The parts of one adapter on a Linear with the given row_map and cols. terms maps a module name without the
-    text model's prefix (lora.Term.module) to its linear Term; prefix is the checkpoint's text prefix of the row_map
-    names. A source without a term has no part."""
+def linear_parts(linear, terms: dict, prefix: str, device) -> list[LinearPart]:
+    """The parts of one adapter on a Linear (its row_map, its input column range cols, and tiled: the tile-major input
+    columns of a GGUF Gated DeltaNet output projection, as the loop adapters read it). terms maps a module name without
+    the text model's prefix (lora.Term.module) to its linear Term; prefix is the checkpoint's text prefix of the
+    row_map names. A source without a term has no part."""
+    from .model.loop import tiled_columns
+
     out = []
-    for module, r0, r1, off in row_map:
+    cols, tiled = getattr(linear, "cols", None), getattr(linear, "tiled", None)
+    for module, r0, r1, off in linear.row_map:
         name = module[len(prefix):] if prefix and module.startswith(prefix) else module
         term = terms.get(name)
         if term is None:
             continue
         a = term.a if cols is None else term.a[:, cols[0]:cols[1]]
+        if tiled:
+            a = a[:, tiled_columns(*tiled)]
         b = term.b[r0:r1]
         out.append(LinearPart(a.to(device=device, dtype=torch.float16).contiguous(),
                               kernels.lora_b_rows(b.to(device=device, dtype=torch.float16)), term.rank, off, r1 - r0,
@@ -59,65 +65,118 @@ def linear_parts(row_map: list[tuple[str, int, int, int]], cols: tuple[int, int]
     return out
 
 
-@dataclass
-class StepTables:
-    """The host tables of one Linear for one step: shrink items, expand parts and items (ctypes entries for
-    kernels.lora_table), the row list (rows of each mix one after the other; the kernels' src and dst), the u columns
-    and the most rows and the highest rank of an item."""
+def find_linears(root) -> list:
+    """Every Linear (seventy.model.layers.Linear) reachable from a model object through its attributes, lists, tuples
+    and dicts, once each, in the order of the walk."""
+    from .model.layers import Linear
 
-    shrink: list
-    parts: list
-    items: list
-    rows: list[int]
-    u_cols: int
-    max_rows: int
-    max_rank: int
-
-
-def step_tables(row_mix: list[int | None], mixes: dict[int, list[tuple[object, float]]],
-                parts_of: dict[object, list[LinearPart]]) -> StepTables:
-    """The tables of one Linear for a step whose row t uses mix row_mix[t] (None: no adapter). mixes maps a mix id to
-    its stack [(adapter key, weight)]; parts_of maps an adapter key to its parts on this Linear (an adapter without
-    parts there adds nothing). Mixes go in id order; a mix without parts on this Linear has no item."""
-    shrink, parts, items, rows = [], [], [], []
-    u_col = max_rows = max_rank = 0
-    by_mix: dict[int, list[int]] = {}
-    for t, m in enumerate(row_mix):
-        if m is not None:
-            by_mix.setdefault(m, []).append(t)
-    for m in sorted(by_mix):
-        mix_parts = [(p, w) for key, w in mixes[m] for p in parts_of.get(key, ())]
-        if not mix_parts:
+    found, seen, stack = [], set(), [root]
+    while stack:
+        obj = stack.pop()
+        if id(obj) in seen or isinstance(obj, (torch.Tensor, str, bytes, int, float, bool)) or obj is None:
             continue
-        r0 = len(rows)
-        rows.extend(by_mix[m])
-        r1 = len(rows)
-        p0 = len(parts)
-        for p, w in mix_parts:
-            shrink.append(kernels.LoraShrinkItem(p.a.data_ptr(), p.rank, u_col, r0, r1))
-            parts.append(kernels.LoraExpandPart(p.b_rows.data_ptr(), p.scale * w, p.rank, u_col, p.y_col, p.n, 0))
-            u_col += p.rank
-            max_rank = max(max_rank, p.rank)
-        items.append(kernels.LoraExpandItem(p0, len(parts), r0, r1))
-        max_rows = max(max_rows, r1 - r0)
-    return StepTables(shrink, parts, items, rows, u_col, max_rows, max_rank)
+        seen.add(id(obj))
+        if isinstance(obj, Linear):
+            found.append(obj)
+            continue
+        if isinstance(obj, dict):
+            stack.extend(reversed(list(obj.values())))
+        elif isinstance(obj, (list, tuple)):
+            stack.extend(reversed(obj))
+        elif hasattr(obj, "__dict__") and type(obj).__module__.startswith("seventy."):
+            stack.extend(reversed(list(vars(obj).values())))
+    return found
 
 
-def tables_reference(x: torch.Tensor, y: torch.Tensor, tables: StepTables, parts_by_ptr: dict[int, LinearPart],
-                     b_by_ptr: dict[int, torch.Tensor]) -> torch.Tensor:
-    """What the kernels compute from the tables, on the CPU in FP64 (for tests): y with every item's parts added to
-    its rows. parts_by_ptr maps an A address to its part, b_by_ptr a B rows address to its tensor."""
-    out = y.double().clone()
-    u = torch.zeros(x.shape[0], max(tables.u_cols, 1), dtype=torch.float64)
-    for it in tables.shrink:
-        part = parts_by_ptr[it.a]
-        for pos in range(it.row_begin, it.row_end):
-            t = tables.rows[pos]
-            u[t, it.u_col:it.u_col + it.rank] = x[t].double() @ part.a.double().T
-    for item in tables.items:
-        for pos in range(item.row_begin, item.row_end):
-            t = tables.rows[pos]
-            for pt in tables.parts[item.part_begin:item.part_end]:
-                b = b_by_ptr[pt.b][:, :pt.rank].double()
-                out[t, pt.y_col:pt.y_col + pt.n] += pt.scale * (u[t, pt.u_col:pt.u_col + pt.rank] @ b.T)
+LORA_STACK = 8
+"""Most adapters in one stack (mix)."""
+
+LORA_U_COLS = 2048
+"""Most u columns of one mix on one Linear (the sum of the ranks of its parts there)."""
+
+
+@dataclass
+class Site:
+    """A Linear that takes LoRA parts: its index (column of the heads table), the first part entry of its region in a
+    slot block and the region's capacity (LORA_STACK x its sources)."""
+
+    linear: object
+    index: int
+    offset: int
+    capacity: int
+
+
+class SlotLayout:
+    """The layout of the slot tables of a model: one block per mix slot that holds every site's region of parts
+    (kernels.LORA_PART_DTYPE), and a heads table [slots][sites] of (parts, rank groups)."""
+
+    def __init__(self, linears: list):
+        self.sites, off = [], 0
+        for i, lin in enumerate(linears):
+            cap = LORA_STACK * len(lin.row_map)
+            self.sites.append(Site(lin, i, off, cap))
+            off += cap
+        self.stride = off
+        self.by_id = {id(s.linear): s for s in self.sites}
+
+    def block(self, stack: list[tuple[dict, float]]) -> tuple[np.ndarray, np.ndarray, int]:
+        """(parts [stride] LORA_PART_DTYPE, heads int32 [sites, 2], most u columns of a site) of the mix stack
+        [(parts by site index (LinearPart lists), weight)] in stack order: for each site the parts of each adapter in
+        stack order, then source order, with consecutive u columns. ValueError when a mix exceeds a limit."""
+        if len(stack) > LORA_STACK:
+            raise ValueError(f"a LoRA stack holds at most {LORA_STACK} adapters, not {len(stack)}")
+        parts = np.zeros(self.stride, dtype=kernels.LORA_PART_DTYPE)
+        heads = np.zeros((len(self.sites), 2), dtype=np.int32)
+        widest = 0
+        for site in self.sites:
+            n = u_col = groups = 0
+            for by_site, weight in stack:
+                for p in by_site.get(site.index, ()):
+                    parts[site.offset + n] = (p.a.data_ptr(), p.b_rows.data_ptr(), p.scale * weight, p.rank, u_col,
+                                              p.y_col, p.n, 0)
+                    n, u_col, groups = n + 1, u_col + p.rank, groups + (p.rank + 7) // 8
+            if u_col > LORA_U_COLS or groups > kernels.LORA_GROUPS:
+                raise ValueError(f"the adapters of a stack reach {u_col} ranks on one projection; at most "
+                                 f"{LORA_U_COLS} (and {kernels.LORA_GROUPS} groups of 8) fit")
+            heads[site.index] = (n, groups)
+            widest = max(widest, u_col)
+        return parts, heads, widest
+
+
+def step_entries(row_slots: list[int], capacity: int) -> tuple[np.ndarray, np.ndarray]:
+    """The step table of rows whose row t uses mix slot row_slots[t] (-1: no adapter): (entries int32 [capacity, 4]
+    of (slot, first, end, 0), in slot order, the unused ones empty; rows int32 [capacity]: the rows of each entry, in
+    row order). ValueError when the slots do not fit capacity entries."""
+    order: dict[int, list[int]] = {}
+    for t, s in enumerate(row_slots):
+        if s >= 0:
+            order.setdefault(s, []).append(t)
+    if len(order) > min(capacity, kernels.LORA_STEPS):
+        raise ValueError(f"{len(order)} mixes in one step; at most {min(capacity, kernels.LORA_STEPS)} fit")
+    entries = np.zeros((capacity, 4), dtype=np.int32)
+    rows = np.zeros(max(capacity, len(row_slots)), dtype=np.int32)
+    first = 0
+    for i, s in enumerate(sorted(order)):
+        ts = order[s]
+        rows[first:first + len(ts)] = ts
+        entries[i, :3] = (s, first, first + len(ts))
+        first += len(ts)
+    return entries, rows
+
+
+def reference(x: torch.Tensor, y: torch.Tensor, parts: np.ndarray, heads: np.ndarray, site: Site, n_sites: int,
+              stride: int, entries: np.ndarray, rows: np.ndarray, tensors: dict[int, torch.Tensor]) -> torch.Tensor:
+    """What the kernels add to y (for tests), on the CPU in FP64: y plus, for each row of each step entry, the parts of
+    the entry's slot on site in their order (parts: the slot blocks [slots x stride]; heads [slots x n_sites, 2]).
+    tensors maps each A and B address to its tensor."""
+    out = y.to("cpu", torch.float64, copy=True)
+    xd = x.to("cpu", torch.float64)
+    for slot, first, end, _ in entries:
+        count = int(heads[slot * n_sites + site.index, 0])
+        for t in rows[first:end]:
+            for p in parts[slot * stride + site.offset: slot * stride + site.offset + count]:
+                a = tensors[int(p["a"])].to("cpu", torch.float64)
+                b = tensors[int(p["b"])][:, :p["rank"]].to("cpu", torch.float64)
+                u = xd[t] @ a.T
+                out[t, p["y_col"]:p["y_col"] + p["n"]] += float(p["scale"]) * (u @ b.T)
     return out

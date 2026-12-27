@@ -7,6 +7,7 @@ import ctypes
 import math
 import os
 
+import numpy as np
 import torch
 
 from .. import fallbacks
@@ -1715,31 +1716,28 @@ LORA_CHUNK = 1024
 then in chunk order."""
 
 
-class LoraShrinkItem(ctypes.Structure):
-    """A shrink item of seventy_lora_shrink and seventy_lora_gather (SeventyLoraShrinkItem, 24 bytes): one adapter part
-    (or one routed expert of it) for rows row_begin .. row_end - 1 of the row lists; a: the address of FP16 A [rank, k]
-    (for gather [rank, vocab]); its ranks go to u columns u_col .."""
+class LoraPart(ctypes.Structure):
+    """A part of the LoRA products (SeventyLoraPart, 40 bytes): a, the address of FP16 A [rank, k]; b, the address of
+    FP16 B [n, ld] with ld = rank rounded up to a multiple of 4 (lora_b_rows); scale; the shrink writes u columns
+    u_col .., the expand adds scale times the sums into y columns y_col .. y_col + n - 1 (y_col and n even)."""
 
-    _fields_ = [("a", ctypes.c_void_p), ("rank", ctypes.c_int32), ("u_col", ctypes.c_int32),
-                ("row_begin", ctypes.c_int32), ("row_end", ctypes.c_int32)]
-
-
-class LoraExpandPart(ctypes.Structure):
-    """An expand part of seventy_lora_expand (SeventyLoraExpandPart, 32 bytes): b, the address of FP16 B [n, ld] with
-    ld = rank rounded up to a multiple of 4 (lora_b_rows); its sums from u columns u_col .. times scale go to y columns
-    y_col .. y_col + n - 1 (y_col and n even)."""
-
-    _fields_ = [("b", ctypes.c_void_p), ("scale", ctypes.c_float), ("rank", ctypes.c_int32),
+    _fields_ = [("a", ctypes.c_void_p), ("b", ctypes.c_void_p), ("scale", ctypes.c_float), ("rank", ctypes.c_int32),
                 ("u_col", ctypes.c_int32), ("y_col", ctypes.c_int32), ("n", ctypes.c_int32),
                 ("reserved", ctypes.c_int32)]
 
 
-class LoraExpandItem(ctypes.Structure):
-    """An expand item of seventy_lora_expand (SeventyLoraExpandItem, 16 bytes): parts part_begin .. part_end - 1,
-    added in that order, for rows row_begin .. row_end - 1 of dst."""
+LORA_PART_DTYPE = np.dtype([("a", "<u8"), ("b", "<u8"), ("scale", "<f4"), ("rank", "<i4"), ("u_col", "<i4"),
+                            ("y_col", "<i4"), ("n", "<i4"), ("reserved", "<i4")])
+"""LoraPart as a numpy record (host tables built without ctypes objects)."""
 
-    _fields_ = [("part_begin", ctypes.c_int32), ("part_end", ctypes.c_int32), ("row_begin", ctypes.c_int32),
-                ("row_end", ctypes.c_int32)]
+LORA_STEPS = 64
+"""Most entries of a step table (mixes of one launch)."""
+
+LORA_TILE_ROWS = 64
+"""Most rows of one step entry in the split form of lora_shrink (8 tiles of 8 rows)."""
+
+LORA_GROUPS = 256
+"""Most rank groups (the sum of ceil(rank / 8) over the parts) of one mix on one projection."""
 
 
 def lora_b_rows(b: torch.Tensor) -> torch.Tensor:
@@ -1751,84 +1749,96 @@ def lora_b_rows(b: torch.Tensor) -> torch.Tensor:
     return out
 
 
-def lora_table(entries: list, device) -> torch.Tensor:
-    """The bytes of a table of LoraShrinkItem, LoraExpandPart or LoraExpandItem entries as a uint8 tensor on device:
-    the device memory that the LoRA kernels read (a CUDA graph reads it again at each replay)."""
-    if not entries:
-        raise ValueError("lora_table: no entries")
-    kind = type(entries[0])
-    packed = (kind * len(entries))(*entries)
-    return torch.frombuffer(bytearray(bytes(packed)), dtype=torch.uint8).to(device)
+def lora_tickets(device) -> torch.Tensor:
+    """The zero ticket counters of the split form of lora_shrink (int32 [64][8][256]; the kernel sets them back to
+    0)."""
+    return torch.zeros(LORA_STEPS, LORA_TILE_ROWS // 8, LORA_GROUPS, dtype=torch.int32, device=device)
 
 
-def _rows(t: torch.Tensor, name: str) -> None:
-    if not t.is_cuda or t.dtype != torch.int32 or t.dim() != 1:
-        raise ValueError(f"lora: {name} must be an int32 CUDA vector")
+def _int32(t: torch.Tensor, name: str) -> None:
+    if not t.is_cuda or t.dtype != torch.int32 or not t.is_contiguous():
+        raise ValueError(f"lora: {name} must be a contiguous int32 CUDA tensor")
 
 
-def lora_shrink(x: torch.Tensor, items: torch.Tensor, n_items: int, src: torch.Tensor, dst: torch.Tensor,
-                max_rows: int, max_rank: int, u: torch.Tensor, ws: torch.Tensor | None = None,
-                tickets: torch.Tensor | None = None) -> None:
-    """u[dst[t], u_col + j] = sum_k x[src[t], k] A[j, k] in FP32 for the n_items shrink items of the table items
-    (lora_table): FP16 x [.., k] with k a multiple of 4, FP32 u [.., >= max_rank]. ws: None, or FP32 [chunks, ws_rows,
-    u.stride(0)] (chunks = ceil(k / LORA_CHUNK)) with tickets, int32 zero (lora_tickets(n_items, max_rows)), for the
-    split form; both forms give the same bits and take one launch."""
-    _expect(x, "x", torch.float16)
-    _rows(src, "src")
-    _rows(dst, "dst")
+def _tables(parts: torch.Tensor, heads: torch.Tensor, steps: torch.Tensor, n_steps: int) -> None:
+    if not parts.is_cuda or parts.dtype != torch.uint8:
+        raise ValueError("lora: parts must be a uint8 CUDA tensor of LoraPart entries")
+    _int32(heads, "heads")
+    _int32(steps, "steps")
+    if not 0 <= n_steps <= LORA_STEPS or steps.numel() < 4 * n_steps:
+        raise ValueError(f"lora: n_steps must be 0 to {LORA_STEPS} entries of steps (int32 x 4 each)")
+
+
+def _u(u: torch.Tensor, name: str) -> None:
     if not u.is_cuda or u.dtype != torch.float32 or u.dim() != 2 or u.stride(1) != 1:
-        raise ValueError("lora_shrink: u must be an FP32 CUDA matrix with contiguous rows")
+        raise ValueError(f"{name}: u must be an FP32 CUDA matrix with contiguous rows")
+
+
+def lora_shrink(parts: torch.Tensor, part0: int, parts_stride: int, heads: torch.Tensor, head0: int,
+                heads_stride: int, steps: torch.Tensor, n_steps: int, src: torch.Tensor, dst: torch.Tensor,
+                x: torch.Tensor, u: torch.Tensor, blocks: int, ws: torch.Tensor | None = None,
+                tickets: torch.Tensor | None = None) -> None:
+    """u[dst[t], u_col + j] = sum_k x[src[t], k] A[j, k] in FP32 for the parts of each step entry (seventy_lora_shrink):
+    the parts of table index i are entries part0 + i * parts_stride + p of parts (p < heads[head0 + i *
+    heads_stride].x), steps int32 [.., 4] (index, first, end, 0) per entry, x FP16 rows. ws: None (one block per unit,
+    grid blocks), or FP32 [chunks, rows, u.stride(0)] (chunks = ceil(k / LORA_CHUNK)) with tickets (lora_tickets) for
+    the split form (grid chunks x blocks; at most LORA_TILE_ROWS rows per entry); both forms give the same bits."""
+    _tables(parts, heads, steps, n_steps)
+    for t, name in ((src, "src"), (dst, "dst")):
+        _int32(t, name)
+    _u(u, "lora_shrink")
+    if x.dtype != torch.float16 or not x.is_cuda or x.dim() != 2 or x.stride(1) != 1 or x.shape[1] % 4 or \
+            x.stride(0) % 4:
+        raise ValueError("lora_shrink: x must be FP16 CUDA rows with a width and row stride divisible by 4")
     ws_ptr, ws_rows = None, 0
     if ws is not None:
         chunks = -(-x.shape[1] // LORA_CHUNK)
         if ws.dtype != torch.float32 or ws.dim() != 3 or ws.shape[0] < chunks or ws.shape[2] != u.stride(0) or \
                 not ws.is_contiguous():
             raise ValueError("lora_shrink: ws must be a contiguous FP32 [chunks, rows, u row stride] tensor")
-        if tickets is None or tickets.dtype != torch.int32 or tickets.numel() < 32 * n_items * -(-max_rows // 8):
-            raise ValueError("lora_shrink: the split form needs int32 tickets (lora_tickets(n_items, max_rows))")
+        if tickets is None or tickets.dtype != torch.int32 or tickets.numel() < LORA_STEPS * LORA_TILE_ROWS // 8 * \
+                LORA_GROUPS:
+            raise ValueError("lora_shrink: the split form needs int32 tickets (lora_tickets)")
         ws_ptr, ws_rows = ws.data_ptr(), ws.shape[1]
-    check("lora_shrink", lib().seventy_lora_shrink(x.data_ptr(), x.stride(0), x.shape[1], items.data_ptr(), n_items,
-                                                   src.data_ptr(), dst.data_ptr(), max_rows, max_rank, u.data_ptr(),
-                                                   u.stride(0), ws_ptr, ws_rows,
-                                                   None if tickets is None else tickets.data_ptr(), _stream(x)))
+    check("lora_shrink", lib().seventy_lora_shrink(
+        parts.data_ptr() + 40 * part0, parts_stride, heads.data_ptr() + 8 * head0, heads_stride, steps.data_ptr(),
+        n_steps, src.data_ptr(), dst.data_ptr(), x.data_ptr(), x.stride(0), x.shape[1], u.data_ptr(), u.stride(0),
+        ws_ptr, ws_rows, None if tickets is None else tickets.data_ptr(), blocks, _stream(u)))
 
 
-def lora_tickets(n_items: int, max_rows: int, device) -> torch.Tensor:
-    """The zero ticket counters of the split form of lora_shrink for n_items items of up to max_rows rows (the kernel
-    sets them back to 0)."""
-    return torch.zeros(n_items, -(-max_rows // 8), 32, dtype=torch.int32, device=device)
-
-
-def lora_expand(y: torch.Tensor, u: torch.Tensor, parts: torch.Tensor, items: torch.Tensor, n_items: int,
-                dst: torch.Tensor, row_weight: torch.Tensor | None = None, max_rows: int | None = None) -> None:
-    """y[dst[t], y_col + c] += w * sum_p scale_p (u[dst[t], u_col_p ..] B_p) for the n_items expand items of the
-    table items (lora_table) and their parts: FP16 or FP32 y with contiguous rows, FP32 u; w = row_weight[dst[t]] (FP32)
-    or 1. max_rows: the most rows of an item (default: all of dst); it sets the row tiles of the grid, every grid gives
-    the same bits."""
-    if not y.is_cuda or y.dtype not in (torch.float16, torch.float32) or y.dim() != 2 or y.stride(1) != 1:
-        raise ValueError("lora_expand: y must be an FP16 or FP32 CUDA matrix with contiguous rows")
-    if not u.is_cuda or u.dtype != torch.float32 or u.dim() != 2 or u.stride(1) != 1:
-        raise ValueError("lora_expand: u must be an FP32 CUDA matrix with contiguous rows")
-    _rows(dst, "dst")
+def lora_expand(parts: torch.Tensor, part0: int, parts_stride: int, heads: torch.Tensor, head0: int,
+                heads_stride: int, steps: torch.Tensor, n_steps: int, dst: torch.Tensor, u: torch.Tensor,
+                y: torch.Tensor, blocks: int, row_weight: torch.Tensor | None = None) -> None:
+    """y[dst[t], y_col + c] += w * sum_p scale_p (u[dst[t], u_col_p ..] B_p^T) for the parts of each step entry
+    (seventy_lora_expand; tables as lora_shrink), y FP16 or FP32 rows, w = row_weight[dst[t]] (FP32) or 1; the grid
+    is ceil(y width / 128) x blocks, and every grid gives the same bits."""
+    _tables(parts, heads, steps, n_steps)
+    _int32(dst, "dst")
+    _u(u, "lora_expand")
+    if y.dtype not in (torch.float16, torch.float32) or not y.is_cuda or y.dim() != 2 or y.stride(1) != 1 or \
+            y.stride(0) % 2:
+        raise ValueError("lora_expand: y must be FP16 or FP32 CUDA rows with an even row stride")
     if row_weight is not None and (row_weight.dtype != torch.float32 or not row_weight.is_cuda):
         raise ValueError("lora_expand: row_weight must be an FP32 CUDA vector")
-    check("lora_expand", lib().seventy_lora_expand(y.data_ptr(), y.stride(0), int(y.dtype == torch.float32),
-                                                   u.data_ptr(), u.stride(0), parts.data_ptr(), items.data_ptr(),
-                                                   n_items, y.shape[1], dst.shape[0] if max_rows is None else max_rows,
-                                                   dst.data_ptr(),
-                                                   None if row_weight is None else row_weight.data_ptr(), _stream(y)))
+    check("lora_expand", lib().seventy_lora_expand(
+        parts.data_ptr() + 40 * part0, parts_stride, heads.data_ptr() + 8 * head0, heads_stride, steps.data_ptr(),
+        n_steps, dst.data_ptr(), u.data_ptr(), u.stride(0), y.data_ptr(), y.stride(0), int(y.dtype == torch.float32),
+        None if row_weight is None else row_weight.data_ptr(), y.shape[1], blocks, _stream(u)))
 
 
-def lora_gather(items: torch.Tensor, n_items: int, vocab: int, tokens: torch.Tensor, src: torch.Tensor,
-                dst: torch.Tensor, u: torch.Tensor) -> None:
-    """u[dst[t], u_col + j] = A[j, tokens[src[t]]] for the n_items shrink items of an embedding adapter (A FP16
-    [rank, vocab]); then lora_expand adds B."""
+def lora_gather(parts: torch.Tensor, part0: int, parts_stride: int, heads: torch.Tensor, head0: int,
+                heads_stride: int, steps: torch.Tensor, n_steps: int, tokens: torch.Tensor, src: torch.Tensor,
+                dst: torch.Tensor, vocab: int, u: torch.Tensor, blocks: int) -> None:
+    """u[dst[t], u_col + j] = A[j, tokens[src[t]]] for the parts of each step entry of an embedding adapter (A FP16
+    [rank, vocab]; seventy_lora_gather; tables as lora_shrink); then lora_expand adds B."""
+    _tables(parts, heads, steps, n_steps)
     for t, name in ((tokens, "tokens"), (src, "src"), (dst, "dst")):
-        _rows(t, name)
-    if not u.is_cuda or u.dtype != torch.float32 or u.dim() != 2 or u.stride(1) != 1:
-        raise ValueError("lora_gather: u must be an FP32 CUDA matrix with contiguous rows")
-    check("lora_gather", lib().seventy_lora_gather(items.data_ptr(), n_items, vocab, tokens.data_ptr(), src.data_ptr(),
-                                                   dst.data_ptr(), u.data_ptr(), u.stride(0), _stream(u)))
+        _int32(t, name)
+    _u(u, "lora_gather")
+    check("lora_gather", lib().seventy_lora_gather(
+        parts.data_ptr() + 40 * part0, parts_stride, heads.data_ptr() + 8 * head0, heads_stride, steps.data_ptr(),
+        n_steps, tokens.data_ptr(), src.data_ptr(), dst.data_ptr(), vocab, u.data_ptr(), u.stride(0), blocks,
+        _stream(u)))
 
 
 def silu_mul(gate_up: torch.Tensor) -> torch.Tensor:
