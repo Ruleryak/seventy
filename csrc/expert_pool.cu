@@ -1161,7 +1161,7 @@ __global__ void __launch_bounds__(kPoolThreads) pool_rows_kernel(
 #undef SEVENTY_POOL_SLOT
 }
 
-/* The arguments of the pool kernels' launch for one projection (seventy_expert_pool_rows2). */
+/* The arguments of the pool kernels' launch for one projection (seventy_expert_pool_rows). */
 struct RowsArgs {
   void *out;
   const half *x;
