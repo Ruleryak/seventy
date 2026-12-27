@@ -1,8 +1,8 @@
-"""bench/sweep.py never leaves out a cell in silence: a cell that does not fit in the KV cache, a cell with more
-streams than the server runs at once, a context length longer than the server's context length and runs without a
-total are listed under "omitted" with the cell, the charts that miss it and the reason, and the sweep then exits with
-EXIT_OMITTED. bench/report.py writes them under the charts and into the README tables. The server, the prompts and
-the requests are stubs; no GPU."""
+"""bench/sweep.py never leaves out a cell in silence: a cell that does not fit in the KV cache, a cell with more streams
+than the server runs at once, a context length longer than the server's context length and runs without a total are
+listed under "omitted" with the cell, the charts that miss it and the reason, and the sweep then exits with
+EXIT_OMITTED. bench/report.py writes them under the charts; the README tables have no row for them. The server, the
+prompts and the requests are stubs; no GPU."""
 
 import importlib.util
 import json
@@ -137,21 +137,31 @@ def test_the_charts_and_tables_name_each_cell_left_out():
         assert "Not measured: 8 streams at 256K (needs 2.06M KV tokens, the server has 1.96M)" in svg
     assert "Not measured:" not in report.chart("prefill", RUN, None, "light", 880, 340, True)
     block = report.readme_block(RUN)
-    assert "|" not in block and "need more KV cache" not in block and "speed-flash-next-total-light.svg" in block
+    assert "speed-flash-next-total-light.svg" in block and "| 256,000 | 4 |" in block
+    assert "| 256,000 | 8 |" not in block and "Not measured" not in block and "need more KV cache" not in block
 
 
-def test_the_readme_block_has_charts_and_no_tables_or_figures():
+def test_the_readme_block_has_charts_and_collapsed_tables():
     """--markdown prints the README block as the README holds it: the summary names the model, its build and its
-    drafter kind; each chart kind is a light and dark picture; no per-context table and no figure."""
+    drafter kind; each chart kind is a light and dark picture; under the charts, a collapsed section holds the decode
+    table and the prefill table with the mean of the runs of each cell, as the charts show it."""
     report = _load("report")
-    run = dict(RUN, key="qwen4-35b-a3b", setup=dict(RUN["setup"], drafter="RadixArk/Qwen4-35B-A3B-Dflash2"))
+    run = dict(RUN, key="qwen4-35b-a3b", setup=dict(RUN["setup"], drafter="RadixArk/Qwen4-35B-A3B-Dflash2"),
+               decode=[dict(c, per_stream=[50.0, 70.0], total=[50.0 * c["streams"], None]) for c in RUN["decode"]],
+               prefill=[{"context": 2000, "tokens_per_s": [4000, 6000]}, {"context": 256000, "tokens_per_s": [3000]}])
     block = report.readme_block(run)
-    assert block.splitlines()[:2] == ["<details>", "<summary><b>Qwen4-35B-A3B</b> (NVFP4, DFlash2)</summary>"]
+    lines = block.splitlines()
+    assert lines[:2] == ["<details>", "<summary><b>Qwen4-35B-A3B</b> (NVFP4, DFlash2)</summary>"]
     assert block.count("<picture>") == 3 and block.count("</picture>") == 3 and block.endswith("</details>")
     assert '<img alt="Qwen4-35B-A3B: decode speed per stream" src="docs/images/speed-qwen4-35b-a3b-stream-light.svg">' \
         in block
-    assert not any(ch.isdigit() for ch in block.replace("qwen4-35b-a3b", "").replace("Qwen4-35B-A3B", "")
-                   .replace("NVFP4", "").replace("DFlash2", ""))
+    assert block.count("<details>") == 2 and block.count("</details>") == 2
+    assert block.index("</picture>") < block.index("<summary>Measured values</summary>")
+    assert "| Context (tokens) | Streams | Tokens/s per stream | Tokens/s in total |" in lines
+    assert "| 2,000 | 4 | 60 | 200 |" in lines and "| 256,000 | 1 | 60 | 50 |" in lines
+    assert "| Prompt (tokens) | Prefill tokens/s | Prefill time |" in lines
+    assert "| 2,000 | 5,000 | 0.4 s |" in lines and "| 256,000 | 3,000 | 85.3 s |" in lines
+    assert lines[-3:] == ["", "</details>", "</details>"]
     offload = report.readme_block(dict(RUN, key="flash-next-offload"))
     assert "<summary><b>Qwen3.8 Flash-Next, 25 % of the experts in host memory</b></summary>" in offload
     assert "\n</picture>" in offload and all(len(line) <= 120 for line in offload.splitlines())
@@ -162,7 +172,8 @@ def test_old_results_files_with_sentences_are_charted_too():
     run = dict(RUN, omitted=["8 streams at 256,000 tokens of context need more KV cache than the server has (2.06M "
                              "against 1.95M tokens), so that cell is not measured."])
     assert "Not measured: 8 streams at 256K" in report.chart("total", run, None, "light", 880, 380, True)
-    assert "|" not in report.readme_block(run)
+    block = report.readme_block(run)
+    assert "| 256,000 | 8 |" not in block and "Not measured" not in block
 
 
 def test_a_chart_names_the_build_that_was_measured():

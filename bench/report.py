@@ -42,8 +42,9 @@ lengths: the context axis ends at 256K, or at the power of two above the longest
 value is not written.
 
 --markdown prints the README speed block of the newest release of each model, in the order of MODELS: a collapsed
-section with the model, its build and drafter kind, and the chart links (docs/images); no tables and no figures (the
-charts carry them). --images writes the README charts of the newest release of each model, light and dark, with no lines
+section with the model, its build and drafter kind, the chart links (docs/images), and under the charts a collapsed
+section with the decode and prefill tables (the mean of the runs of each cell, as the charts show it; a cell that was
+not measured has no row). --images writes the README charts of the newest release of each model, light and dark, with no lines
 of earlier releases. --html writes one self-contained page with every release; each release is drawn over the one before
 it of the same model.
 """
@@ -579,11 +580,34 @@ def write_images(runs: list[dict], folder: Path) -> list[Path]:
     return paths
 
 
+def tables(run: dict) -> list[str]:
+    """The lines of the collapsed section under the README charts of one model: the decode table (context, streams,
+    tokens/s per stream and in total) and the prefill table (prompt, tokens/s, the time to read the prompt at that
+    speed). Each figure is the mean of the runs of its cell, as the charts show it. A cell without a measured value
+    has no row (the chart names the cells that were not measured); a table without rows is left out."""
+    decode = sorted((c for c in run.get("decode", []) if measured(c.get("per_stream"))),
+                    key=lambda c: (c["context"], c["streams"]))
+    prefill = sorted((c["context"], mean(c["tokens_per_s"])) for c in run.get("prefill", []) if c["tokens_per_s"])
+    if not decode and not prefill:
+        return []
+    out = ["<details>", "<summary>Measured values</summary>", ""]
+    if decode:
+        out += ["| Context (tokens) | Streams | Tokens/s per stream | Tokens/s in total |", "|---:|---:|---:|---:|"]
+        out += [f"| {c['context']:,} | {c['streams']} | {figure(mean(c.get('per_stream')))} | "
+                f"{figure(mean(c.get('total')))} |" for c in decode]
+        out.append("")
+    if prefill:
+        out += ["| Prompt (tokens) | Prefill tokens/s | Prefill time |", "|---:|---:|---:|"]
+        out += [f"| {ctx:,} | {v:,.0f} | {ctx / v:,.1f} s |" for ctx, v in prefill]
+        out.append("")
+    return out + ["</details>"]
+
+
 def readme_block(run: dict) -> str:
     """The README speed block of one model, as the README holds it: a collapsed section whose summary names the
-    model, its build and its drafter kind, with the light and dark chart of each chart kind that the run has. No
-    tables and no figures: the charts carry the numbers and name the cells that were not measured. A picture's
-    closing tag goes on a line of its own when one of the block's image lines would pass 120 characters."""
+    model, its build and its drafter kind, with the light and dark chart of each chart kind that the run has and,
+    under the charts, the collapsed section of tables. A picture's closing tag goes on a line of its own when one of
+    the block's image lines would pass 120 characters."""
     k, m = key(run), model(run)
     drafter = drafter_kind(str(run.get("setup", {}).get("drafter") or "none"))
     parts = [p for p in (m.build, drafter) if p]
@@ -599,7 +623,8 @@ def readme_block(run: dict) -> str:
     out = ["<details>", f"<summary>{summary}</summary>", ""]
     for source, img in pictures:
         out += [source, img, "</picture>"] if apart else [source, img + "</picture>"]
-    out.append("</details>")
+    values = tables(run)
+    out += ([""] + values if values else []) + ["</details>"]
     return "\n".join(out)
 
 
