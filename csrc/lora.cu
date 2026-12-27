@@ -96,9 +96,10 @@ __global__ void __launch_bounds__(kShrinkWarps * 32)
   const int i = (lane & 3) + ((lane >> 4) << 2);
   const bool writer = ((lane >> 2) & 3) == 0;
   const int chunks = (k + kChunk - 1) / kChunk;
+  const int tiles = (it.row_end - it.row_begin + 7) / 8;
   const int first_tile = SPLIT ? warp : static_cast<int>(blockIdx.x) * kShrinkWarps + warp;
-  const int tile_step = SPLIT ? kShrinkWarps : 1 << 30;
-  for (int tile = first_tile; it.row_begin + 8 * tile < it.row_end; tile += tile_step) {
+  const int tile_step = SPLIT ? kShrinkWarps : tiles;
+  for (int tile = first_tile; tile < tiles; tile += tile_step) {
     const int pos0 = it.row_begin + 8 * tile;
     float sum[8];
     if constexpr (SPLIT) {
