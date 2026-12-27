@@ -115,12 +115,14 @@ def test_the_block_transform_is_the_hadamard_matrix(block, after):
 
 
 @pytest.mark.parametrize("grouped", [True, False])
-def test_the_checkpoint_gives_the_weights_without_their_rotation(tmp_path, grouped):
+def test_the_checkpoint_gives_the_weights_without_their_rotation(tmp_path, grouped, monkeypatch):
     """The checkpoint's tensors of a file with a Hadamard rotation are the weights W of the stored W_f = W D H (the
     dense and reference paths read them so) and the embedding rows D (H z) of the latent table; the Gated DeltaNet
     output projection's input columns are in the checkpoint's grouped order with and without gdn_v_grouped (without
     it, the rotation read llama.cpp's tile-major order); the plain F32 rows stay as stored. FP32 sums: 1e-5 on values
-    up to about 5 (relative 1e-5 on the products)."""
+    up to about 5 (relative 1e-5 on the products). The FP32 path on the CPU: with a GPU, rows() dequantizes in FP16
+    on the GPU."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     path, stored, signs = rotated_model(tmp_path, grouped)
     ckpt = gguf.GGUFCheckpoint(path)
     p = "model.language_model."

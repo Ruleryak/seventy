@@ -480,13 +480,15 @@ def test_activation_shortage_names_the_numbers_and_the_options():
 
 def test_out_of_memory_in_the_profile_run_stops_with_the_options(monkeypatch):
     """A CUDA out-of-memory error in the profile run of the activation memory (MiniCPM5 BF16 or Inkling 2 Mini with
-    DFlash2 on two 16 GB V100s) ends the start with the activation_shortage message."""
+    DFlash2 on two 16 GB V100s) ends the start with the activation_shortage message. The fake engine is on the CPU,
+    so the CUDA memory counters are stubs (with CUDA started by an earlier test, the real ones refuse a CPU device)."""
     from seventy.engine.engine import Engine
 
     def build(*args):
         raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 108.00 MiB")
 
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=None: (1 << 30, 16 << 30))
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device=None: 0)
     monkeypatch.setattr(memory, "can_offload", lambda cfg, path: False)
     config = SimpleNamespace(prefill_budget=8192, max_model_len=65536, max_num_seqs=8, block_size=16,
                              cuda_graphs=True, expert_offload=0.0, model="m")
