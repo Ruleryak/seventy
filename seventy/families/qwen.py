@@ -74,6 +74,24 @@ def mtp_layer_experts(model: int, own: int, offload: float) -> int:
     return own if offload <= 0 and own > model else model
 
 
+LORA_LINEAR = (
+    "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "self_attn.indexer.index_qk_proj",
+    "linear_attn.in_proj_qkv", "linear_attn.in_proj_z", "linear_attn.in_proj_a", "linear_attn.in_proj_b",
+    "linear_attn.out_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj", "mlp.shared_expert.gate_proj",
+    "mlp.shared_expert.up_proj", "mlp.shared_expert.down_proj", "ple.key_proj", "ple.value_proj",
+    *(f"{b}_hyper_connection.{p}" for b in ("attn", "mlp")
+      for p in ("input_mix_weight_down", "input_mix_weight_up", "block_inject_weight")),
+)
+"""The projections of the Qwen models that a LoRA adapter can change (module names after layers.N.)."""
+LORA_ROUTERS = ("mlp.gate", "mlp.shared_expert_gate")
+"""The router and the shared-expert gate: FP32 terms outside the Linear products."""
+LORA_GDN_ORDERS = {"linear_attn.in_proj_qkv": "gdn_qkv", "linear_attn.in_proj_z": "gdn_z",
+                   "linear_attn.in_proj_a": "gdn_heads", "linear_attn.in_proj_b": "gdn_heads",
+                   "linear_attn.out_proj": "gdn_out"}
+"""The Gated DeltaNet projections whose value heads llama.cpp's converter stores tile-major, also in LoRA files (B
+rows; out_proj: A columns): gguf.GGUFCheckpoint undoes the same order for the base weights."""
+
+
 class QwenFamily(Family):
     """The qwen family (module docstring)."""
 
@@ -929,6 +947,62 @@ class QwenFamily(Family):
         if cfg.text.exp is None:
             return 0
         return exp_mtp_pass_bytes(cfg, rows, tp)
+
+    def lora_names(self, raw: dict):
+        """The LoRA names of the Qwen models: the Hugging Face module names (prefix model.language_model. or model.),
+        the GGUF names of gguf.GGUFCheckpoint, the experts in all three layouts, the MTP layer (mtp.layers.0), and the
+        GGUF orders of the Gated DeltaNet value heads (LORA_GDN_ORDERS)."""
+        import numpy as np
+
+        from .. import gguf
+        from ..lora import NameMap, head_order, table_places
+
+        t = raw.get("text_config") or raw
+        layers, experts = int(t["num_hidden_layers"]), int(t.get("num_experts") or 0)
+        kh, vh = int(t.get("linear_num_key_heads") or 0), int(t.get("linear_num_value_heads") or 0)
+        kd, vd = int(t.get("linear_key_head_dim") or 0), int(t.get("linear_value_head_dim") or 0)
+        hc_rank = int(t.get("hc_lowrank") or 0)
+        targets = {m: (m, "linear") for m in LORA_LINEAR} | {m: (m, "router") for m in LORA_ROUTERS}
+        gguf_linear = {k[:-7]: targets[v[:-7]] for k, v in gguf._LAYER.items()
+                       if k.endswith(".weight") and v[:-7] in targets}
+        orders = LORA_GDN_ORDERS if kh and vh and kh != vh else {}
+        qkv = 2 * kh * kd
+
+        def splits(rest, pair):
+            out = pair.b_shape[-2]
+            if rest == "attn_qkv_gate":
+                return [("linear_attn.in_proj_qkv", "linear", 0, qkv + vh * vd),
+                        ("linear_attn.in_proj_z", "linear", qkv + vh * vd, out)]
+            if rest == "ssm_beta_alpha":
+                return [("linear_attn.in_proj_b", "linear", 0, vh), ("linear_attn.in_proj_a", "linear", vh, out)]
+            if rest in ("hc_attn_down_inject", "hc_ffn_down_inject") and hc_rank:
+                branch = "attn" if rest.startswith("hc_attn") else "mlp"
+                return [(f"{branch}_hyper_connection.input_mix_weight_down", "linear", 0, hc_rank),
+                        (f"{branch}_hyper_connection.block_inject_weight", "linear", hc_rank, out)]
+            return None
+
+        def order(place):
+            name = place.order
+            if name == "gdn_out":
+                return None, head_order(kh, vd, vh // kh)
+            if name == "gdn_qkv":
+                return np.concatenate([np.arange(qkv), qkv + head_order(kh, vd, vh // kh)]), None
+            return head_order(kh, vd if name == "gdn_z" else 1, vh // kh), None
+
+        per_expert = {f"mlp.experts.{{e}}.{p}_proj": ("mlp.experts", p) for p in ("gate", "up", "down")}
+        peft = table_places(targets, per_expert,
+                            {"embed_tokens": ("embed_tokens", "embedding"), "lm_head": ("lm_head", "head")},
+                            {"mlp.experts": "mlp.experts", "mlp.experts.base_layer": "mlp.experts"},
+                            mtp=("mtp.", "mtp.", None))
+        joins = {"indexer.q_proj": ("self_attn.indexer.index_qk_proj", "linear", 0, 2),
+                 "indexer.k_proj": ("self_attn.indexer.index_qk_proj", "linear", 1, 2)}
+        gguf_places = table_places(gguf_linear, {f"ffn_{p}_exps": ("mlp.experts", p) for p in ("gate", "up", "down")},
+                                   {"token_embd": ("embed_tokens", "embedding"), "output": ("lm_head", "head")},
+                                   splits=splits, joins=joins, orders=orders, mtp=(None, "mtp.", layers),
+                                   suffix=".weight")
+        return NameMap(peft, gguf_places, experts=experts, hidden=int(t["hidden_size"]),
+                       inter=int(t.get("moe_intermediate_size") or 0), order=order)
+
 
 
 def gdn_rule_bytes(cfg, rows: int, heads: int) -> int:

@@ -664,6 +664,11 @@ class Family:
         reserve): the plan adds them to its overhead guess until a start measures the overhead; 0 by default."""
         return 0
 
+    def lora_names(self, raw: dict):
+        """The LoRA target names of the family's models (lora.NameMap) for the raw configuration raw (config.json, or
+        the family's folder_config), or None when LoRA adapters do not run with the family."""
+        return None
+
     @property
     def display_name(self) -> str:
         """title, else name."""
