@@ -5,8 +5,9 @@ minicpm.py, llama.py, nemochonk.py), so the reader's inverse orders are checked 
 orders, not against themselves.
 
 SEVENTY_TEST_LORA_PAIRS (optional): a folder of adapter folders, each with adapter_config.json,
-adapter_model.safetensors, one GGUF LoRA file and the base model's config.json (or params.json): the PEFT and GGUF
-copies must give the same Terms (equal values after rounding to the GGUF file's type)."""
+adapter_model.safetensors, one GGUF LoRA file of the same adapter and the base model's config.json (or params.json):
+the PEFT and GGUF copies must give the same Terms (equal values after rounding to the GGUF file's type; a pair that a
+converter merged: the same product on random rows, as the merged file's rank changes its scale)."""
 
 from __future__ import annotations
 
@@ -451,9 +452,12 @@ def test_real_peft_and_gguf_copies_match():
         assert set(tx) == set(ty), folder.name
         for key, t in tx.items():
             u = ty[key]
-            if t.a.shape == u.a.shape:
+            if t.a.shape == u.a.shape and math.isclose(t.scale, u.scale):
                 assert torch.equal(t.a.to(rounding).float(), u.a), (folder.name, key)
                 assert torch.equal(t.b.to(rounding).float(), u.b), (folder.name, key)
-                assert math.isclose(t.scale, u.scale), (folder.name, key, t.scale, u.scale)
             else:
-                assert torch.allclose(t.delta(), u.delta(), rtol=1e-2, atol=1e-6), (folder.name, key)
+                x = torch.randn(*t.a.shape[:-2], 4, t.a.shape[-1], generator=torch.Generator().manual_seed(0),
+                                dtype=torch.float64)
+                want = (x @ t.a.double().transpose(-1, -2)) @ t.b.double().transpose(-1, -2) * t.scale
+                got = (x @ u.a.double().transpose(-1, -2)) @ u.b.double().transpose(-1, -2) * u.scale
+                assert float((want - got).norm() / want.norm()) < 1e-2, (folder.name, key)
