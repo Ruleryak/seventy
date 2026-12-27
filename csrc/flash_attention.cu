@@ -102,48 +102,6 @@ __device__ __forceinline__ uint2 int8x4_to_half_exact(uint32_t w) {
 }
 
 /*
- * Stage a tile of 64 cache vectors row-major into dst (row stride ld) as FP16, and their per-vector scales into
- * scales_out (int8 caches; 1 for FP16). scale_values: multiply the int8 values by their scales while staging
- * (values); otherwise keep exact integers (keys, whose scales are applied to the scores).
- */
-template <typename T>
-__device__ __forceinline__ void stage_rows(half *dst, int ld, float *scales_out, const T *cache, const float *scales,
-                                           const int *table, int k0, int n, int block_size, int hkv, int kh,
-                                           bool scale_values) {
-  constexpr int kPer = sizeof(T) == 1 ? 16 : 8;
-  for (int e = threadIdx.x; e < kTile * (kHead / kPer); e += kWarps * 32) {
-    const int j = e / (kHead / kPer);
-    const int c = (e % (kHead / kPer)) * kPer;
-    uint4 raw = make_uint4(0, 0, 0, 0);
-    float s = 0.0f;
-    if (j < n) {
-      const int pos = k0 + j;
-      const int64_t vec = (static_cast<int64_t>(table[pos / block_size]) * block_size + pos % block_size) * hkv + kh;
-      raw = *reinterpret_cast<const uint4 *>(cache + vec * kHead + c);
-      s = (sizeof(T) == 1) ? scales[vec] : 1.0f;
-    }
-    if (c == 0) scales_out[j] = s;
-    if constexpr (sizeof(T) == 2) {
-      *reinterpret_cast<uint2 *>(dst + j * ld + c) = make_uint2(raw.x, raw.y);
-      *reinterpret_cast<uint2 *>(dst + j * ld + c + 4) = make_uint2(raw.z, raw.w);
-    } else {
-      const uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};
-      const __half2 sc = __float2half2_rn(s);
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        uint2 h = int8x4_to_half_exact(w[i]);
-        if (scale_values) {
-          __half2 a = __hmul2(*reinterpret_cast<__half2 *>(&h.x), sc);
-          __half2 b = __hmul2(*reinterpret_cast<__half2 *>(&h.y), sc);
-          h = make_uint2(*reinterpret_cast<uint32_t *>(&a), *reinterpret_cast<uint32_t *>(&b));
-        }
-        *reinterpret_cast<uint2 *>(dst + j * ld + c + 4 * i) = h;
-      }
-    }
-  }
-}
-
-/*
  * Register-staged tile loads, so the next tile's global loads are in flight during the current tile's math.
  * A thread owns kChunks 16-byte chunks of the 64 x 256 tile.
  */

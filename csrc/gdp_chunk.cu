@@ -74,29 +74,6 @@ __device__ __forceinline__ int tile_col(int j) {
   return 8 * (((threadIdx.x & 31) >> 2) & 3) + (j & 1) + 2 * ((idx >> 1) & 1) + 4 * (j >> 2);
 }
 
-/*
- * acc[t][n] += A[r0 + 8 t .. + 8, 0..K) * B[0..K, c0 + 32 n .. + 32), with A row-major (lda) and B given as B^T
- * row-major (ldb), both FP16 in shared memory (the product of csrc/gdn_chunk.cu).
- */
-template <int MT, int NT>
-__device__ __forceinline__ void tile_mma(float (&acc)[MT][NT][8], const half *A, int lda, int r0, const half *BT,
-                                         int ldb, int c0, int K) {
-  const int quad = ((threadIdx.x & 31) >> 2) & 3;
-  const int idx = tile_idx();
-#pragma unroll 4
-  for (int k = 0; k < K; k += 4) {
-    uint2 a[MT], b[NT];
-#pragma unroll
-    for (int t = 0; t < MT; ++t) a[t] = *reinterpret_cast<const uint2 *>(A + (r0 + 8 * t + idx) * lda + k);
-#pragma unroll
-    for (int n = 0; n < NT; ++n) b[n] = *reinterpret_cast<const uint2 *>(BT + (c0 + 32 * n + 8 * quad + idx) * ldb + k);
-#pragma unroll
-    for (int t = 0; t < MT; ++t)
-#pragma unroll
-      for (int n = 0; n < NT; ++n) mma_tile(acc[t][n], a[t], b[n]);
-  }
-}
-
 __device__ __forceinline__ int head_column(int ch, int h, int heads) {
   if (ch < kK) return h * kK + ch;
   if (ch < kK + kNH * kK) return heads * kK + h * kNH * kK + (ch - kK);
