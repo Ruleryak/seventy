@@ -32,8 +32,7 @@ def decode_splits(num_seqs: int, hkv: int, rows: int, k_cache: torch.Tensor) -> 
     two blocks per SM over the sequences and KV heads (kernels.decode_attention_splits). Other caches take
     kernels.decode_attention_splits."""
     block_size = k_cache.shape[1]
-    new_kernels = os.environ.get("SEVENTY_HD_DECODE") != "block"
-    if (new_kernels and k_cache.dtype == torch.int8 and block_size & (block_size - 1) == 0 and block_size >= 8
+    if (k_cache.dtype == torch.int8 and block_size & (block_size - 1) == 0 and block_size >= 8
             and (rows <= 16 or rows > 32)):
         groups = 1 if rows <= 16 else -(-rows // 128)
         return max(1, min(256, kernels._sm_count(k_cache.device) // (num_seqs * hkv * groups)))
@@ -242,8 +241,7 @@ def verify_tokens_from(tokens: int, seqs: int = 1) -> int:
 def _warp_cache(k_cache: torch.Tensor) -> bool:
     """INT8 caches with blocks of a power of 2 tokens, 8 or more: the warp decode kernel (per-token verify blocks)."""
     block_size = k_cache.shape[1]
-    return (k_cache.dtype == torch.int8 and block_size >= 8 and block_size & (block_size - 1) == 0
-            and os.environ.get("SEVENTY_HD_DECODE") != "block")
+    return k_cache.dtype == torch.int8 and block_size >= 8 and block_size & (block_size - 1) == 0
 
 
 def prefill(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor,
@@ -251,9 +249,8 @@ def prefill(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v_cache: 
             context_lens_t: torch.Tensor, scale: float, k_scale: torch.Tensor | None = None,
             v_scale: torch.Tensor | None = None, gated: bool = True) -> torch.Tensor:
     """Causal attention FP16 [T, hq * D] (times sigmoid(gate) when gated) of any step: prefill_mma for heads of 128
-    values (SEVENTY_HD_PREFILL=wmma selects the earlier kernel: 64-token query tiles on WMMA, one block per tile and
-    head)."""
-    if q.shape[2] == PREFILL_MMA_HEAD_DIM and os.environ.get("SEVENTY_HD_PREFILL") != "wmma":
+    values, else 64-token query tiles on WMMA, one block per tile and head."""
+    if q.shape[2] == PREFILL_MMA_HEAD_DIM:
         gate = (qkv, qkv.shape[1], 2 * q.shape[2], q.shape[2]) if gated else None
         return prefill_mma(q, k_cache, v_cache, block_tables, query_start, query_start_t, context_lens_t, scale,
                            k_scale, v_scale, gate)

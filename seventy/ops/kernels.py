@@ -900,7 +900,6 @@ def prefill_attention(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor,
     return out
 
 
-VERIFY_SPLITD = os.environ.get("SEVENTY_VERIFY_ATTN", "splitd") == "splitd"
 VERIFY_MIN_SPLIT_TILES = 4
 VERIFY_SPLITD_ROWS = 32
 _split_context = os.environ.get("SEVENTY_VERIFY_SPLITD_CONTEXT")
@@ -996,15 +995,13 @@ def flash_attention(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v
                     v_scale: torch.Tensor | None = None, context_lens: list[int] | None = None) -> torch.Tensor:
     """Gated causal attention output [T, hq * 256] for prefill steps. With INT8 caches and the host context lengths,
     it runs on the split-D kernel (prefill_attention), or on the verify kernel (grouped_attention) when no sequence
-    has more than PREFILL_GROUPED_MAX_TOKENS new tokens. SEVENTY_PREFILL_ATTN=grouped always takes the verify kernel,
-    SEVENTY_PREFILL_ATTN=tiles the per-head prefill kernel."""
+    has more than PREFILL_GROUPED_MAX_TOKENS new tokens."""
     t, hq, _ = q.shape
     hkv, block_size = k_cache.shape[2], k_cache.shape[1]
-    mode = os.environ.get("SEVENTY_PREFILL_ATTN")
     fast = (k_cache.dtype == torch.int8 and context_lens is not None and hq % hkv == 0
-            and block_size & (block_size - 1) == 0 and mode not in ("tiles", "wmma"))
+            and block_size & (block_size - 1) == 0)
     tiny = max(b - a for a, b in zip(query_start, query_start[1:])) <= PREFILL_GROUPED_MAX_TOKENS
-    if fast and mode != "grouped" and not (tiny and hq // hkv <= GROUPED_ROWS):
+    if fast and not (tiny and hq // hkv <= GROUPED_ROWS):
         return prefill_attention(q, qkv, k_cache, v_cache, block_tables, query_start, query_start_t, context_lens_t,
                                  context_lens, scale, k_scale, v_scale)
     if fast and hq // hkv <= GROUPED_ROWS:

@@ -21,8 +21,7 @@
  * split into `splits` ranges on the device; blocks write unnormalized partial outputs with their row maxima and
  * sums, which verify_combine_kernel merges and gates. The WMMA kernel takes up to 48 rows; the m8n8k4 kernel
  * (fragment layout: see csrc/nvfp4_gemm.cu) takes larger blocks. For the INT8 cache with up to 48 rows,
- * seventy_verify_attention uses verify_int8 (csrc/verify_int8.cu) instead; SEVENTY_VERIFY_ATTN=wmma selects
- * verify_attention_wmma.
+ * seventy_verify_attention uses verify_int8 (csrc/verify_int8.cu) instead.
  */
 
 namespace seventy {
@@ -1599,19 +1598,13 @@ int launch(half *out, const half *q, const T *k, const T *v, const float *ks, co
            int ld, const int *tiles, int num_tiles, const int *block_tables, int table_width, const int *query_start,
            const int *context_lens, int block_size, int hq, int hkv, float scale, cudaStream_t stream) {
   if constexpr (sizeof(T) == 1) {
-    static const bool wmma_only = [] {
-      const char *v = getenv("SEVENTY_PREFILL_ATTN");
-      return v != nullptr && strcmp(v, "wmma") == 0;
-    }();
-    if (!wmma_only) {
-      const cudaError_t e = cudaFuncSetAttribute(flash_attention_mma, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                 kMmaSmem);
-      if (e != cudaSuccess) return static_cast<int>(e);
-      flash_attention_mma<<<dim3(num_tiles, hq), kPT, kMmaSmem, stream>>>(
-          out, q, reinterpret_cast<const int8_t *>(k), reinterpret_cast<const int8_t *>(v), ks, vs, qkv, ld, tiles,
-          block_tables, table_width, query_start, context_lens, block_size, hq, hkv, scale);
-      return launch_status();
-    }
+    const cudaError_t e = cudaFuncSetAttribute(flash_attention_mma, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                               kMmaSmem);
+    if (e != cudaSuccess) return static_cast<int>(e);
+    flash_attention_mma<<<dim3(num_tiles, hq), kPT, kMmaSmem, stream>>>(
+        out, q, reinterpret_cast<const int8_t *>(k), reinterpret_cast<const int8_t *>(v), ks, vs, qkv, ld, tiles,
+        block_tables, table_width, query_start, context_lens, block_size, hq, hkv, scale);
+    return launch_status();
   }
   const cudaError_t e =
       cudaFuncSetAttribute(flash_attention_wmma<T>, cudaFuncAttributeMaxDynamicSharedMemorySize, kPrefillSmem);
@@ -1764,11 +1757,7 @@ SEVENTY_API int seventy_verify_attention(void *out, const void *q, const void *k
   constexpr int kVerifySmem =
       (kTile * kLdQ + kTile * kLdVR + kTile * kLdV) * static_cast<int>(sizeof(half)) + 2 * kTile * 4;
   if (kv_type == 1) {
-    static const bool legacy = [] {
-      const char *v = getenv("SEVENTY_VERIFY_ATTN");
-      return v != nullptr && strcmp(v, "wmma") == 0;
-    }();
-    if (!legacy && verify_int8_supported(hq, hkv, max_query_len, block_size)) {
+    if (verify_int8_supported(hq, hkv, max_query_len, block_size)) {
       const int code = launch_verify_int8(po, pml, static_cast<const half *>(q), static_cast<const int8_t *>(k_cache),
                                           static_cast<const int8_t *>(v_cache), k_scale, v_scale, block_tables,
                                           table_width, nullptr, query_start, context_lens, num_seqs, block_size, hq,

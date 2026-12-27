@@ -15,8 +15,7 @@
  * Three kernels. nvfp4_gemm_wk (see its comment) gives each block one 32-column tile and splits k over the block's
  * warps; nvfp4_gemm_wkc (see its comment) gives each block 2 or 4 tiles whose warps share the staged activations;
  * launch_wk picks one of them for the batch size and the width of the weight. They run from 8 steps of k up to 64
- * rows; below 8 steps of k nvfp4_gemm_kernel runs; it is described here. SEVENTY_GEMM_WK=0 selects
- * nvfp4_gemm_kernel for all sizes.
+ * rows; below 8 steps of k nvfp4_gemm_kernel runs; it is described here.
  *
  * Work split: a warp owns a tile of 32 output columns (quad-pair p: columns 8 p .. 8 p + 7) and all batch rows
  * (8 per m-tile). A block of W warps owns W adjacent tiles. blockIdx.y takes a range of k, in steps of 64.
@@ -963,9 +962,8 @@ SEVENTY_API int seventy_nvfp4_gemm(void *out, const void *x, const void *wpk, co
   const auto *xh = static_cast<const half *>(x);
   const auto *wp = static_cast<const uint4 *>(wpk);
   const auto *sp = static_cast<const uint32_t *>(wsc);
-  static const bool wk_off = getenv("SEVENTY_GEMM_WK") != nullptr && strcmp(getenv("SEVENTY_GEMM_WK"), "0") == 0;
   const bool use_wk = m <= 64;
-  if (!wk_off && use_wk && ksteps >= 8) {
+  if (use_wk && ksteps >= 8) {
     if (m > 56)
       launch_wk<8>(o, xh, wp, sp, alpha, m, n, k, n_tiles, stream);
     else if (m > 48)
@@ -1124,8 +1122,7 @@ SEVENTY_API int seventy_moe_mma_act(void *out, const void *x, int row_div, const
   const auto *sp = static_cast<const uint32_t *>(wsc);
   const auto *wptrs = static_cast<const uint4 *const *>(wpk_ptrs);
   const auto *sptrs = static_cast<const uint32_t *const *>(wsc_ptrs);
-  static const bool wide_off = getenv("SEVENTY_MOE_WIDE") != nullptr && strcmp(getenv("SEVENTY_MOE_WIDE"), "0") == 0;
-  if (rows == 64 && !wide_off && aligned(out, 8))
+  if (rows == 64 && aligned(out, 8))
     return seventy_moe_mma_wide(out, x, row_div, wpk, wsc, alpha, wpk_ptrs, wsc_ptrs, w_stride, s_stride, n, n_padded,
                                 k, order, slot_expert, slot_start, slot_count, num_slots, max_slots, pair_weight,
                                 compact, act, clamp, scale_group, stream);

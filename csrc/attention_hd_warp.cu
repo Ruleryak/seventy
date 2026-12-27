@@ -10,8 +10,7 @@
  * (its split ranges come from that key count; the rows of earlier tokens mask the later keys).
  * seventy_decode_attention_hd (csrc/attention_hd.cu) takes it for steps of up to 16 rows, which are the decode steps
  * of MiniCPM5, and for the sequences of verify steps below a context threshold (per-token blocks: split_cap splits per
- * row group; sequences with long_from context keys or more are left to verify_i8_hd); SEVENTY_HD_DECODE=block
- * selects decode_i8_hd_kernel instead.
+ * row group; sequences with long_from context keys or more are left to verify_i8_hd).
  *
  * One block of 8 warps per (split, row group, sequence, KV head), row group fastest; seventy.ops.attention_hd.
  * decode_splits gives about one block per SM. A split takes whole 32-key chunks; warp w of the block takes chunks w,

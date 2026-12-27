@@ -125,7 +125,7 @@ class AttentionLayer:
                     q, qkv, step.block_tables, step.query_start, step.context_lens_t, q.shape[1] * q.shape[2])
             elif kernels.ROW_INVARIANT and ks is None and step.num_seqs > 0 and (self.heads // self.kv_heads) * n <= 64:
                 o = self._tokens_attention(q, qkv, cache.k[layer], cache.v[layer], step, n)
-            elif (kernels.VERIFY_SPLITD and ks is not None and step.num_seqs > 0
+            elif (ks is not None and step.num_seqs > 0
                     and step.query_start[-1] == n * step.num_seqs and (self.heads // self.kv_heads) * n <= 48):
                 o = kernels.verify_attention(q, qkv, cache.k[layer], cache.v[layer], step.block_tables,
                                              step.query_start_t, step.context_lens_t, n, self.scale, ks, vs)

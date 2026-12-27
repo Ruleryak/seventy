@@ -998,9 +998,7 @@ SEVENTY_API int seventy_moe_gemm_ptrs(void *out, const void *x, int row_div, con
   if (!aligned(x, 16) || !aligned(weight, 16)) return SEVENTY_ERR_MISALIGNED;
   const size_t smem = static_cast<size_t>(rows) * k * sizeof(half);
   if (smem > 48 * 1024) return SEVENTY_ERR_INVALID_ARGUMENT;
-  const char *env = getenv("SEVENTY_MOE_COLS");
-  const int cols = env != nullptr && env[0] >= '1' && env[0] <= '9' && env[1] == 0 ? env[0] - '0' : kMoeWarpCols;
-  const int per_block = (kMoeThreads / 32) * cols;
+  const int per_block = (kMoeThreads / 32) * kMoeWarpCols;
   const dim3 grid((n + per_block - 1) / per_block, max_slots);
   const auto *xh = static_cast<const half *>(x);
   const auto *w = static_cast<const uint8_t *>(weight);
@@ -1010,21 +1008,15 @@ SEVENTY_API int seventy_moe_gemm_ptrs(void *out, const void *x, int row_div, con
                                                                    slot_expert, slot_start, slot_count, num_slots, \
                                                                    pair_weight, compact, wp)
   if (rows != 2 && rows != 4 && rows != 8) return SEVENTY_ERR_INVALID_ARGUMENT;
-  if (cols != 2 && cols != 4 && cols != 8) return SEVENTY_ERR_INVALID_ARGUMENT;
-#define SEVENTY_MOE_COLS(NV, R)                 \
-  if (cols == 2) SEVENTY_MOE_LAUNCH(NV, R, 2); \
-  else if (cols == 4) SEVENTY_MOE_LAUNCH(NV, R, 4); \
-  else SEVENTY_MOE_LAUNCH(NV, R, 8)
   if (nvfp4) {
-    if (rows == 2) { SEVENTY_MOE_COLS(true, 2); }
-    else if (rows == 4) { SEVENTY_MOE_COLS(true, 4); }
-    else { SEVENTY_MOE_COLS(true, 8); }
+    if (rows == 2) { SEVENTY_MOE_LAUNCH(true, 2, kMoeWarpCols); }
+    else if (rows == 4) { SEVENTY_MOE_LAUNCH(true, 4, kMoeWarpCols); }
+    else { SEVENTY_MOE_LAUNCH(true, 8, kMoeWarpCols); }
   } else {
-    if (rows == 2) { SEVENTY_MOE_COLS(false, 2); }
-    else if (rows == 4) { SEVENTY_MOE_COLS(false, 4); }
-    else { SEVENTY_MOE_COLS(false, 8); }
+    if (rows == 2) { SEVENTY_MOE_LAUNCH(false, 2, kMoeWarpCols); }
+    else if (rows == 4) { SEVENTY_MOE_LAUNCH(false, 4, kMoeWarpCols); }
+    else { SEVENTY_MOE_LAUNCH(false, 8, kMoeWarpCols); }
   }
-#undef SEVENTY_MOE_COLS
 #undef SEVENTY_MOE_LAUNCH
   return launch_status();
 }

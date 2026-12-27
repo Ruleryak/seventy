@@ -8,7 +8,7 @@
  * verify_i8_hd: attention of a few new tokens per sequence (speculative verify, short chunks) over an INT8 paged
  * cache (blocks of a power of 2 tokens, at least 8; heads of 128 values) when a (sequence, KV head) has more than 32
  * query rows (row r: new token r / group, query head r % group). seventy_decode_attention_hd (csrc/attention_hd.cu)
- * takes it for these steps; SEVENTY_HD_DECODE=block selects decode_i8_hd_kernel instead.
+ * takes it for these steps.
  *
  * One block of 8 warps per (split, sequence, KV head, group of 128 rows); warp w owns rows 16 w .. 16 w + 15. A split
  * takes a range of 64-key tiles of the sequence's keys. Per tile the block stores K and V (loaded into registers one

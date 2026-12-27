@@ -1307,7 +1307,7 @@ SEVENTY_API int seventy_dense_attention(void *out, const void *q, const void *k,
 
 /*
  * seventy_moe_mma_wide (csrc/moe_wide.cu): seventy_moe_mma_act for slots of up to 64 rows (prefill plans) with two
- * 32-column tiles per warp; bitwise equal to it. seventy_moe_mma_act takes it for rows 64 unless SEVENTY_MOE_WIDE=0.
+ * 32-column tiles per warp; bitwise equal to it. seventy_moe_mma_act takes it for rows 64.
  * out needs 8-byte alignment.
  */
 SEVENTY_API int seventy_moe_mma_wide(void *out, const void *x, int row_div, const void *wpk, const void *wsc,

@@ -1263,9 +1263,7 @@ SEVENTY_API int seventy_decode_attention_hd(void *out, const void *q, const void
   auto *pml = po + static_cast<int64_t>(tokens) * hq * splits * head_dim;
   const auto *qh = static_cast<const half *>(q);
   const bool i8_kernel = kv_type == 1 && (block_size & (block_size - 1)) == 0;
-  static const bool block_kernel =
-      getenv("SEVENTY_HD_DECODE") != nullptr && strcmp(getenv("SEVENTY_HD_DECODE"), "block") == 0;
-  const bool new_kernels = i8_kernel && block_size >= 8 && !block_kernel;
+  const bool new_kernels = i8_kernel && block_size >= 8;
   const bool warp_kernel = new_kernels && rows <= kHdWarpMaxRows;
   const bool verify_kernel = new_kernels && rows > kHdVerifyMinRows;
   int shift = 0;
