@@ -45,24 +45,8 @@ from ..upload import to_device
 from .layers import Linear, Source, _to_dtype
 from .qwen3_5 import FINAL, Qwen35TextModel, gguf_head, load_embedding
 
-AR_STREAMS = os.environ.get("SEVENTY_NANO_AR_STREAMS", "1") != "0"
-"""On several GPUs, the all-reduce of a branch output and the residual streams' write and reads run in one launch
-(CustomAllReduce.nano_streams); SEVENTY_NANO_AR_STREAMS=0: two launches."""
-AR_LATENT = os.environ.get("SEVENTY_NANO_AR_LATENT", "1") != "0"
-"""With AR_STREAMS, the latent sums of the routed experts travel in the same all-reduce as the mixer output of their
-block, and their norm runs in it (CustomAllReduce.nano_streams_latent); SEVENTY_NANO_AR_LATENT=0: a separate
-all-reduce and norm."""
-MOE_OVERLAP = os.environ.get("SEVENTY_NANO_MOE_OVERLAP", "1") != "0"
-"""Steps of up to SELECT_ROWS rows start the routed experts of a MoE block on a side stream before the mixer (they
-read only the block input; LatentMoE.begin and end), SEVENTY_NANO_MOE_OVERLAP=1."""
-MOE_OVERLAP_PREFILL = os.environ.get("SEVENTY_NANO_MOE_OVERLAP_PREFILL", "1") != "0"
-"""With MOE_OVERLAP, prefill steps (more than SELECT_ROWS rows) also start the routed experts on the side stream
-before the mixer, so that they fill the GPU while the mixer waits on its all-reduce and its sequential scans
-(SEVENTY_NANO_MOE_OVERLAP_PREFILL=1; 0: after the mixer)."""
 DSA_KERNELS = os.environ.get("SEVENTY_NANO_DSA", "1") != "0"
 """GPU steps run the DSA kernels (seventy.ops.dsa) when the library has them (SEVENTY_NANO_DSA=1), else PyTorch."""
-GDP_KERNELS = os.environ.get("SEVENTY_NANO_GDP", "1") != "0"
-"""GPU steps run the GDP kernels (seventy.ops.gdp) when the library has them (SEVENTY_NANO_GDP=1), else PyTorch."""
 FP8_MASTERS = os.environ.get("SEVENTY_NANO_FP8", "0") == "1"
 """Mistral's checkpoint stores its FP8 projections (DSA, indexer queries, dense FFN, MTP input) and shared experts
 as 16-bit master weights with a power-of-two FP8 scale per 32 inputs (Checkpoint.has_masters). By default they stay
@@ -74,9 +58,6 @@ norm). Modules that store FP8 values, and GGUF Q8_0 weights, always keep their b
 E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
 
 
-GGUF_HEAD = os.environ.get("SEVENTY_NANO_GGUF_HEAD", "1") != "0"
-"""A GGUF output head stays in its blocks on the exact GGUF kernel (qwen3_5.gguf_head: fewer bytes per step than
-the FP16 head, and no rounding of the dequantized values to FP16); SEVENTY_NANO_GGUF_HEAD=0: an FP16 head."""
 SELECT_SPLIT = int(os.environ.get("SEVENTY_NANO_SELECT_SPLIT", "4096"))
 """Prefill steps on several GPUs whose longest row sees more than this many keys split the DSA selection by rows:
 each rank selects for its share of the rows and an all-gather gives every rank all rows (DSAMixer.select; the same
@@ -279,8 +260,6 @@ class GDPMixer:
         self.dt_bias = ckpt.tensor(f"{p}.decay.dt_bias")[h0:h1].float().to(device)
         self.norm = ckpt.tensor(f"{p}.o_norm.weight")[h0 * dv : h1 * dv].float().to(device)
         self.conv_dim = self.heads * (dk + steps * (dk + dv))
-        if torch.device(device).type == "cuda" and dtype == torch.float16 and not GDP_KERNELS:
-            fallbacks.report("SEVENTY_NANO_GDP=0: the GDP layers use PyTorch operations, which are much slower")
 
     def split(self, y: torch.Tensor):
         """(conv input, z, beta logits, decay logits) of the input projection's output, whose columns are
@@ -309,8 +288,8 @@ class GDPMixer:
 
     def kernel_ops(self, y: torch.Tensor):
         """seventy.ops.gdp (the GDP kernels of csrc/gdp.cu and csrc/gdp_chunk.cu) for FP16 CUDA tensors, else None
-        (the PyTorch path; with SEVENTY_NANO_GDP=0 reported at load)."""
-        if not (y.is_cuda and y.dtype == torch.float16 and GDP_KERNELS):
+        (the PyTorch path)."""
+        if not (y.is_cuda and y.dtype == torch.float16):
             return None
         from ..ops import gdp
         from ..ops.gdp_reference import GdpLayout
@@ -435,15 +414,14 @@ class DSAMixer:
 
     def projections(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """(qkv(x), index_q(layer_norm(x))): both FP8 block products in one launch (latent_moe.fp8_block_gemm_group,
-        the same bits) for up to 32 rows on the GPU (latent_moe.GROUP_GEMM), else two."""
+        the same bits) for up to 32 rows on the GPU, else two."""
         normed = layer_norm(x, *self.q_norm, self.index_eps)
         a, b = self.qkv.block, self.index_q.block
         if x.is_cuda and a is not None and b is not None:
             from ..ops.latent_moe import Fp8BlockWeight, fp8_block_gemm_group, fp8_block_group_warps
-            from .latent_moe import GROUP_GEMM
 
             weights = [a.weight, b.weight]
-            if (GROUP_GEMM and all(isinstance(w, Fp8BlockWeight) for w in weights)
+            if (all(isinstance(w, Fp8BlockWeight) for w in weights)
                     and fp8_block_group_warps(x.shape[0], weights) is not None):
                 qkv, index_q = fp8_block_gemm_group([(x.contiguous(), a.weight, False, 0, 0.0),
                                                      (normed.contiguous(), b.weight, False, 0, 0.0)])
@@ -698,7 +676,7 @@ class NemoChonkTextModel(Qwen35TextModel):
         finish_disk_tiers([layer.mlp for layer in self.layers])
         self.readout = Connection(ckpt, "wide_residual_readout.", nano.max_forget, device, write=False)
         self.final_norm = ckpt.tensor("norm.weight").float().to(device)
-        self.lm_head_packed = gguf_head(ckpt, "output", v0, v1, dtype, device) if GGUF_HEAD else None
+        self.lm_head_packed = gguf_head(ckpt, "output", v0, v1, dtype, device)
         self.lm_head = None if self.lm_head_packed is not None else to_device(
             _to_dtype(ckpt.linear_part("output", rows=(v0, v1)), dtype), device)
         if self.lm_head is not None and self.device.type == "cuda" and dtype == torch.float16:
@@ -741,7 +719,7 @@ class NemoChonkTextModel(Qwen35TextModel):
         update, conn, partial = pending if pending is not None else (None, None, False)
         if partial and self.par.size > 1:
             custom = self.par.custom
-            if custom is not None and AR_STREAMS and update.is_cuda and self.dtype == torch.float16:
+            if custom is not None and update.is_cuda and self.dtype == torch.float16:
                 outs = custom.nano_streams(update, streams, conn.retention, conn.write_scale, reads,
                                            self.cfg.rms_norm_eps)
                 if outs is not None:
@@ -762,8 +740,7 @@ class NemoChonkTextModel(Qwen35TextModel):
         outs = self.streams_op(streams, pending, reads)
         x, r = outs[0], (outs[1] if len(outs) > 1 else None)
         early = None
-        if (r is not None and MOE_OVERLAP and r.is_cuda and (r.shape[0] <= SELECT_ROWS or MOE_OVERLAP_PREFILL)
-                and hasattr(layer.mlp, "begin")):
+        if r is not None and r.is_cuda and hasattr(layer.mlp, "begin"):
             early = layer.mlp.begin(r)
         if layer.kind == "linear_attention":
             m = layer.mixer(x, step, cache, i, stash)
@@ -790,7 +767,7 @@ class NemoChonkTextModel(Qwen35TextModel):
         its write into the streams and the FFN read, and the all-reduce and norm of the experts' FP32 latent sums
         (CustomAllReduce.nano_streams_latent): (f, z), or None when it does not fit."""
         custom = self.par.custom
-        if custom is None or not (AR_STREAMS and AR_LATENT) or self.dtype != torch.float16 or not m.is_cuda:
+        if custom is None or self.dtype != torch.float16 or not m.is_cuda:
             return None
         conn, mlp = layer.attention_conn, layer.mlp
         return custom.nano_streams_latent(m, streams, conn.retention, conn.write_scale,

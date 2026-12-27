@@ -48,8 +48,6 @@ from . import moe
 from .layers import _to_dtype, side_stream
 
 SMALL_TOKENS = 64
-LATENT_CUSTOM_AR = os.environ.get("SEVENTY_NANO_LATENT_CUSTOM_AR", "1") != "0"
-"""SEVENTY_NANO_LATENT_CUSTOM_AR=0: the latent sums of decode steps go through NCCL (LatentMoE.reduce_sums)."""
 _SUMS_BUFFERS: dict[int, torch.Tensor] = {}
 
 
@@ -66,19 +64,8 @@ def _sums_view(t: int, width: int, device: torch.device) -> torch.Tensor | None:
         buf = torch.empty(need, dtype=torch.float32, device=device)
         _SUMS_BUFFERS[key] = buf
     return buf[: t * width].view(t, width)
-FUSED_ROUTE = os.environ.get("SEVENTY_NANO_FUSED_ROUTE", "1") != "0"
-"""Steps of up to 64 tokens route and plan in one launch (latent_moe.moe_route_sigmoid_plan, the same result as
-moe_route_sigmoid then kernels.moe_plan; SEVENTY_NANO_FUSED_ROUTE=0: two launches)."""
-SCALE_GROUP = 32 if os.environ.get("SEVENTY_MXFP4_SCALES", "1") != "0" else 16
-"""The repacked MXFP4 experts keep one E4M3 scale byte per 32 values (SEVENTY_MXFP4_SCALES=1: 3.34 MB per expert,
-as stored), or the NVFP4 layout of one per 16 (0: 3.54 MB)."""
-GROUP_GEMM = os.environ.get("SEVENTY_NANO_GROUP_GEMM", "1") != "0"
-"""Small steps compute independent products in one launch, with the same bits as separate launches: the router logits
-and the latent input (up to 64 tokens, kernels.dense_gemm_group), the sparse attention's QKV and indexer query (up to
-32 tokens, nemochonk.DSAMixer.projections); SEVENTY_NANO_GROUP_GEMM=0: separate launches."""
-FUSED_ADD = os.environ.get("SEVENTY_NANO_FUSED_ADD", "1") != "0"
-"""Steps of up to 64 tokens add the routed output to the shared expert's FP8 down projection in its own launch
-(latent_moe.fp8_block_gemm addend, the same bits as the FP16 sum); SEVENTY_NANO_FUSED_ADD=0: a separate add."""
+SCALE_GROUP = 32
+"""The repacked MXFP4 experts keep one E4M3 scale byte per 32 values (3.34 MB per expert, as stored)."""
 FP8_SHARED = os.environ.get("SEVENTY_NANO_FP8", "0") == "1"
 """The shared expert's 16-bit master weights in FP16 (exact; default), or with SEVENTY_NANO_FP8=1 (engine option
 --nano-fp8) rounded to FP8 with block-32 scales as Mistral's reference serves them (lossy, half the memory and the
@@ -631,7 +618,7 @@ class LatentMoE(moe.MoE):
         if hosted:
             pool = 0 if self.cpu_mode else moe.gpu_path_slots(n, hosted)
             if self.cpu_mode and self.mxfp4_src is None:
-                form = "NVFP4G32" if SCALE_GROUP == 32 else "NVFP4G"
+                form = "NVFP4G32"
                 self._pool_slots = moe.MoE._cpu_pool_slots(self, n, hosted, (form,), families.named("nemochonk"),
                                                            nvfp4=True)
             prefer = self._preference(self.prefix)
@@ -830,10 +817,10 @@ class LatentMoE(moe.MoE):
 
     def logits_and_latent(self, r: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """(logits(r), latent(r)): one launch for both (kernels.dense_gemm_group, the same bits) when both weights take
-        the warp-split FP16 kernel for the rows of r (GROUP_GEMM), else two."""
+        the warp-split FP16 kernel for the rows of r, else two."""
         t = r.shape[0]
         packed = getattr(self.down_proj, "packed", None) if r.is_cuda else None
-        if (GROUP_GEMM and packed is not None and self.gates is not None and 0 < t <= SMALL_TOKENS
+        if (packed is not None and self.gates is not None and 0 < t <= SMALL_TOKENS
                 and r.is_contiguous() and kernels.dense_wk_splits(t, self.gates) is not None
                 and kernels.dense_wk_splits(t, packed) is not None):
             logits, lat = kernels.dense_gemm_group([(r, self.gates, True, self.gate_rows[:t]),
@@ -848,7 +835,7 @@ class LatentMoE(moe.MoE):
             return self._gguf_pairs(r)
         t, k, s = r.shape[0], self.top_k, self.spec
         lat = None
-        if t <= SMALL_TOKENS and FUSED_ROUTE and self.disk_layer is None:
+        if t <= SMALL_TOKENS and self.disk_layer is None:
             logits, lat = self.logits_and_latent(r)
             ids, weights, plan = latent_moe.moe_route_sigmoid_plan(
                 logits, k, self.bias, s.routed_scale, self.e0, self.e1, 8, self.route_counter,
@@ -909,7 +896,7 @@ class LatentMoE(moe.MoE):
         gp = self.gguf_ptrs
         if t <= SMALL_TOKENS:
             per = kernels.MOE_ROWS_PER_SLOT if self.gguf_float else 8
-            if FUSED_ROUTE and self.disk_layer is None:
+            if self.disk_layer is None:
                 ids, weights, plan = latent_moe.moe_route_sigmoid_plan(
                     self.logits(r), k, self.bias, s.routed_scale, self.e0, self.e1, per, self.route_counter,
                     bias_on_logits=s.bias_on_logits, cache=self.cache)
@@ -1055,7 +1042,7 @@ class LatentMoE(moe.MoE):
         par = par or self.par
         t, width = sums.shape
         custom = par.custom
-        if custom is None or not sums.is_cuda or not LATENT_CUSTOM_AR:
+        if custom is None or not sums.is_cuda:
             return all_reduce_sum(sums)
         rows = -(-t * width // custom.dim)
         buf = _SUMS_BUFFERS.get(sums.device.index)
