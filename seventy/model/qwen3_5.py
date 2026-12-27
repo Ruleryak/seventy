@@ -32,17 +32,35 @@ from ..upload import to_device
 RECURRENT_MAX_TOKENS = 32
 FINAL = -1
 GDN_COMMIT_LAYERS = os.environ.get("SEVENTY_GDN_COMMIT", "layers") != "loop"
-from .layers import ACTIVE_LORA, Linear, Source, _to_dtype
+TOP_MERGE = os.environ.get("SEVENTY_TOP_MERGE", "1") != "0"
+"""On several GPUs, head_top merges the shards' top candidates after their all-gather in one launch (kernels.top_merge,
+the same order and values as the concatenation and topk); SEVENTY_TOP_MERGE=0: PyTorch steps and topk."""
+HEAD_ARGMAX = os.environ.get("SEVENTY_HEAD_ARGMAX", "1") != "0"
+"""A draft head's NVFP4 logits (up to 64 rows) give head_top with k = 1 its argmax in one launch on their FP16 values
+(kernels.argmax_rows; the same value and id as the FP32 copy and topk); SEVENTY_HEAD_ARGMAX=0: the copy and topk."""
+EMBED_KERNEL = os.environ.get("SEVENTY_EMBED_KERNEL", "1") != "0"
+"""FP16 embedding tables on the GPU gather the rows of int64 token ids in one launch (kernels.embed_rows: the same
+bits as the indexing and mask steps); SEVENTY_EMBED_KERNEL=0: PyTorch indexing."""
+from .layers import ACTIVE_LORA, HadamardInput, Linear, Source, _to_dtype
 from .loop import loop_cd
+from .moe import join_prefetch
+
+
+HEAD_PATH = "it loads in FP16 (two bytes a value)"
+"""The path of a GGUF output head that the exact kernel does not take (kernels.gguf_exact, gguf_head)."""
 
 
 def gguf_head(ckpt, module: str, v0: int, v1: int, dtype, device):
     """The LM head rows v0 .. v1 kept in their GGUF blocks (a Linear for the exact GGUF kernel, see
-    Linear.gguf_logits), or None when the checkpoint is not GGUF, the head is not block-quantized or the kernel does
-    not take its type."""
+    Linear.gguf_logits; NVFP4 blocks: the NVFP4 GemmWeight as stored, as the head of an NVFP4 checkpoint), or None when
+    the checkpoint is not GGUF, the head is not block-quantized or the kernel does not take its rows (reported:
+    HEAD_PATH)."""
     kind = ckpt.gguf_type(module) if hasattr(ckpt, "gguf_type") else None
+    if kind == "NVFP4" and torch.device(device).type == "cuda" and dtype == torch.float16:
+        return Linear(ckpt, [Source(module, ((v0, v1),))], dtype, device).gemm
     if (kind is None or kind not in kernels.GGUF_TYPE_IDS or torch.device(device).type != "cuda"
-            or dtype != torch.float16 or not kernels.gguf_gemv_fits(kind, ckpt.shape(f"{module}.weight")[1])):
+            or dtype != torch.float16 or not kernels.gguf_exact(kind, ckpt.shape(f"{module}.weight")[1],
+                                                                 "the output head", HEAD_PATH)):
         return None
     lin = Linear(ckpt, [Source(module, ((v0, v1),))], dtype, device)
     return lin if lin.gguf is not None else None
@@ -94,7 +112,20 @@ class AttentionLayer:
                                   step.kv_slots_t, cache.k[layer], cache.v[layer], self.heads, self.kv_heads, self.eps,
                                   ks, vs, rope_scale=self.rope_scale)
             n = step.max_query_len
-            if (kernels.VERIFY_SPLITD and ks is not None and step.num_seqs > 0
+            if (kernels.ROW_INVARIANT and ks is not None and step.num_seqs > 0
+                    and step.query_start[-1] == n * step.num_seqs and (self.heads // self.kv_heads) * n <= 64):
+                o = kernels.canon_attention(q, qkv, cache.k[layer], cache.v[layer], step.block_tables,
+                                            step.query_start_t, step.context_lens_t, n, self.scale, ks, vs)
+            elif (kernels.ROW_INVARIANT and ks is not None and step.num_seqs > 1
+                    and (self.heads // self.kv_heads) * n <= 64):
+                k_all, v_all = cache.k[layer], cache.v[layer]
+                o = kernels.by_token_count(
+                    lambda q_, qkv_, tables, starts, lens, m: kernels.canon_attention(
+                        q_, qkv_, k_all, v_all, tables, starts, lens, m, self.scale, ks, vs),
+                    q, qkv, step.block_tables, step.query_start, step.context_lens_t, q.shape[1] * q.shape[2])
+            elif kernels.ROW_INVARIANT and ks is None and step.num_seqs > 0 and (self.heads // self.kv_heads) * n <= 64:
+                o = self._tokens_attention(q, qkv, cache.k[layer], cache.v[layer], step, n)
+            elif (kernels.VERIFY_SPLITD and ks is not None and step.num_seqs > 0
                     and step.query_start[-1] == n * step.num_seqs and (self.heads // self.kv_heads) * n <= 48):
                 o = kernels.verify_attention(q, qkv, cache.k[layer], cache.v[layer], step.block_tables,
                                              step.query_start_t, step.context_lens_t, n, self.scale, ks, vs)
@@ -123,6 +154,28 @@ class AttentionLayer:
                                 step.block_tables, self.scale, ks, vs)
         o = ops.sigmoid_gate(o.reshape(t, self.heads * d), gate)
         return self.o_proj(self._owned(o))
+
+    def _tokens_attention(self, q, qkv, k_cache, v_cache, step: StepInput, n: int):
+        """The attention of a decode or verify step in the row-invariant mode over an FP16 cache (the canon kernel
+        takes INT8 caches): each new token runs as a plain decode row of its own (attention_hd.token_layout) with the
+        split count of one sequence, so a row gets the bits of a plain step at its position in a step of any number
+        of rows and sequences. Steps with other numbers of new tokens per sequence run once per number
+        (kernels.by_token_count)."""
+        from ..ops import attention_hd
+
+        splits = kernels.decode_attention_splits(1, k_cache.shape[2], q.device)
+
+        def run(q_, qkv_, tables, starts, lens, m):
+            tables, starts, lens = attention_hd.token_layout(tables, starts, lens, m)
+            return kernels.decode_attention(q_, qkv_, k_cache, v_cache, tables, starts, lens, 1, 0, self.scale,
+                                            splits=splits)
+
+        if step.query_start[-1] == n * step.num_seqs:
+            tables, starts, lens = attention_hd._step_token_layout(step)
+            return kernels.decode_attention(q, qkv, k_cache, v_cache, tables, starts, lens, 1, 0, self.scale,
+                                            splits=splits)
+        return kernels.by_token_count(run, q, qkv, step.block_tables, step.query_start, step.context_lens_t,
+                                      q.shape[1] * q.shape[2])
 
     def _owned(self, o: torch.Tensor) -> torch.Tensor:
         """The output columns of this rank's own query heads (all computed heads when the heads split evenly)."""
@@ -153,7 +206,8 @@ class GatedDeltaNetLayer:
         )
         self.out_proj = Linear(ckpt, [Source(f"{p}.out_proj")], dtype, device, cols=(o0 * dv, o1 * dv),
                                keep_dense=keep_dense)
-        self.tiled_out = cfg.gdn_v_heads // cfg.gdn_k_heads if self.out_proj.gguf_native else 0
+        grouped = self.out_proj.rot_input is not None and self.out_proj.rot_input.grouped
+        self.tiled_out = cfg.gdn_v_heads // cfg.gdn_k_heads if self.out_proj.gguf_native and not grouped else 0
         if self.tiled_out:
             self.out_proj.tiled = (self.tiled_out, (o1 - o0) // self.tiled_out, dv)
         conv = ckpt.tensor(f"{p}.conv1d.weight").squeeze(1)
@@ -286,6 +340,8 @@ def load_embedding(ckpt, module: str, v0: int, v1: int, dtype: torch.dtype, devi
 class Qwen35TextModel:
     NORM_OFFSET = 1.0
     """The offset of the RMS norm weights (1.0: zero-centered norms, weight 1 + w; 0.0: weight w)."""
+    embed_rot: HadamardInput | None = None
+    """The rotation of the latent rows of a GGUF token table in its blocks (prism.hadamard; None: none)."""
 
     def __init__(
         self,
@@ -304,11 +360,14 @@ class Qwen35TextModel:
         self.vocab_span = (v0, v1)
         self.vocab_parts = [Parallel(r, par.size).span(t.vocab_size, VOCAB_ALIGN) for r in range(par.size)]
         self.embed, self.embed_gguf = load_embedding(ckpt, f"{p}embed_tokens", v0, v1, dtype, device)
+        rot = ckpt.embedding_rotation() if self.embed_gguf is not None and hasattr(ckpt, "embedding_rotation") else None
+        self.embed_rot = HadamardInput(rot, device, after=True) if rot is not None else None
         count = t.num_layers if layers is None else layers
         self.layers = [self.make_layer(t, ckpt, i, par, dtype, device, keep_dense) for i in range(count)]
-        from .moe import link_prefill_stage
+        from .moe import link_prefetch, link_prefill_stage
 
         self.prefill_stage = link_prefill_stage([layer.mlp for layer in self.layers])
+        link_prefetch([layer.mlp for layer in self.layers])
         inv_freq, self.rope_scale = frequencies(t)
         for layer in self.layers:
             if layer.kind == "full_attention":
@@ -349,9 +408,17 @@ class Qwen35TextModel:
             rows, kind, dim = self.embed_gguf
             local = (ids - v0).clamp(0, v1 - v0 - 1).long().reshape(-1, 1)
             out = kernels.gguf_gather(local, 0, 1, rows, 0, dim, kind)
+            if self.embed_rot is not None:
+                out = self.embed_rot(out)
             if self.par.size == 1:
                 return out
             return self.par.all_reduce(out * ((ids >= v0) & (ids < v1))[:, None].to(self.dtype))
+        if (EMBED_KERNEL and ids.is_cuda and ids.dtype == torch.int64 and ids.dim() == 1 and self.embed.is_cuda
+                and self.embed.dtype == torch.float16 and self.embed.is_contiguous() and self.embed.shape[1] % 8 == 0):
+            from ..ops import kernels
+
+            rows = kernels.embed_rows(ids, self.embed, v0, v1)
+            return rows if self.par.size == 1 else self.par.all_reduce(rows)
         if self.par.size == 1:
             return self.embed[ids]
         inside = (ids >= v0) & (ids < v1)
@@ -372,16 +439,16 @@ class Qwen35TextModel:
             return torch.empty(0, w.n if isinstance(w, GemmWeight) else w.out_features if isinstance(w, Linear)
                                else w.n, dtype=torch.float32, device=x.device)
         if isinstance(w, GemmWeight):
-            out = torch.cat([kernels.nvfp4_gemm(x[i : i + 64], w).float() for i in range(0, x.shape[0], 64)])
+            parts = [kernels.nvfp4_gemm(x[i : i + 64], w).float() for i in range(0, x.shape[0], 64)]
         elif hasattr(w, "fmt"):
             from ..ops.latent_moe import fp8_block_gemm
 
-            out = torch.cat([fp8_block_gemm(x[i : i + 64], w, out_fp32=True) for i in range(0, x.shape[0], 64)])
+            parts = [fp8_block_gemm(x[i : i + 64], w, out_fp32=True) for i in range(0, x.shape[0], 64)]
         elif isinstance(w, Linear):
-            out = w.gguf_logits(x)
+            return w.gguf_logits(x)
         else:
-            out = torch.cat([dense_gemm(x[i : i + 64], w) for i in range(0, x.shape[0], 64)])
-        return out
+            parts = [dense_gemm(x[i : i + 64], w) for i in range(0, x.shape[0], 64)]
+        return parts[0] if len(parts) == 1 else torch.cat(parts)
 
     def local_logits(self, x: torch.Tensor) -> torch.Tensor:
         """This rank's FP32 logits [rows, vocab shard] of final hidden states (FP16 products, FP32 accumulation)."""
@@ -440,11 +507,18 @@ class Qwen35TextModel:
         """(argmax, top k logits, their token ids) of final hidden states x, from each rank's vocabulary shard: only
         the shards' top k values and ids (one all-gather) cross the ranks, not the full logits. weight: as head.
         With the target's head and a full_vocab context (seventy.engine.spec.FullVocab, set by a speculative graph),
-        the context also measures this rank's logits for the rows that sample from the whole vocabulary."""
+        the context also keeps x (FullVocab.hidden, for spec.graph_logprobs) and measures this rank's logits for the
+        rows that sample from the whole vocabulary."""
+        if weight is not None and k == 1:
+            mine = self._draft_argmax(x, weight)
+            if mine is not None:
+                return self._merge_shards(mine, 1, True)
+        full = getattr(self, "full_vocab", None) if weight is None else None
+        if full is not None:
+            full.hidden = x
         local = self.penalize(self.local_logits(x)) if weight is None else self.head(x, weight)
         out = self._top_of_shards(local, k)
-        full = getattr(self, "full_vocab", None)
-        if full is not None and weight is None:
+        if full is not None:
             full.measure(local, self.vocab_span, out[1][:, 0], self.par, vals=out[1])
         return out
 
@@ -460,8 +534,34 @@ class Qwen35TextModel:
             v, i = kernels.topk(local, kk, id_offset=self.vocab_span[0])
             if self.par.size == 1:
                 return i[:, 0].long(), v, i.long()
-        parts = self.par.all_gather(torch.cat((v, i.view(torch.float32)), dim=-1))
-        if not local.is_cuda or kk > 64:
+        return self._merge_shards(torch.cat((v, i.view(torch.float32)), dim=-1), kk, local.is_cuda and kk <= 64)
+
+    def _draft_argmax(self, x: torch.Tensor, weight) -> torch.Tensor | None:
+        """This rank's (value, id bits) FP32 [rows, 2] of the argmax of a draft head's FP16 logits (an NVFP4
+        GemmWeight, up to 64 rows on the GPU) in one launch (kernels.argmax_rows: the value and id of topk with k = 1
+        on the FP32 logits of head), or None for other heads and shapes (HEAD_ARGMAX)."""
+        from ..nvfp4 import GemmWeight
+
+        if not (HEAD_ARGMAX and x.is_cuda and isinstance(weight, GemmWeight) and 0 < x.shape[0] <= 64):
+            return None
+        logits = kernels.nvfp4_gemm(x.contiguous(), weight)
+        if logits.shape[1] % 8 or logits.data_ptr() % 16:
+            return None
+        return kernels.argmax_rows(logits, self.vocab_span[0])
+
+    def _merge_shards(self, mine: torch.Tensor, kk: int, device_merge: bool) -> tuple[torch.Tensor, torch.Tensor,
+                                                                                    torch.Tensor]:
+        """head_top from this rank's top kk candidates mine FP32 [rows, 2 kk] (kk values, then kk ids as int32 bits):
+        on one GPU as they are, else gathered over the ranks and merged (on the GPU with device_merge)."""
+        if self.par.size == 1:
+            i = mine[:, kk:].view(torch.int32)
+            return i[:, 0].long(), mine[:, :kk], i.long()
+        if TOP_MERGE and device_merge and self.par.size * kk <= 256:
+            gathered = torch.empty(self.par.size * mine.shape[0], 2 * kk, dtype=torch.float32, device=mine.device)
+            self.par.gather_into(gathered, mine)
+            return kernels.top_merge(gathered.view(self.par.size, mine.shape[0], 2 * kk), kk)
+        parts = self.par.all_gather(mine)
+        if not device_merge:
             return merge_top([p[:, :kk] for p in parts], [p[:, kk:].view(torch.int32) for p in parts], kk)
         vals = torch.cat([p[:, :kk] for p in parts], dim=-1)
         ids = torch.cat([p[:, kk:].view(torch.int32) for p in parts], dim=-1)
@@ -500,6 +600,8 @@ class Qwen35TextModel:
                 x, residual = self._layer(i, i, x, residual, step, cache, rope, slots, stash, capture, captured)
         else:
             x, residual = self._looped(x, residual, step, cache, rope, slots, stash, capture, captured)
+        if x.is_cuda:
+            join_prefetch(x.device)
         if FINAL in capture:
             captured[FINAL] = x
         if top:

@@ -1,0 +1,3918 @@
+{
+"classes": {
+"16928342016": {
+"27b": [
+{
+"drafter": "incoai/Qwen3.8-27B-DFlash2",
+"gpus": 1,
+"max_len": 262144,
+"note": "the weights leave no room for conversations",
+"offload": 0.0,
+"source": "catalog",
+"state": "no",
+"tokens": null
+},
+{
+"drafter": "incoai/Qwen3.8-27B-DFlash2",
+"gpus": 2,
+"host": 2068034662,
+"host_parts": {
+"buffers": 515512320,
+"experts": 0,
+"prefix_cache": 1552522342,
+"tables": 0
+},
+"max_len": 262144,
+"note": "less than one request at the full context (262,144 tokens)",
+"offload": 0.0,
+"source": "catalog",
+"state": "tight",
+"tokens": 33120
+},
+{
+"drafter": "incoai/Qwen3.8-27B-DFlash2",
+"gpus": 3,
+"host": 2260803993,
+"host_parts": {
+"buffers": 515512320,
+"experts": 0,
+"prefix_cache": 1745291673,
+"tables": 0
+},
+"max_len": 262144,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 262592
+},
+{
+"drafter": "incoai/Qwen3.8-27B-DFlash2",
+"gpus": 4,
+"host": 2068034764,
+"host_parts": {
+"buffers": 515512320,
+"experts": 0,
+"prefix_cache": 1552522444,
+"tables": 0
+},
+"max_len": 262144,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 717072
+},
+{
+"drafter": "incoai/Qwen3.8-27B-DFlash2",
+"gpus": 5,
+"max_len": 262144,
+"note": "the model does not split over 5 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "incoai/Qwen3.8-27B-DFlash2",
+"gpus": 6,
+"max_len": 262144,
+"note": "the model does not split over 6 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "incoai/Qwen3.8-27B-DFlash2",
+"gpus": 7,
+"max_len": 262144,
+"note": "the model does not split over 7 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "incoai/Qwen3.8-27B-DFlash2",
+"gpus": 8,
+"max_len": 262144,
+"note": "the model does not split over 8 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+}
+],
+"flash-next": [
+{
+"drafter": "MTP",
+"gpus": 1,
+"max_len": 262144,
+"note": "the weights leave no room for conversations",
+"offload": 0.0,
+"source": "catalog",
+"state": "no",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 2,
+"host": 95786386566,
+"host_parts": {
+"buffers": 515512320,
+"experts": 65294083584,
+"prefix_cache": 1176652422,
+"tables": 28800138240
+},
+"max_len": 262144,
+"note": "with 90% of the experts in host memory (61 GiB)",
+"offload": 0.9,
+"source": "catalog",
+"state": "ram",
+"tokens": 85440
+},
+{
+"drafter": "MTP",
+"gpus": 3,
+"host": 88197679359,
+"host_parts": {
+"buffers": 515512320,
+"experts": 57556219446,
+"prefix_cache": 1325809353,
+"tables": 28800138240
+},
+"max_len": 262144,
+"note": "with 75% of the experts in host memory (54 GiB)",
+"offload": 0.75,
+"source": "catalog",
+"state": "ram",
+"tokens": 65632
+},
+{
+"drafter": "MTP",
+"gpus": 4,
+"host": 79870373388,
+"host_parts": {
+"buffers": 515512320,
+"experts": 49368697344,
+"prefix_cache": 1186025484,
+"tables": 28800138240
+},
+"max_len": 262144,
+"note": "with 60% of the experts in host memory (46 GiB)",
+"offload": 0.6,
+"source": "catalog",
+"state": "ram",
+"tokens": 160928
+},
+{
+"drafter": "MTP",
+"gpus": 5,
+"max_len": 262144,
+"note": "the model does not split over 5 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 6,
+"max_len": 262144,
+"note": "the model does not split over 6 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 7,
+"max_len": 262144,
+"note": "the model does not split over 7 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 8,
+"max_len": 262144,
+"note": "the model does not split over 8 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+}
+],
+"flash-next-coder": [
+{
+"drafter": "MTP",
+"gpus": 1,
+"host": 55873267651,
+"host_parts": {
+"buffers": 853227520,
+"experts": 25047936000,
+"prefix_cache": 1171965891,
+"tables": 28800138240
+},
+"max_len": 262144,
+"note": "with 95% of the experts in host memory (23 GiB)",
+"offload": 0.95,
+"source": "catalog",
+"state": "ram",
+"tokens": 72048
+},
+{
+"drafter": "MTP",
+"gpus": 2,
+"host": 46546370182,
+"host_parts": {
+"buffers": 853227520,
+"experts": 15716352000,
+"prefix_cache": 1176652422,
+"tables": 28800138240
+},
+"max_len": 262144,
+"note": "with 50% of the experts in host memory (15 GiB)",
+"offload": 0.5,
+"source": "catalog",
+"state": "ram",
+"tokens": 84784
+},
+{
+"drafter": "MTP",
+"gpus": 3,
+"host": 39558454322,
+"host_parts": {
+"buffers": 853227520,
+"experts": 8579279209,
+"prefix_cache": 1325809353,
+"tables": 28800138240
+},
+"max_len": 262144,
+"note": "with 15% of the experts in host memory (8 GiB)",
+"offload": 0.15,
+"source": "catalog",
+"state": "ram",
+"tokens": 85136
+},
+{
+"drafter": "MTP",
+"gpus": 4,
+"host": 30839391244,
+"host_parts": {
+"buffers": 853227520,
+"experts": 0,
+"prefix_cache": 1186025484,
+"tables": 28800138240
+},
+"max_len": 262144,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 545792
+},
+{
+"drafter": "MTP",
+"gpus": 5,
+"max_len": 262144,
+"note": "the model does not split over 5 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 6,
+"max_len": 262144,
+"note": "the model does not split over 6 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 7,
+"max_len": 262144,
+"note": "the model does not split over 7 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 8,
+"max_len": 262144,
+"note": "the model does not split over 8 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+}
+],
+"inkling-2-mini": [
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 1,
+"max_len": 1048576,
+"note": "the weights leave no room for conversations",
+"offload": 0.0,
+"source": "catalog",
+"state": "no",
+"tokens": null
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 2,
+"host": 13529777603,
+"host_parts": {
+"buffers": 417325824,
+"experts": 11287039837,
+"prefix_cache": 1825411942,
+"tables": 0
+},
+"max_len": 1048576,
+"note": "with 85% of the experts in host memory (11 GiB)",
+"offload": 0.85,
+"source": "catalog",
+"state": "ram",
+"tokens": 110880
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 3,
+"host": 2479607577,
+"host_parts": {
+"buffers": 417325824,
+"experts": 0,
+"prefix_cache": 2062281753,
+"tables": 0
+},
+"max_len": 1048576,
+"note": "less than one request at the full context (1,048,576 tokens)",
+"offload": 0.0,
+"source": "catalog",
+"state": "tight",
+"tokens": 223632
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 4,
+"host": 2269286348,
+"host_parts": {
+"buffers": 417325824,
+"experts": 0,
+"prefix_cache": 1851960524,
+"tables": 0
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 1052848
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 5,
+"max_len": 1048576,
+"note": "the model does not split over 5 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 6,
+"max_len": 1048576,
+"note": "the model does not split over 6 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 7,
+"max_len": 1048576,
+"note": "the model does not split over 7 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 8,
+"host": 2322370712,
+"host_parts": {
+"buffers": 417325824,
+"experts": 0,
+"prefix_cache": 1905044888,
+"tables": 0
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 3095184
+}
+],
+"inkling-2-mini-nvfp4": [
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 1,
+"host": 17657067475,
+"host_parts": {
+"buffers": 417325824,
+"experts": 15427604000,
+"prefix_cache": 1812137651,
+"tables": 0
+},
+"max_len": 1048576,
+"note": "with 85% of the experts in host memory (14 GiB)",
+"offload": 0.85,
+"source": "catalog",
+"state": "ram",
+"tokens": 4512
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 2,
+"host": 10141671014,
+"host_parts": {
+"buffers": 417325824,
+"experts": 7898933248,
+"prefix_cache": 1825411942,
+"tables": 0
+},
+"max_len": 1048576,
+"note": "with 25% of the experts in host memory (7 GiB); without them the KV cache holds 41,952 tokens",
+"offload": 0.25,
+"source": "catalog",
+"state": "ram",
+"tokens": 82832
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 3,
+"host": 2479607577,
+"host_parts": {
+"buffers": 417325824,
+"experts": 0,
+"prefix_cache": 2062281753,
+"tables": 0
+},
+"max_len": 1048576,
+"note": "less than one request at the full context (1,048,576 tokens)",
+"offload": 0.0,
+"source": "catalog",
+"state": "tight",
+"tokens": 454352
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 4,
+"host": 2269286348,
+"host_parts": {
+"buffers": 417325824,
+"experts": 0,
+"prefix_cache": 1851960524,
+"tables": 0
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 1152864
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 5,
+"max_len": 1048576,
+"note": "the model does not split over 5 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 6,
+"max_len": 1048576,
+"note": "the model does not split over 6 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 7,
+"max_len": 1048576,
+"note": "the model does not split over 7 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 8,
+"host": 2322370712,
+"host_parts": {
+"buffers": 417325824,
+"experts": 0,
+"prefix_cache": 1905044888,
+"tables": 0
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 3356736
+}
+],
+"inkling-2-mini-q4": [
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 1,
+"host": 17657067475,
+"host_parts": {
+"buffers": 417325824,
+"experts": 15427604000,
+"prefix_cache": 1812137651,
+"tables": 0
+},
+"max_len": 1048576,
+"note": "with 85% of the experts in host memory (14 GiB)",
+"offload": 0.85,
+"source": "catalog",
+"state": "ram",
+"tokens": 4368
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 2,
+"host": 10141671014,
+"host_parts": {
+"buffers": 417325824,
+"experts": 7898933248,
+"prefix_cache": 1825411942,
+"tables": 0
+},
+"max_len": 1048576,
+"note": "with 25% of the experts in host memory (7 GiB); without them the KV cache holds 41,792 tokens",
+"offload": 0.25,
+"source": "catalog",
+"state": "ram",
+"tokens": 82672
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 3,
+"host": 2479607577,
+"host_parts": {
+"buffers": 417325824,
+"experts": 0,
+"prefix_cache": 2062281753,
+"tables": 0
+},
+"max_len": 1048576,
+"note": "less than one request at the full context (1,048,576 tokens)",
+"offload": 0.0,
+"source": "catalog",
+"state": "tight",
+"tokens": 454208
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 4,
+"host": 2269286348,
+"host_parts": {
+"buffers": 417325824,
+"experts": 0,
+"prefix_cache": 1851960524,
+"tables": 0
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 1152720
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 5,
+"max_len": 1048576,
+"note": "the model does not split over 5 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 6,
+"max_len": 1048576,
+"note": "the model does not split over 6 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 7,
+"max_len": 1048576,
+"note": "the model does not split over 7 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 8,
+"host": 2322370712,
+"host_parts": {
+"buffers": 417325824,
+"experts": 0,
+"prefix_cache": 1905044888,
+"tables": 0
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 3356576
+}
+],
+"inkling-2-mini-q4km": [
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 1,
+"host": 18409515443,
+"host_parts": {
+"buffers": 417325824,
+"experts": 16180051968,
+"prefix_cache": 1812137651,
+"tables": 0
+},
+"max_len": 1048576,
+"note": "with 95% of the experts in host memory (15 GiB)",
+"offload": 0.95,
+"source": "catalog",
+"state": "ram",
+"tokens": 111728
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 2,
+"host": 9632052838,
+"host_parts": {
+"buffers": 417325824,
+"experts": 7389315072,
+"prefix_cache": 1825411942,
+"tables": 0
+},
+"max_len": 1048576,
+"note": "with 20% of the experts in host memory (7 GiB); without them the KV cache holds 45,456 tokens",
+"offload": 0.2,
+"source": "catalog",
+"state": "ram",
+"tokens": 76736
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 3,
+"host": 2479607577,
+"host_parts": {
+"buffers": 417325824,
+"experts": 0,
+"prefix_cache": 2062281753,
+"tables": 0
+},
+"max_len": 1048576,
+"note": "less than one request at the full context (1,048,576 tokens)",
+"offload": 0.0,
+"source": "catalog",
+"state": "tight",
+"tokens": 445424
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 4,
+"host": 2269286348,
+"host_parts": {
+"buffers": 417325824,
+"experts": 0,
+"prefix_cache": 1851960524,
+"tables": 0
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 1143072
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 5,
+"max_len": 1048576,
+"note": "the model does not split over 5 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 6,
+"max_len": 1048576,
+"note": "the model does not split over 6 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 7,
+"max_len": 1048576,
+"note": "the model does not split over 7 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 8,
+"host": 2322370712,
+"host_parts": {
+"buffers": 417325824,
+"experts": 0,
+"prefix_cache": 1905044888,
+"tables": 0
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 3346928
+}
+],
+"minicpm5-15b": [
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 1,
+"max_len": 524288,
+"note": "the weights leave no room for conversations",
+"offload": 0.0,
+"source": "catalog",
+"state": "no",
+"tokens": null
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 2,
+"max_len": 524288,
+"note": "the weights leave no room for conversations",
+"offload": 0.0,
+"source": "catalog",
+"state": "no",
+"tokens": null
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 3,
+"host": 278014233,
+"host_parts": {
+"buffers": 271042560,
+"experts": 0,
+"prefix_cache": 6971673,
+"tables": 0
+},
+"max_len": 524288,
+"note": "less than one request at the full context (524,288 tokens)",
+"offload": 0.0,
+"source": "catalog",
+"state": "tight",
+"tokens": 415744
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 4,
+"host": 278162124,
+"host_parts": {
+"buffers": 271042560,
+"experts": 0,
+"prefix_cache": 7119564,
+"tables": 0
+},
+"max_len": 524288,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 776992
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 5,
+"max_len": 524288,
+"note": "the model does not split over 5 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 6,
+"max_len": 524288,
+"note": "the model does not split over 6 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 7,
+"max_len": 524288,
+"note": "the model does not split over 7 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 8,
+"max_len": 524288,
+"note": "the model does not split over 8 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+}
+],
+"minicpm5-15b-q4": [
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 1,
+"host": 428271411,
+"host_parts": {
+"buffers": 421447680,
+"experts": 0,
+"prefix_cache": 6823731,
+"tables": 0
+},
+"max_len": 524288,
+"note": "less than one request at the full context (524,288 tokens)",
+"offload": 0.0,
+"source": "catalog",
+"state": "tight",
+"tokens": 199056
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 2,
+"host": 428271462,
+"host_parts": {
+"buffers": 421447680,
+"experts": 0,
+"prefix_cache": 6823782,
+"tables": 0
+},
+"max_len": 524288,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 1086160
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 3,
+"host": 428419353,
+"host_parts": {
+"buffers": 421447680,
+"experts": 0,
+"prefix_cache": 6971673,
+"tables": 0
+},
+"max_len": 524288,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 1297424
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 4,
+"host": 428567244,
+"host_parts": {
+"buffers": 421447680,
+"experts": 0,
+"prefix_cache": 7119564,
+"tables": 0
+},
+"max_len": 524288,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 1430656
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 5,
+"max_len": 524288,
+"note": "the model does not split over 5 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 6,
+"max_len": 524288,
+"note": "the model does not split over 6 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 7,
+"max_len": 524288,
+"note": "the model does not split over 7 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 8,
+"max_len": 524288,
+"note": "the model does not split over 8 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+}
+],
+"minicpm5-15b-q8": [
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 1,
+"host": 7781410611,
+"host_parts": {
+"buffers": 555141120,
+"experts": 7219445760,
+"prefix_cache": 6823731,
+"tables": 0
+},
+"max_len": 524288,
+"note": "with 40% of the experts in host memory (7 GiB)",
+"offload": 0.4,
+"source": "catalog",
+"state": "ram",
+"tokens": 107584
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 2,
+"host": 561964902,
+"host_parts": {
+"buffers": 555141120,
+"experts": 0,
+"prefix_cache": 6823782,
+"tables": 0
+},
+"max_len": 524288,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 631472
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 3,
+"host": 562112793,
+"host_parts": {
+"buffers": 555141120,
+"experts": 0,
+"prefix_cache": 6971673,
+"tables": 0
+},
+"max_len": 524288,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 994304
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 4,
+"host": 562260684,
+"host_parts": {
+"buffers": 555141120,
+"experts": 0,
+"prefix_cache": 7119564,
+"tables": 0
+},
+"max_len": 524288,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 1203312
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 5,
+"max_len": 524288,
+"note": "the model does not split over 5 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 6,
+"max_len": 524288,
+"note": "the model does not split over 6 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 7,
+"max_len": 524288,
+"note": "the model does not split over 7 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 8,
+"max_len": 524288,
+"note": "the model does not split over 8 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+}
+],
+"minicpm5-1b-q8": [
+{
+"drafter": null,
+"gpus": 1,
+"host": 490897971,
+"host_parts": {
+"buffers": 484116480,
+"experts": 0,
+"prefix_cache": 6781491,
+"tables": 0
+},
+"max_len": 131072,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 1136832
+},
+{
+"drafter": null,
+"gpus": 2,
+"host": 490898022,
+"host_parts": {
+"buffers": 484116480,
+"experts": 0,
+"prefix_cache": 6781542,
+"tables": 0
+},
+"max_len": 131072,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 2308912
+},
+{
+"drafter": null,
+"gpus": 3,
+"host": 491024793,
+"host_parts": {
+"buffers": 484116480,
+"experts": 0,
+"prefix_cache": 6908313,
+"tables": 0
+},
+"max_len": 131072,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 2315760
+},
+{
+"drafter": null,
+"gpus": 4,
+"host": 491151564,
+"host_parts": {
+"buffers": 484116480,
+"experts": 0,
+"prefix_cache": 7035084,
+"tables": 0
+},
+"max_len": 131072,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 2320192
+},
+{
+"drafter": null,
+"gpus": 5,
+"max_len": 131072,
+"note": "the model does not split over 5 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": null,
+"gpus": 6,
+"max_len": 131072,
+"note": "the model does not split over 6 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": null,
+"gpus": 7,
+"max_len": 131072,
+"note": "the model does not split over 7 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": null,
+"gpus": 8,
+"max_len": 131072,
+"note": "the model does not split over 8 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+}
+],
+"minicpm5-2b-q8": [
+{
+"drafter": "openbmb/MiniCPM5-2B-DSpark",
+"gpus": 1,
+"host": 562112691,
+"host_parts": {
+"buffers": 555141120,
+"experts": 0,
+"prefix_cache": 6971571,
+"tables": 0
+},
+"max_len": 131072,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 484864
+},
+{
+"drafter": "openbmb/MiniCPM5-2B-DSpark",
+"gpus": 2,
+"host": 562112742,
+"host_parts": {
+"buffers": 555141120,
+"experts": 0,
+"prefix_cache": 6971622,
+"tables": 0
+},
+"max_len": 131072,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 1092704
+},
+{
+"drafter": "openbmb/MiniCPM5-2B-DSpark",
+"gpus": 3,
+"host": 562334553,
+"host_parts": {
+"buffers": 555141120,
+"experts": 0,
+"prefix_cache": 7193433,
+"tables": 0
+},
+"max_len": 131072,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 1122096
+},
+{
+"drafter": "openbmb/MiniCPM5-2B-DSpark",
+"gpus": 4,
+"host": 562556364,
+"host_parts": {
+"buffers": 555141120,
+"experts": 0,
+"prefix_cache": 7415244,
+"tables": 0
+},
+"max_len": 131072,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 1147040
+},
+{
+"drafter": "openbmb/MiniCPM5-2B-DSpark",
+"gpus": 5,
+"max_len": 131072,
+"note": "the model does not split over 5 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "openbmb/MiniCPM5-2B-DSpark",
+"gpus": 6,
+"max_len": 131072,
+"note": "the model does not split over 6 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "openbmb/MiniCPM5-2B-DSpark",
+"gpus": 7,
+"max_len": 131072,
+"note": "the model does not split over 7 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "openbmb/MiniCPM5-2B-DSpark",
+"gpus": 8,
+"max_len": 131072,
+"note": "the model does not split over 8 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+}
+],
+"nano": [
+{
+"drafter": "MTP",
+"gpus": 1,
+"max_len": 1048576,
+"note": "the weights leave no room for conversations",
+"offload": 0.0,
+"source": "catalog",
+"state": "no",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 2,
+"host": 44639622470,
+"host_parts": {
+"buffers": 544210944,
+"experts": 43797970944,
+"prefix_cache": 297440582,
+"tables": 0
+},
+"max_len": 1048576,
+"note": "with 85% of the experts in host memory (41 GiB)",
+"offload": 0.85,
+"source": "catalog",
+"state": "ram",
+"tokens": 129776
+},
+{
+"drafter": "MTP",
+"gpus": 3,
+"host": 34100928335,
+"host_parts": {
+"buffers": 544210944,
+"experts": 33259152998,
+"prefix_cache": 297564393,
+"tables": 0
+},
+"max_len": 1048576,
+"note": "with 60% of the experts in host memory (31 GiB)",
+"offload": 0.6,
+"source": "catalog",
+"state": "ram",
+"tokens": 81024
+},
+{
+"drafter": "MTP",
+"gpus": 4,
+"host": 23676725900,
+"host_parts": {
+"buffers": 544210944,
+"experts": 22834839552,
+"prefix_cache": 297675404,
+"tables": 0
+},
+"max_len": 1048576,
+"note": "with 35% of the experts in host memory (21 GiB)",
+"offload": 0.35,
+"source": "catalog",
+"state": "ram",
+"tokens": 89312
+},
+{
+"drafter": "MTP",
+"gpus": 5,
+"max_len": 1048576,
+"note": "the model does not split over 5 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 6,
+"max_len": 1048576,
+"note": "the model does not split over 6 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 7,
+"max_len": 1048576,
+"note": "the model does not split over 7 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 8,
+"max_len": 1048576,
+"note": "the model does not split over 8 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+}
+],
+"nano-mxfp4": [
+{
+"drafter": null,
+"drafter_left_out": true,
+"gpus": 1,
+"host": 48677046947,
+"host_parts": {
+"buffers": 1399848960,
+"experts": 46979874816,
+"prefix_cache": 297323171,
+"tables": 0
+},
+"max_len": 1048576,
+"note": "with 95% of the experts in host memory (44 GiB); without the drafter, which does not fit next to the experts",
+"offload": 0.95,
+"source": "catalog",
+"state": "ram",
+"tokens": 373312
+},
+{
+"drafter": "MTP",
+"gpus": 2,
+"host": 40628819270,
+"host_parts": {
+"buffers": 1399848960,
+"experts": 38931529728,
+"prefix_cache": 297440582,
+"tables": 0
+},
+"max_len": 1048576,
+"note": "with 75% of the experts in host memory (36 GiB)",
+"offload": 0.75,
+"source": "catalog",
+"state": "ram",
+"tokens": 189984
+},
+{
+"drafter": "MTP",
+"gpus": 3,
+"host": 30164993461,
+"host_parts": {
+"buffers": 1399848960,
+"experts": 28467580108,
+"prefix_cache": 297564393,
+"tables": 0
+},
+"max_len": 1048576,
+"note": "with 50% of the experts in host memory (27 GiB)",
+"offload": 0.5,
+"source": "catalog",
+"state": "ram",
+"tokens": 128400
+},
+{
+"drafter": "MTP",
+"gpus": 4,
+"host": 19665922700,
+"host_parts": {
+"buffers": 1399848960,
+"experts": 17968398336,
+"prefix_cache": 297675404,
+"tables": 0
+},
+"max_len": 1048576,
+"note": "with 25% of the experts in host memory (17 GiB)",
+"offload": 0.25,
+"source": "catalog",
+"state": "ram",
+"tokens": 121376
+},
+{
+"drafter": "MTP",
+"gpus": 5,
+"max_len": 1048576,
+"note": "the model does not split over 5 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 6,
+"max_len": 1048576,
+"note": "the model does not split over 6 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 7,
+"max_len": 1048576,
+"note": "the model does not split over 7 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 8,
+"max_len": 1048576,
+"note": "the model does not split over 8 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+}
+],
+"nano-ud-iq2": [
+{
+"drafter": "MTP",
+"gpus": 1,
+"host": 23005055651,
+"host_parts": {
+"buffers": 997195776,
+"experts": 21710536704,
+"prefix_cache": 297323171,
+"tables": 0
+},
+"max_len": 1048576,
+"note": "with 90% of the experts in host memory (20 GiB)",
+"offload": 0.9,
+"source": "catalog",
+"state": "ram",
+"tokens": 233520
+},
+{
+"drafter": "MTP",
+"gpus": 2,
+"host": 10943763782,
+"host_parts": {
+"buffers": 997195776,
+"experts": 9649127424,
+"prefix_cache": 297440582,
+"tables": 0
+},
+"max_len": 1048576,
+"note": "with 35% of the experts in host memory (9 GiB)",
+"offload": 0.35,
+"source": "catalog",
+"state": "ram",
+"tokens": 86560
+},
+{
+"drafter": "MTP",
+"gpus": 3,
+"host": 1294760169,
+"host_parts": {
+"buffers": 997195776,
+"experts": 0,
+"prefix_cache": 297564393,
+"tables": 0
+},
+"max_len": 1048576,
+"note": "less than one request at the full context (1,048,576 tokens)",
+"offload": 0.0,
+"source": "catalog",
+"state": "tight",
+"tokens": 233744
+},
+{
+"drafter": "MTP",
+"gpus": 4,
+"host": 1294871180,
+"host_parts": {
+"buffers": 997195776,
+"experts": 0,
+"prefix_cache": 297675404,
+"tables": 0
+},
+"max_len": 1048576,
+"note": "less than one request at the full context (1,048,576 tokens)",
+"offload": 0.0,
+"source": "catalog",
+"state": "tight",
+"tokens": 716288
+},
+{
+"drafter": "MTP",
+"gpus": 5,
+"max_len": 1048576,
+"note": "the model does not split over 5 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 6,
+"max_len": 1048576,
+"note": "the model does not split over 6 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 7,
+"max_len": 1048576,
+"note": "the model does not split over 7 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 8,
+"max_len": 1048576,
+"note": "the model does not split over 8 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+}
+],
+"nano-ud-q3": [
+{
+"drafter": "MTP",
+"gpus": 1,
+"host": 46100941475,
+"host_parts": {
+"buffers": 1204813824,
+"experts": 44598804480,
+"prefix_cache": 297323171,
+"tables": 0
+},
+"max_len": 1048576,
+"note": "with 95% of the experts in host memory (42 GiB)",
+"offload": 0.95,
+"source": "catalog",
+"state": "ram",
+"tokens": 68016
+},
+{
+"drafter": "MTP",
+"gpus": 2,
+"host": 36150728006,
+"host_parts": {
+"buffers": 1204813824,
+"experts": 34648473600,
+"prefix_cache": 297440582,
+"tables": 0
+},
+"max_len": 1048576,
+"note": "with 70% of the experts in host memory (32 GiB)",
+"offload": 0.7,
+"source": "catalog",
+"state": "ram",
+"tokens": 121696
+},
+{
+"drafter": "MTP",
+"gpus": 3,
+"host": 26118995116,
+"host_parts": {
+"buffers": 1204813824,
+"experts": 24616616899,
+"prefix_cache": 297564393,
+"tables": 0
+},
+"max_len": 1048576,
+"note": "with 45% of the experts in host memory (23 GiB)",
+"offload": 0.45,
+"source": "catalog",
+"state": "ram",
+"tokens": 87728
+},
+{
+"drafter": "MTP",
+"gpus": 4,
+"host": 16427985548,
+"host_parts": {
+"buffers": 1204813824,
+"experts": 14925496320,
+"prefix_cache": 297675404,
+"tables": 0
+},
+"max_len": 1048576,
+"note": "with 20% of the experts in host memory (14 GiB)",
+"offload": 0.2,
+"source": "catalog",
+"state": "ram",
+"tokens": 142368
+},
+{
+"drafter": "MTP",
+"gpus": 5,
+"max_len": 1048576,
+"note": "the model does not split over 5 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 6,
+"max_len": 1048576,
+"note": "the model does not split over 6 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 7,
+"max_len": 1048576,
+"note": "the model does not split over 7 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 8,
+"max_len": 1048576,
+"note": "the model does not split over 8 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+}
+],
+"qwen4-35b-a3b": [
+{
+"drafter": "MTP",
+"gpus": 1,
+"host": 29697776579,
+"host_parts": {
+"buffers": 801576960,
+"experts": 16715612160,
+"prefix_cache": 660329411,
+"tables": 11520258048
+},
+"max_len": 1048576,
+"note": "with 70% of the experts in host memory (16 GiB)",
+"offload": 0.7,
+"source": "catalog",
+"state": "ram",
+"tokens": 76160
+},
+{
+"drafter": "MTP",
+"gpus": 2,
+"host": 17957770374,
+"host_parts": {
+"buffers": 801576960,
+"experts": 4971823104,
+"prefix_cache": 664112262,
+"tables": 11520258048
+},
+"max_len": 1048576,
+"note": "with 10% of the experts in host memory (5 GiB)",
+"offload": 0.1,
+"source": "catalog",
+"state": "ram",
+"tokens": 74032
+},
+{
+"drafter": "MTP",
+"gpus": 3,
+"host": 13070342601,
+"host_parts": {
+"buffers": 801576960,
+"experts": 0,
+"prefix_cache": 748507593,
+"tables": 11520258048
+},
+"max_len": 1048576,
+"note": "less than one request at the full context (1,048,576 tokens)",
+"offload": 0.0,
+"source": "catalog",
+"state": "tight",
+"tokens": 490784
+},
+{
+"drafter": "MTP",
+"gpus": 4,
+"host": 12993512972,
+"host_parts": {
+"buffers": 801576960,
+"experts": 0,
+"prefix_cache": 671677964,
+"tables": 11520258048
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 1514576
+},
+{
+"drafter": "MTP",
+"gpus": 5,
+"max_len": 1048576,
+"note": "the model does not split over 5 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 6,
+"max_len": 1048576,
+"note": "the model does not split over 6 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 7,
+"max_len": 1048576,
+"note": "the model does not split over 7 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 8,
+"max_len": 1048576,
+"note": "the model does not split over 8 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+}
+],
+"qwen4-35b-a3b-nvfp4": [
+{
+"drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",
+"gpus": 1,
+"host": 39068118083,
+"host_parts": {
+"buffers": 515512320,
+"experts": 17411840640,
+"prefix_cache": 660306371,
+"tables": 20480458752
+},
+"max_len": 1048576,
+"note": "with 90% of the experts in host memory (16 GiB)",
+"offload": 0.9,
+"source": "catalog",
+"state": "ram",
+"tokens": 112304
+},
+{
+"drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",
+"gpus": 2,
+"host": 27605565574,
+"host_parts": {
+"buffers": 515512320,
+"experts": 5945506560,
+"prefix_cache": 664087942,
+"tables": 20480458752
+},
+"max_len": 1048576,
+"note": "with 20% of the experts in host memory (6 GiB)",
+"offload": 0.2,
+"source": "catalog",
+"state": "ram",
+"tokens": 103536
+},
+{
+"drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",
+"gpus": 3,
+"host": 21744442185,
+"host_parts": {
+"buffers": 515512320,
+"experts": 0,
+"prefix_cache": 748471113,
+"tables": 20480458752
+},
+"max_len": 1048576,
+"note": "less than one request at the full context (1,048,576 tokens)",
+"offload": 0.0,
+"source": "catalog",
+"state": "tight",
+"tokens": 495584
+},
+{
+"drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",
+"gpus": 4,
+"host": 21667622156,
+"host_parts": {
+"buffers": 515512320,
+"experts": 0,
+"prefix_cache": 671651084,
+"tables": 20480458752
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 1484096
+},
+{
+"drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",
+"gpus": 5,
+"max_len": 1048576,
+"note": "the model does not split over 5 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",
+"gpus": 6,
+"max_len": 1048576,
+"note": "the model does not split over 6 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",
+"gpus": 7,
+"max_len": 1048576,
+"note": "the model does not split over 7 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",
+"gpus": 8,
+"max_len": 1048576,
+"note": "the model does not split over 8 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+}
+]
+},
+"34072559616": {
+"27b": [
+{
+"drafter": "incoai/Qwen3.8-27B-DFlash2",
+"gpus": 1,
+"host": 2068034611,
+"host_parts": {
+"buffers": 515512320,
+"experts": 0,
+"prefix_cache": 1552522291,
+"tables": 0
+},
+"max_len": 262144,
+"note": "less than one request at the full context (262,144 tokens)",
+"offload": 0.0,
+"source": "catalog",
+"state": "tight",
+"tokens": 91616
+},
+{
+"drafter": "incoai/Qwen3.8-27B-DFlash2",
+"gpus": 2,
+"host": 2068034662,
+"host_parts": {
+"buffers": 515512320,
+"experts": 0,
+"prefix_cache": 1552522342,
+"tables": 0
+},
+"max_len": 262144,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 944768
+},
+{
+"drafter": "incoai/Qwen3.8-27B-DFlash2",
+"gpus": 3,
+"host": 2260803993,
+"host_parts": {
+"buffers": 515512320,
+"experts": 0,
+"prefix_cache": 1745291673,
+"tables": 0
+},
+"max_len": 262144,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 1181728
+},
+{
+"drafter": "incoai/Qwen3.8-27B-DFlash2",
+"gpus": 4,
+"host": 2068034764,
+"host_parts": {
+"buffers": 515512320,
+"experts": 0,
+"prefix_cache": 1552522444,
+"tables": 0
+},
+"max_len": 262144,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 2718336
+},
+{
+"drafter": "incoai/Qwen3.8-27B-DFlash2",
+"gpus": 5,
+"max_len": 262144,
+"note": "the model does not split over 5 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "incoai/Qwen3.8-27B-DFlash2",
+"gpus": 6,
+"max_len": 262144,
+"note": "the model does not split over 6 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "incoai/Qwen3.8-27B-DFlash2",
+"gpus": 7,
+"max_len": 262144,
+"note": "the model does not split over 7 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "incoai/Qwen3.8-27B-DFlash2",
+"gpus": 8,
+"max_len": 262144,
+"note": "the model does not split over 8 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+}
+],
+"flash-next": [
+{
+"drafter": "MTP",
+"gpus": 1,
+"host": 87022737603,
+"host_parts": {
+"buffers": 515512320,
+"experts": 56535121152,
+"prefix_cache": 1171965891,
+"tables": 28800138240
+},
+"max_len": 262144,
+"note": "with 80% of the experts in host memory (53 GiB)",
+"offload": 0.8,
+"source": "catalog",
+"state": "ram",
+"tokens": 98224
+},
+{
+"drafter": "MTP",
+"gpus": 2,
+"host": 61812229254,
+"host_parts": {
+"buffers": 515512320,
+"experts": 31319926272,
+"prefix_cache": 1176652422,
+"tables": 28800138240
+},
+"max_len": 262144,
+"note": "with 40% of the experts in host memory (29 GiB)",
+"offload": 0.4,
+"source": "catalog",
+"state": "ram",
+"tokens": 269008
+},
+{
+"drafter": "MTP",
+"gpus": 3,
+"host": 30641459913,
+"host_parts": {
+"buffers": 515512320,
+"experts": 0,
+"prefix_cache": 1325809353,
+"tables": 28800138240
+},
+"max_len": 262144,
+"note": "less than one request at the full context (262,144 tokens)",
+"offload": 0.0,
+"source": "catalog",
+"state": "tight",
+"tokens": 167024
+},
+{
+"drafter": "MTP",
+"gpus": 4,
+"host": 30501676044,
+"host_parts": {
+"buffers": 515512320,
+"experts": 0,
+"prefix_cache": 1186025484,
+"tables": 28800138240
+},
+"max_len": 262144,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 1751392
+},
+{
+"drafter": "MTP",
+"gpus": 5,
+"max_len": 262144,
+"note": "the model does not split over 5 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 6,
+"max_len": 262144,
+"note": "the model does not split over 6 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 7,
+"max_len": 262144,
+"note": "the model does not split over 7 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 8,
+"max_len": 262144,
+"note": "the model does not split over 8 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+}
+],
+"flash-next-coder": [
+{
+"drafter": "MTP",
+"gpus": 1,
+"host": 38683507651,
+"host_parts": {
+"buffers": 853227520,
+"experts": 7858176000,
+"prefix_cache": 1171965891,
+"tables": 28800138240
+},
+"max_len": 262144,
+"note": "with 25% of the experts in host memory (7 GiB)",
+"offload": 0.25,
+"source": "catalog",
+"state": "ram",
+"tokens": 97632
+},
+{
+"drafter": "MTP",
+"gpus": 2,
+"host": 30830018182,
+"host_parts": {
+"buffers": 853227520,
+"experts": 0,
+"prefix_cache": 1176652422,
+"tables": 28800138240
+},
+"max_len": 262144,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 1321648
+},
+{
+"drafter": "MTP",
+"gpus": 3,
+"host": 30979175113,
+"host_parts": {
+"buffers": 853227520,
+"experts": 0,
+"prefix_cache": 1325809353,
+"tables": 28800138240
+},
+"max_len": 262144,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 1962112
+},
+{
+"drafter": "MTP",
+"gpus": 4,
+"host": 30839391244,
+"host_parts": {
+"buffers": 853227520,
+"experts": 0,
+"prefix_cache": 1186025484,
+"tables": 28800138240
+},
+"max_len": 262144,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 4358480
+},
+{
+"drafter": "MTP",
+"gpus": 5,
+"max_len": 262144,
+"note": "the model does not split over 5 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 6,
+"max_len": 262144,
+"note": "the model does not split over 6 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 7,
+"max_len": 262144,
+"note": "the model does not split over 7 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 8,
+"max_len": 262144,
+"note": "the model does not split over 8 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+}
+],
+"inkling-2-mini": [
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 1,
+"host": 2229463475,
+"host_parts": {
+"buffers": 417325824,
+"experts": 0,
+"prefix_cache": 1812137651,
+"tables": 0
+},
+"max_len": 1048576,
+"note": "less than one request at the full context (1,048,576 tokens)",
+"offload": 0.0,
+"source": "catalog",
+"state": "tight",
+"tokens": 91696
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 2,
+"host": 2242737766,
+"host_parts": {
+"buffers": 417325824,
+"experts": 0,
+"prefix_cache": 1825411942,
+"tables": 0
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 1610224
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 3,
+"host": 2479607577,
+"host_parts": {
+"buffers": 417325824,
+"experts": 0,
+"prefix_cache": 2062281753,
+"tables": 0
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 2729232
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 4,
+"host": 2269286348,
+"host_parts": {
+"buffers": 417325824,
+"experts": 0,
+"prefix_cache": 1851960524,
+"tables": 0
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 4761632
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 5,
+"max_len": 1048576,
+"note": "the model does not split over 5 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 6,
+"max_len": 1048576,
+"note": "the model does not split over 6 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 7,
+"max_len": 1048576,
+"note": "the model does not split over 7 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 8,
+"host": 2322370712,
+"host_parts": {
+"buffers": 417325824,
+"experts": 0,
+"prefix_cache": 1905044888,
+"tables": 0
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 11212704
+}
+],
+"inkling-2-mini-nvfp4": [
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 1,
+"host": 2229463475,
+"host_parts": {
+"buffers": 417325824,
+"experts": 0,
+"prefix_cache": 1812137651,
+"tables": 0
+},
+"max_len": 1048576,
+"note": "less than one request at the full context (1,048,576 tokens)",
+"offload": 0.0,
+"source": "catalog",
+"state": "tight",
+"tokens": 300352
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 2,
+"host": 2242737766,
+"host_parts": {
+"buffers": 417325824,
+"experts": 0,
+"prefix_cache": 1825411942,
+"tables": 0
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 1845168
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 3,
+"host": 2479607577,
+"host_parts": {
+"buffers": 417325824,
+"experts": 0,
+"prefix_cache": 2062281753,
+"tables": 0
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 2946592
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 4,
+"host": 2269286348,
+"host_parts": {
+"buffers": 417325824,
+"experts": 0,
+"prefix_cache": 1851960524,
+"tables": 0
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 5023184
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 5,
+"max_len": 1048576,
+"note": "the model does not split over 5 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 6,
+"max_len": 1048576,
+"note": "the model does not split over 6 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 7,
+"max_len": 1048576,
+"note": "the model does not split over 7 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 8,
+"host": 2322370712,
+"host_parts": {
+"buffers": 417325824,
+"experts": 0,
+"prefix_cache": 1905044888,
+"tables": 0
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 11474256
+}
+],
+"inkling-2-mini-q4": [
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 1,
+"host": 2229463475,
+"host_parts": {
+"buffers": 417325824,
+"experts": 0,
+"prefix_cache": 1812137651,
+"tables": 0
+},
+"max_len": 1048576,
+"note": "less than one request at the full context (1,048,576 tokens)",
+"offload": 0.0,
+"source": "catalog",
+"state": "tight",
+"tokens": 300192
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 2,
+"host": 2242737766,
+"host_parts": {
+"buffers": 417325824,
+"experts": 0,
+"prefix_cache": 1825411942,
+"tables": 0
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 1845008
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 3,
+"host": 2479607577,
+"host_parts": {
+"buffers": 417325824,
+"experts": 0,
+"prefix_cache": 2062281753,
+"tables": 0
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 2946448
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 4,
+"host": 2269286348,
+"host_parts": {
+"buffers": 417325824,
+"experts": 0,
+"prefix_cache": 1851960524,
+"tables": 0
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 5023024
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 5,
+"max_len": 1048576,
+"note": "the model does not split over 5 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 6,
+"max_len": 1048576,
+"note": "the model does not split over 6 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 7,
+"max_len": 1048576,
+"note": "the model does not split over 7 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 8,
+"host": 2322370712,
+"host_parts": {
+"buffers": 417325824,
+"experts": 0,
+"prefix_cache": 1905044888,
+"tables": 0
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 11474096
+}
+],
+"inkling-2-mini-q4km": [
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 1,
+"host": 2229463475,
+"host_parts": {
+"buffers": 417325824,
+"experts": 0,
+"prefix_cache": 1812137651,
+"tables": 0
+},
+"max_len": 1048576,
+"note": "less than one request at the full context (1,048,576 tokens)",
+"offload": 0.0,
+"source": "catalog",
+"state": "tight",
+"tokens": 290544
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 2,
+"host": 2242737766,
+"host_parts": {
+"buffers": 417325824,
+"experts": 0,
+"prefix_cache": 1825411942,
+"tables": 0
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 1835376
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 3,
+"host": 2479607577,
+"host_parts": {
+"buffers": 417325824,
+"experts": 0,
+"prefix_cache": 2062281753,
+"tables": 0
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 2937680
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 4,
+"host": 2269286348,
+"host_parts": {
+"buffers": 417325824,
+"experts": 0,
+"prefix_cache": 1851960524,
+"tables": 0
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 5013376
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 5,
+"max_len": 1048576,
+"note": "the model does not split over 5 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 6,
+"max_len": 1048576,
+"note": "the model does not split over 6 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 7,
+"max_len": 1048576,
+"note": "the model does not split over 7 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "incoai/Inkling-2-Mini-DFlash2",
+"gpus": 8,
+"host": 2322370712,
+"host_parts": {
+"buffers": 417325824,
+"experts": 0,
+"prefix_cache": 1905044888,
+"tables": 0
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 11464464
+}
+],
+"minicpm5-15b": [
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 1,
+"host": 277866291,
+"host_parts": {
+"buffers": 271042560,
+"experts": 0,
+"prefix_cache": 6823731,
+"tables": 0
+},
+"max_len": 524288,
+"note": "less than one request at the full context (524,288 tokens)",
+"offload": 0.0,
+"source": "catalog",
+"state": "tight",
+"tokens": 14064
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 2,
+"host": 277866342,
+"host_parts": {
+"buffers": 271042560,
+"experts": 0,
+"prefix_cache": 6823782,
+"tables": 0
+},
+"max_len": 524288,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 2067760
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 3,
+"host": 278014233,
+"host_parts": {
+"buffers": 271042560,
+"experts": 0,
+"prefix_cache": 6971673,
+"tables": 0
+},
+"max_len": 524288,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 2735040
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 4,
+"host": 278162124,
+"host_parts": {
+"buffers": 271042560,
+"experts": 0,
+"prefix_cache": 7119564,
+"tables": 0
+},
+"max_len": 524288,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 3096272
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 5,
+"max_len": 524288,
+"note": "the model does not split over 5 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 6,
+"max_len": 524288,
+"note": "the model does not split over 6 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 7,
+"max_len": 524288,
+"note": "the model does not split over 7 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 8,
+"max_len": 524288,
+"note": "the model does not split over 8 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+}
+],
+"minicpm5-15b-q4": [
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 1,
+"host": 428271411,
+"host_parts": {
+"buffers": 421447680,
+"experts": 0,
+"prefix_cache": 6823731,
+"tables": 0
+},
+"max_len": 524288,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 1345488
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 2,
+"host": 428271462,
+"host_parts": {
+"buffers": 421447680,
+"experts": 0,
+"prefix_cache": 6823782,
+"tables": 0
+},
+"max_len": 524288,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 3405456
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 3,
+"host": 428419353,
+"host_parts": {
+"buffers": 421447680,
+"experts": 0,
+"prefix_cache": 6971673,
+"tables": 0
+},
+"max_len": 524288,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 3616720
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 4,
+"host": 428567244,
+"host_parts": {
+"buffers": 421447680,
+"experts": 0,
+"prefix_cache": 7119564,
+"tables": 0
+},
+"max_len": 524288,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 3749952
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 5,
+"max_len": 524288,
+"note": "the model does not split over 5 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 6,
+"max_len": 524288,
+"note": "the model does not split over 6 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 7,
+"max_len": 524288,
+"note": "the model does not split over 7 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 8,
+"max_len": 524288,
+"note": "the model does not split over 8 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+}
+],
+"minicpm5-15b-q8": [
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 1,
+"host": 561964851,
+"host_parts": {
+"buffers": 555141120,
+"experts": 0,
+"prefix_cache": 6823731,
+"tables": 0
+},
+"max_len": 524288,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 890800
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 2,
+"host": 561964902,
+"host_parts": {
+"buffers": 555141120,
+"experts": 0,
+"prefix_cache": 6823782,
+"tables": 0
+},
+"max_len": 524288,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 2950768
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 3,
+"host": 562112793,
+"host_parts": {
+"buffers": 555141120,
+"experts": 0,
+"prefix_cache": 6971673,
+"tables": 0
+},
+"max_len": 524288,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 3313600
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 4,
+"host": 562260684,
+"host_parts": {
+"buffers": 555141120,
+"experts": 0,
+"prefix_cache": 7119564,
+"tables": 0
+},
+"max_len": 524288,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 3522608
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 5,
+"max_len": 524288,
+"note": "the model does not split over 5 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 6,
+"max_len": 524288,
+"note": "the model does not split over 6 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 7,
+"max_len": 524288,
+"note": "the model does not split over 7 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+"gpus": 8,
+"max_len": 524288,
+"note": "the model does not split over 8 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+}
+],
+"minicpm5-1b-q8": [
+{
+"drafter": null,
+"gpus": 1,
+"host": 490897971,
+"host_parts": {
+"buffers": 484116480,
+"experts": 0,
+"prefix_cache": 6781491,
+"tables": 0
+},
+"max_len": 131072,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 2489760
+},
+{
+"drafter": null,
+"gpus": 2,
+"host": 490898022,
+"host_parts": {
+"buffers": 484116480,
+"experts": 0,
+"prefix_cache": 6781542,
+"tables": 0
+},
+"max_len": 131072,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 4194304
+},
+{
+"drafter": null,
+"gpus": 3,
+"host": 491024793,
+"host_parts": {
+"buffers": 484116480,
+"experts": 0,
+"prefix_cache": 6908313,
+"tables": 0
+},
+"max_len": 131072,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 4194304
+},
+{
+"drafter": null,
+"gpus": 4,
+"host": 491151564,
+"host_parts": {
+"buffers": 484116480,
+"experts": 0,
+"prefix_cache": 7035084,
+"tables": 0
+},
+"max_len": 131072,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 4194304
+},
+{
+"drafter": null,
+"gpus": 5,
+"max_len": 131072,
+"note": "the model does not split over 5 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": null,
+"gpus": 6,
+"max_len": 131072,
+"note": "the model does not split over 6 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": null,
+"gpus": 7,
+"max_len": 131072,
+"note": "the model does not split over 7 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": null,
+"gpus": 8,
+"max_len": 131072,
+"note": "the model does not split over 8 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+}
+],
+"minicpm5-2b-q8": [
+{
+"drafter": "openbmb/MiniCPM5-2B-DSpark",
+"gpus": 1,
+"host": 562112691,
+"host_parts": {
+"buffers": 555141120,
+"experts": 0,
+"prefix_cache": 6971571,
+"tables": 0
+},
+"max_len": 131072,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 1257968
+},
+{
+"drafter": "openbmb/MiniCPM5-2B-DSpark",
+"gpus": 2,
+"host": 562112742,
+"host_parts": {
+"buffers": 555141120,
+"experts": 0,
+"prefix_cache": 6971622,
+"tables": 0
+},
+"max_len": 131072,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 2638896
+},
+{
+"drafter": "openbmb/MiniCPM5-2B-DSpark",
+"gpus": 3,
+"host": 562334553,
+"host_parts": {
+"buffers": 555141120,
+"experts": 0,
+"prefix_cache": 7193433,
+"tables": 0
+},
+"max_len": 131072,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 2668288
+},
+{
+"drafter": "openbmb/MiniCPM5-2B-DSpark",
+"gpus": 4,
+"host": 562556364,
+"host_parts": {
+"buffers": 555141120,
+"experts": 0,
+"prefix_cache": 7415244,
+"tables": 0
+},
+"max_len": 131072,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 2693232
+},
+{
+"drafter": "openbmb/MiniCPM5-2B-DSpark",
+"gpus": 5,
+"max_len": 131072,
+"note": "the model does not split over 5 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "openbmb/MiniCPM5-2B-DSpark",
+"gpus": 6,
+"max_len": 131072,
+"note": "the model does not split over 6 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "openbmb/MiniCPM5-2B-DSpark",
+"gpus": 7,
+"max_len": 131072,
+"note": "the model does not split over 7 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "openbmb/MiniCPM5-2B-DSpark",
+"gpus": 8,
+"max_len": 131072,
+"note": "the model does not split over 8 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+}
+],
+"nano": [
+{
+"drafter": "MTP",
+"gpus": 1,
+"host": 38275697315,
+"host_parts": {
+"buffers": 544210944,
+"experts": 37434163200,
+"prefix_cache": 297323171,
+"tables": 0
+},
+"max_len": 1048576,
+"note": "with 75% of the experts in host memory (35 GiB)",
+"offload": 0.75,
+"source": "catalog",
+"state": "ram",
+"tokens": 256480
+},
+{
+"drafter": "MTP",
+"gpus": 2,
+"host": 10948875590,
+"host_parts": {
+"buffers": 544210944,
+"experts": 10107224064,
+"prefix_cache": 297440582,
+"tables": 0
+},
+"max_len": 1048576,
+"note": "with 15% of the experts in host memory (9 GiB)",
+"offload": 0.15,
+"source": "catalog",
+"state": "ram",
+"tokens": 180704
+},
+{
+"drafter": "MTP",
+"gpus": 3,
+"host": 841775337,
+"host_parts": {
+"buffers": 544210944,
+"experts": 0,
+"prefix_cache": 297564393,
+"tables": 0
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 1342608
+},
+{
+"drafter": "MTP",
+"gpus": 4,
+"host": 841886348,
+"host_parts": {
+"buffers": 544210944,
+"experts": 0,
+"prefix_cache": 297675404,
+"tables": 0
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 2273088
+},
+{
+"drafter": "MTP",
+"gpus": 5,
+"max_len": 1048576,
+"note": "the model does not split over 5 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 6,
+"max_len": 1048576,
+"note": "the model does not split over 6 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 7,
+"max_len": 1048576,
+"note": "the model does not split over 7 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 8,
+"max_len": 1048576,
+"note": "the model does not split over 8 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+}
+],
+"nano-mxfp4": [
+{
+"drafter": "MTP",
+"gpus": 1,
+"host": 34358479523,
+"host_parts": {
+"buffers": 1399848960,
+"experts": 32661307392,
+"prefix_cache": 297323171,
+"tables": 0
+},
+"max_len": 1048576,
+"note": "with 65% of the experts in host memory (30 GiB)",
+"offload": 0.65,
+"source": "catalog",
+"state": "ram",
+"tokens": 369600
+},
+{
+"drafter": "MTP",
+"gpus": 2,
+"host": 7125243206,
+"host_parts": {
+"buffers": 1399848960,
+"experts": 5427953664,
+"prefix_cache": 297440582,
+"tables": 0
+},
+"max_len": 1048576,
+"note": "with 5% of the experts in host memory (5 GiB); without them the KV cache holds 52,176 tokens",
+"offload": 0.05,
+"source": "catalog",
+"state": "ram",
+"tokens": 251792
+},
+{
+"drafter": "MTP",
+"gpus": 3,
+"host": 1697413353,
+"host_parts": {
+"buffers": 1399848960,
+"experts": 0,
+"prefix_cache": 297564393,
+"tables": 0
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 1663856
+},
+{
+"drafter": "MTP",
+"gpus": 4,
+"host": 1697524364,
+"host_parts": {
+"buffers": 1399848960,
+"experts": 0,
+"prefix_cache": 297675404,
+"tables": 0
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 2516256
+},
+{
+"drafter": "MTP",
+"gpus": 5,
+"max_len": 1048576,
+"note": "the model does not split over 5 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 6,
+"max_len": 1048576,
+"note": "the model does not split over 6 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 7,
+"max_len": 1048576,
+"note": "the model does not split over 7 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 8,
+"max_len": 1048576,
+"note": "the model does not split over 8 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+}
+],
+"nano-ud-iq2": [
+{
+"drafter": "MTP",
+"gpus": 1,
+"host": 5527390883,
+"host_parts": {
+"buffers": 997195776,
+"experts": 4232871936,
+"prefix_cache": 297323171,
+"tables": 0
+},
+"max_len": 1048576,
+"note": "with 15% of the experts in host memory (4 GiB)",
+"offload": 0.15,
+"source": "catalog",
+"state": "ram",
+"tokens": 176688
+},
+{
+"drafter": "MTP",
+"gpus": 2,
+"host": 1294636358,
+"host_parts": {
+"buffers": 997195776,
+"experts": 0,
+"prefix_cache": 297440582,
+"tables": 0
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 2269712
+},
+{
+"drafter": "MTP",
+"gpus": 3,
+"host": 1294760169,
+"host_parts": {
+"buffers": 997195776,
+"experts": 0,
+"prefix_cache": 297564393,
+"tables": 0
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 3141888
+},
+{
+"drafter": "MTP",
+"gpus": 4,
+"host": 1294871180,
+"host_parts": {
+"buffers": 997195776,
+"experts": 0,
+"prefix_cache": 297675404,
+"tables": 0
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 3637936
+},
+{
+"drafter": "MTP",
+"gpus": 5,
+"max_len": 1048576,
+"note": "the model does not split over 5 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 6,
+"max_len": 1048576,
+"note": "the model does not split over 6 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 7,
+"max_len": 1048576,
+"note": "the model does not split over 7 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 8,
+"max_len": 1048576,
+"note": "the model does not split over 8 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+}
+],
+"nano-ud-q3": [
+{
+"drafter": "MTP",
+"gpus": 1,
+"host": 30198180515,
+"host_parts": {
+"buffers": 1204813824,
+"experts": 28696043520,
+"prefix_cache": 297323171,
+"tables": 0
+},
+"max_len": 1048576,
+"note": "with 60% of the experts in host memory (27 GiB)",
+"offload": 0.6,
+"source": "catalog",
+"state": "ram",
+"tokens": 274512
+},
+{
+"drafter": "MTP",
+"gpus": 2,
+"host": 1502254406,
+"host_parts": {
+"buffers": 1204813824,
+"experts": 0,
+"prefix_cache": 297440582,
+"tables": 0
+},
+"max_len": 1048576,
+"note": "less than one request at the full context (1,048,576 tokens)",
+"offload": 0.0,
+"source": "catalog",
+"state": "tight",
+"tokens": 318176
+},
+{
+"drafter": "MTP",
+"gpus": 3,
+"host": 1502378217,
+"host_parts": {
+"buffers": 1204813824,
+"experts": 0,
+"prefix_cache": 297564393,
+"tables": 0
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 1827264
+},
+{
+"drafter": "MTP",
+"gpus": 4,
+"host": 1502489228,
+"host_parts": {
+"buffers": 1204813824,
+"experts": 0,
+"prefix_cache": 297675404,
+"tables": 0
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 2656496
+},
+{
+"drafter": "MTP",
+"gpus": 5,
+"max_len": 1048576,
+"note": "the model does not split over 5 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 6,
+"max_len": 1048576,
+"note": "the model does not split over 6 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 7,
+"max_len": 1048576,
+"note": "the model does not split over 7 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 8,
+"max_len": 1048576,
+"note": "the model does not split over 8 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+}
+],
+"qwen4-35b-a3b": [
+{
+"drafter": "MTP",
+"gpus": 1,
+"host": 12982164419,
+"host_parts": {
+"buffers": 801576960,
+"experts": 0,
+"prefix_cache": 660329411,
+"tables": 11520258048
+},
+"max_len": 1048576,
+"note": "less than one request at the full context (1,048,576 tokens)",
+"offload": 0.0,
+"source": "catalog",
+"state": "tight",
+"tokens": 283808
+},
+{
+"drafter": "MTP",
+"gpus": 2,
+"host": 12985947270,
+"host_parts": {
+"buffers": 801576960,
+"experts": 0,
+"prefix_cache": 664112262,
+"tables": 11520258048
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 2402400
+},
+{
+"drafter": "MTP",
+"gpus": 3,
+"host": 13070342601,
+"host_parts": {
+"buffers": 801576960,
+"experts": 0,
+"prefix_cache": 748507593,
+"tables": 11520258048
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 3016128
+},
+{
+"drafter": "MTP",
+"gpus": 4,
+"host": 12993512972,
+"host_parts": {
+"buffers": 801576960,
+"experts": 0,
+"prefix_cache": 671677964,
+"tables": 11520258048
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 6138160
+},
+{
+"drafter": "MTP",
+"gpus": 5,
+"max_len": 1048576,
+"note": "the model does not split over 5 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 6,
+"max_len": 1048576,
+"note": "the model does not split over 6 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 7,
+"max_len": 1048576,
+"note": "the model does not split over 7 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "MTP",
+"gpus": 8,
+"max_len": 1048576,
+"note": "the model does not split over 8 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+}
+],
+"qwen4-35b-a3b-nvfp4": [
+{
+"drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",
+"gpus": 1,
+"host": 21656277443,
+"host_parts": {
+"buffers": 515512320,
+"experts": 0,
+"prefix_cache": 660306371,
+"tables": 20480458752
+},
+"max_len": 1048576,
+"note": "less than one request at the full context (1,048,576 tokens)",
+"offload": 0.0,
+"source": "catalog",
+"state": "tight",
+"tokens": 262960
+},
+{
+"drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",
+"gpus": 2,
+"host": 21660059014,
+"host_parts": {
+"buffers": 515512320,
+"experts": 0,
+"prefix_cache": 664087942,
+"tables": 20480458752
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 2539184
+},
+{
+"drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",
+"gpus": 3,
+"host": 21744442185,
+"host_parts": {
+"buffers": 515512320,
+"experts": 0,
+"prefix_cache": 748471113,
+"tables": 20480458752
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 3245312
+},
+{
+"drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",
+"gpus": 4,
+"host": 21667622156,
+"host_parts": {
+"buffers": 515512320,
+"experts": 0,
+"prefix_cache": 671651084,
+"tables": 20480458752
+},
+"max_len": 1048576,
+"offload": 0.0,
+"source": "catalog",
+"state": "yes",
+"tokens": 6568384
+},
+{
+"drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",
+"gpus": 5,
+"max_len": 1048576,
+"note": "the model does not split over 5 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",
+"gpus": 6,
+"max_len": 1048576,
+"note": "the model does not split over 6 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",
+"gpus": 7,
+"max_len": 1048576,
+"note": "the model does not split over 7 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+},
+{
+"drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",
+"gpus": 8,
+"max_len": 1048576,
+"note": "the model does not split over 8 GPUs",
+"offload": 0.0,
+"source": "catalog",
+"state": "split",
+"tokens": null
+}
+]
+}
+},
+"revisions": {
+"27b": "d9354ceb3a72781fe3512805162b50d86e19e815",
+"flash-next": "3c1a551a78413644741ed0057952b51e4d9df940",
+"flash-next-coder": "9f47b00b7e93105076cd26ec6bb67c5c2db96d04",
+"inkling-2-mini": "5703cc202c340ac1bfcaa761345d5fd4cfc1d21c",
+"inkling-2-mini-nvfp4": "0bdc580634ceac4c4d921f452777bf44228de9af",
+"inkling-2-mini-q4": "8078d149286eec7193795413b9e0643da6d11fa1",
+"inkling-2-mini-q4km": "23c938b028945d4b0fa9f71fb603b5cd1a683e71",
+"minicpm5-15b": "060a32668a2363f99451509bac436c103e7c5268",
+"minicpm5-15b-q4": "b88a7997e986940c7c55bb6f584ff73d2322ae66",
+"minicpm5-15b-q8": "b88a7997e986940c7c55bb6f584ff73d2322ae66",
+"minicpm5-1b-q8": "5385560dd3e232bcc3577fd9442c332cad2facbd",
+"minicpm5-2b-q8": "8ad02b786ab81e33d465e1c80562640c55ab2877",
+"nano": "001e8a39c5a0559a4da5683056bcc5547f0a2a18",
+"nano-mxfp4": "f3fb9c7ea5b4f026692ac12c81666e7692a6ed2b",
+"nano-ud-iq2": "230bd63684ec5070de38c6feecec8ce2767de429",
+"nano-ud-q3": "230bd63684ec5070de38c6feecec8ce2767de429",
+"qwen4-35b-a3b": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+"qwen4-35b-a3b-nvfp4": "b5e5f103d0413640b83981af5b9cb932fd0e6d53"
+}
+}

@@ -1,6 +1,10 @@
 """The DSpark drafter of Inkling 2 models: mtp.safetensors beside the model (mtp_config in config.json), for example
-in thinkingmachines/Inkling-2-Mini. Ported from Mistral's vLLM fork (Apache-2.0, vllm/models/inkling2/nvidia/dspark.py,
-vllm/models/inkling2/speculator.py and nvidia/ops/dspark.py); the method is DeepSeek's DSpark (arXiv 2607.05147).
+in thinkingmachines/Inkling-2-Mini, or llama.cpp's GGUF file of it beside a GGUF model (unsloth's
+dspark-Inkling-2-Mini-*.gguf, seventy/gguf_drafter.py InklingDraftGGUF: the same weights; in the mainline layout the
+folded Markov head comes from the file, computed with the original model's head, and in unsloth's layout the drafter
+folds hidden_out with the target's head, as from mtp.safetensors). Ported from Mistral's vLLM fork (Apache-2.0,
+vllm/models/inkling2/nvidia/dspark.py, vllm/models/inkling2/speculator.py and nvidia/ops/dspark.py); the method is
+DeepSeek's DSpark (arXiv 2607.05147).
 
 Target features: for every token that the target processes, the partial block sums at the inputs of the layer visits
 5, 23 and 41 and the final-normed hidden state (target_layer_ids 5, 23, 41, 48; Inkling2TextModel.forward captures
@@ -19,12 +23,17 @@ i = 1 .. block - 1, which predict the tokens at their own positions.
 Markov head (rnn_hidden, rank r): with the state s (zero at the start) and x_0 the anchor, step i computes
 raw = rnn_proj [s; W1[x_{i-1}]; h_i; f_rnn] + b, s = sigmoid(raw_g) s + (1 - sigmoid(raw_g)) tanh(raw_c) and the bias
 B_i = head(hidden_out(tanh(raw_o))). Draft i is drawn from softmax(softcap(U_i + B_i) / T). Here the draw is over the
-top_k tokens of U_i (the restricted softmax is the draft probability q of rejection sampling, so the output
-distribution is unchanged); the bias of a candidate is its row of head x hidden_out (folded at load) times the latent.
+top_k tokens of softcap(U_i + B_i) over the whole vocabulary (CANDIDATES markov; the restricted softmax is the draft
+probability q of rejection sampling, so the output distribution is unchanged); the bias of a token is its row of head x
+hidden_out (folded at load) times the latent.
 
 Rings: one per drafter layer, of `ring` positions per slot (position p at row p % ring); the local layers read the
-last `window` positions, the global layer 1 the last ring - block positions (lossless: a shorter context can only
-lower the acceptance). The Markov head context f_rnn of each processed position goes to a ring of F_RING positions
+last `window` positions, the global layer 1 the last ring - block positions (GLOBAL_WINDOW 4,096 by default; the
+verify step keeps the output exact with any window). Mistral's vLLM fork lets the global layer read the whole context.
+Teacher-forced on real target features (Inkling 2 Mini, greedy replies of 256 tokens to prompts of 18,030 and 45,530
+tokens, 120 anchors each, 7 drafts), the whole context gives 5.43 and 4.53 accepted drafts per verify step, the last
+4,104 positions 5.25 and 4.67 (the difference changes sign), and a whole-context ring takes 4 KiB per position
+and slot. The Markov head context f_rnn of each processed position goes to a ring of F_RING positions
 per slot; a draft from the anchor at position P reads the one of position P - 1 (the newest accepted token, also
 after a verify step whose later rows were rejected).
 
@@ -53,6 +62,12 @@ MTP_FILE = "mtp.safetensors"
 TOP_K = 32
 GLOBAL_WINDOW = int(os.environ.get("SEVENTY_INKLING_DRAFT_WINDOW", "4096"))
 """Context positions that the drafter's global layer reads (its ring)."""
+CANDIDATES = os.environ.get("SEVENTY_DSPARK_CANDIDATES", "markov")
+"""The draft candidates of each Markov step: markov (default), the top_k tokens of softcap(U_i + B_i) over the whole
+vocabulary (the reference's draft distribution, cut to its top_k); base, the top_k tokens of the base logits U_i (each
+gets its bias B_i: a token that B_i lifts from outside them is never drafted). One GPU, Inkling 2 Mini, 7 drafts, every
+step verifies, 20 GSM8K problems at temperature 1 (the method of the incoai/Inkling-2-Mini-DFlash2 card): 3.51
+tokens per verify step with markov (the card's DSpark number: 3.52), 2.92 with base."""
 F_RING = 128
 """Positions of the Markov head context f_rnn kept per state slot (row p % F_RING): more than the rows of a verify
 step, so that the newest accepted position is there when the drafts start."""
@@ -85,22 +100,34 @@ class Inkling2DraftConfig:
         m = raw.get("mtp_config")
         if not m:
             raise ValueError(f"{path} has no mtp_config")
-        if m.get("markov_head_type", "rnn_hidden") != "rnn_hidden":
-            raise ValueError(f"{path}: only the rnn_hidden Markov head is supported, not {m['markov_head_type']}")
+        from ..config import RequiredKeys
+
+        need = RequiredKeys(m, f"{path}: config.json mtp_config")
+        head = m.get("markov_head_type")
+        if head is None:
+            need.missing.append("markov_head_type")
+        elif head != "rnn_hidden":
+            raise ValueError(f"{path}: only the rnn_hidden Markov head is supported, not {head}")
         text = raw.get("text_config", raw)
-        block = int(m.get("block_size", 8))
-        ring = -(-(max(GLOBAL_WINDOW, int(m.get("sliding_window_size", 1024))) + block) // 16) * 16
-        return Inkling2DraftConfig(
-            hidden=int(m["hidden_size"]), heads=int(m["num_attention_heads"]), kv_heads=int(m["num_key_value_heads"]),
-            head_dim=int(m.get("head_dim", 128)), intermediate=int(m["intermediate_size"]),
-            layers=int(m["num_hidden_layers"]), eps=float(m.get("rms_norm_eps", 1e-6)),
-            rope_theta=float(m.get("rope_theta", 1e6)), local_layers=tuple(int(i) for i in m.get("local_layer_ids", ())),
-            local_window=int(m.get("sliding_window_size", 1024)), pass_rows=block,
-            markov_rank=int(m["markov_rank"]),
-            target_layers=tuple(int(i) for i in m["target_layer_ids"]),
-            softcap=float(text.get("final_logit_softcapping", 0.0) or 0.0),
-            top_k=int(os.environ.get("SEVENTY_DSPARK_TOP_K", TOP_K)), ring=ring,
+        if "final_logit_softcapping" not in text:
+            need.missing.append("final_logit_softcapping (text_config)")
+        block = need("block_size")
+        window = need("sliding_window_size")
+        cfg = Inkling2DraftConfig(
+            hidden=need("hidden_size"), heads=need("num_attention_heads"), kv_heads=need("num_key_value_heads"),
+            head_dim=need("head_dim"), intermediate=need("intermediate_size"),
+            layers=need("num_hidden_layers"), eps=need("rms_norm_eps", kind=float),
+            rope_theta=need("rope_theta", kind=float),
+            local_layers=need("local_layer_ids", kind=lambda v: tuple(int(i) for i in v)),
+            local_window=window, pass_rows=block,
+            markov_rank=need("markov_rank"),
+            target_layers=need("target_layer_ids", kind=lambda v: tuple(int(i) for i in v)),
+            softcap=float(text.get("final_logit_softcapping") or 0.0),
+            top_k=int(os.environ.get("SEVENTY_DSPARK_TOP_K", TOP_K)),
+            ring=-(-(max(GLOBAL_WINDOW, window) + block) // 16) * 16,
             drafts=max(0, min(int(drafts), block - 1)))
+        need.check()
+        return cfg
 
     @property
     def block(self) -> int:
@@ -147,42 +174,72 @@ class Inkling2Drafter:
     """The DSpark drafter (module docstring), with the interface of seventy/model/dflash2.py's Drafter for the
     engine: write_context, draft, the per-slot rings."""
 
+    method = "DSpark"
+    """The drafter method that /info reports (draft_method)."""
+
     def __init__(self, path: str | Path, target, device, dtype=torch.float16, par: Parallel = SINGLE,
                  num_slots: int = 1, drafts: int = 0):
         self.cfg = cfg = Inkling2DraftConfig.load(path, drafts)
         self.target, self.par, self.device, self.dtype = target, par, torch.device(device), dtype
         file = Path(path) / MTP_FILE
-        from safetensors import safe_open
+        if file.is_file():
+            from safetensors import safe_open
 
-        class _File:
-            def __init__(self, handle):
-                self.handle = handle
+            class _File:
+                def __init__(self, handle):
+                    self.handle = handle
 
-            def tensor(self, name):
-                return self.handle.get_tensor(name)
+                def tensor(self, name):
+                    return self.handle.get_tensor(name)
 
-        with safe_open(file, framework="pt") as handle:
-            src = _File(handle)
-            self.layers = [DraftLayer(cfg, src, i, dtype, device) for i in range(cfg.layers)]
-            self.norm = src.tensor("norm.weight").float().to(device)
-            self.mask_embed = src.tensor("mask_embed").float().to(device)
-            self.alpha = torch.softmax(src.tensor("fuse_weight").float(), dim=-1).to(device)
-            self.markov_norm = src.tensor("markov_head.dflare_norm.weight").float().to(device)
-            self.w1 = to_device(_to_dtype(src.tensor("markov_head.markov_w1.weight"), dtype), device)
-            rnn = src.tensor("markov_head.rnn_proj.weight").float()
-            r = cfg.markov_rank
-            self.rnn_step = rnn[:, : 2 * r].to(device)
-            self.rnn_ctx = to_device(_to_dtype(rnn[:, 2 * r :], dtype), device)
-            self.rnn_bias = src.tensor("markov_head.rnn_proj.bias").float().to(device)
-            hidden_out = src.tensor("markov_head.hidden_out.weight").double()
-            hidden_bias = src.tensor("markov_head.hidden_out.bias").double()
-        self.fold_w, self.fold_b = self._fold(hidden_out, hidden_bias)
+            with safe_open(file, framework="pt") as handle:
+                src = _File(handle)
+                self._load(src, torch.softmax(src.tensor("fuse_weight").float(), dim=-1))
+                hidden_out = src.tensor("markov_head.hidden_out.weight").double()
+                hidden_bias = src.tensor("markov_head.hidden_out.bias").double()
+            self.fold_w, self.fold_b = self._fold(hidden_out, hidden_bias)
+        else:
+            from ..gguf_drafter import InklingDraftGGUF
+
+            src = InklingDraftGGUF(path)
+            self._load(src, src.alpha())
+            if src.folded:
+                self.fold_w, self.fold_b = self._gguf_fold(*src.fold())
+            else:
+                self.fold_w, self.fold_b = self._fold(src.tensor("markov_head.hidden_out.weight").double(),
+                                                      src.tensor("markov_head.hidden_out.bias").double())
         half = cfg.head_dim // 2
         self.inv_freq = (1.0 / (cfg.rope_theta ** (torch.arange(0, half, dtype=torch.float64) * 2 / cfg.head_dim))
                          ).float().to(device)
         self.k_ring = self.v_ring = self.f_rnn = None
         if num_slots:
             self.allocate(num_slots)
+
+    def _load(self, src, alpha: torch.Tensor) -> None:
+        """The drafter's weights from src (tensor() under the names of mtp.safetensors); alpha:
+        softmax(fuse_weight)."""
+        cfg, dtype, device = self.cfg, self.dtype, self.device
+        self.layers = [DraftLayer(cfg, src, i, dtype, device) for i in range(cfg.layers)]
+        self.norm = src.tensor("norm.weight").float().to(device)
+        self.mask_embed = src.tensor("mask_embed").float().to(device)
+        self.alpha = alpha.to(device)
+        self.markov_norm = src.tensor("markov_head.dflare_norm.weight").float().to(device)
+        self.w1 = to_device(_to_dtype(src.tensor("markov_head.markov_w1.weight"), dtype), device)
+        rnn = src.tensor("markov_head.rnn_proj.weight").float()
+        r = cfg.markov_rank
+        self.rnn_step = rnn[:, : 2 * r].to(device)
+        self.rnn_ctx = to_device(_to_dtype(rnn[:, 2 * r :], dtype), device)
+        self.rnn_bias = src.tensor("markov_head.rnn_proj.bias").float().to(device)
+
+    def _gguf_fold(self, w: torch.Tensor, b: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """fold_w and fold_b from the folded tensors of a GGUF drafter (gguf_drafter.InklingDraftGGUF.fold: the
+        unpadded vocabulary), with zero rows for the padded tokens of the target head (never candidates)."""
+        rows = sum(stop - start for start, stop in self.target.vocab_parts)
+        fold_w = torch.zeros(rows, w.shape[1], dtype=self.dtype, device=self.device)
+        fold_b = torch.zeros(rows, dtype=torch.float32, device=self.device)
+        fold_w[: w.shape[0]] = w.to(self.device, self.dtype)
+        fold_b[: b.shape[0]] = b.to(self.device)
+        return fold_w, fold_b
 
     def _fold(self, hidden_out: torch.Tensor, hidden_bias: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """The target's output head times hidden_out ([vocabulary, r], in the model dtype) and times its bias (FP32
@@ -253,7 +310,10 @@ class Inkling2Drafter:
     def write_context(self, features: torch.Tensor, positions: torch.Tensor, slots: torch.Tensor) -> None:
         """features: [N, taps x hidden] (the target features of N processed tokens); positions and slots: [N]. Writes
         the keys and values of every drafter layer and the Markov head context of every row to the rings (no host
-        synchronization)."""
+        synchronization). The rows of a slot are consecutive positions (at most the ring's, Engine._context); of the
+        Markov head contexts, only the newest F_RING positions of each slot go to their rows: an older position
+        would share a row with a newer one in the same write, and a write with repeated rows keeps any of the values
+        (the others go to the scratch slot)."""
         if features.shape[0] == 0:
             return
         cfg = self.cfg
@@ -271,7 +331,11 @@ class Inkling2Drafter:
             k = self._rope(_rms(k.view(-1, kv, d), layer.k_norm_ctx, cfg.eps), positions)
             self.k_ring[li, slots, rows] = k.to(self.dtype)
             self.v_ring[li, slots, rows] = v.view(-1, kv, d).to(self.dtype)
-        self.f_rnn[slots, positions % F_RING] = self._mix(features, cfg.layers, self.markov_norm)
+        scratch = self.f_rnn.shape[0] - 1
+        newest = torch.full((scratch + 1,), -1, dtype=positions.dtype, device=positions.device)
+        newest.scatter_reduce_(0, slots, positions, reduce="amax")
+        dst = torch.where(positions > newest[slots] - F_RING, slots, torch.full_like(slots, scratch))
+        self.f_rnn[dst, positions % F_RING] = self._mix(features, cfg.layers, self.markov_norm)
 
     def hidden(self, anchors: torch.Tensor, starts: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
         """The final normed hidden states FP32 [B, block, hidden] of the blocks [anchor, mask ...] at positions
@@ -325,8 +389,8 @@ class Inkling2Drafter:
         """The attention of a drafter layer for the blocks on the DFlash2 drafter kernels (FP16 [B x block, heads x
         head size]): kernels.drafter_qk norms and rotates q and k and writes the block's keys and values to the ring
         at their positions (the target's context overwrites them when it reads those tokens), and
-        kernels.drafter_attention lets every block row read the ring's last window positions and the whole block. Row
-        t of a block reads the positions from start + t - window + 1 on (the PyTorch path: from start - window on)."""
+        kernels.drafter_attention (per_block) lets every block row read the window positions before the block and
+        the whole block, as the PyTorch path and the block decode attention of Mistral's vLLM fork."""
         from ..ops import kernels
 
         cfg = self.cfg
@@ -336,7 +400,8 @@ class Inkling2Drafter:
                                  slots.repeat_interleave(blk), self.inv_freq, self.k_ring[li], self.v_ring[li], h, kv,
                                  cfg.eps)
         window = cfg.local_window if layer.local else cfg.ring - blk
-        return kernels.drafter_attention(q16, self.k_ring[li], self.v_ring[li], slots, starts, blk, window, d ** -0.5)
+        return kernels.drafter_attention(q16, self.k_ring[li], self.v_ring[li], slots, starts, blk, window, d ** -0.5,
+                                         per_block=True)
 
     def _gather_vocab(self, part: torch.Tensor) -> torch.Tensor:
         """The rows of every rank's vocabulary part (target.vocab_parts, in rank order) as one tensor on every rank:
@@ -352,13 +417,22 @@ class Inkling2Drafter:
         """The top k (FP32 logits before the softcap, token ids) of the target head over the unpadded vocabulary, for
         hidden rows h. With tensor parallel, each rank takes the top k of its vocabulary part, and the top k of all
         ranks' candidates follow (the same on every rank)."""
+        logits, start = self._base_logits(h)
+        return self._top_parts(logits, k, start)
+
+    def _base_logits(self, h: torch.Tensor) -> tuple[torch.Tensor, int]:
+        """The logits of the target head over the rank's unpadded vocabulary part for hidden rows h, and the part's
+        first token id."""
         start, stop = self.target.vocab_span
         cut = max(0, min(stop, self.target.ic.unpadded_vocab_size) - start)
         if self.target.lm_head_packed is not None:
-            logits = self.target.head(h.to(self.dtype))[:, :cut]
-        else:
-            logits = h.float() @ self.target.lm_head[:cut].float().T
-        values, ids = torch.topk(logits, k, dim=-1)
+            return self.target.head(h.to(self.dtype))[:, :cut], start
+        return h.float() @ self.target.lm_head[:cut].float().T, start
+
+    def _top_parts(self, scores: torch.Tensor, k: int, start: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """The top k (values, token ids) of the scores of the rank's vocabulary part (first id start), the same on
+        every rank: each rank's top k, all-gathered, and their top k."""
+        values, ids = torch.topk(scores, k, dim=-1)
         ids = ids + start
         if self.par.size > 1:
             vs, ks = self.par.all_gather(values.contiguous()), self.par.all_gather(ids.contiguous())
@@ -372,7 +446,9 @@ class Inkling2Drafter:
     def propose(self, anchors: torch.Tensor, starts: torch.Tensor, slots: torch.Tensor, temps: torch.Tensor,
                 gumbel: torch.Tensor | None) -> Draft:
         """draft() without host synchronization (the speculative CUDA graphs): temperatures as a device tensor, and
-        the Gumbel noise [B, block - 1, top_k] of the sampled rows (None: all greedy)."""
+        the Gumbel noise [B, block - 1, top_k] of the sampled rows, a function gumbel(ids, first) of the candidate ids
+        [B, m, top_k] of the drafts first .. first + m - 1 that gives it (seventy.engine.noise.draft_noise; the Markov
+        candidates are known one draft at a time), or None (all greedy)."""
         return self._draft(anchors, starts, slots, temps.float(), None, gumbel)
 
     def draft(self, anchors: torch.Tensor, starts: torch.Tensor, slots: torch.Tensor, temperatures: list[float],
@@ -389,13 +465,21 @@ class Inkling2Drafter:
         dev = anchors.device
         h = self.hidden(anchors.reshape(-1), starts.reshape(-1), slots.reshape(-1))[:, 1 : n + 1]
         flat = h.reshape(b * n, -1)
-        values, ids = self._base_top(flat, kk)
-        values, ids = values.view(b, n, kk), ids.view(b, n, kk)
+        markov = CANDIDATES == "markov"
+        if markov:
+            base, start = self._base_logits(flat)
+            base = base.float().view(b, n, -1)
+            part_w = self.fold_w[start : start + base.shape[-1]]
+            part_b = self.fold_b[start : start + base.shape[-1]]
+            ids = torch.empty(b, n, kk, dtype=torch.long, device=dev)
+        else:
+            values, ids = self._base_top(flat, kk)
+            values, ids = values.view(b, n, kk), ids.view(b, n, kk)
+            fold_w = self.fold_w[ids].float()
+            fold_b = self.fold_b[ids]
         f = self.f_rnn[slots.reshape(-1).long(), (starts.reshape(-1) - 1) % F_RING]
         ctx = self._mm(torch.cat((flat, f.repeat_interleave(n, dim=0)), dim=-1), self.rnn_ctx).view(b, n, -1)
         ctx = ctx + self.rnn_bias
-        fold_w = self.fold_w[ids].float()
-        fold_b = self.fold_b[ids]
         greedy = temps <= 0
         safe_t = torch.where(greedy, torch.ones_like(temps), temps)
         state = torch.zeros(b, r, dtype=torch.float32, device=dev)
@@ -409,12 +493,17 @@ class Inkling2Drafter:
             gate = torch.sigmoid(gate)
             state = gate * state + (1 - gate) * torch.tanh(cand)
             latent = torch.tanh(out)
-            scores = self._cap(values[:, i] + torch.einsum("bkr,br->bk", fold_w[:, i], latent) + fold_b[:, i])
+            if markov:
+                whole = self._cap(base[:, i] + self._mm(latent, part_w) + part_b)
+                scores, ids[:, i] = self._top_parts(whole, kk, start)
+            else:
+                scores = self._cap(values[:, i] + torch.einsum("bkr,br->bk", fold_w[:, i], latent) + fold_b[:, i])
             scaled = scores / safe_t[:, None]
             p = torch.softmax(scaled, dim=-1)
             choice = scores.argmax(-1)
             if gumbel is not None:
-                choice = torch.where(greedy, choice, (scaled + gumbel[:, i]).argmax(-1))
+                noise = gumbel(ids[:, i : i + 1], i)[:, 0] if callable(gumbel) else gumbel[:, i]
+                choice = torch.where(greedy, choice, (scaled + noise).argmax(-1))
             elif generators is not None:
                 for j in torch.nonzero(~greedy).flatten().tolist():
                     choice[j] = torch.multinomial(p[j].cpu(), 1, generator=generators[j])[0]

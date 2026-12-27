@@ -9,10 +9,12 @@ from __future__ import annotations
 import faulthandler
 import gc
 import itertools
+import operator
 import os
 import pickle
 import signal
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -20,32 +22,51 @@ import numpy as np
 import torch
 import torch.multiprocessing as mp
 
-from .. import families, memory, upload
+from .. import fallbacks, families, memory, upload
+from ..memory import ROW_INVARIANT_ROWS, row_invariant_scope
 from ..config import load_config, mtp_tokens_default
+from ..ops import cpu_experts, kernels
 from ..parallel import Parallel
-from . import distributed, penalties
+from . import constrain, distributed, penalties
 from .cache import ModelCache
+from .placement import say as say_placement
+from .noise import key_of
 from .runner import ModelRunner
-from .sampling import RowState, SamplingParams, TokenLogprobs, logprobs_of, sample
+from .sampling import (RowState, SamplingParams, TokenLogprobs, chosen_top, logprobs_of, repeats, sample,
+                       sample_start)
 from .scheduler import Plan, Request, Scheduler, Status, Work
+
+
+CAP_CHECK_SECONDS = 10.0
+"""While the engine serves, the period of the check of its memory cap and of the memory that its pool keeps free
+(Engine._recheck_cap, after a step)."""
 
 
 @dataclass
 class EngineConfig:
+    """The engine's settings. The defaults are those of `seventy engine` without options (host_cache_gib None: a
+    quarter of the free RAM for the host tier of the prefix cache; 0 turns it off)."""
+
     model: str
     device: str = "cuda"
-    max_num_seqs: int = 8
+    max_num_seqs: int | None = None
+    """The streams (requests that run at once): exactly this many, as --max-num-seqs N; None, as the command line
+    without --max-num-seqs: memory.engine_streams of the measured budget (up to memory.AUTO_STREAMS). The engine then
+    sets the count it took here."""
     max_model_len: int = 262144
     block_size: int = 16
     gpu_memory_utilization: float = 1.0
+    gpu_memory_limit: int | None = None
     prefill_budget: int = 8192
-    kv_dtype: str = "int8"
+    kv_dtype: str | None = None
+    """The KV cache format, one of the model's Family.kv_formats (int8, int8g32, fp16); None: the model's default
+    (Family.kv_dtype_default). The engine sets the format it took here."""
     activation_reserve_gib: float | None = None
     tensor_parallel: int = 1
     cuda_graphs: bool = True
     prefix_cache: bool = True
     cache_entries: int = 0
-    host_cache_gib: float | None = 0.0
+    host_cache_gib: float | None = None
     draft_model: str | None = None
     mtp_tokens: int | None = None
     yarn_factor: float | None = None
@@ -53,8 +74,11 @@ class EngineConfig:
     loop_passes: int = 1
     expert_offload: float = 0.0
     expert_profile: str | None = None
+    expert_compute: str | None = None
+    expert_disk: float = 0.0
     vision: bool = True
     max_image_pixels: int | None = None
+    vision_precision: str = "fp16"
 
 
 @dataclass
@@ -69,11 +93,90 @@ class RequestOutput:
     output_tokens: int = 0
 
 
-def profile_prompts(budget: int, max_model_len: int, max_num_seqs: int, logprobs_chunk: int) -> list[int]:
+def context_positions(start: int, count: int, marks: list[int], window: int) -> list[int]:
+    """The positions of a prefill step's rows [start, start + count) whose drafter context the step writes. The
+    drafter reads the window of positions before a mark: the end of the sequence, its branch point and its grid point
+    (the snapshots that the prefix cache keeps). A mark at or past the step's end takes the step's last window rows,
+    not only the rows within the window of the mark: so the rows that a step writes do not depend on where the
+    sequence ends, and two requests whose prefill steps end at the same token give their rows to the same products and
+    get the same bits (the drafter's product kernels and the tensor-parallel sums take their order from the rows of
+    the call). A mark inside the step (not made by the scheduler, which ends a prefill step at each snapshot point)
+    takes the rows within its window."""
+    end = start + count
+    keep = set()
+    for m in marks:
+        if m >= end:
+            if m - window < end:
+                keep.update(range(max(start, end - window), end))
+        else:
+            keep.update(range(max(start, m - window), m))
+    return sorted(keep)
+
+
+def step_parts(work: list, graphs: bool = True, rows: int = 0) -> list[list]:
+    """The parts of a decode step's work that run in this engine step, one after the other (a sequence's rows are its
+    new tokens, Work.count). A step of at most `rows` rows (default ROW_INVARIANT_ROWS) runs whole. A larger one runs
+    as parts of whole `rows` rows on the CUDA graphs (graphs: the engine has them; their largest decode batch is
+    that many rows), in the row-invariant mode (kernels.ROW_INVARIANT) also without graphs, and the sequences
+    beyond the last whole part wait for a later step; the sequences that ran longest ago go first (Request.ran: the
+    count of RUNS when a part last held the sequence), so the streams take turns. Decode reads every weight in each
+    part, so a part of fewer rows gives fewer tokens for much of the time of a whole one (one of 17 to 63 rows
+    replays the graph of 64 rows), and one host step of all rows runs without graphs: MiniCPM5-15B Q4_K_M on one V100
+    gave 1,973 tokens per second with 100 streams in one host step, 1,749 in the row-invariant mode with parts of 64
+    and 36 rows, against 2,311 with 64 streams. The kernels of the row-invariant mode give a row the same bits in a
+    step of 1 to ROW_INVARIANT_ROWS rows, and the sequences of a decode step do not depend on each other, so each
+    sequence gets the bits of a step of its own at any number of streams. Outside the mode without CUDA graphs: the
+    whole work in one host step."""
+    rows = rows or ROW_INVARIANT_ROWS
+    if not work:
+        return []
+    total = sum(w.count for w in work)
+    if total <= rows or not (kernels.ROW_INVARIANT or graphs):
+        return [work]
+    order = sorted(work, key=_RAN)
+    if total == len(order):
+        whole = len(order) // rows * rows
+        parts = [order[i : i + rows] for i in range(0, whole, rows)]
+    else:
+        parts, part, used = [], [], 0
+        for w in order:
+            if part and used + w.count > rows:
+                parts.append(part)
+                part, used = [], 0
+            part.append(w)
+            used += w.count
+        if used == rows or not parts:
+            parts.append(part)
+    for p in parts:
+        for w in p:
+            w.request.ran = next(RUNS)
+    return parts
+
+
+_RAN = operator.attrgetter("request.ran")
+
+
+RUNS = itertools.count(1)
+"""The count of sequences that ran in parts of steps of more than one part (step_parts)."""
+
+
+def start_streams(max_num_seqs: int | None) -> int:
+    """The streams that the start plans for before it sizes the KV cache (the profile run, its CUDA graphs, the
+    host buffers of offloaded experts, the row-invariant scope): a given --max-num-seqs, else memory.AUTO_STREAMS,
+    the most that the automatic count (memory.engine_streams) can take."""
+    return memory.AUTO_STREAMS if max_num_seqs is None else max_num_seqs
+
+
+def profile_prompts(budget: int, max_model_len: int, max_num_seqs: int, logprobs_chunk: int,
+                    single: bool = False) -> list[int]:
     """The prompt lengths of the engine's profile run: together the largest prompt step that the scheduler makes
     (the prefill budget, or fewer tokens when max_num_seqs prompts of the longest length, max_model_len - 1, take
-    less), each at most that long. The first prompt has prompt_logprobs and takes at most logprobs_chunk tokens."""
+    less), each at most that long. The first prompt has prompt_logprobs and takes at most logprobs_chunk tokens.
+    single (prefill steps of one request, the row-invariant mode): the prompt_logprobs prompt, then one prompt of the
+    whole budget (each its own step, the largest step of one request)."""
     longest = max(1, max_model_len - 1)
+    if single:
+        return [min(logprobs_chunk, budget, longest), min(budget, longest)]
     total = min(budget, max_num_seqs * longest)
     sizes = [min(logprobs_chunk, total, longest)]
     rest = total - sizes[0]
@@ -81,6 +184,22 @@ def profile_prompts(budget: int, max_model_len: int, max_num_seqs: int, logprobs
         sizes.append(min(rest, longest))
         rest -= sizes[-1]
     return sizes
+
+
+PROFILE_TOKEN = 1000
+"""The first token id of the profile prompts (a plain token of every family's vocabulary: the special tokens of the
+tokenizers that seventy reads come before it or near the end of the vocabulary)."""
+
+
+def profile_tokens(n: int, index: int, vocab: int, spread: bool) -> list[int]:
+    """The token ids of profile prompt index of n tokens: PROFILE_TOKEN repeated, or (spread) a fixed sequence of
+    plain tokens from PROFILE_TOKEN (a quarter of a smaller vocabulary) up to the lower half of the vocabulary (at
+    most 100,000), each prompt its own, whose rows a mixture of experts routes to many experts."""
+    if not spread:
+        return [min(PROFILE_TOKEN, vocab - 1)] * n
+    low = min(PROFILE_TOKEN, vocab // 4)
+    span = max(1, min(100_000, vocab // 2) - low)
+    return [low + (j * 40_503 + index * 7_919) % span for j in range(n)]
 
 
 def display_name(path: str | Path) -> str:
@@ -91,9 +210,33 @@ def display_name(path: str | Path) -> str:
     return Path(path).name
 
 
+class CollectiveFailure(RuntimeError):
+    """The tensor-parallel group stopped: another rank failed, or a wait of the peer-to-peer all-reduce gave up
+    (distributed.FailureWord). The message has the first reason."""
+
+
+FAILED_CLOSE_S = 10.0
+"""Seconds that rank 0 may take to start closing after a recorded failure of a rank (Engine._watch_workers)."""
+
+
 def _stage(name: str, detail: str = "") -> None:
     """A startup progress line for the control panel (see seventy.panel.supervisor)."""
     print(f"seventy-stage: {name} {detail}".rstrip(), flush=True)
+
+
+def _say_cpu_layers(model) -> None:
+    """Say how many MoE layers of the model the CPU computes with --expert-compute cpu (the others stay on the GPU
+    path: memory.cpu_expert_types_ok), and how many of them keep a GPU expert cache (moe.pool_of; --expert-cache,
+    memory.EXPERT_CACHE)."""
+    from ..model import moe
+
+    mlps = [getattr(layer, "mlp", None) for layer in getattr(model, "layers", [])]
+    layers = [m for m in mlps if isinstance(m, (moe.MoE, moe.Inkling2MoE))]
+    if layers:
+        cpu = [m for m in layers if m.cpu is not None]
+        cached = sum(moe.pool_of(m) is not None for m in cpu)
+        print(f"seventy: --expert-compute cpu: the CPU computes the experts of {len(cpu)} of {len(layers)} MoE layers; "
+              f"{cached} of them keep a GPU expert cache (--expert-cache {memory.EXPERT_CACHE})", flush=True)
 
 
 def _gpu_label(index: int) -> str:
@@ -128,38 +271,141 @@ def make_drafter(spec: str, model_path: str, model, device, dtype, par):
     return Drafter(spec, model, device, dtype, par=par)
 
 
-def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
-    """Stop before loading when the checkpoint files divided over the GPUs are larger than the smallest GPU: the
-    load would end in a CUDA out-of-memory error. The weights take about the size of the checkpoint files, less the
-    experts kept in host memory (--expert-offload), plus the copy of the output head of a model with tied
-    embeddings. With offload, host memory holds the offloaded experts and the ones that take turns in the GPU slots
-    (memory.expert_host_share), and each GPU keeps two banks of its host experts for prefill (moe.PrefillStage)."""
+@contextmanager
+def _plain_load_shortage(part: str, config: EngineConfig, tp: int, cfg, device: torch.device):
+    """Turns a CUDA out-of-memory error while loading part ("the model" or "the drafter") on device into a
+    RuntimeError that says that the start does not fit (memory.load_shortage), with the options that apply."""
+    try:
+        yield
+    except torch.OutOfMemoryError:
+        used = torch.cuda.memory_allocated(device)
+        total = distributed.memory_cap(device, getattr(config, "gpu_memory_utilization", 1.0),
+                                       getattr(config, "gpu_memory_limit", None))
+        capped = total < torch.cuda.get_device_properties(device).total_memory
+        offload = config.expert_offload < 1.0 and memory.can_offload(cfg, config.model)
+        raise RuntimeError(memory.load_shortage(part, used, total, tp, bool(config.draft_model), offload,
+                                                capped)) from None
+
+
+def _check_expert_profile(config: EngineConfig, cfg) -> None:
+    """Stop before loading when --expert-profile names a file that cannot be this model's profile
+    (expert_profiles.profile_problem): the engine would not use it and would replace it when it stops."""
+    if getattr(config, "expert_profile", None):
+        from ..expert_profiles import profile_problem
+
+        why = profile_problem(config.expert_profile, cfg.text)
+        if why:
+            raise ValueError(f"--expert-profile {config.expert_profile}: {why}; give a profile of this model or the "
+                             f"path of a new file")
+
+
+def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> str | None:
+    """Stop before loading when the checkpoint files divided over the GPUs, with memory.start_minimum (the least memory
+    outside the weights of measured starts and the least activation reserve, or the reserve set by hand), are larger
+    than the memory cap of the smallest GPU (distributed.memory_cap: its memory, at most --gpu-memory, times
+    --gpu-memory-utilization): the load or the first prompt step would end in a CUDA out-of-memory error. The weights
+    take about the size of the checkpoint files, less the experts kept in host memory (--expert-offload) and the
+    tensors that the start does not load (the MTP layer without the MTP drafter, the vision tower with --no-vision),
+    plus the copy of the output head of a model with tied embeddings and the parts that every GPU holds
+    (memory.start_weights, the rule of the panel's first plan) and a loop adapter (memory.loop_adapter_bytes); a
+    DFlash2 or DSpark drafter takes memory.drafter_gpu_bytes on each GPU. With
+    offload, host memory holds the offloaded experts and the ones that take turns in the GPU slots
+    (memory.expert_host_share; in the layers that the CPU computes, memory.cpu_expert_layers, those of their GPU
+    expert pool, which keeps a second copy of the row factors of NVFP4 experts on the GPU: memory.pool_factor_bytes),
+    and each GPU keeps two banks of its host experts for prefill (moe.PrefillStage). The host-memory
+    check counts these experts, a GGUF embedding table and the logits buffer in page-locked memory (memory.host_memory,
+    the rule of the panel's figure), and the n-gram tables when they are preloaded. When the copies of the GPU expert
+    pool's experts make the host memory short (the available memory less memory.CPU_POOL_SPARE) and the start fits
+    without them, the pool turns off (memory.cpu_pool_off) with a note, and the weights are those without the pool. An
+    MTP drafter in a separate GGUF file (Family.gguf_mtp_bytes) counts as a drafter.
+    Returns the n-gram table mode of the start (memory.ngram_mode of --ngram-table, SEVENTY_NGRAM_TABLE, with the
+    host memory of the start: the experts in host memory, the page-locked buffers and a host tier of the prefix cache
+    set by hand, as the panel's plan counts them), or None for a model without n-gram tables."""
     offload = getattr(config, "expert_offload", 0.0)
     if not 0.0 <= offload <= 1.0:
         raise RuntimeError(f"--expert-offload is a share of the experts from 0 to 1, not {offload}")
     if offload > 0 and not memory.can_offload(cfg, config.model):
-        raise RuntimeError("--expert-offload keeps only the NVFP4, MXFP4 or GGUF routed experts of a "
-                           "mixture-of-experts model in host memory, and this model has none that can stay there; "
-                           "leave it out")
-    need, host = memory.offload_split(config.model, cfg, len(devices), offload)
-    if not getattr(config, "vision", True):
-        need -= memory.vision_bytes(config.model, families.of(cfg).vision_prefixes)
+        raise RuntimeError("--expert-offload keeps routed experts of a mixture-of-experts model in host memory, and "
+                           "this model has none that can stay there; leave it out")
+    layers = (memory.cpu_expert_layers(config.model, cfg)
+              if (getattr(config, "expert_compute", None) or cpu_experts.COMPUTE) == "cpu" else None)
+    pool_layers = layers.pool if layers and not getattr(config, "expert_disk", 0.0) else frozenset()
+    need, host = memory.offload_split(config.model, cfg, len(devices), offload,
+                                      cpu_layers=layers.cpu if layers else frozenset(), pool_layers=pool_layers)
+    vision = getattr(config, "vision", True)
+    if vision and getattr(config, "vision_precision", "fp16") == "fp32":
+        fam = families.of(cfg)
+        need += memory.vision_fp32_growth(config.model, fam.vision_prefixes, len(devices), fam.vision_whole)
+    disk = getattr(config, "expert_disk", 0.0)
+    problem = memory.disk_problem(cfg, config.model, offload, disk, getattr(config, "expert_compute", None))
+    if problem:
+        raise RuntimeError(f"--expert-disk {problem}")
+    table = memory.host_table_bytes(config.model)
+    setting = os.environ.get("SEVENTY_NGRAM_TABLE")
+    gib = getattr(config, "host_cache_gib", None)
+    hand = int(gib * 2**30) if gib and getattr(config, "prefix_cache", True) else 0
+
+    def table_mode(pinned: memory.HostMemory, free: int | None) -> tuple[str | None, int]:
+        """The n-gram table mode with the page-locked memory pinned, and the table bytes that it keeps in host
+        memory."""
+        mode = memory.ngram_mode(setting, table, free, pinned.total + hand) if table else None
+        return mode, table if mode == "preload" else 0
+
+    mode = None
+    if offload > 0 or table:
+        streams = start_streams(getattr(config, "max_num_seqs", None))
+        drafts = memory.draft_tokens(cfg, config.draft_model, getattr(config, "mtp_tokens", None))
     if offload > 0:
-        table = memory.host_table_bytes(config.model)
+        ram, _, in_files = memory.expert_disk_split(config.model, cfg, len(devices), offload, disk, host=host)
+        pinned = memory.host_memory(config.model, cfg, ram, streams, drafts)
         free = memory.available_host_memory()
-        if free is not None and host + table > free:
-            raise RuntimeError(f"--expert-offload {offload} keeps about {host / 2**30:.1f} GiB of "
-                               f"experts in host memory (and the model's n-gram tables take {table / 2**30:.1f} GiB), "
-                               f"but {free / 2**30:.1f} GiB is available; use a smaller share")
-    if config.draft_model and config.draft_model != "mtp":
-        need += memory.checkpoint_bytes(config.draft_model)
-    per_gpu = need // len(devices) + memory.tied_head_bytes(cfg, len(devices))
-    total = min(torch.cuda.get_device_properties(i).total_memory for i in devices)
-    if per_gpu > total:
-        dflash2 = config.draft_model and config.draft_model != "mtp"
-        what = "the model and the drafter need" if dflash2 else "the model needs"
-        raise RuntimeError(f"{what} about {per_gpu / 2**30:.1f} GiB per GPU on {len(devices)} GPU(s), but the "
-                           f"smallest GPU has {total / 2**30:.1f} GiB; use more GPUs (--gpus)")
+        mode, kept = table_mode(pinned, free)
+        if (pool_layers and free is not None
+                and pinned.total + kept > free - memory.CPU_POOL_SPARE):
+            need_alone, host_alone = memory.offload_split(config.model, cfg, len(devices), offload,
+                                                          cpu_layers=layers.cpu)
+            ram_alone, _, files_alone = memory.expert_disk_split(config.model, cfg, len(devices), offload, disk,
+                                                                 host=host_alone)
+            pinned_alone = memory.host_memory(config.model, cfg, ram_alone, streams, drafts)
+            mode_alone, kept_alone = table_mode(pinned_alone, free)
+            if pinned_alone.total + kept_alone <= free:
+                fallbacks.report(f"the GPU expert cache is off: with the copies of its experts, host memory needs "
+                                 f"{(pinned.total + kept) / 2**30:.1f} GiB, and {free / 2**30:.1f} GiB is available "
+                                 f"({memory.CPU_POOL_SPARE >> 30} GiB stays free); decode steps compute the GPU's "
+                                 f"experts with its own kernels (as with --expert-cache off)")
+                memory.cpu_pool_off()
+                ram, in_files, pinned = ram_alone, files_alone, pinned_alone
+                need = need_alone
+                mode, kept = mode_alone, kept_alone
+        if free is not None and pinned.total + kept > free:
+            files = f", {in_files / 2**30:.1f} GiB stay in the model files" if disk else ""
+            tables = f"the model's n-gram tables take {kept / 2**30:.1f} GiB, " if kept else ""
+            raise RuntimeError(f"--expert-offload {offload} keeps about {ram / 2**30:.1f} GiB of "
+                               f"experts in host memory{files} (and {tables}its embedding table and logits buffer "
+                               f"{pinned.buffers / 2**30:.1f} GiB), but {free / 2**30:.1f} GiB is available; use a "
+                               f"smaller share{' or a larger --expert-disk' if disk < 1 else ''}")
+    elif table:
+        mode, _ = table_mode(memory.host_memory(config.model, cfg, 0, streams, drafts), memory.available_host_memory())
+    drafter = bool(config.draft_model and config.draft_model != "mtp")
+    own = 0
+    if drafter:
+        head = memory.head_in_fp16(cfg, config.model, os.environ.get("SEVENTY_DENSE_Q8") == "1")
+        own = memory.drafter_gpu_bytes(memory.drafter_config(config.draft_model), cfg, len(devices), head)
+    mtp = config.draft_model == "mtp"
+    drafter = drafter or (mtp and families.of(cfg).gguf_mtp_bytes(config.model) > 0)
+    per_gpu = (memory.start_weights(cfg, need, len(devices), config.model, mtp, vision, offload)
+               + memory.loop_adapter_bytes(cfg) + own)
+    utilization = getattr(config, "gpu_memory_utilization", 1.0)
+    limit = getattr(config, "gpu_memory_limit", None)
+    total = min(distributed.memory_cap(i, utilization, limit) for i in devices)
+    reserve = getattr(config, "activation_reserve_gib", None)
+    reserve = None if reserve is None else int(reserve * 2**30)
+    if per_gpu + memory.start_minimum(reserve) > total:
+        offloadable = offload < 1.0 and memory.can_offload(cfg, config.model)
+        capped = total < min(torch.cuda.get_device_properties(i).total_memory for i in devices)
+        raise RuntimeError(memory.weights_shortage(per_gpu, total, len(devices), drafter, offloadable, reserve,
+                                                   capped))
+    return mode
 
 
 class Engine:
@@ -170,8 +416,28 @@ class Engine:
             return f"mtp:{config.mtp_tokens or mtp_tokens_default(self.model_config.architecture)}"
         return config.draft_model
 
+    START_GRACE = 20.0
+    """Seconds that rank 0 gets to stop a failed start itself after a tensor-parallel worker exits (it raises the
+    worker's error where it waits for a worker message) before the worker watch ends the process."""
+
     def __init__(self, config: EngineConfig):
+        self._closing, self._starting, self.workers = False, True, []
+        try:
+            self._start(config)
+        except BaseException:
+            self._closing = True
+            for p in self.workers:
+                if p.is_alive():
+                    p.terminate()
+                p.join(timeout=10)
+            raise
+        self._starting = False
+
+    def _start(self, config: EngineConfig) -> None:
+        """Load the model on every rank, size the caches and build the runners (the body of __init__)."""
         self.config = config
+        self.fallbacks: list[str] = []
+        fallbacks.taken()
         faulthandler.register(signal.SIGUSR1, all_threads=True)
         tp = config.tensor_parallel
         distributed.share_cpus(tp)
@@ -183,18 +449,36 @@ class Engine:
         loop = (config.loop_adapter, config.loop_passes) if config.loop_adapter and config.loop_passes > 1 else None
         self.model_config = load_config(path, yarn_factor=config.yarn_factor, loop=loop)
         family = families.of(self.model_config)
-        if config.kv_dtype not in family.kv_dtypes:
-            raise ValueError(f"{family.display_name} models take only the KV cache format "
-                             f"{', '.join(family.kv_dtypes)}, not {config.kv_dtype}")
+        if config.kv_dtype is None:
+            config.kv_dtype = family.kv_dtype_default(self.model_config)
+        formats = family.kv_formats(self.model_config)
+        if config.kv_dtype not in formats:
+            raise ValueError(f"this {family.display_name} model takes only the KV cache format "
+                             f"{', '.join(formats)}, not {config.kv_dtype}")
+        _check_expert_profile(config, self.model_config)
+        if config.vision_precision not in family.vision_precisions:
+            raise ValueError(f"the vision tower of {family.display_name} models runs in "
+                             f"{' or '.join(family.vision_precisions)}, not {config.vision_precision}")
+        gap = family.row_invariant_gap(self.model_config, config.kv_dtype) if kernels.ROW_INVARIANT else None
+        if gap is not None:
+            raise ValueError(f"SEVENTY_ROW_INVARIANT=1 does not cover this model: {gap}. Unset it to run the model.")
+        ngram = None
         if self.device.type == "cuda":
             devices = [self.device.index] if tp == 1 else list(range(tp))
             _check_gpus(devices)
-            _check_weights_fit(config, devices, self.model_config)
+            ngram = _check_weights_fit(config, devices, self.model_config)
         if self.device.type == "cuda" and tp > 1 and not distributed.peer_access(tp):
-            print("seventy: not every pair of these GPUs has peer-to-peer access (NVLink or PCIe P2P); every "
-                  "all-reduce uses NCCL, which is slower", flush=True)
+            fallbacks.report("not every pair of these GPUs has peer-to-peer access (NVLink or PCIe P2P); every "
+                             "all-reduce uses NCCL, which is slower")
         torch.cuda.set_device(self.device)
-        kv_dtype = torch.int8 if config.kv_dtype == "int8" else torch.float16
+        self._cap = (distributed.memory_cap(self.device, config.gpu_memory_utilization, config.gpu_memory_limit)
+                     if self.device.type == "cuda" else 0)
+        self._capped = self.device.type == "cuda" and self._cap < torch.cuda.get_device_properties(
+            self.device).total_memory
+        self._cap_checked = time.monotonic()
+        self._keep = 0
+        self._pool_peak = 0
+        kv_dtype = torch.float16 if config.kv_dtype == "fp16" else torch.int8
         self.workers, peers = [], []
         self._store = distributed.master_store(tp) if tp > 1 else None
         port = self._store.port if self._store is not None else 0
@@ -203,34 +487,58 @@ class Engine:
             ctx = mp.get_context("spawn")
             for rank in range(1, tp):
                 parent, child = ctx.Pipe()
-                p = ctx.Process(target=_worker_entry, daemon=True,
+                p = ctx.Process(target=_worker_entry, daemon=True, name=f"rank {rank}",
                                 args=(rank, tp, port, "nccl", f"cuda:{rank}", str(path), "float16",
                                       config.gpu_memory_utilization, child, None, self._draft_spec(config),
                                       config.yarn_factor, config.expert_offload, config.expert_profile,
-                                      config.vision, loop))
+                                      config.vision, loop),
+                                kwargs=dict(vision_precision=config.vision_precision,
+                                            expert_compute=getattr(config, "expert_compute", None),
+                                            expert_disk=config.expert_disk,
+                                            memory_limit=config.gpu_memory_limit, ngram_mode=ngram,
+                                            row_invariant=kernels.ROW_INVARIANT))
                 p.start()
                 child.close()
                 self.workers.append(p)
                 peers.append(parent)
+            self._watch_start()
             distributed.init(0, tp, port, "nccl", self._store)
-        if self.device.type == "cuda":
+        compute = getattr(config, "expert_compute", None)
+        if self.device.type == "cuda" and (compute or cpu_experts.COMPUTE) != "cpu":
             distributed.bind_numa(self.device, tp)
         from .worker import load_shard
 
+        distributed.hold_cap(self.device, self._cap)
         with_loop = (f" with the loop adapter {display_name(config.loop_adapter)}, {config.loop_passes} passes"
                      if loop else "")
         _stage("weights", f"loading {display_name(path)} on {tp} GPU(s){with_loop}")
-        _, self.model = load_shard(str(path), 0, tp, self.device, torch.float16, yarn_factor=config.yarn_factor,
-                                   expert_offload=config.expert_offload, expert_profile=config.expert_profile,
-                                   vision=config.vision, loop=loop)
+        with _plain_load_shortage("the model", config, tp, self.model_config, self.device):
+            _, self.model = load_shard(str(path), 0, tp, self.device, torch.float16, yarn_factor=config.yarn_factor,
+                                       expert_offload=config.expert_offload, expert_profile=config.expert_profile,
+                                       vision=config.vision, loop=loop, expert_compute=compute,
+                                       vision_precision=config.vision_precision, expert_disk=config.expert_disk,
+                                       ngram_mode=ngram)
         torch.cuda.synchronize()
         weights = torch.cuda.memory_allocated(self.device)
+        if (compute or cpu_experts.COMPUTE) == "cpu":
+            _say_cpu_layers(self.model)
+        say_placement(self.model)
         self.drafter = None
         if config.draft_model:
             _stage("drafter", "loading the MTP layer" if config.draft_model == "mtp"
                    else f"loading {display_name(config.draft_model)}")
-            self.drafter = make_drafter(self._draft_spec(config), str(path), self.model, self.device, torch.float16,
-                                        self.model.par)
+            with _plain_load_shortage("the drafter", config, tp, self.model_config, self.device):
+                self.drafter = make_drafter(self._draft_spec(config), str(path), self.model, self.device,
+                                            torch.float16, self.model.par)
+            if getattr(self.drafter, "notice", None):
+                print(f"seventy: {self.drafter.notice}", flush=True)
+        if kernels.ROW_INVARIANT:
+            why = row_invariant_scope(start_streams(config.max_num_seqs),
+                                      family.row_invariant_tokens(self.model_config),
+                                      self.drafter.cfg.block if self.drafter is not None else None)
+            if why is not None:
+                raise ValueError(f"SEVENTY_ROW_INVARIANT=1 does not cover these settings: {why}. Unset it or "
+                                 "change them.")
         torch.cuda.synchronize()
         drafter_bytes = torch.cuda.memory_allocated(self.device) - weights
         upload.release()
@@ -238,16 +546,18 @@ class Engine:
             _expect(conn, "loaded", proc)
         self._peers = peers
         self._kv_dtype = kv_dtype
+        distributed.hold_cap(self.device, self._cap)
         if config.activation_reserve_gib is None:
             reserve, measured = self._measure_reserve()
         else:
             reserve, measured = int(config.activation_reserve_gib * 2**30), {}
-        budgets = [distributed.memory_budget(self.device, config.gpu_memory_utilization, reserve)]
+        distributed.hold_cap(self.device, self._cap)
+        budgets = [distributed.memory_budget(self.device, config.gpu_memory_utilization, reserve,
+                                             config.gpu_memory_limit)]
         for conn, proc in zip(peers, self.workers):
             conn.send(("budget", reserve))
             budgets.append(tuple(_expect(conn, "budget", proc)))
         budget_min, tightest_total = min(budgets)
-        slots = config.max_num_seqs
         mtp = config.draft_model == "mtp"
         split = memory.kv_split(self.model_config, tp, config.block_size)
         per_block = memory.kv_bytes_per_block(self.model_config, config.block_size, config.kv_dtype, tp,
@@ -256,16 +566,34 @@ class Engine:
         per_slot = memory.state_bytes_per_slot(self.model_config, tp, extra_layers=int(mtp),
                                                kv_dtype=config.kv_dtype) + ring
         has_host = memory.host_tier(config.host_cache_gib, config.prefix_cache, tp, per_block, per_slot, 1)[1] > 0
+        narrow, extra = self._narrow_set(budget_min, per_slot, per_block, has_host)
+        budget_min -= extra
+        auto = config.max_num_seqs is None
+        config.max_num_seqs = memory.engine_streams(config.max_num_seqs, budget_min, per_slot, per_block,
+                                                    config.max_model_len, config.block_size, config.prefix_cache,
+                                                    config.cache_entries, has_host)
+        num_blocks, entries = memory.kv_blocks(budget_min, config.max_num_seqs, per_slot, per_block,
+                                               config.max_model_len, config.block_size, config.prefix_cache,
+                                               config.cache_entries, has_host)
+        if auto:
+            whole = (num_blocks * config.block_size >= config.max_model_len
+                     and config.max_num_seqs >= memory.AUTO_FULL_STREAMS)
+            target = (f"hold one request at the full context ({config.max_model_len:,} tokens)" if whole else
+                      f"leave a KV cache of at least {min(memory.SMALL_KV_TOKENS, config.max_model_len):,} tokens")
+            _stage("cache", f"{config.max_num_seqs} streams: the most of {memory.AUTO_STREAMS} that {target} "
+                            f"(--max-num-seqs sets them)")
+        slots = config.max_num_seqs
         need = -(-config.max_model_len // config.block_size)
-        entries = memory.prefix_entries(config.max_num_seqs, config.prefix_cache, config.cache_entries, budget_min,
-                                        per_slot, has_host, min(need, 64) * per_block)
         total_slots = slots + entries
         state = (total_slots + 1) * per_slot
-        num_blocks = (budget_min - state) // per_block
         if num_blocks < min(need, 64):
-            raise RuntimeError(memory.kv_shortage(budget_min, state, slots, entries))
-        num_blocks = min(num_blocks, need * total_slots)
+            offload = getattr(config, "expert_offload", 0.0) < 1.0 and memory.can_offload(self.model_config,
+                                                                                         config.model)
+            raise RuntimeError(memory.kv_shortage(budget_min, state, slots, entries, offload))
         _stage("cache", f"{num_blocks * config.block_size} KV tokens on each GPU")
+        small = memory.small_kv_warning(num_blocks * config.block_size, config.max_model_len, slots, per_slot)
+        if small:
+            print(f"seventy: {small}", flush=True)
         if entries:
             _stage("cache", f"{entries} saved prompt states on each GPU")
         elif config.prefix_cache:
@@ -275,29 +603,37 @@ class Engine:
         if host[0]:
             _stage("cache", f"{host[0] * config.block_size} KV tokens and {host[1]} states in host memory "
                             f"({(host[0] * per_block + host[1] * per_slot) * tp / 2**30:.1f} GiB, all GPUs)")
-        graphs = self._build(num_blocks, total_slots, entries, config.cuda_graphs, host)
-        self.memory = {"gpu_total": tightest_total, "host_cache": (host[0] * per_block + host[1] * per_slot) * tp,
+        graphs = self._build(num_blocks, total_slots, entries, config.cuda_graphs, host, narrow)
+        self.fallbacks = self._fallbacks()
+        self._keep = memory.SERVE_KEEP if self.device.type == "cuda" else 0
+        in_use = self._hold_cap()
+        self.memory = {"gpu_total": tightest_total, "cap": self._cap, "in_use": in_use,
+                       "start_peak": getattr(self, "_start_peak", 0),
+                       "host_cache": (host[0] * per_block + host[1] * per_slot) * tp,
                        "weights": weights, "drafter": drafter_bytes, "kv": num_blocks * per_block, "state": state,
-                       "graphs": graphs, "budget_min": budget_min, "reserve": reserve, **measured}
-        if self.workers:
-            import threading
-
-            threading.Thread(target=self._watch_workers, daemon=True, name="worker-watch").start()
+                       "graphs": graphs, "budget_min": budget_min, "reserve": reserve, "second_graph_set": extra,
+                       **measured}
 
     def _build(self, num_blocks: int, total_slots: int, entries: int, graphs: bool,
-               host: tuple[int, int] = (0, 0)) -> int:
+               host: tuple[int, int] = (0, 0), narrow: bool = False) -> int:
         """The KV cache, state slots, runner, CUDA graphs and scheduler on every rank, for num_blocks blocks and
         total_slots slots (entries of them prefix-cache entries). The graphs have the buckets of the configured
-        streams (max_num_seqs), also on a small cache. Returns the memory the graphs took on this GPU."""
+        streams (start_streams of max_num_seqs: the profile run's small cache comes before the automatic count),
+        also on a small cache; narrow: the speculative graphs' second set too (_narrow_set). Returns the memory the
+        graphs took on this GPU: the allocator gives its cached free blocks back first, because the capture gives them
+        back at its end (torch.cuda.empty_cache in graphs.py and spec_graphs.py), which hid the graphs' growth
+        (Inkling 2 Mini with its DSpark drafter on one GPU: 0 bytes measured, 186 MiB built)."""
         config, tp = self.config, self.config.tensor_parallel
-        kv_name = "int8" if self._kv_dtype == torch.int8 else "float16"
         for conn in self._peers:
-            conn.send_bytes(pickle.dumps(("init", num_blocks, config.block_size, total_slots, kv_name, host)))
+            conn.send_bytes(pickle.dumps(("init", num_blocks, config.block_size, total_slots, config.kv_dtype, host,
+                                          config.max_model_len)))
         mtp = config.draft_model == "mtp"
         self.cache = ModelCache(self.model_config.text, num_blocks, config.block_size, total_slots, torch.float16,
                                 self.device, par=Parallel(0, tp), kv_dtype=self._kv_dtype,
+                                kv_group=families.KV_GROUP if config.kv_dtype == "int8g32" else 0,
                                 extra_attention_layers=(self.model_config.text.num_layers,) if mtp else (),
-                                kv_split=memory.kv_split(self.model_config, tp, config.block_size))
+                                kv_split=memory.kv_split(self.model_config, tp, config.block_size),
+                                max_context=config.max_model_len)
         if self.drafter is not None:
             self.drafter.allocate(total_slots)
             self.cache.slot_peers.append(self.drafter)
@@ -306,18 +642,18 @@ class Engine:
         for conn, proc in zip(self._peers, self.workers):
             _expect(conn, "ok", proc)
         self.runner = ModelRunner(self.model, self.cache, self.device, self._peers, self.drafter)
-        slots = config.max_num_seqs
+        self._mtp_ready: dict[int, bool] = {}
+        slots = start_streams(config.max_num_seqs)
         need = -(-config.max_model_len // config.block_size)
+        torch.cuda.synchronize(self.device)
+        torch.cuda.empty_cache()
         before_graphs = torch.cuda.memory_reserved(self.device)
         if graphs:
             _stage("graphs", "capturing CUDA graphs")
         if graphs and self.drafter is not None:
-            from .graphs import decode_buckets, spec_buckets
-
-            limit = max(1, min(slots, 64 // self.drafter.cfg.block))
             margin = self.drafter.table_margin(config.block_size) if self.runner.mtp else 0
-            self.runner.capture_spec(need + margin, spec_buckets(limit),
-                                     tuple(b for b in decode_buckets(slots) if b > limit))
+            self.runner.capture_spec(need + margin, *self._spec_buckets(slots), narrow)
+            self._spec_driver = self.runner.spec_graphs.driver
         if graphs and self.drafter is None:
             from .graphs import decode_buckets
 
@@ -326,7 +662,9 @@ class Engine:
         graph_bytes = max(0, torch.cuda.memory_reserved(self.device) - before_graphs)
         self.scheduler = Scheduler(num_blocks, config.block_size, total_slots, config.max_model_len,
                                    prefill_budget=config.prefill_budget, max_running=min(slots, total_slots),
-                                   cache_entries=entries, host_blocks=host[0], host_slots=host[1])
+                                   cache_entries=entries, host_blocks=host[0], host_slots=host[1],
+                                   single_prefill=kernels.ROW_INVARIANT, exact_reuse=kernels.ROW_INVARIANT,
+                                   max_step_rows=ROW_INVARIANT_ROWS if kernels.ROW_INVARIANT or graphs else 0)
         self.eos = tuple(self.model_config.text.eos_token_ids)
         self._ids = itertools.count()
         self.requests: dict[str, Request] = {}
@@ -335,6 +673,97 @@ class Engine:
                       "verify_steps": 0, "drafted_tokens": 0, "accepted_tokens": 0,
                       "images": 0, "accepted_at": [0] * (self.drafter.cfg.block - 1 if self.drafter else 0)}
         return graph_bytes
+
+    def _spec_buckets(self, slots: int) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        """(speculative buckets, plain buckets) of the speculative graphs of slots streams."""
+        from .graphs import decode_buckets, spec_buckets
+
+        limit = max(1, min(slots, 64 // self.drafter.cfg.block))
+        return spec_buckets(limit), tuple(b for b in decode_buckets(slots) if b > limit)
+
+    def _narrow_set(self, budget: int, per_slot: int, per_block: int, host: bool) -> tuple[bool, int]:
+        """(whether the start captures the speculative graphs' second set, the bytes of the KV budget that it
+        takes). The second set (graphs without the whole-vocabulary work, on tensor parallel ranks only: 0.10 to
+        0.20 ms less per step on 2 and 4 GPUs) is captured only when it costs no planned capacity: the streams
+        and the KV target that the start meets with budget (memory.capacity) stay the same with budget less its
+        memory (spec_graphs.narrow_bytes of the profile's graph memory, the driver measure of SpecGraphs.capture).
+        Flash-Next with its MTP drafter on three 32 GB GPUs: the second set took 278 MiB on each GPU, and the start
+        held one full-context request with 2 streams instead of 8. With --activation-reserve the KV budget does not
+        depend on the graphs (they take the set reserve), so the second set is captured."""
+        from . import spec_graphs
+
+        config = self.config
+        if self.drafter is None or not config.cuda_graphs or not spec_graphs.second_set(self.model):
+            return False, 0
+        if config.activation_reserve_gib is not None:
+            return True, 0
+        driver = getattr(self, "_spec_driver", None)
+        if not driver:
+            return False, 0
+        args = (per_slot, per_block, config.max_model_len, config.block_size, config.prefix_cache,
+                config.cache_entries, host)
+        streams = memory.engine_streams(config.max_num_seqs, budget, *args)
+        extra = spec_graphs.narrow_bytes(driver, spec_graphs.key_count(self.drafter, *self._spec_buckets(streams)))
+        now = memory.capacity(config.max_num_seqs, budget, *args)
+        less = memory.capacity(config.max_num_seqs, budget - extra, *args)
+        mib = extra / 2**20
+        what = "the second set of speculative graphs (steps without the whole-vocabulary work)"
+        if now == less:
+            _stage("graphs", f"{what} takes {mib:,.0f} MiB more of each GPU and keeps "
+                             f"{memory.capacity_text(now, config.max_model_len)}: captured")
+            return True, extra
+        _stage("graphs", f"{what} would take {mib:,.0f} MiB more of each GPU and leave "
+                         f"{memory.capacity_text(less, config.max_model_len)} instead of "
+                         f"{memory.capacity_text(now, config.max_model_len)}: not captured")
+        return False, 0
+
+    def _hold_cap(self) -> int:
+        """Hold the memory cap again on every rank once the KV cache and the CUDA graphs are in place (the memory
+        outside PyTorch's pool can grow during the start: distributed.hold_cap), from now on with the memory that the
+        pool keeps free for the allocations outside it (self._keep: memory.SERVE_KEEP, also below a cap of the whole
+        GPU), and return the memory in use on the fullest GPU. With a cap below the GPU's memory, a GPU whose memory
+        in use is above the cap stops the start: the cap holds for every allocation, also those outside PyTorch (the
+        CUDA context, NCCL, the libraries), also for the peak of the start (distributed.start_peak: NCCL makes its
+        buffers in the profile run, after the limit of that stage was set)."""
+        if self.device.type != "cuda":
+            return 0
+        self._cap_checked = time.monotonic()
+        distributed.hold_cap(self.device, self._cap, self._keep)
+        used = [(distributed.memory_in_use(self.device), distributed.start_peak(self.device, self._pool_peak))]
+        for conn in self._peers:
+            conn.send_bytes(pickle.dumps(("cap", self._keep)))
+        for conn, proc in zip(self._peers, self.workers):
+            used.append(tuple(_expect(conn, "cap", proc)))
+        top, peak = max(u for u, _ in used), max(p for _, p in used)
+        self._start_peak = peak
+        if self._cap < torch.cuda.get_device_properties(self.device).total_memory:
+            gib = lambda b: f"{b / 2**30:.2f}"
+            if top > self._cap or peak > self._cap:
+                raise RuntimeError(f"GPU memory cap of {gib(self._cap)} GiB: a GPU had up to {gib(peak)} GiB in use "
+                                   f"during the start and has {gib(top)} GiB in use after it")
+            _stage("memory", f"{gib(top)} GiB of the {gib(self._cap)} GiB cap in use on the fullest GPU (at most "
+                             f"{gib(peak)} GiB during the start); the rest is kept for the activations")
+        return top
+
+    def _recheck_cap(self) -> None:
+        """Hold the memory cap and the pool's free memory (self._keep) again on every rank while the engine serves
+        (step calls it every CAP_CHECK_SECONDS): the memory outside PyTorch's pool can grow after the start (CUDA
+        loads the code of a kernel when it first runs; NCCL and libraries make buffers at first use), and the pool's
+        limit must count it. memory["in_use"] becomes the memory in use on the fullest GPU now. Under a cap below the
+        GPU's memory, a GPU above the cap gives one line with the numbers for each new highest."""
+        self._cap_checked = time.monotonic()
+        distributed.hold_cap(self.device, self._cap, self._keep)
+        used = [distributed.memory_in_use(self.device)]
+        for conn in self._peers:
+            conn.send_bytes(pickle.dumps(("cap", self._keep)))
+        for conn, proc in zip(self._peers, self.workers):
+            used.append(_expect(conn, "cap", proc)[0])
+        top = max(used)
+        self.memory["in_use"] = top
+        if self._capped and top > max(self._cap, getattr(self, "_over_cap", 0)):
+            self._over_cap = top
+            print(f"seventy: GPU memory cap of {self._cap / 2**30:.2f} GiB: a GPU has {top / 2**30:.2f} GiB in use "
+                  f"while serving (memory outside seventy's tensors grew after the start)", flush=True)
 
     def _teardown(self) -> None:
         """Free what _build made, on every rank."""
@@ -351,10 +780,19 @@ class Engine:
         gc.collect()
         torch.cuda.empty_cache()
 
+    def _fallbacks(self) -> list[str]:
+        """The reasons for slower paths that every rank reported while it loaded, measured and captured
+        (seventy.fallbacks), each once."""
+        for conn in self._peers:
+            conn.send_bytes(pickle.dumps(("fallbacks",)))
+        workers = [_expect(conn, "fallbacks", proc) for conn, proc in zip(self._peers, self.workers)]
+        return fallbacks.merged(fallbacks.taken(), *workers)
+
     def _peak_reset(self) -> None:
         for conn in self._peers:
             conn.send_bytes(pickle.dumps(("peak_reset",)))
         torch.cuda.synchronize(self.device)
+        self._pool_peak = max(getattr(self, "_pool_peak", 0), torch.cuda.max_memory_reserved(self.device))
         torch.cuda.reset_peak_memory_stats(self.device)
         self._peak_base = torch.cuda.memory_allocated(self.device)
 
@@ -370,74 +808,121 @@ class Engine:
     def _measure_reserve(self) -> tuple[int, dict]:
         """The memory each GPU keeps free for activations and CUDA graphs, measured as vLLM does with a profile
         run: on a small cache, one prompt step of the whole prefill budget through the real step (prompt_logprobs
-        rows with logits for every token, the drafter), and the vision tower on two image sizes, extrapolated to the
-        largest image the server takes (its activations grow with the pixels). The CUDA graphs of the configured
-        buckets are captured once to measure them. Reserve = the larger of the vision peak and the image embeddings
-        plus the prompt step, plus the graphs, plus a margin of a tenth (at least 512 MiB) for the allocator: after
-        a few prompts, 400 MiB of free memory can be in pieces too small for one prompt step's tensors."""
+        rows with logits for every token, the drafter), twice: once with one token repeated (a mixture of experts
+        routes every row to the same experts, so the GPUs that hold them take all of the step's expert work) and once
+        with the tokens of profile_tokens (the rows spread over the experts: every expert active, with its padding),
+        the larger peak counts, plus the block tables of a step at the longest context (memory.table_bytes: the
+        profile's prompts are short); and the vision tower on the largest image the server takes (_vision_peak). The
+        CUDA graphs of the configured buckets are captured once to measure them, less the memory that the profile made
+        and keeps after it (kept: buffers that the model makes once and keeps, such as Mistral 5 Nano's
+        sparse-attention selection workspace of the graphs' longest block table, 304 MiB at a context of 1,048,576
+        tokens, which the graphs' warm-up makes; the KV budget already leaves it out). Reserve = the larger of the
+        vision peak with the image embeddings that can wait meanwhile and the prompt step with the image embeddings
+        that it can hold (memory.pending_image_bytes), plus the graphs, plus a margin of a tenth (at least
+        memory.RESERVE_MARGIN, 512 MiB) for the cached memory that the allocator cannot give back when the GPU is
+        full (485 MiB measured at a failed allocation under a long mixed load: memory.RESERVE_MARGIN), plus the
+        memory that the pool keeps free for the allocations outside it while the engine serves (memory.SERVE_KEEP,
+        distributed.hold_cap)."""
         from .sampling import SamplingParams
         from .scheduler import PROMPT_LOGPROBS_CHUNK
 
         config = self.config
         _stage("memory", "measuring the activation memory")
-        sizes = profile_prompts(config.prefill_budget, config.max_model_len, config.max_num_seqs,
-                                PROMPT_LOGPROBS_CHUNK)
+        sizes = profile_prompts(config.prefill_budget, config.max_model_len, start_streams(config.max_num_seqs),
+                                PROMPT_LOGPROBS_CHUNK, single=kernels.ROW_INVARIANT)
         blocks = sum(-(-(n + 64) // config.block_size) for n in sizes) + 8
-        graphs = self._build(blocks, max(2, len(sizes)), 0, config.cuda_graphs)
-        vision, embeddings = self._vision_peak() if self.vision else (0, 0)
-        token = min(1000, self.model_config.text.vocab_size - 1)
-        self._peak_reset()
-        for i, n in enumerate(sizes):
-            self.add_request([token] * n, SamplingParams(max_tokens=2, temperature=0.0, ignore_eos=True,
-                                                         prompt_logprobs=None if i else 1))
-        while self.has_work():
-            self.step()
-        prompt = self._peak()
+        free, total = torch.cuda.mem_get_info(self.device)
+        cap = min(total, getattr(self, "_cap", total))
+        before = torch.cuda.memory_allocated(self.device)
+        try:
+            graphs = self._build(blocks, max(2, len(sizes)), 0, config.cuda_graphs)
+            vision, embeddings, rows = self._vision_peak() if self.vision else (0, 0, 1)
+            peaks = []
+            for spread in (False, True):
+                self._peak_reset()
+                for i, n in enumerate(sizes):
+                    self.add_request(profile_tokens(n, i, self.model_config.text.vocab_size, spread),
+                                     SamplingParams(max_tokens=2, temperature=0.0, ignore_eos=True,
+                                                    prompt_logprobs=None if i else 1))
+                while self.has_work():
+                    self.step()
+                peaks.append(self._peak())
+        except torch.OutOfMemoryError:
+            offload = getattr(config, "expert_offload", 0.0) < 1.0 and memory.can_offload(self.model_config,
+                                                                                         config.model)
+            raise RuntimeError(memory.activation_shortage(total - free, cap, config.prefill_budget,
+                                                          self.drafter is not None, offload, self.vision,
+                                                          cap < total)) from None
+        prompt = max(peaks) + memory.table_bytes(start_streams(config.max_num_seqs), config.max_model_len,
+                                                 config.block_size)
         self._teardown()
-        activations = max(vision, embeddings + prompt)
-        margin = max(512 << 20, activations // 10)
-        reserve = activations + graphs + margin
+        torch.cuda.synchronize(self.device)
+        kept = max(0, torch.cuda.memory_allocated(self.device) - before)
+        graphs = max(0, graphs - kept)
+        held, waiting = memory.pending_image_bytes(embeddings // max(1, rows), rows, config.prefill_budget) \
+            if self.vision else (0, 0)
+        activations = max(vision + waiting, held + prompt)
+        margin = max(memory.RESERVE_MARGIN, activations // 10)
+        keep = memory.SERVE_KEEP
+        reserve = activations + graphs + margin + keep
         gib = lambda b: f"{b / 2**30:.2f}"
-        _stage("memory", f"keeping {gib(reserve)} GiB free on each GPU: prompt step {gib(prompt)} GiB, largest image "
-                         f"{gib(vision)} GiB, CUDA graphs {gib(graphs)} GiB, margin {gib(margin)} GiB")
+        _stage("memory", f"keeping {gib(reserve)} GiB free on each GPU: prompt step {gib(prompt)} GiB (one token "
+                         f"repeated {gib(peaks[0])}, spread tokens {gib(peaks[1])}), largest image {gib(vision)} GiB, "
+                         f"CUDA graphs {gib(graphs)} GiB, margin {gib(margin)} GiB, outside PyTorch's pool "
+                         f"{gib(keep)} GiB")
         return reserve, {"activations_prompt": prompt, "activations_vision": vision, "graphs_measured": graphs,
-                         "margin": margin}
+                         "profile_kept": kept, "margin": margin, "outside_keep": keep}
 
-    def _vision_peak(self) -> tuple[int, int]:
-        """(peak bytes of the vision tower for the largest image the server takes, bytes of its embeddings), from the
-        family's probe images (Family.vision_probes). One image: its peak. Two (for Qwen, 48 and 64 merged patches a
-        side, about 2.4 and 4.2 megapixels: below that, the fixed memory of the tower's row chunks bends the line;
-        above, the peak grows with the pixels): the line through both, at the largest image. A limit below the
-        smaller image keeps its peak."""
+    def _vision_peak(self) -> tuple[int, int, int]:
+        """(peak bytes of the vision tower for the largest image the server takes, bytes of its embeddings, its
+        embedding rows), measured on the family's probe image (Family.vision_probes: the largest image, or one with
+        a few pixels less, whose figures scale to the largest image's pixels)."""
         images, largest = families.of(self.model_config).vision_probes(self.model_config, self.config.model,
                                                                          self.config.max_image_pixels)
-        points = []
+        peak = kept = rows = 0
         for pixels in images:
             self._peak_reset()
             self.runner.encode("profile", pixels)
-            kept = self.runner.images["profile"].numel() * self.runner.images["profile"].element_size()
-            points.append((pixels.shape[-3] * pixels.shape[-2], self._peak(), kept))
+            area = pixels.shape[-3] * pixels.shape[-2]
+            scale = max(1.0, largest / area)
+            size = self.runner.images["profile"].numel() * self.runner.images["profile"].element_size()
+            peak, kept = max(peak, int(self._peak() * scale)), max(kept, int(size * scale))
+            rows = max(rows, int(self.runner.images["profile"].shape[0] * scale))
             self.runner.release(["profile"])
-        if len(points) == 1:
-            return points[0][1], points[0][2]
-        (x1, y1, k1), (x2, y2, k2) = points
-        slope = max(0.0, (y2 - y1) / (x2 - x1))
-        peak = int(y1 + slope * max(0, largest - x1))
-        embeddings = int(max(k1, k2 * largest / x2))
-        return peak, embeddings
+        return peak, kept, rows
+
+    def _watch_start(self) -> None:
+        """Start the worker watch (_watch_workers) in a daemon thread."""
+        import threading
+
+        threading.Thread(target=self._watch_workers, daemon=True, name="worker-watch").start()
 
     def _watch_workers(self) -> None:
-        """A dead tensor-parallel worker leaves rank 0 waiting in a collective forever: end the process instead,
-        so whoever runs it (the API process, the panel) sees the failure."""
-        import time
-
-        while not getattr(self, "_closing", False):
-            for p in self.workers:
-                if not p.is_alive() and not getattr(self, "_closing", False):
-                    print(f"seventy: tensor-parallel worker {p.name} exited with code {p.exitcode}; stopping",
-                          flush=True)
-                    os._exit(70)
-            time.sleep(1.0)
+        """A dead tensor-parallel worker leaves rank 0 waiting in a collective forever, also during the start (the
+        weight loading ends with NCCL collectives that wait for every rank): end the process instead, with the reason,
+        so whoever runs it (the API process, the panel, a script) sees the failure. During the start, rank 0 first
+        gets START_GRACE seconds to raise the error itself (__init__ then stops the watch). After a recorded failure
+        (distributed.FailureWord), the collectives of rank 0 are aborted and its step stops with the reason; the
+        process ends only if it has not started to close after FAILED_CLOSE_S seconds."""
+        while not self._closing:
+            dead = next((p for p in self.workers if not p.is_alive()), None)
+            if dead is None:
+                time.sleep(1.0)
+                continue
+            starting = self._starting
+            why = distributed.failure_reason()
+            grace = max(self.START_GRACE if starting else 0.0, FAILED_CLOSE_S if why is not None else 0.0)
+            end = time.monotonic() + grace
+            while not self._closing and time.monotonic() < end:
+                time.sleep(0.2)
+            if self._closing:
+                return
+            code = dead.exitcode
+            how = f"was killed by signal {-code}" if code is not None and code < 0 else f"exited with code {code}"
+            print(f"seventy: tensor-parallel worker {dead.name} {how}{' while the engine started' if starting else ''}"
+                  f"{f' ({why})' if why else ''}; stopping (the worker's own error, if it printed one, is above)",
+                  flush=True)
+            os._exit(70)
 
     @property
     def kv_capacity_tokens(self) -> int:
@@ -468,13 +953,49 @@ class Engine:
                 raise ValueError("image positions do not match the prompt")
         else:
             images = None
+        grammar = self._grammar(params.constraint) if params.constraint is not None else None
         gen = torch.Generator()
         gen.manual_seed(params.seed if params.seed is not None else torch.randint(0, 2**62, ()).item())
         r = Request(rid, prompt, params, generator=gen, images=images,
-                    cache_key=images.cache_key(prompt) if images is not None else None)
+                    cache_key=images.cache_key(prompt) if images is not None else None, grammar=grammar)
         self.scheduler.add(r)
         self.requests[rid] = r
         return rid
+
+    def _grammar(self, constraint: constrain.Constraint) -> constrain.Constrained:
+        """The matcher of a request's grammar, compiled on a worker thread (seventy.engine.constrain.Grammars; the
+        tokenizer of the matchers is built when the first constrained request comes, in about a second)."""
+        grammars = getattr(self, "_grammars", None)
+        if grammars is None:
+            path = Path(self.config.model)
+            tokenizer = families.of(self.model_config).tokenizer_file(path)
+            grammars = self._grammars = constrain.Grammars(path, tokenizer, self.model_config.text.vocab_size,
+                                                           self.eos)
+        return constrain.Constrained(constraint, grammars.compile(constraint.grammar), grammars.eos,
+                                     grammars.token_bytes, grammars.token_text, grammars.tokenize)
+
+    def _masks(self, logits: torch.Tensor, rows: list[int], requests: list[Request],
+               drafts: list[list[int]] | None = None) -> None:
+        """Apply the grammars of requests to their logits rows in place (seventy.engine.constrain): requests[i] owns
+        the rows from rows[i]; with drafts, row rows[i] + j predicts the token after drafts[i][:j]. The matchers of
+        all requests compute at the same time into the host rows of the stage; one copy and one kernel apply them."""
+        jobs, at = [], 0
+        for i, r in enumerate(requests):
+            d = drafts[i] if drafts is not None else []
+            if r.grammar.needs(d):
+                jobs.append((r.grammar, d, at, rows[i]))
+                at += len(d) + 1
+        if not jobs:
+            return
+        stage = self._grammars.stage
+        out = stage.take(at, logits.shape[0])
+        index = np.full(logits.shape[0], -1, dtype=np.int32)
+        for (_, _, first, row), has in zip(jobs, self._grammars.fill([j[:3] for j in jobs], out)):
+            for j, on in enumerate(has):
+                if on:
+                    index[row + j] = first + j
+        if (index >= 0).any():
+            stage.apply(logits, at, index)
 
     def abort(self, request_id: str) -> None:
         r = self.requests.get(request_id)
@@ -512,15 +1033,24 @@ class Engine:
                 return "stop"
         if len(r.output) >= p.max_tokens:
             return "length"
-        if r.length >= self.config.max_model_len:
+        if r.length >= self.config.max_model_len or r.length > self.scheduler.capacity:
             return "length"
+        if p.repetition_detection and len(r.output) >= p.min_tokens and repeats(r.output, *p.repetition_detection):
+            return "repetition"
         return None
 
     def _sample(self, work: list[Work], logits: torch.Tensor, outputs: dict[str, RequestOutput],
                 penalized: list[bool] | None = None) -> None:
         """Sample the next token of each work item that asked for logits. penalized[i]: work item i's logits
         already have its sampling penalties (a decode graph applied them)."""
-        rows, owners, done, row = [], [], [], 0
+        self._sample_finish(self._sample_start(work, logits, penalized), outputs)
+
+    def _sample_start(self, work: list[Work], logits: torch.Tensor, penalized: list[bool] | None = None,
+                      keep: bool = False) -> tuple | None:
+        """The first part of _sample: the grammar masks and the device work of the sampler (sampling.sample_start;
+        keep: work queued after this call can write logits). Returns what _sample_finish takes (None: no work item
+        asked for logits)."""
+        rows, owners, done, bound, row = [], [], [], [], 0
         for i, w in enumerate(work):
             r = w.request
             n = w.count if w.logits == "all" else (1 if w.logits == "last" else 0)
@@ -535,17 +1065,35 @@ class Engine:
                     r.prompt_logprobs += lps[: max(0, len(r.prompt) - len(r.prompt_logprobs))]
             r.computed = w.start + w.count
             if r.computed == r.length and n:
+                if r.grammar is not None:
+                    bound.append(len(owners))
                 rows.append(row + n - 1)
                 owners.append(r)
                 done.append(bool(penalized and penalized[i]))
             row += n
         if not owners:
-            return
-        states = [RowState(r.params, r.prompt, r.output, r.generator, pen) for r, pen in zip(owners, done)]
+            return None
+        states = [RowState(r.params, r.prompt, r.output, r.generator, pen, r.sampler_state)
+                  for r, pen in zip(owners, done)]
         picked = logits if rows == list(range(logits.shape[0])) else logits[rows]
-        tokens, lps = sample(picked.to(self.device), states, self.eos)
+        picked = picked.to(self.device)
+        raw = None
+        if bound:
+            if any(owners[i].params.logprobs is not None for i in bound):
+                raw = picked.clone()
+            self._masks(picked, bound, [owners[i] for i in bound])
+        return owners, sample_start(picked, states, self.eos, raw=raw, keep=keep)
+
+    def _sample_finish(self, started: tuple | None, outputs: dict[str, RequestOutput]) -> None:
+        """The second part of _sample: the tokens of _sample_start into their requests and outputs."""
+        if started is None:
+            return
+        owners, sampled = started
+        tokens, lps = sampled.finish()
         for r, t, lp in zip(owners, tokens, lps):
             r.output.append(t)
+            if r.grammar is not None:
+                r.grammar.advance([t])
             if lp is not None:
                 r.logprobs.append(lp)
             out = outputs.setdefault(r.id, RequestOutput(r.id, [], False, None))
@@ -557,16 +1105,30 @@ class Engine:
                 self.scheduler.finish(r, reason)
 
     def step(self) -> list[RequestOutput]:
+        """One engine step. When it fails, the other ranks stop too (distributed.fail): a rank that waits in a
+        collective for this one gets an error at once. When another rank failed first, the error names it."""
+        try:
+            return self._step()
+        except BaseException as e:
+            first = distributed.failure_reason()
+            distributed.fail(f"{type(e).__name__}: {e}")
+            if first is not None and not isinstance(e, CollectiveFailure):
+                raise CollectiveFailure(f"tensor parallel stopped: {first}") from e
+            raise
+
+    def _step(self) -> list[RequestOutput]:
         plan: Plan = self.scheduler.schedule()
         outputs: dict[str, RequestOutput] = {}
+        for r in plan.preempted:
+            self._release_images(r, everything=True)
         if plan.copies:
             self.runner.copy(plan.copies)
-        if plan.decode:
-            if self.drafter is not None:
-                self._spec_decode(plan.decode, outputs)
-            else:
-                logits = self.runner.run_decode(plan.decode)
-                self._sample(plan.decode, logits, outputs, self.runner.penalized)
+        on_graphs = self.runner.graphs is not None or self.runner.spec_graphs is not None
+        for part in step_parts(plan.replay, on_graphs):
+            self.runner.run_decode(part)
+            for w in part:
+                w.request.computed = w.start + w.count
+        self._decode_parts(step_parts(plan.decode, on_graphs), outputs)
         if plan.prefill:
             self.stats["prompt_tokens"] += sum(w.count for w in plan.prefill)
             self._encode_images(plan.prefill)
@@ -579,6 +1141,17 @@ class Engine:
             if self.drafter is not None:
                 self._draft_after_prefill(plan.prefill)
         self._check_collectives()
+        self._check_reads()
+        if self.config.expert_disk:
+            from ..model.moe import DISK_TIERS, check_disk_tiers
+
+            check_disk_tiers()
+            for tier in DISK_TIERS.values():
+                d = tier.stats()
+                self.stats.update(expert_disk_hits=d["hits"], expert_disk_reads=d["misses"],
+                                  expert_disk_read_bytes=d["bytes"], expert_disk_read_s=round(d["read_s"], 3))
+        if self._keep and time.monotonic() - self._cap_checked >= CAP_CHECK_SECONDS and hasattr(self, "memory"):
+            self._recheck_cap()
         self.stats["steps"] += 1
         self.stats["cache_hits"] = self.scheduler.cache.hits
         self.stats["cache_hit_tokens"] = self.scheduler.cache.hit_tokens
@@ -594,20 +1167,36 @@ class Engine:
             out.finished = r.status is Status.FINISHED
             out.finish_reason = r.finish_reason
             out.prompt_tokens, out.output_tokens = len(r.prompt), len(r.output)
+            if r.prompt_logprobs and not r.prompt_logprobs_sent and (out.finished
+                                                                      or len(r.prompt_logprobs) >= len(r.prompt)):
+                out.prompt_logprobs, r.prompt_logprobs_sent = r.prompt_logprobs, True
             if out.finished:
-                out.prompt_logprobs = r.prompt_logprobs or None
                 self.requests.pop(rid, None)
             result.append(out)
         return result
 
     def _check_collectives(self) -> None:
         """Stop when a wait of the peer-to-peer all-reduce gave up on any rank (seventy.engine.allreduce): its sums
-        are wrong from then on."""
-        custom = self.model.par.custom
-        problem = custom.failure() if custom is not None else None
+        are wrong from then on. Also stop when another rank failed (distributed.FailureWord)."""
+        problem = distributed.failure_reason()
+        if problem is None:
+            return
+        word = distributed.failure().word()
+        if word >> 8 == distributed.FAILED:
+            raise CollectiveFailure(f"tensor parallel stopped: {problem}")
+        raise CollectiveFailure(f"the peer-to-peer all-reduce stopped: {problem}. Peer writes between these GPUs do "
+                                "not arrive reliably. Start seventy again with SEVENTY_CUSTOM_ALLREDUCE=0 and "
+                                "NCCL_P2P_DISABLE=1 to use NCCL without peer-to-peer transfers")
+
+    def _check_reads(self) -> None:
+        """Stop when the step read weight rows from their files and a read failed (the n-gram table with
+        --ngram-table mapped or stream): the step computed with zeros in their place, so its tokens are not
+        returned. The sampled tokens synchronized the step, so the reads of this step are done."""
+        check = getattr(self.model, "read_error", None)
+        problem = check() if check is not None else None
         if problem:
-            raise RuntimeError(f"the peer-to-peer all-reduce stopped: {problem}. Peer writes between these GPUs do "
-                               "not arrive reliably. Start seventy again with SEVENTY_CUSTOM_ALLREDUCE=0 to use NCCL")
+            raise RuntimeError(f"the n-gram table could not be read: {problem}. The step that read it computed with "
+                               "zeros; its tokens are not returned. Check the checkpoint files and the disk")
 
     def _draft_after_prefill(self, work: list[Work]) -> None:
         """First drafts of the sequences whose prompt this prefill step finished."""
@@ -624,8 +1213,9 @@ class Engine:
         if not picked:
             return
         rs = [w.request for w in picked]
+        ready = [self._mtp_ready.get(id(w), False) for w in picked]
         d = self.runner.mtp_first(rows, [r.last_token for r in rs], [w.start + w.count - 1 for w in picked],
-                                  [r.blocks for r in rs], [r.rope_delta for r in rs], [r.slot for r in rs])
+                                  [r.blocks for r in rs], [r.rope_delta for r in rs], [r.slot for r in rs], ready)
         self._keep_drafts(rs, d)
 
     def _keep_drafts(self, requests: list[Request], d) -> None:
@@ -637,27 +1227,30 @@ class Engine:
         self.stats["drafted_tokens"] += sum(len(t) for t in tokens)
 
     def _prefill_context(self, work: list[Work]) -> None:
-        """Drafter context for the prefill rows within the drafter's window of the sequence end. With the MTP
-        drafter: its keys and values of every prefill row (the token after each row; the last prompt row waits for
-        the first draft)."""
+        """Drafter context for the prefill rows within the drafter's window of the sequence end, of the request's
+        branch point (scheduler.Request.branch) and of its grid point (Request.grid_point), whose snapshots keep the
+        drafter's ring; a step takes its last window rows for a point at or past its end (context_positions). With
+        the MTP drafter: its keys and values of every prefill row (the token after each row; the last prompt row waits
+        for the first draft, unless the prefill stops before the prompt's last token: then this pass takes it)."""
         if self.runner.mtp:
-            tokens = []
+            tokens, self._mtp_ready = [], {}
             for w in work:
                 r = w.request
                 stop = min(w.start + w.count + 1, r.length)
                 nxt = r.token_range(w.start + 1, stop) if stop > w.start + 1 else []
                 tokens += list(nxt) + [0] * (w.count - len(nxt))
+                self._mtp_ready[id(w)] = len(nxt) == w.count
             self.runner.mtp_prefill(tokens)
             return
         window = self.drafter.cfg.window
         rows, positions, slots, row = [], [], [], 0
         for w in work:
-            first = max(w.start, w.request.length - window)
-            for i in range(w.count):
-                if w.start + i >= first:
-                    rows.append(row + i)
-                    positions.append(w.start + i)
-                    slots.append(w.request.slot)
+            r = w.request
+            marks = [m for m in (r.length, r.branch, r.grid_point) if m is not None]
+            mine = context_positions(w.start, w.count, marks, window)
+            rows += [row + p - w.start for p in mine]
+            positions += mine
+            slots += [r.slot] * len(mine)
             row += w.count
         self.runner.context(rows, positions, slots)
 
@@ -688,29 +1281,39 @@ class Engine:
         limit = min(p.max_tokens - len(r.output), self.config.max_model_len - r.length)
         return stop, max(1, limit)
 
-    def _spec_rows(self, work: list[Work]) -> tuple[list[dict], int] | None:
-        """The packed rows of a speculative graph step and its option (SpecGraphs.choose: the verify rows per
-        sequence, or PLAIN for a step without drafts), or None when the work needs the step outside the graphs."""
+    def _spec_rows(self, work: list[Work]) -> tuple[list[dict], int, list] | None:
+        """The packed rows of a speculative graph step, its option (SpecGraphs.choose: the verify rows per sequence,
+        or PLAIN for a step without drafts) and the grammar jobs of the step (Grammars.fill: (matcher, drafts, first
+        board row) of each constrained sequence, whose row j takes board row first + j: mask_base), or None when the
+        work needs the step outside the graphs. The masks themselves come later (_post_masks)."""
+        from .penalties import BAN_SLOTS
         from .spec import STOP_SLOTS
-        from .spec_graphs import PLAIN, eligible, step_rows
+        from .spec_graphs import PLAIN, not_eligible, step_rows
 
         g = self.runner.spec_graphs
         if g is None or g.bucket(len(work)) is None:
+            self._host_step("no_graph")
             return None
         verify = g.choose(len(work), [w.request.draft_conf for w in work], min(len(w.request.draft) for w in work))
         k = step_rows(verify) - 1
-        rows = []
+        rows, masked = [], []
         for w in work:
             r = w.request
             p = r.params
             stop, limit = self._stops(r)
-            if (len(r.draft) < k or not eligible(p)
-                    or len(r.output) < p.min_tokens or len(stop) > STOP_SLOTS):
+            early = max(0, p.min_tokens - len(r.output))
+            ban = [*self.eos, *p.stop_token_ids] if early else []
+            reason = ("drafts" if len(r.draft) < k else not_eligible(p)
+                      or ("min_tokens" if len(ban) > BAN_SLOTS else None)
+                      or ("stop_tokens" if len(stop) > STOP_SLOTS else None))
+            if reason is not None:
+                self._host_step(reason)
                 return None
             row = {"tokens": [r.last_token] + r.draft, "start": w.start, "delta": r.rope_delta, "slot": r.slot,
                    "table": r.blocks, "table_key": (r.id, r.blocks_epoch),
                    "temp": p.temperature, "top_k": p.top_k if p.temperature > 0 else 1, "top_p": p.top_p,
-                   "min_p": p.min_p, "q": r.draft_q, "cand": r.draft_cand, "stop": stop, "limit": limit}
+                   "min_p": p.min_p, "q": r.draft_q, "cand": r.draft_cand, "stop": stop, "limit": limit,
+                   "logprobs": p.logprobs is not None, "bias": p.logit_bias, "ban": ban, "ban_rows": early}
             if penalties.has_penalty(p):
                 row.update(zip(penalties.PEN_FIELDS, penalties.values(p)))
                 if r.pen_slot != r.slot or r.pen_len != len(r.output):
@@ -721,7 +1324,11 @@ class Engine:
             off, close, end = penalties.force_inputs(r)
             if close:
                 row.update(force_off=off, close=close, think_end=end)
-            if p.temperature > 0 and verify == PLAIN:
+            if r.grammar is not None and r.grammar.needs(r.draft[:k]):
+                masked.append((r.grammar, r.draft[:k], row))
+            if p.temperature > 0 and p.seed is not None:
+                row["keys"] = (1, key_of(p.seed), len(r.prompt) + len(r.output))
+            elif p.temperature > 0 and verify == PLAIN:
                 row["u_residual"] = torch.rand(1, generator=r.generator)
             elif p.temperature > 0:
                 gen = r.generator
@@ -729,60 +1336,184 @@ class Engine:
                 row["u_residual"] = torch.rand(k + 1, generator=gen)
                 row["u_gumbel"] = torch.rand(g.block - 1, g.top, generator=gen)
             rows.append(row)
-        return rows, verify
+        jobs = []
+        for i, (c, d, row) in enumerate(masked):
+            row["mask_base"] = i * (k + 1)
+            jobs.append((c, d, i * (k + 1)))
+        return rows, verify, jobs
+
+    def _post_masks(self, board, jobs: list, step: int) -> None:
+        """The grammar masks of a speculative graph step into the mask board (constrain.MaskBoard), then the step's
+        number, which lets the graphs of every rank go on. Rows that take no mask (after a refused draft, before a
+        trigger) allow every token. The number is written also when the masks fail (rows allow every token, the
+        error goes on), so that no GPU waits for it."""
+        out = board.rows[: sum(len(d) + 1 for _, d, _ in jobs)]
+        try:
+            for (_, d, first), has in zip(jobs, self._grammars.fill(jobs, out)):
+                for j, taken in enumerate(has):
+                    if not taken:
+                        out[first + j] = -1
+        except BaseException:
+            out[:] = -1
+            raise
+        finally:
+            board.post(step)
+
+    def _host_step(self, reason: str) -> None:
+        """Count a speculative decode step that runs outside the CUDA graphs (the whole batch takes the host verify
+        path), by the reason of the first sequence that needs it: "no_graph" (no graphs, or more sequences than the
+        largest bucket), "drafts" (too few drafts), "logprobs", "logit_bias", "host_only" (sampling.host_only),
+        "sampling", "min_tokens" or "stop_tokens" (/metrics: spec_host_steps_total)."""
+        steps = self.stats.setdefault("host_steps", {})
+        steps[reason] = steps.get(reason, 0) + 1
+
+    def _decode_parts(self, parts: list[list[Work]], outputs: dict[str, RequestOutput]) -> None:
+        """The decode work of a step in its parts (step_parts), pipelined: the step queues the graph of each part
+        before it reads the tokens of the parts before it, so the host work of one part (its inputs, then its
+        tokens) runs while the GPU computes another. The device work of a part's sampler is queued before the next
+        part (sampling.sample_start; the graph path of speculative steps samples in its graph and copies its outputs
+        to the part's own host tensors). Before a part that runs outside the graphs (a host verify step), and before
+        a speculative part with grammar masks while a part with masks is queued (they share the mask board), the
+        queued parts finish. One part: as one step without parts."""
+        queued = []
+        for k, part in enumerate(parts):
+            if self.drafter is None:
+                logits = self.runner.run_decode(part)
+                queued.append((self._sample_start(part, logits, self.runner.penalized, keep=k + 1 < len(parts)),
+                               None))
+                continue
+            spec = self._spec_rows(part)
+            if spec is None or (spec[2] and any(s is not None and s[2] for _, s in queued)):
+                self._finish_parts(queued, outputs)
+            if spec is None:
+                self._spec_host(part, outputs)
+            else:
+                queued.append((None, self._spec_start(part, spec, k)))
+        self._finish_parts(queued, outputs)
+
+    def _finish_parts(self, queued: list[tuple], outputs: dict[str, RequestOutput]) -> None:
+        """The tokens of the queued parts of _decode_parts, in their order; empties queued. A part's step time for
+        SpecGraphs.observe starts when the part was queued or when the part before it was done, whichever is
+        later."""
+        ready = 0.0
+        for sampled, spec in queued:
+            if spec is None:
+                self._sample_finish(sampled, outputs)
+            else:
+                ready = self._spec_finish(spec, outputs, ready)
+        queued.clear()
 
     def _spec_decode(self, work: list[Work], outputs: dict[str, RequestOutput]) -> None:
-        from .spec import accept, cut_host
-        from .spec_graphs import PLAIN
-
         spec = self._spec_rows(work)
         if spec is not None:
-            rows, verify = spec
-            started = time.perf_counter()
-            g = self.runner.spec_graphs
-            out = g.to_host(self.runner.spec_step(rows, verify))
-            ns, news = out["n"].tolist(), out["new"].tolist()
-            g.observe(len(work), verify, time.perf_counter() - started, sum(ns) + len(ns))
-            plain = verify == PLAIN
-            if plain:
-                drafts, probs, cands, conf = [[]] * len(work), [None] * len(work), [None] * len(work), \
-                    [None] * len(work)
-                self.stats["plain_steps"] = self.stats.get("plain_steps", 0) + len(work)
-            else:
-                drafts, probs, cands = out["drafts"].tolist(), out["probs"].clone(), out["cand"].clone()
-                conf = out["conf"].numpy().copy() if "conf" in out else [None] * len(work)
-            if verify > 1:
-                self.stats["verify_steps"] += len(work)
-            for i, w in enumerate(work):
-                r, n = w.request, ns[i]
-                if verify > 1:
-                    self._count_accepted(n)
-                r.computed = w.start + n + 1
-                r.draft, r.draft_q, r.draft_cand, r.draft_conf = drafts[i], probs[i], cands[i], conf[i]
-                o = outputs.setdefault(r.id, RequestOutput(r.id, [], False, None))
-                reason = None
-                for j, t in enumerate(news[i][: n + 1]):
-                    r.output.append(t)
-                    o.new_tokens.append(t)
-                    reason = self._stop_reason(r, t)
-                    if reason:
-                        if j < n:
-                            r.cacheable = False
-                        break
-                if reason:
-                    self.scheduler.finish(r, reason)
-                r.pen_slot, r.pen_len = (r.slot, len(r.output)) if penalties.has_penalty(r.params) else (None, -1)
-            if verify > 1:
-                self.stats["drafted_tokens"] += sum(min(len(d), verify - 1) for d in drafts)
-                self.stats["verify_rows"] = self.stats.get("verify_rows", 0) + verify * len(work)
+            self._spec_finish(self._spec_start(work, spec), outputs)
             return
+        self._spec_host(work, outputs)
+
+    def _spec_start(self, work: list[Work], spec: tuple, part: int = 0) -> tuple:
+        """Queue the speculative graph step of work (spec: what _spec_rows gave) and the copy of its outputs to the
+        host tensors of part (SpecGraphs.to_host_start). Returns what _spec_finish takes."""
+        rows, verify, jobs = spec
+        g = self.runner.spec_graphs
+        step = g.board.next() if jobs else 0
+        overlap = bool(jobs) and all(c.compiled for c, _, _ in jobs)
+        if jobs and not overlap:
+            self._post_masks(g.board, jobs, step)
+        started = time.perf_counter()
+        try:
+            launched = self.runner.spec_step(rows, verify, step)
+        except BaseException:
+            if overlap:
+                g.board.rows[: sum(len(d) + 1 for _, d, _ in jobs)] = -1
+                g.board.post(step)
+            raise
+        if overlap:
+            self._post_masks(g.board, jobs, step)
+        out, copied = g.to_host_start(launched, part)
+        return work, verify, jobs, out, copied, started
+
+    def _spec_finish(self, launched: tuple, outputs: dict[str, RequestOutput], ready: float = 0.0) -> float:
+        """The tokens and drafts of a speculative graph step of _spec_start into their requests and outputs. ready:
+        when the part before it was done (0: none). Returns when this step was done."""
+        from .spec_graphs import PLAIN
+
+        work, verify, jobs, out, copied, started = launched
+        g = self.runner.spec_graphs
+        if copied is not None:
+            copied.synchronize()
+        done = time.perf_counter()
+        problem = g.board.failure() if jobs else None
+        if problem:
+            raise RuntimeError(f"constrained decoding: {problem}; the step's tokens are not returned")
+        ns, news = out["n"].tolist(), out["new"].tolist()
+        g.observe(len(work), verify, done - max(started, ready), sum(ns) + len(ns))
+        plain = verify == PLAIN
+        if plain:
+            drafts, probs, cands, conf = [[]] * len(work), [None] * len(work), [None] * len(work), \
+                [None] * len(work)
+            self.stats["plain_steps"] = self.stats.get("plain_steps", 0) + len(work)
+        else:
+            drafts, probs, cands = out["drafts"].tolist(), out["probs"].clone(), out["cand"].clone()
+            conf = out["conf"].numpy().copy() if "conf" in out else [None] * len(work)
+        if verify > 1:
+            self.stats["verify_steps"] += len(work)
+        lps = _graph_logprobs(out, news, [w.request.params.logprobs for w in work])
+        for i, w in enumerate(work):
+            r, n = w.request, ns[i]
+            if verify > 1:
+                self._count_accepted(n)
+            r.computed = w.start + n + 1
+            r.draft, r.draft_q, r.draft_cand, r.draft_conf = drafts[i], probs[i], cands[i], conf[i]
+            o = outputs.setdefault(r.id, RequestOutput(r.id, [], False, None))
+            reason, before = None, len(r.output)
+            for j, t in enumerate(news[i][: n + 1]):
+                r.output.append(t)
+                o.new_tokens.append(t)
+                if lps[i] is not None:
+                    r.logprobs.append(lps[i][j])
+                    o.new_logprobs.append(lps[i][j])
+                reason = self._stop_reason(r, t)
+                if reason:
+                    if j < n:
+                        r.cacheable = False
+                    break
+            if r.grammar is not None:
+                r.grammar.advance(r.output[before:])
+            if reason:
+                self.scheduler.finish(r, reason)
+            r.pen_slot, r.pen_len = (r.slot, len(r.output)) if penalties.has_penalty(r.params) else (None, -1)
+        if verify > 1:
+            self.stats["drafted_tokens"] += sum(min(len(d), verify - 1) for d in drafts)
+            self.stats["verify_rows"] = self.stats.get("verify_rows", 0) + verify * len(work)
+        return done
+
+    def _spec_host(self, work: list[Work], outputs: dict[str, RequestOutput]) -> None:
+        """A speculative decode step outside the graphs: the host verify path."""
+        from .spec import accept, cut_host
+
         logits = self.runner.verify(work)
-        lens, rows, positions, slots, results, row = [], [], [], [], [], 0
-        for w in work:
+        spans, raws, bound, row = [], {}, ([], [], []), 0
+        for i, w in enumerate(work):
             r = w.request
             n_rows = w.count if w.logits == "all" else 1
+            spans.append((row, n_rows))
+            if r.grammar is not None:
+                if r.params.logprobs is not None:
+                    raws[i] = logits[row : row + n_rows].clone()
+                drafted = bool(r.draft) and n_rows == 1 + len(r.draft)
+                bound[0].append(row if drafted else row + n_rows - 1)
+                bound[1].append(r)
+                bound[2].append(r.draft if drafted else [])
+            row += n_rows
+        if bound[1]:
+            self._masks(logits, *bound)
+        lens, rows, positions, slots, results = [], [], [], [], []
+        for i, w in enumerate(work):
+            r = w.request
+            row, n_rows = spans[i]
             L = logits[row : row + n_rows]
-            state = RowState(r.params, r.prompt, r.output, r.generator)
+            raw = raws.get(i, L)
+            state = RowState(r.params, r.prompt, r.output, r.generator, state=r.sampler_state)
             if r.draft and n_rows == 1 + len(r.draft):
                 n, new = accept(L, r.draft, r.draft_q.to(L.device), r.draft_cand.to(L.device), state, self.eos)
             else:
@@ -790,12 +1521,11 @@ class Engine:
             stop, limit = self._stops(r)
             n = cut_host(n, new, set(stop), limit)
             new = new[: n + 1]
-            results.append((w, n, new, L))
+            results.append((w, n, new, raw))
             lens.append(n + 1)
             rows += list(range(row, row + n + 1))
             positions += list(range(w.start, w.start + n + 1))
             slots += [r.slot] * (n + 1)
-            row += n_rows
         self.runner.accept(lens, rows, positions, slots)
         self.stats["verify_steps"] += len(work)
         mtp_drafts = self._mtp_after_verify(results) if self.runner.mtp else None
@@ -808,12 +1538,12 @@ class Engine:
             out = outputs.setdefault(r.id, RequestOutput(r.id, [], False, None))
             lp_rows = logprobs_of(L[: len(new)], torch.tensor(new, device=L.device), r.params.logprobs or 0) \
                 if r.params.logprobs is not None else [None] * len(new)
-            reason = None
+            reason, before = None, len(r.output)
             for i, (t, lp) in enumerate(zip(new, lp_rows)):
                 r.output.append(t)
                 out.new_tokens.append(t)
                 if lp is not None:
-                    lp.top = lp.top[: r.params.logprobs]
+                    lp = chosen_top(lp, L[i], r.params)
                     r.logprobs.append(lp)
                     out.new_logprobs.append(lp)
                 reason = self._stop_reason(r, t)
@@ -821,6 +1551,8 @@ class Engine:
                     if i < n:
                         r.cacheable = False
                     break
+            if r.grammar is not None:
+                r.grammar.advance(r.output[before:])
             if reason:
                 self.scheduler.finish(r, reason)
             else:
@@ -855,6 +1587,9 @@ class Engine:
         """Stop the workers. Every rank tears its process group down at the same time (NCCL needs that). With
         --expert-profile, every rank first adds its expert counts to the profile file."""
         self._closing = True
+        grammars = getattr(self, "_grammars", None)
+        if grammars is not None:
+            grammars.pool.shutdown(wait=False, cancel_futures=True)
         if self.config.expert_profile:
             from ..model import moe
 
@@ -881,16 +1616,37 @@ class Engine:
         return [done[i] for i in ids]
 
 
+def _graph_logprobs(out: dict, news: list[list[int]], wanted: list[int | None]) -> list[list[TokenLogprobs] | None]:
+    """Each sequence's TokenLogprobs of the new token news[i][j] of every row j of a speculative graph step
+    (spec.graph_logprobs outputs in out, host tensors [sequences, rows, ...]), with the top wanted[i] alternatives;
+    None for the sequences that did not ask for logprobs (wanted None)."""
+    if all(n is None for n in wanted):
+        return [None] * len(wanted)
+    if "lp" not in out:
+        raise RuntimeError("a speculative graph step of a request with logprobs gave no logprobs")
+    lp, rank = out["lp"].tolist(), out["lp_rank"].tolist()
+    top, ids = out["lp_top"], out["lp_ids"]
+    result = []
+    for i, n in enumerate(wanted):
+        if n is None:
+            result.append(None)
+            continue
+        vals, toks = top[i, :, :n].tolist(), ids[i, :, :n].tolist()
+        result.append([TokenLogprobs(news[i][j], lp[i][j], rank[i][j], list(zip(toks[j], vals[j])))
+                       for j in range(len(lp[i]))])
+    return result
+
+
 def _confidences(d, n: int) -> list:
     """Each sequence's draft confidences (host numpy [drafts]) from a Draft, or None for each without them."""
     conf = getattr(d, "confidence", None)
     return list(conf.float().cpu().numpy()) if conf is not None else [None] * n
 
 
-def _worker_entry(*args):
+def _worker_entry(*args, **kwargs):
     from .worker import worker_main
 
-    worker_main(*args)
+    worker_main(*args, **kwargs)
 
 
 def _expect(conn, kind: str, proc=None, timeout: float = 900.0):

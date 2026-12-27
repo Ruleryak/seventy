@@ -34,7 +34,7 @@ import os
 import torch
 import torch.nn.functional as F
 
-from .. import ops
+from .. import fallbacks, ops
 from ..checkpoint import Checkpoint
 from ..config import ModelConfig
 from ..engine.cache import ModelCache
@@ -43,7 +43,7 @@ from ..parallel import MLP_ALIGN, SINGLE, VOCAB_ALIGN, Parallel
 from ..split import balanced
 from ..upload import to_device
 from .layers import Linear, Source, _to_dtype
-from .qwen3_5 import FINAL, Qwen35TextModel, load_embedding
+from .qwen3_5 import FINAL, Qwen35TextModel, gguf_head, load_embedding
 
 AR_STREAMS = os.environ.get("SEVENTY_NANO_AR_STREAMS", "1") != "0"
 """On several GPUs, the all-reduce of a branch output and the residual streams' write and reads run in one launch
@@ -63,13 +63,20 @@ DSA_KERNELS = os.environ.get("SEVENTY_NANO_DSA", "1") != "0"
 """GPU steps run the DSA kernels (seventy.ops.dsa) when the library has them (SEVENTY_NANO_DSA=1), else PyTorch."""
 GDP_KERNELS = os.environ.get("SEVENTY_NANO_GDP", "1") != "0"
 """GPU steps run the GDP kernels (seventy.ops.gdp) when the library has them (SEVENTY_NANO_GDP=1), else PyTorch."""
-FP8_BLOCKS = os.environ.get("SEVENTY_NANO_FP8", "1") != "0"
-"""The FP8 projections (DSA, indexer queries, dense FFN, MTP input) keep the FP8 block-32 values of Mistral's
-serving for the block GEMM (SEVENTY_NANO_FP8=1), or become FP16 dense weights (0)."""
+FP8_MASTERS = os.environ.get("SEVENTY_NANO_FP8", "0") == "1"
+"""Mistral's checkpoint stores its FP8 projections (DSA, indexer queries, dense FFN, MTP input) and shared experts
+as 16-bit master weights with a power-of-two FP8 scale per 32 inputs (Checkpoint.has_masters). By default they stay
+16-bit (FP16 copies of the masters: exact, as every BF16 weight of the engine). With SEVENTY_NANO_FP8=1 (engine
+option --nano-fp8) they are rounded to FP8 E4M3 at load as Mistral's reference server does, for the FP8 block GEMM:
+half the memory and the bytes per step of these layers, lossy (94 % of the values move, about 2.8 % of each weight's
+norm). Modules that store FP8 values, and GGUF Q8_0 weights, always keep their blocks (exact)."""
 
 E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
 
 
+GGUF_HEAD = os.environ.get("SEVENTY_NANO_GGUF_HEAD", "1") != "0"
+"""A GGUF output head stays in its blocks on the exact GGUF kernel (qwen3_5.gguf_head: fewer bytes per step than
+the FP16 head, and no rounding of the dequantized values to FP16); SEVENTY_NANO_GGUF_HEAD=0: an FP16 head."""
 SELECT_SPLIT = int(os.environ.get("SEVENTY_NANO_SELECT_SPLIT", "4096"))
 """Prefill steps on several GPUs whose longest row sees more than this many keys split the DSA selection by rows:
 each rank selects for its share of the rows and an all-gather gives every rank all rows (DSAMixer.select; the same
@@ -132,15 +139,18 @@ class Projection:
     BlockLinear) when every source is an MXFP8 module, else an FP16 weight for the dense GEMM kernel up to 64 rows
     and cuBLAS above (latent_moe.DenseFP16). GGUF Q8_0 weights keep their blocks on the same block kernel
     (latent_moe.gguf_q8_weight). Elsewhere (and for other GGUF types) a Linear. act: the clamped squared
-    ReLU on the output (fused into the FP8 block GEMM)."""
+    ReLU on the output (fused into the FP8 block GEMM; on FP16 weights the FP32 product goes through the same
+    FP32 activation and one rounding to FP16, latent_moe.scale_act_f16, with no other temporaries)."""
 
     def __init__(self, ckpt: Checkpoint, sources: list[Source], dtype, device, cols: tuple[int, int] | None = None,
                  keep_dense: bool = False, clamp: float = 0.0):
         self.block = None
         self.dense = None
         self.clamp = clamp
+        refused = ""
         cuda = torch.device(device).type == "cuda" and dtype == torch.float16 and not keep_dense
-        if cuda and FP8_BLOCKS and all(ckpt.kind(s.module) == "mxfp8" for s in sources):
+        masters = any(getattr(ckpt, "has_masters", lambda m: False)(s.module) for s in sources)
+        if cuda and (FP8_MASTERS or not masters) and all(ckpt.kind(s.module) == "mxfp8" for s in sources):
             from ..ops.latent_moe import Fp8BlockWeight
             from .latent_moe import BlockLinear
 
@@ -156,8 +166,11 @@ class Projection:
                 self.block = BlockLinear(weight)
                 return
             except ValueError:
-                pass
-        if cuda and FP8_BLOCKS and hasattr(ckpt, "gguf_part"):
+                from .latent_moe import MXFP8_IN_FP16
+
+                refused = "+".join(src.module for src in sources)
+                fallbacks.report(MXFP8_IN_FP16, refused)
+        if cuda and hasattr(ckpt, "gguf_part"):
             from .latent_moe import BlockLinear, gguf_q8_weight
 
             weight = gguf_q8_weight(ckpt, [(s.module, r) for s in sources
@@ -173,7 +186,9 @@ class Projection:
                      for s in sources for r in (s.rows or ((0, ckpt.out_rows(s.module)),))]
             weight = torch.cat(parts)
             if weight.shape[1] % 64 == 0 and weight.float().abs().max().item() <= 65504.0:
-                self.dense = DenseFP16(to_device(weight.half(), device))
+                from .latent_moe import _fp16
+
+                self.dense = DenseFP16(to_device(_fp16(weight, refused), device))
                 self.out_features = self.dense.n
                 return
         self.linear = Linear(ckpt, sources, dtype, device, cols=cols, keep_dense=keep_dense)
@@ -183,6 +198,12 @@ class Projection:
         """act(x W^T) in the activation dtype; out: a tensor to write the result into (the result is returned)."""
         if self.block is not None:
             y = self.block(x.contiguous(), act=int(act), clamp=self.clamp)
+        elif self.dense is not None and out is not None and not act:
+            return self.dense(x.contiguous(), out=out)
+        elif self.dense is not None and act and x.is_cuda:
+            from ..ops.latent_moe import scale_act_f16
+
+            y = scale_act_f16(self.dense(x.contiguous(), out_fp32=True), None, act=1, clamp=self.clamp)
         elif self.dense is not None:
             y = self.dense(x.contiguous())
             if act:
@@ -258,6 +279,8 @@ class GDPMixer:
         self.dt_bias = ckpt.tensor(f"{p}.decay.dt_bias")[h0:h1].float().to(device)
         self.norm = ckpt.tensor(f"{p}.o_norm.weight")[h0 * dv : h1 * dv].float().to(device)
         self.conv_dim = self.heads * (dk + steps * (dk + dv))
+        if torch.device(device).type == "cuda" and dtype == torch.float16 and not GDP_KERNELS:
+            fallbacks.report("SEVENTY_NANO_GDP=0: the GDP layers use PyTorch operations, which are much slower")
 
     def split(self, y: torch.Tensor):
         """(conv input, z, beta logits, decay logits) of the input projection's output, whose columns are
@@ -285,15 +308,13 @@ class GDPMixer:
         return self.out_proj(self.core(y, step, cache, layer, commit_lens=None, write=stash is None))
 
     def kernel_ops(self, y: torch.Tensor):
-        """seventy.ops.gdp (the GDP kernels of csrc/gdp.cu and csrc/gdp_chunk.cu) for FP16 CUDA tensors when the
-        library has them, else None (the PyTorch path)."""
+        """seventy.ops.gdp (the GDP kernels of csrc/gdp.cu and csrc/gdp_chunk.cu) for FP16 CUDA tensors, else None
+        (the PyTorch path; with SEVENTY_NANO_GDP=0 reported at load)."""
         if not (y.is_cuda and y.dtype == torch.float16 and GDP_KERNELS):
             return None
-        try:
-            from ..ops import gdp
-            from ..ops.gdp_reference import GdpLayout
-        except ImportError:
-            return None
+        from ..ops import gdp
+        from ..ops.gdp_reference import GdpLayout
+
         if getattr(self, "layout", None) is None:
             self.layout = GdpLayout(self.heads, self.steps, self.dk, self.dv)
         return gdp
@@ -364,6 +385,26 @@ class GDPMixer:
         return normed.reshape(t, h * dv).to(y.dtype)
 
 
+def dsa_kernels_take(index_heads: int, index_dim: int) -> bool:
+    """Whether the DSA kernels (seventy.ops.dsa) take an indexer of index_heads heads of index_dim values."""
+    from ..ops import dsa
+
+    return (index_heads, index_dim) == (dsa.INDEX_HEADS, dsa.INDEX_DIM)
+
+
+def dsa_path_note(index_heads: int, index_dim: int) -> None:
+    """Report the PyTorch path of DSA layers on a GPU (seventy.fallbacks): SEVENTY_NANO_DSA=0, or an indexer of
+    another shape than the kernels take."""
+    from ..ops import dsa
+
+    if not DSA_KERNELS:
+        fallbacks.report("SEVENTY_NANO_DSA=0: the DSA layers use PyTorch operations, which are much slower")
+    elif not dsa_kernels_take(index_heads, index_dim):
+        fallbacks.report(f"the DSA layers have an indexer of {index_heads} heads of {index_dim} values, and the DSA "
+                         f"kernels take {dsa.INDEX_HEADS} heads of {dsa.INDEX_DIM}: these layers use PyTorch "
+                         "operations, which are much slower")
+
+
 class DSAMixer:
     """Sparse MQA with the lightning indexer. This rank computes its own query heads (16 split by HeadSplit.narrow);
     the K/V head and the indexer are on every rank."""
@@ -389,11 +430,29 @@ class DSAMixer:
                        ckpt.tensor(f"{ip}.k_norm.bias").float().to(device))
         self.scale = d ** -0.5
         self.weight_scale = (self.index_dim * self.index_heads) ** -0.5
+        if torch.device(device).type == "cuda" and dtype == torch.float16:
+            dsa_path_note(self.index_heads, self.index_dim)
+
+    def projections(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """(qkv(x), index_q(layer_norm(x))): both FP8 block products in one launch (latent_moe.fp8_block_gemm_group,
+        the same bits) for up to 32 rows on the GPU (latent_moe.GROUP_GEMM), else two."""
+        normed = layer_norm(x, *self.q_norm, self.index_eps)
+        a, b = self.qkv.block, self.index_q.block
+        if x.is_cuda and a is not None and b is not None:
+            from ..ops.latent_moe import Fp8BlockWeight, fp8_block_gemm_group, fp8_block_group_warps
+            from .latent_moe import GROUP_GEMM
+
+            weights = [a.weight, b.weight]
+            if (GROUP_GEMM and all(isinstance(w, Fp8BlockWeight) for w in weights)
+                    and fp8_block_group_warps(x.shape[0], weights) is not None):
+                qkv, index_q = fp8_block_gemm_group([(x.contiguous(), a.weight, False, 0, 0.0),
+                                                     (normed.contiguous(), b.weight, False, 0, 0.0)])
+                return qkv, index_q
+        return self.qkv(x), self.index_q(normed)
 
     def __call__(self, x: torch.Tensor, step: StepInput, cache: ModelCache, layer: int) -> torch.Tensor:
         t, d = x.shape[0], self.head_dim
-        qkv = self.qkv(x)
-        index_q = self.index_q(layer_norm(x, *self.q_norm, self.index_eps))
+        qkv, index_q = self.projections(x)
         kw = self.index_kw(x)
         group = cache.kv_groups["mqa"]
         k_cache, v_cache = group.views("k")[layer], group.views("v")[layer]
@@ -495,15 +554,13 @@ class DSAMixer:
                              step.context_lens_t, block_size, step.max_query_len, top=self.top)
 
     def kernel_ops(self, x: torch.Tensor, index_scales: torch.Tensor | None):
-        """seventy.ops.dsa (the DSA kernels of csrc/dsa.cu) for FP16 CUDA tensors with the FP8 indexer key cache when
-        the library has them, else None (the PyTorch path)."""
+        """seventy.ops.dsa (the DSA kernels of csrc/dsa.cu) for FP16 CUDA tensors with the FP8 indexer key cache and
+        an indexer of the kernels' shape (dsa_kernels_take), else None (the PyTorch path, reported at load)."""
         if not (x.is_cuda and x.dtype == torch.float16 and index_scales is not None and DSA_KERNELS):
             return None
-        try:
-            from ..ops import dsa
-        except ImportError:
-            return None
-        return dsa if self.index_heads == dsa.INDEX_HEADS and self.index_dim == dsa.INDEX_DIM else None
+        from ..ops import dsa
+
+        return dsa if dsa_kernels_take(self.index_heads, self.index_dim) else None
 
 
 class ReferenceLatentMoE:
@@ -636,11 +693,15 @@ class NemoChonkTextModel(Qwen35TextModel):
         self.embed, self.embed_gguf = load_embedding(ckpt, "tok_embeddings", v0, v1, dtype, device)
         count = t.num_layers if layers is None else layers
         self.layers = [NanoLayer(t, nano, ckpt, i, par, dtype, device, keep_dense) for i in range(count)]
+        from .moe import finish_disk_tiers
+
+        finish_disk_tiers([layer.mlp for layer in self.layers])
         self.readout = Connection(ckpt, "wide_residual_readout.", nano.max_forget, device, write=False)
         self.final_norm = ckpt.tensor("norm.weight").float().to(device)
-        self.lm_head_packed = None
-        self.lm_head = to_device(_to_dtype(ckpt.linear_part("output", rows=(v0, v1)), dtype), device)
-        if self.device.type == "cuda" and dtype == torch.float16:
+        self.lm_head_packed = gguf_head(ckpt, "output", v0, v1, dtype, device) if GGUF_HEAD else None
+        self.lm_head = None if self.lm_head_packed is not None else to_device(
+            _to_dtype(ckpt.linear_part("output", rows=(v0, v1)), dtype), device)
+        if self.lm_head is not None and self.device.type == "cuda" and dtype == torch.float16:
             from ..ops.kernels import DenseWeight
             from ..ops.latent_moe import Fp8BlockWeight
             from .layers import DENSE_Q8

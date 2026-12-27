@@ -1,0 +1,245 @@
+{
+ "alpha": {
+  "global_attention": 2359296,
+  "global_attention+loop": 2359296,
+  "global_attention+mxfp8": 0,
+  "local_attention": 2359296,
+  "local_attention+loop": 2359296,
+  "local_attention+mxfp8": 0
+ },
+ "bank_arrays": {
+  "0": {
+   "mlp.experts.w13_weight": 339738624,
+   "mlp.experts.w13_weight_amax": 512,
+   "mlp.experts.w13_weight_outer_scale_denominator": 4,
+   "mlp.experts.w13_weight_scale": 42467328,
+   "mlp.experts.w2_weight": 169869312,
+   "mlp.experts.w2_weight_amax": 512,
+   "mlp.experts.w2_weight_outer_scale_denominator": 4,
+   "mlp.experts.w2_weight_scale": 21233664
+  },
+  "1": {
+   "mlp.experts.w13_weight": 339738624,
+   "mlp.experts.w13_weight_amax": 512,
+   "mlp.experts.w13_weight_outer_scale_denominator": 4,
+   "mlp.experts.w13_weight_scale": 42467328,
+   "mlp.experts.w2_weight": 169869312,
+   "mlp.experts.w2_weight_amax": 512,
+   "mlp.experts.w2_weight_outer_scale_denominator": 4,
+   "mlp.experts.w2_weight_scale": 21233664
+  },
+  "10": {
+   "mlp.experts.w13_weight": 339738624,
+   "mlp.experts.w13_weight_amax": 512,
+   "mlp.experts.w13_weight_outer_scale_denominator": 4,
+   "mlp.experts.w13_weight_scale": 42467328,
+   "mlp.experts.w2_weight": 169869312,
+   "mlp.experts.w2_weight_amax": 512,
+   "mlp.experts.w2_weight_outer_scale_denominator": 4,
+   "mlp.experts.w2_weight_scale": 21233664
+  },
+  "11": {
+   "mlp.experts.w13_weight": 339738624,
+   "mlp.experts.w13_weight_amax": 512,
+   "mlp.experts.w13_weight_outer_scale_denominator": 4,
+   "mlp.experts.w13_weight_scale": 42467328,
+   "mlp.experts.w2_weight": 169869312,
+   "mlp.experts.w2_weight_amax": 512,
+   "mlp.experts.w2_weight_outer_scale_denominator": 4,
+   "mlp.experts.w2_weight_scale": 21233664
+  },
+  "12": {
+   "mlp.experts.w13_weight": 339738624,
+   "mlp.experts.w13_weight_amax": 512,
+   "mlp.experts.w13_weight_outer_scale_denominator": 4,
+   "mlp.experts.w13_weight_scale": 42467328,
+   "mlp.experts.w2_weight": 169869312,
+   "mlp.experts.w2_weight_amax": 512,
+   "mlp.experts.w2_weight_outer_scale_denominator": 4,
+   "mlp.experts.w2_weight_scale": 21233664
+  },
+  "13": {
+   "mlp.experts.w13_weight": 339738624,
+   "mlp.experts.w13_weight_amax": 512,
+   "mlp.experts.w13_weight_outer_scale_denominator": 4,
+   "mlp.experts.w13_weight_scale": 42467328,
+   "mlp.experts.w2_weight": 169869312,
+   "mlp.experts.w2_weight_amax": 512,
+   "mlp.experts.w2_weight_outer_scale_denominator": 4,
+   "mlp.experts.w2_weight_scale": 21233664
+  },
+  "14": {
+   "mlp.experts.w13_weight": 339738624,
+   "mlp.experts.w13_weight_amax": 512,
+   "mlp.experts.w13_weight_outer_scale_denominator": 4,
+   "mlp.experts.w13_weight_scale": 42467328,
+   "mlp.experts.w2_weight": 169869312,
+   "mlp.experts.w2_weight_amax": 512,
+   "mlp.experts.w2_weight_outer_scale_denominator": 4,
+   "mlp.experts.w2_weight_scale": 21233664
+  },
+  "15": {
+   "mlp.experts.w13_weight": 339738624,
+   "mlp.experts.w13_weight_amax": 512,
+   "mlp.experts.w13_weight_outer_scale_denominator": 4,
+   "mlp.experts.w13_weight_scale": 42467328,
+   "mlp.experts.w2_weight": 169869312,
+   "mlp.experts.w2_weight_amax": 512,
+   "mlp.experts.w2_weight_outer_scale_denominator": 4,
+   "mlp.experts.w2_weight_scale": 21233664
+  },
+  "16": {
+   "mlp.experts.w13_weight": 339738624,
+   "mlp.experts.w13_weight_amax": 512,
+   "mlp.experts.w13_weight_outer_scale_denominator": 4,
+   "mlp.experts.w13_weight_scale": 42467328,
+   "mlp.experts.w2_weight": 169869312,
+   "mlp.experts.w2_weight_amax": 512,
+   "mlp.experts.w2_weight_outer_scale_denominator": 4,
+   "mlp.experts.w2_weight_scale": 21233664
+  },
+  "17": {
+   "mlp.experts.w13_weight": 339738624,
+   "mlp.experts.w13_weight_amax": 512,
+   "mlp.experts.w13_weight_outer_scale_denominator": 4,
+   "mlp.experts.w13_weight_scale": 42467328,
+   "mlp.experts.w2_weight": 169869312,
+   "mlp.experts.w2_weight_amax": 512,
+   "mlp.experts.w2_weight_outer_scale_denominator": 4,
+   "mlp.experts.w2_weight_scale": 21233664
+  },
+  "18": {
+   "mlp.experts.w13_weight": 339738624,
+   "mlp.experts.w13_weight_amax": 512,
+   "mlp.experts.w13_weight_outer_scale_denominator": 4,
+   "mlp.experts.w13_weight_scale": 42467328,
+   "mlp.experts.w2_weight": 169869312,
+   "mlp.experts.w2_weight_amax": 512,
+   "mlp.experts.w2_weight_outer_scale_denominator": 4,
+   "mlp.experts.w2_weight_scale": 21233664
+  },
+  "19": {
+   "mlp.experts.w13_weight": 339738624,
+   "mlp.experts.w13_weight_amax": 512,
+   "mlp.experts.w13_weight_outer_scale_denominator": 4,
+   "mlp.experts.w13_weight_scale": 42467328,
+   "mlp.experts.w2_weight": 169869312,
+   "mlp.experts.w2_weight_amax": 512,
+   "mlp.experts.w2_weight_outer_scale_denominator": 4,
+   "mlp.experts.w2_weight_scale": 21233664
+  },
+  "2": {
+   "mlp.experts.w13_weight": 339738624,
+   "mlp.experts.w13_weight_amax": 512,
+   "mlp.experts.w13_weight_outer_scale_denominator": 4,
+   "mlp.experts.w13_weight_scale": 42467328,
+   "mlp.experts.w2_weight": 169869312,
+   "mlp.experts.w2_weight_amax": 512,
+   "mlp.experts.w2_weight_outer_scale_denominator": 4,
+   "mlp.experts.w2_weight_scale": 21233664
+  },
+  "3": {
+   "mlp.experts.w13_weight": 339738624,
+   "mlp.experts.w13_weight_amax": 512,
+   "mlp.experts.w13_weight_outer_scale_denominator": 4,
+   "mlp.experts.w13_weight_scale": 42467328,
+   "mlp.experts.w2_weight": 169869312,
+   "mlp.experts.w2_weight_amax": 512,
+   "mlp.experts.w2_weight_outer_scale_denominator": 4,
+   "mlp.experts.w2_weight_scale": 21233664
+  },
+  "4": {
+   "mlp.experts.w13_weight": 339738624,
+   "mlp.experts.w13_weight_amax": 512,
+   "mlp.experts.w13_weight_outer_scale_denominator": 4,
+   "mlp.experts.w13_weight_scale": 42467328,
+   "mlp.experts.w2_weight": 169869312,
+   "mlp.experts.w2_weight_amax": 512,
+   "mlp.experts.w2_weight_outer_scale_denominator": 4,
+   "mlp.experts.w2_weight_scale": 21233664
+  },
+  "5": {
+   "mlp.experts.w13_weight": 339738624,
+   "mlp.experts.w13_weight_amax": 512,
+   "mlp.experts.w13_weight_outer_scale_denominator": 4,
+   "mlp.experts.w13_weight_scale": 42467328,
+   "mlp.experts.w2_weight": 169869312,
+   "mlp.experts.w2_weight_amax": 512,
+   "mlp.experts.w2_weight_outer_scale_denominator": 4,
+   "mlp.experts.w2_weight_scale": 21233664
+  },
+  "6": {
+   "mlp.experts.w13_weight": 339738624,
+   "mlp.experts.w13_weight_amax": 512,
+   "mlp.experts.w13_weight_outer_scale_denominator": 4,
+   "mlp.experts.w13_weight_scale": 42467328,
+   "mlp.experts.w2_weight": 169869312,
+   "mlp.experts.w2_weight_amax": 512,
+   "mlp.experts.w2_weight_outer_scale_denominator": 4,
+   "mlp.experts.w2_weight_scale": 21233664
+  },
+  "7": {
+   "mlp.experts.w13_weight": 339738624,
+   "mlp.experts.w13_weight_amax": 512,
+   "mlp.experts.w13_weight_outer_scale_denominator": 4,
+   "mlp.experts.w13_weight_scale": 42467328,
+   "mlp.experts.w2_weight": 169869312,
+   "mlp.experts.w2_weight_amax": 512,
+   "mlp.experts.w2_weight_outer_scale_denominator": 4,
+   "mlp.experts.w2_weight_scale": 21233664
+  },
+  "8": {
+   "mlp.experts.w13_weight": 339738624,
+   "mlp.experts.w13_weight_amax": 512,
+   "mlp.experts.w13_weight_outer_scale_denominator": 4,
+   "mlp.experts.w13_weight_scale": 42467328,
+   "mlp.experts.w2_weight": 169869312,
+   "mlp.experts.w2_weight_amax": 512,
+   "mlp.experts.w2_weight_outer_scale_denominator": 4,
+   "mlp.experts.w2_weight_scale": 21233664
+  },
+  "9": {
+   "mlp.experts.w13_weight": 339738624,
+   "mlp.experts.w13_weight_amax": 512,
+   "mlp.experts.w13_weight_outer_scale_denominator": 4,
+   "mlp.experts.w13_weight_scale": 42467328,
+   "mlp.experts.w2_weight": 169869312,
+   "mlp.experts.w2_weight_amax": 512,
+   "mlp.experts.w2_weight_outer_scale_denominator": 4,
+   "mlp.experts.w2_weight_scale": 21233664
+  }
+ },
+ "base": 1886990912,
+ "count": {
+  "global_attention": 1,
+  "global_attention+loop": 2,
+  "global_attention+mxfp8": 1,
+  "local_attention": 7,
+  "local_attention+loop": 10,
+  "local_attention+mxfp8": 3
+ },
+ "experts": {
+  "global_attention": 575668224,
+  "global_attention+loop": 575668224,
+  "global_attention+mxfp8": 0,
+  "local_attention": 575668224,
+  "local_attention+loop": 575668224,
+  "local_attention+mxfp8": 0
+ },
+ "experts_per_rank": 128,
+ "layer": {
+  "global_attention": 631908972,
+  "global_attention+loop": 655538796,
+  "global_attention+mxfp8": 2094672492,
+  "local_attention": 631549540,
+  "local_attention+loop": 655188580,
+  "local_attention+mxfp8": 2094322276
+ },
+ "layers_built": 24,
+ "mtp": 752424960,
+ "mtp_q2_0": 0,
+ "seventy": "2.0.1",
+ "tp": 1,
+ "version": 2,
+ "vision": 638801984
+}

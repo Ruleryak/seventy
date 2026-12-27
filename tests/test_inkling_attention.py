@@ -319,6 +319,32 @@ def test_attention_matches_reference(mode, lengths, ctx, window, splits, kv_dtyp
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("mode, lengths, ctx, window", [
+    ("paged", [1], [3000], 0),
+    ("paged", [1, 1], [700, 2000], 0),
+    ("ring", [1, 1], [5000, 1500], 300),
+    ("paged", [8, 8], [500, 1500], 0),
+    ("ring", [5, 5, 5, 5], [400, 900, 3000, 77], 300),
+])
+@pytest.mark.parametrize("kv_dtype", [torch.int8, torch.float16])
+def test_attention_is_repeatable(mode, lengths, ctx, window, kv_dtype):
+    """Decode and verify steps give the same bits in every run: the warps of a KV head add their outputs in warp
+    order, and the last split merges the splits in split order."""
+    from seventy.ops import inkling as K
+
+    c = _attention_case(mode, lengths, ctx, window, 300, seed=3, kv_dtype=kv_dtype)
+    hq, starts = c["hq"], c["starts"]
+    big = torch.cat([c["gate"], c["sink"]], dim=1).cuda()
+    args = (c["q"].cuda(), *_dev(c["k"], c["v"], c["ks"], c["vs"]), torch.tensor(starts, dtype=torch.int32).cuda(),
+            torch.tensor(ctx, dtype=torch.int32).cuda(), max(lengths), 1 / math.sqrt(D), c["rel"].cuda(),
+            c["proj_t"].cuda(), big[:, hq * D :], big[:, : hq * D], window)
+    kw = dict(block_tables=_dev(c.get("tables"))[0], ring_slots=c["ring_slots"].cuda() if "ring_slots" in c else None)
+    first = K.attention(*args, **kw)
+    for _ in range(30):
+        assert torch.equal(K.attention(*args, **kw), first)
+
+
+@pytest.mark.gpu
 @pytest.mark.parametrize("out_dtype", [torch.float16, torch.float32])
 @pytest.mark.parametrize("lengths, ctx", [([1, 1], [0, 9]), ([8, 2], [3, 0]), ([90, 3], [0, 1])])
 def test_short_conv_matches_reference(out_dtype, lengths, ctx):
@@ -495,3 +521,146 @@ def test_kernels_match_transformers(is_global, kv_dtype):
     assert err.mean().item() <= 0.1 * bound * ref.abs().max().item(), (err.mean().item(), ref.abs().max().item())
     print(f"{kv_dtype} global={is_global}: largest error {err.max().item() / ref.abs().max().item():.5f}, mean "
           f"{err.mean().item() / ref.abs().max().item():.6f} of the largest output")
+
+
+ROW_INVARIANT_CASES = [
+    ("paged", [1, 1, 1], [0, 299, 1999], 0),
+    ("paged", [8, 2], [5, 1500], 0),
+    ("paged", [8], [2556], 0),
+    ("paged", [8, 3], [5116, 2559], 0),
+    ("paged", [5, 4, 2], [10236, 64, 300], 0),
+    ("ring", [1, 1, 8], [0, 1000, 299], 300),
+    ("ring", [8, 6], [5000, 363], 300),
+    ("ring", [3, 3, 3, 3, 3], [0, 400, 9, 1000, 77], 300),
+]
+"""Steps of the row-invariant tests: some sequences cross a step of the range ladder (2560 and 5120 keys: 80 and 160
+chunks of 32 keys at 40 ranges) within their rows."""
+
+
+def _row_invariant_args(c, starts, ctx, n, window):
+    """The device arguments of K.attention for case c with the given rows (query_start starts) and contexts."""
+    hq = c["hq"]
+    big = torch.cat([c["gate"], c["sink"]], dim=1).cuda()
+    return (c["q"].cuda(), *_dev(c["k"], c["v"], c["ks"], c["vs"]), torch.tensor(starts, dtype=torch.int32).cuda(),
+            torch.tensor(ctx, dtype=torch.int32).cuda(), n, 1 / math.sqrt(D), c["rel"].cuda(), c["proj_t"].cuda(),
+            big[:, hq * D :], big[:, : hq * D], window)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("mode, lengths, ctx, window", ROW_INVARIANT_CASES)
+@pytest.mark.parametrize("kv_dtype", [torch.int8, torch.float16])
+def test_row_invariant_attention_matches_reference(mode, lengths, ctx, window, kv_dtype):
+    """The row-invariant mode (canon) computes the same attention as the reference, to the tolerance of the other
+    mode."""
+    from seventy.ops import inkling as K
+
+    c = _attention_case(mode, lengths, ctx, window, 300, seed=5, kv_dtype=kv_dtype)
+    starts = c["starts"]
+    ref = IR.attention(c["q"], c["k"], c["v"], starts, ctx, c.get("tables"), 1 / math.sqrt(D), c["rel"],
+                       c["proj_t"].T, c["sink"], c["gate"], window, c["ks"], c["vs"],
+                       c["ring_slots"].tolist() if "ring_slots" in c else None, window + 64, None)
+    kw = dict(block_tables=_dev(c.get("tables"))[0], ring_slots=c["ring_slots"].cuda() if "ring_slots" in c else None)
+    got = K.attention(*_row_invariant_args(c, starts, ctx, max(lengths), window), canon=K.CANON_RANGES, **kw)
+    err = (got.cpu().float() - ref.float()).abs()
+    assert err.max().item() <= 4e-3 + 2e-2 * ref.float().abs().max().item(), err.max().item()
+    assert err.mean().item() <= 1e-3, err.mean().item()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("mode, lengths, ctx, window", ROW_INVARIANT_CASES)
+@pytest.mark.parametrize("kv_dtype", [torch.int8, torch.float16])
+def test_row_invariant_rows_do_not_depend_on_the_step(mode, lengths, ctx, window, kv_dtype):
+    """In the row-invariant mode each row of a verify step (several tokens per sequence, inkling_group_kernel or
+    inkling_mma_kernel) gets the bits of a plain step at its position (one token per sequence, inkling_mma_kernel),
+    and of a step of its sequence alone; the default mode gives some rows other bits in these steps."""
+    from seventy.ops import inkling as K
+
+    c = _attention_case(mode, lengths, ctx, window, 300, seed=7, kv_dtype=kv_dtype)
+    starts = c["starts"]
+    kw = dict(block_tables=_dev(c.get("tables"))[0], ring_slots=c["ring_slots"].cuda() if "ring_slots" in c else None)
+    full = K.attention(*_row_invariant_args(c, starts, ctx, max(lengths), window), canon=K.CANON_RANGES, **kw)
+    for j in range(max(lengths)):
+        seqs = [b for b, n in enumerate(lengths) if n > j]
+        rows = torch.tensor([starts[b] + j for b in seqs])
+        sub = {k: c[k][rows] for k in ("q", "rel", "gate", "sink")}
+        part = dict(c, **sub)
+        pkw = dict(kw)
+        if pkw["block_tables"] is not None:
+            pkw["block_tables"] = pkw["block_tables"][seqs]
+        if pkw["ring_slots"] is not None:
+            pkw["ring_slots"] = pkw["ring_slots"][seqs]
+        plain = K.attention(*_row_invariant_args(part, list(range(len(seqs) + 1)), [ctx[b] + j for b in seqs], 1,
+                                                 window), canon=K.CANON_RANGES, **pkw)
+        assert torch.equal(plain, full[rows.cuda()]), f"token {j}"
+    for b, n in enumerate(lengths):
+        part = dict(c, **{k: c[k][starts[b] : starts[b] + n] for k in ("q", "rel", "gate", "sink")})
+        pkw = dict(kw)
+        if pkw["block_tables"] is not None:
+            pkw["block_tables"] = pkw["block_tables"][b : b + 1]
+        if pkw["ring_slots"] is not None:
+            pkw["ring_slots"] = pkw["ring_slots"][b : b + 1]
+        alone = K.attention(*_row_invariant_args(part, [0, n], [ctx[b]], n, window), canon=K.CANON_RANGES, **pkw)
+        assert torch.equal(alone, full[starts[b] : starts[b] + n]), f"sequence {b}"
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("lengths, ctx, window, splits", [
+    ([1], [5000], 300, None),
+    ([1, 1], [5000, 1500], 300, None),
+    ([2, 1], [700, 20], 300, None),
+    ([1, 1], [30, 0], 300, None),
+    ([2, 2], [299, 6000], 300, None),
+    ([1, 2], [5000, 4000], 1024, 5),
+    ([1], [3000], 1024, 10),
+    ([3], [5000], 1024, 10),
+    ([3, 3], [5000, 1500], 300, None),
+    ([5, 2], [700, 20], 300, None),
+    ([4, 3], [3000, 6000], 1024, 5),
+    ([3, 1, 5], [5000, 200, 1100], 1024, None),
+])
+@pytest.mark.parametrize("kv_dtype", [torch.int8, torch.float16])
+def test_window_kernel_keeps_the_bits_of_the_mma_kernel(monkeypatch, lengths, ctx, window, splits, kv_dtype):
+    """Decode and verify steps of up to 16 rows per KV head on the rings (inkling_window_kernel) give the bits of
+    inkling_mma_kernel (SEVENTY_INKLING_WINDOW=0): the same split partition, chunk order and arithmetic. The output and
+    the workspace are NaN before each call, so a value that one kernel does not write shows."""
+    from seventy.ops import inkling as K
+
+    c = _attention_case("ring", lengths, ctx, window, 300, seed=11, kv_dtype=kv_dtype)
+    args = _row_invariant_args(c, c["starts"], ctx, max(lengths), window)
+    t, hq = c["q"].shape[0], c["hq"]
+    got = {}
+    for setting in ("0", "1"):
+        monkeypatch.setenv("SEVENTY_INKLING_WINDOW", setting)
+        out = torch.full((t, hq * D), float("nan"), dtype=torch.float16, device="cuda")
+        ws = torch.full((t * hq * 128 * (D + 2),), float("nan"), dtype=torch.float32, device="cuda")
+        got[setting] = K.attention(*args, ring_slots=c["ring_slots"].cuda(), splits=splits, out=out, workspace=ws)
+    assert not torch.isnan(got["1"].float()).any()
+    assert torch.equal(got["1"], got["0"])
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("lengths, ctx, splits", [
+    ([1], [5000], None),
+    ([3], [2300], None),
+    ([3, 3], [2300, 700], None),
+    ([5, 2], [30, 9000], None),
+    ([4, 1, 3], [100, 2500, 20000], None),
+    ([2, 5], [0, 1500], 7),
+])
+def test_window_kernel_paged_keeps_the_bits_of_the_mma_kernel(monkeypatch, lengths, ctx, splits):
+    """Decode and verify steps of up to 16 rows per KV head on the INT8 paged caches of a global layer (the paged
+    mode of inkling_window_kernel) give the bits of inkling_mma_kernel (SEVENTY_INKLING_WINDOW=0), also with
+    sequences of different token counts in one step. The output and the workspace are NaN before each call."""
+    from seventy.ops import inkling as K
+
+    c = _attention_case("paged", lengths, ctx, 0, 300, seed=13)
+    args = _row_invariant_args(c, c["starts"], ctx, max(lengths), 0)
+    t, hq = c["q"].shape[0], c["hq"]
+    got = {}
+    for setting in ("0", "1"):
+        monkeypatch.setenv("SEVENTY_INKLING_WINDOW", setting)
+        out = torch.full((t, hq * D), float("nan"), dtype=torch.float16, device="cuda")
+        ws = torch.full((t * hq * 128 * (D + 2),), float("nan"), dtype=torch.float32, device="cuda")
+        got[setting] = K.attention(*args, block_tables=c["tables"].cuda(), splits=splits, out=out, workspace=ws)
+    assert not torch.isnan(got["1"].float()).any()
+    assert torch.equal(got["1"], got["0"])

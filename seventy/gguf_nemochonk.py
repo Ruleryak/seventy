@@ -11,9 +11,18 @@ changes these, and this module undoes them:
 - A_log is stored as -exp(A_log); the stream reads as sigmoid(read_logit), the writes as 2 sigmoid(write_logit), the
   retentions as the 3 x 3 matrix diag(1 - max_forget sigmoid(-retention_logit)): this module returns the logits whose
   values the model computes again (the stored values, up to FP32 rounding).
-- The routed experts of each block are one MXFP4 tensor in ggml's block_mxfp4 (an E8M0 scale byte, then byte j holds
-  value j in its low nibble and value j + 16 in its high one); the checkpoint keeps each expert's codes two per byte
-  (value 2i low, 2i + 1 high) and its scale bytes apart. The repacking is lossless.
+- The routed experts of each block are one tensor per projection. In the MXFP4 files (ggml-org's, the release's
+  bits) it is ggml's block_mxfp4 (an E8M0 scale byte, then byte j holds value j in its low nibble and value j + 16 in
+  its high one); the checkpoint keeps each expert's codes two per byte (value 2i low, 2i + 1 high) and its scale bytes
+  apart. The repacking is lossless. Requantized files (unsloth's UD files, K-quants, i-quants) hold other GGUF types,
+  often a different type per block and projection: gguf_experts gives their blocks as stored, for the GGUF expert
+  kernels of seventy.model.latent_moe.
+- A split model (-00001-of-0000n.gguf) is read from all its files (gguf.open_model).
+
+The GGUF files of DwarfStar (github.com/antirez/ds4: architecture mistral5, antirez/mistral-5-nano-gguf) keep the
+checkpoint's layout: one block per "M", "*" or "-" of hybrid_layer_pattern (44), the tensors of an "E" FFN in the
+block of its mixer, the checkpoint's row orders and logits as they are, the MTP layer as mtp.* tensors in the model
+file (M5_NAMES, M5_TOP, M5_MTP). This module only renames them.
 
 Block-quantized projections (Q8_0 and the other GGUF types) stay in their blocks for the GGUF kernels (gguf_part,
 rows in the checkpoint's order). The FP8 scales of the checkpoint (qscale_weight) are not in GGUF files.
@@ -27,7 +36,8 @@ from pathlib import Path
 
 import numpy as np
 
-from .gguf import BLOCKS, GGUFFile, Tensor, model_files
+from . import mapped
+from .gguf import BLOCKS, GGUFFile, Tensor, model_files, open_model
 
 ARCH = "nemochonk"
 MAX_FORGET = 0.1
@@ -106,6 +116,85 @@ EXPERT_NAME = re.compile(r"^(?P<stem>.*\.experts)\.(?P<expert>\d+)\.(?P<proj>w[1
 """A routed expert's tensor in the checkpoint: {stem}.{expert}.{proj}.{part}."""
 
 
+M5_ARCH = "mistral5"
+"""DwarfStar's GGUF architecture of Mistral 5 Nano."""
+M5_NAMES = {
+    "attn_norm.weight": "attention_norm.weight", "attn_read.weight": "attention_connection.reader.read_logit",
+    "attn_write.weight": "attention_connection.writer.write_logit",
+    "attn_retain.weight": "attention_connection.writer.discount.retention_logit",
+    "gdp_q.weight": "attention.wq.weight", "gdp_k.weight": "attention.wk.weight", "gdp_v.weight": "attention.wv.weight",
+    "gdp_decay.weight": "attention.w_decay.weight", "gdp_beta.weight": "attention.w_beta.weight",
+    "gdp_gate.weight": "attention.wo_gate.weight", "gdp_out.weight": "attention.wo.weight",
+    "gdp_q_conv.weight": "attention.q_conv1d.weight", "gdp_k_conv.weight": "attention.k_conv1d.weight",
+    "gdp_v_conv.weight": "attention.v_conv1d.weight", "gdp_a_log.weight": "attention.decay.A_log",
+    "gdp_dt_bias.weight": "attention.decay.dt_bias", "gdp_o_norm.weight": "attention.o_norm.weight",
+    "attn_q.weight": "attention.wq.weight", "attn_k.weight": "attention.wk.weight",
+    "attn_v.weight": "attention.wv.weight", "attn_output.weight": "attention.wo.weight",
+    "idx_q_norm.weight": "attention.indexer.q_input_norm.weight",
+    "idx_q_norm.bias": "attention.indexer.q_input_norm.bias", "idx_wq_b.weight": "attention.indexer.wq_b.weight",
+    "idx_wk.weight": "attention.indexer.wk.weight", "idx_k_norm.weight": "attention.indexer.k_norm.weight",
+    "idx_k_norm.bias": "attention.indexer.k_norm.bias", "idx_weights.weight": "attention.indexer.weights_proj.weight",
+    "ffn_read.weight": "ffn_connection.reader.read_logit", "ffn_write.weight": "ffn_connection.writer.write_logit",
+    "ffn_retain.weight": "ffn_connection.writer.discount.retention_logit", "ffn_norm.weight": "ffn_norm.weight",
+    "ffn_up.weight": "ffn.ffn.w1.weight", "ffn_down.weight": "ffn.ffn.w2.weight",
+    "moe_sc_read.weight": "shortcut_moe_reader.read_logit", "moe_sc_norm.weight": "shortcut_moe_pre_norm.weight",
+    "ffn_gate_inp.weight": "gate.weight", "ffn_exp_probs_b": "router_biases",
+    "moe_down_proj.weight": "routed_expert_down_proj.weight", "moe_up_norm.weight": "routed_expert_norm.weight",
+    "moe_up_proj.weight": "routed_expert_up_proj.weight", "ffn_up_shexp.weight": "shared_experts.w1.weight",
+    "ffn_down_shexp.weight": "shared_experts.w2.weight",
+}
+"""A mistral5 block's tensors (after blk.N. or mtp.) by their checkpoint names (after layers.S. or mtp_layers.0.)."""
+M5_TOP = {"token_embd.weight": "tok_embeddings.weight", "output.weight": "output.weight",
+          "output_norm.weight": "norm.weight", "output_wide_read.weight": "wide_residual_readout.read_logit"}
+"""The other tensors of a mistral5 model by their checkpoint names."""
+M5_MTP = {"mtp.enorm.weight": "mtp_norm_e.weight", "mtp.hnorm.weight": "mtp_norm_h.weight",
+          "mtp.eh_proj.weight": "mtp_linear.weight", "mtp.shared_head_norm.weight": "mtp_norm.weight"}
+"""The MTP layer's own tensors of a mistral5 model by their checkpoint names."""
+
+
+def m5_params(meta: dict, vocab: int) -> dict:
+    """A params.json from the metadata of a mistral5 GGUF file (as params_from_gguf for nemochonk; vocab: the rows of
+    its token embedding). A decay lower bound of 0 is no bound (the decay factor is never below 0): params.json has
+    none."""
+    a = M5_ARCH + "."
+    pattern = str(meta[a + "hybrid_layer_pattern"]).strip()
+    dsa = {"topk": int(meta[a + "dsa.top_k"]), "n_heads": int(meta[a + "dsa.head_count"]),
+           "head_dim": int(meta[a + "dsa.head_dim"]), "rope_head_dim": 0, "match_nope": True, "ssmax_scaling": False,
+           "norm_eps": 1e-06, "sharing": None, "fp8_indexer": True, "fp8_kv_cache": True}
+    lower = meta.get(a + "gdp.decay_lower_bound")
+    has_mtp = int(meta.get(a + "nextn_predict_layers", 0) or 0) > 0
+    return {
+        "dim": int(meta[a + "embedding_length"]), "n_layers": len(pattern),
+        "head_dim": int(meta[a + "attention.key_length"]),
+        "hidden_dim": int(meta[a + "feed_forward_length"]), "n_heads": int(meta[a + "attention.head_count"]),
+        "n_kv_heads": int(meta[a + "attention.head_count_kv"]), "rope_theta": 10000.0,
+        "norm_eps": decimal(meta[a + "attention.layer_norm_rms_epsilon"]),
+        "vocab_size": vocab, "tied_embeddings": False,
+        "max_position_embeddings": int(meta[a + "context_length"]), "nope": "nope", "dsa": dsa,
+        "hybrid_layer_pattern": pattern, "layer_naming_convention": "megatron", "ffn_type": "squared_relu",
+        "squared_relu_tanh_clamp_scale": decimal(meta.get(a + "squared_relu_tanh_clamp_scale", CLAMP)),
+        "unemb_logits_in_fp32": True,
+        "gdp": {"n_qk_heads": int(meta[a + "gdp.qk_head_count"]), "n_v_heads": int(meta[a + "gdp.v_head_count"]),
+                "qk_head_dim": int(meta[a + "gdp.qk_head_dim"]), "v_head_dim": int(meta[a + "gdp.v_head_dim"]),
+                "conv_kernel_size": int(meta[a + "gdp.conv_kernel"]), "output_gate": "mamba2",
+                "decay": {"activation": "softplus", "lower_bound": float(lower) if lower else None},
+                "num_householder": int(meta.get(a + "gdp.num_householder", HOUSEHOLDER))},
+        "moe": {"num_experts": int(meta[a + "expert_count"]), "num_experts_per_tok": int(meta[a + "expert_used_count"]),
+                "num_expert_groups": 1, "num_expert_groups_per_tok": 1, "route_every_n": 1,
+                "first_k_dense_replace": 0, "routed_scale": decimal(meta.get(a + "expert_weight_scale", 1.0)),
+                "expert_hidden_dim": int(meta[a + "expert_feed_forward_length"]),
+                "num_shared_experts": int(meta.get(a + "expert_shared_count", 1)),
+                "expert_latent_dim": int(meta[a + "expert_latent_dim"]), "expert_latent_rms_norm": True,
+                "shortcut_moe_pos1": True, "renorm_strategy": "NORMALIZED_SIGMOID", "use_load_balancing_bias": True,
+                "router_bias_space": meta.get(a + "router_bias_space", "score")},
+        "residual": {"residual_discount": None, "wide_residual": {
+            "num_residuals": int(meta[a + "wide_residual.count"]), "wide_embedding": False,
+            "retention": {"max_forget": decimal(meta.get(a + "wide_residual.max_forget", MAX_FORGET))}}},
+        "mtp": {"n_layers": 1, "depth": MTP_DEPTH, "norm_strategy": "megatron", "is_moe": True, "shortcut_moe": True,
+                "nope": "nope", "dspark": None, "dsa": {**dsa, "fp8_kv_cache": False}} if has_mtp else None,
+    }
+
+
 def pattern_of(metadata: dict) -> str:
     """The hybrid_layer_pattern of a nemochonk GGUF model (without its MTP block): per block, "*" for an attention
     mixer (KV heads) or "M", then "-" for a dense FFN, "E" for a MoE or nothing."""
@@ -129,19 +218,27 @@ def decimal(value) -> float:
 
 def params_from_gguf(path: str | Path) -> dict | None:
     """A params.json of a nemochonk GGUF folder (or file), from the metadata of its model file, or None when it holds
-    no nemochonk model. The values that GGUF files do not hold are the Preview's, which llama.cpp keeps fixed too
-    (HOUSEHOLDER, CLAMP, MAX_FORGET, MTP_DEPTH); every attention block runs its own indexer; the projections have no
-    FP8 quantization section."""
+    no nemochonk model (ValueError when its model file cannot be read). The values that GGUF files do not hold are the
+    Preview's, which llama.cpp keeps fixed too (HOUSEHOLDER, CLAMP, MAX_FORGET, MTP_DEPTH); every attention block runs
+    its own indexer; the projections have no FP8 quantization section."""
     from .gguf import header
 
     try:
         main, mtp = model_files(path)
-        meta = header(main[0]).metadata if main else None
-    except (OSError, ValueError):
-        return None
+        head = header(main[0]) if main else None
+    except (OSError, ValueError) as e:
+        raise ValueError(f"the GGUF model file of {path} cannot be read: {e}") from None
+    meta = head.metadata if head else None
+    if meta and meta.get("general.architecture") == M5_ARCH:
+        params = m5_params(meta, vocabulary_size(main, meta.get(M5_ARCH + ".vocab_size")))
+        vision = vision_params(path, main[0])
+        if vision is not None:
+            params["vision_encoder"] = vision
+        return params
     if not meta or meta.get("general.architecture") != ARCH:
         return None
     a = ARCH + "."
+    vocab = vocabulary_size(main, meta.get(a + "vocab_size"))
 
     def per_block(key: str) -> list[int]:
         value = meta.get(a + key, 0)
@@ -161,7 +258,7 @@ def params_from_gguf(path: str | Path) -> dict | None:
         "n_heads": int(meta[a + "attention.head_count"]), "n_kv_heads": kv[0] if kv else 1,
         "rope_theta": decimal(meta.get(a + "rope.freq_base", 10000.0)),
         "norm_eps": decimal(meta[a + "attention.layer_norm_rms_epsilon"]),
-        "vocab_size": int(meta.get(a + "vocab_size") or len(meta.get("tokenizer.ggml.tokens", []))),
+        "vocab_size": vocab,
         "tied_embeddings": False, "max_position_embeddings": int(meta[a + "context_length"]), "nope": "nope",
         "dsa": dsa, "hybrid_layer_pattern": pattern, "layer_naming_convention": "megatron",
         "ffn_type": "squared_relu", "squared_relu_tanh_clamp_scale": CLAMP, "unemb_logits_in_fp32": True,
@@ -186,28 +283,49 @@ def params_from_gguf(path: str | Path) -> dict | None:
         "mtp": {"n_layers": 1, "depth": MTP_DEPTH, "norm_strategy": "megatron", "is_moe": True, "shortcut_moe": True,
                 "nope": "nope", "dspark": None, "dsa": {**dsa, "fp8_kv_cache": False}} if has_mtp else None,
     }
-    vision = vision_params(path, meta.get("tokenizer.ggml.tokens") or [])
+    vision = vision_params(path, main[0])
     if vision is not None:
         params["vision_encoder"] = vision
     return params
 
 
-def vision_params(path: str | Path, tokens) -> dict | None:
+IMAGE_TOKENS = ("[IMG]", "[IMG_BREAK]", "[IMG_END]")
+"""The tokens of an image's span, by the vision_encoder keys image_token_id, image_break_token_id and
+image_end_token_id."""
+
+
+def vocabulary_size(files: list[Path], stated) -> int:
+    """The vocabulary of a nemochonk or mistral5 GGUF model (its files, split parts in order): the rows of its token
+    embedding. A vocab_size key (stated) of another count, or a model without the embedding, raises ValueError."""
+    from .gguf import embedding_rows, header
+
+    for f in files:
+        rows = embedding_rows(header(f))
+        if rows is None:
+            continue
+        if stated is not None and int(stated) != rows:
+            raise ValueError(f"{f}: vocab_size {int(stated)} differs from the {rows} rows of token_embd.weight")
+        return rows
+    raise ValueError(f"{files[0]} has no token_embd.weight, so its vocabulary size is unknown")
+
+
+def vision_params(path: str | Path, model_file: str | Path | None) -> dict | None:
     """The vision_encoder section of params.json from the folder's Pixtral projector file (mmproj-*.gguf), or None
-    without one. The image token ids come from the model's vocabulary (tokens); the GELU tanh approximation of the
-    adapter is the Preview's (llama.cpp's GELU is the tanh form too)."""
-    from .gguf import GGUFFile, header, vision_file
+    without one. The image token ids come from the vocabulary of model_file (ValueError when it has no [IMG],
+    [IMG_BREAK] or [IMG_END] token); model_file None leaves them out (to check that a projector is there). The GELU
+    tanh approximation of the adapter is the Preview's (llama.cpp's GELU is the tanh form too)."""
+    from .gguf import header, token_ids, vision_file
 
     f = vision_file(path)
     if f is None:
         return None
-    m = header(f).metadata
+    h = header(f)
+    m = h.metadata
     if m.get("clip.projector_type") != "pixtral":
         return None
-    names = set(GGUFFile(f).tensors)
-    ids = {t: i for i, t in enumerate(tokens) if t in ("[IMG]", "[IMG_BREAK]", "[IMG_END]")}
+    names = {name for name, _, _, _ in h.tensors}
     c = "clip.vision."
-    return {"hidden_size": int(m[c + "embedding_length"]), "intermediate_size": int(m[c + "feed_forward_length"]),
+    out = {"hidden_size": int(m[c + "embedding_length"]), "intermediate_size": int(m[c + "feed_forward_length"]),
             "num_hidden_layers": int(m[c + "block_count"]), "num_attention_heads": int(m[c + "attention.head_count"]),
             "num_channels": 3, "patch_size": int(m[c + "patch_size"]), "image_size": int(m[c + "image_size"]),
             "max_image_size": int(m.get(c + "preproc_image_size") or m[c + "image_size"]),
@@ -215,8 +333,17 @@ def vision_params(path: str | Path, tokens) -> dict | None:
             "rope_theta": decimal(m.get("clip.rope.freq_base", 10000.0)),
             "mm_projector_id": "patch_merge" if "mm.patch_merger.weight" in names else "",
             "add_pre_mm_projector_layer_norm": "mm.input_norm.weight" in names, "adapter_bias": "mm.1.bias" in names,
-            "projector_gelu_tanh_approximate": True, "image_token_id": ids.get("[IMG]", 10),
-            "image_break_token_id": ids.get("[IMG_BREAK]", 12), "image_end_token_id": ids.get("[IMG_END]", 13)}
+            "projector_gelu_tanh_approximate": True}
+    if model_file is None:
+        return out
+    ids = token_ids(model_file, IMAGE_TOKENS)
+    missing = [t for t in IMAGE_TOKENS if t not in ids]
+    if missing:
+        raise ValueError(f"{model_file}: the vocabulary has no {', '.join(missing)} token, which the image projector "
+                         f"{f.name} needs")
+    out.update(image_token_id=ids["[IMG]"], image_break_token_id=ids["[IMG_BREAK]"],
+               image_end_token_id=ids["[IMG_END]"])
+    return out
 
 
 def logit(x: np.ndarray) -> np.ndarray:
@@ -237,6 +364,19 @@ def unpack_mxfp4(rows: np.ndarray, values: int) -> tuple[np.ndarray, np.ndarray]
     return np.ascontiguousarray(codes), np.ascontiguousarray(blocks[:, :, 0])
 
 
+def unpack_mxfp4_torch(rows, values: int):
+    """unpack_mxfp4 of a uint8 tensor [n, values / 32 * 17] (for example on the GPU): (codes uint8 [n, values / 2],
+    scales uint8 [n, values / 32]) on its device."""
+    import torch
+
+    n = rows.shape[0]
+    blocks = rows.reshape(n, values // 32, 17)
+    qs = blocks[:, :, 1:]
+    ordered = torch.cat((qs & 0x0F, qs >> 4), dim=2)
+    codes = (ordered[:, :, 0::2] | (ordered[:, :, 1::2] << 4)).reshape(n, values // 2)
+    return codes.contiguous(), blocks[:, :, 0].contiguous()
+
+
 @dataclass
 class StackedMxfp4:
     """The MXFP4 weights of several experts (the fields of seventy.mxfp4.Mxfp4Weight): packed codes uint8
@@ -255,12 +395,15 @@ class NemoChonkGGUF:
         main, mtp = model_files(path)
         if not main:
             raise ValueError(f"no GGUF model file in {path} (only MTP layers)")
-        if len(main) > 1:
-            raise ValueError(f"{path}: split GGUF models are not supported for {ARCH} yet")
-        g = GGUFFile(main[0])
-        self._setup(g.metadata, main[0])
-        self._add(g.tensors, "", len(self.blocks))
-        if not any(n.startswith(f"blk.{len(self.blocks)}.") for n in g.tensors):
+        metadata, tensors = open_model(main[0])
+        self.plain = metadata.get("general.architecture") == M5_ARCH
+        if self.plain:
+            self._setup_m5(metadata, main[0])
+            self._add_m5(tensors)
+        else:
+            self._setup(metadata, main[0])
+            self._add(tensors, "", len(self.blocks))
+        if not self.plain and not any(n.startswith(f"blk.{len(self.blocks)}.") for n in tensors):
             for f in mtp[:1]:
                 self._add(GGUFFile(f).tensors, "mtp:", len(self.blocks), mtp_only=True)
         from .gguf import vision_file
@@ -307,6 +450,49 @@ class NemoChonkGGUF:
         self.experts_map: dict[str, tuple[str, str, int]] = {}
         self._cache: dict[str, np.ndarray] = {}
         self._experts: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+
+    def _setup_m5(self, metadata: dict, where: Path) -> None:
+        """The model's dimensions and blocks from a mistral5 GGUF file's metadata."""
+        from .families.nemochonk import parse_blocks
+
+        self.metadata = metadata
+        a = M5_ARCH + "."
+        self.heads = int(metadata[a + "gdp.qk_head_count"])
+        self.updates = int(metadata.get(a + "gdp.num_householder", HOUSEHOLDER))
+        self.k_dim = int(metadata[a + "gdp.qk_head_dim"])
+        self.v_dim = int(metadata[a + "gdp.v_head_dim"])
+        problems: list[str] = []
+        self.pattern = str(metadata[a + "hybrid_layer_pattern"]).strip()
+        self.blocks = parse_blocks(self.pattern, None, problems)
+        if problems:
+            raise ValueError(f"{where}: {'; '.join(problems)}")
+        self.raw: dict[str, Tensor] = {}
+        self.names_map: dict[str, tuple[str, str]] = {}
+        self.experts_map: dict[str, tuple[str, str, int]] = {}
+        self._cache: dict[str, np.ndarray] = {}
+        self._experts: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+
+    def _add_m5(self, tensors: dict[str, Tensor]) -> None:
+        """Map a mistral5 file's tensors: block N is the sublayer of the N-th "M", "*" or "-" of the pattern."""
+        sublayers = [i for i, ch in enumerate(self.pattern) if ch in "M*-"]
+        for name, t in tensors.items():
+            self.raw[name] = t
+            if name in M5_TOP or name in M5_MTP:
+                self.names_map[{**M5_TOP, **M5_MTP}[name]] = (name, name)
+                continue
+            if name.startswith("blk."):
+                _, block, suffix = name.split(".", 2)
+                prefix = f"layers.{sublayers[int(block)]}"
+            elif name.startswith("mtp."):
+                prefix, suffix = "mtp_layers.0", name[4:]
+            else:
+                raise ValueError(f"GGUF tensor that seventy does not map: {name}")
+            if suffix in EXPERTS:
+                self.experts_map[f"{prefix}.experts.{EXPERTS[suffix]}"] = (name, EXPERTS[suffix], t.dims[2])
+            elif suffix in M5_NAMES:
+                self.names_map[f"{prefix}.{M5_NAMES[suffix]}"] = (name, suffix)
+            else:
+                raise ValueError(f"GGUF tensor that seventy does not map: {name}")
 
     def _add(self, tensors: dict[str, Tensor], mark: str, mtp_block: int, mtp_only: bool = False) -> None:
         """Map a file's tensors (mark: a prefix that keeps the raw names of two files apart)."""
@@ -381,6 +567,8 @@ class NemoChonkGGUF:
         """The GGUF rows of the checkpoint's rows of a weight, None when the order is the same: the Householder keys,
         values and betas of a GDP block are stored update-major."""
         suffix = self.names_map[name][1]
+        if self.plain:
+            return None
         if suffix in ("attn_k.weight", "attn_v.weight", "ssm_beta.weight") and self._is_gdp(name):
             return self._update_major_order(rows)
         return None
@@ -406,18 +594,17 @@ class NemoChonkGGUF:
 
     @staticmethod
     def _dequantize(t: Tensor) -> np.ndarray:
-        """FP32 values of a GGUF tensor in its PyTorch shape without its outer dimensions of 1 (on the GPU for large
-        block-quantized tensors when the kernel library is there)."""
+        """FP32 values of a GGUF tensor in its PyTorch shape (gguf.ggml_dims: no outer dimensions of 1; on the GPU for
+        large block-quantized tensors when the kernel library is there)."""
         from .gguf import GGUFCheckpoint
 
-        shape = t.shape
-        while len(shape) > 1 and shape[0] == 1:
-            shape = shape[1:]
-        return GGUFCheckpoint._dequantize(t).reshape(shape)
+        return GGUFCheckpoint._dequantize(t)
 
     def _restore(self, name: str) -> np.ndarray:
         raw, suffix = self.names_map[name]
         x = self._dequantize(self.raw[raw])
+        if self.plain:
+            return np.ascontiguousarray(x, dtype=np.float32)
         if suffix.startswith("conv_"):
             key, value = self.heads * self.k_dim, self.heads * self.v_dim
             spans = {"conv_q": (0, key), "conv_k": (key, key + self.updates * key),
@@ -449,25 +636,53 @@ class NemoChonkGGUF:
         if t.type != "MXFP4":
             raise ValueError(f"{raw}: routed experts of GGUF type {t.type} are not supported yet (MXFP4 is)")
         values, rows = t.dims[0], t.dims[1]
+        mapped.prefetch(t.data)
         codes, scales = unpack_mxfp4(np.asarray(t.data), values)
         out = codes.reshape(count, rows, values // 2), scales.reshape(count, rows, values // 32)
         self._experts.clear()
         self._experts[stem] = out
         return out
 
-    def mxfp4_experts(self, prefix: str, proj: str, e0: int, e1: int) -> StackedMxfp4:
+    def expert_kind(self, prefix: str, proj: str) -> str:
+        """The GGUF type of the routed experts of a MoE projection (prefix: the sublayer, proj: "w1" or "w2")."""
+        return self.raw[self.experts_map[f"{prefix}.experts.{proj}"][0]].type
+
+    def gguf_expert_tensor(self, prefix: str, proj: str):
+        """The GGUF tensor (gguf.Tensor, mapped from its file) of all experts of a MoE projection, for the expert
+        disk tier (seventy.model.expert_disk)."""
+        return self.raw[self.experts_map[f"{prefix}.experts.{proj}"][0]]
+
+    def gguf_experts(self, prefix: str, proj: str, e0: int, e1: int) -> tuple[np.ndarray, str, int]:
+        """Experts e0 .. e1 - 1 of a MoE projection in their GGUF blocks as stored: (uint8 [experts, rows, bytes per
+        row], the GGUF type, values per row). Row r of expert e is output r of W_e (w1: [expert hidden, latent], w2:
+        [latent, expert hidden]), as in the checkpoint."""
+        raw, _, count = self.experts_map[f"{prefix}.experts.{proj}"]
+        t = self.raw[raw]
+        values, rows = t.dims[0], t.dims[1]
+        data = np.asarray(t.data).reshape(count, rows, -1)
+        mapped.prefetch(data[e0:e1])
+        return np.ascontiguousarray(data[e0:e1]), t.type, values
+
+    def mxfp4_experts(self, prefix: str, proj: str, e0: int, e1: int, device=None) -> StackedMxfp4:
         """Experts e0 .. e1 - 1 of a MoE projection (prefix: the sublayer, proj: "w1" or "w2"), unpacked from their
-        GGUF blocks only (seventy.model.latent_moe.load_mxfp4_experts takes them)."""
+        GGUF blocks only (seventy.model.latent_moe.load_mxfp4_experts takes them). With a CUDA device, the blocks
+        go to it as stored and unpack there (unpack_mxfp4_torch), and the result is on it."""
         import torch
 
         raw, _, count = self.experts_map[f"{prefix}.experts.{proj}"]
         t = self.raw[raw]
         if t.type != "MXFP4":
-            raise ValueError(f"{raw}: routed experts of GGUF type {t.type} are not supported yet (MXFP4 is)")
+            raise ValueError(f"{raw}: routed experts of GGUF type {t.type} are not MXFP4 (see gguf_experts)")
         values, rows = t.dims[0], t.dims[1]
-        codes, scales = unpack_mxfp4(np.asarray(t.data[e0 * rows : e1 * rows]), values)
-        return StackedMxfp4(torch.from_numpy(codes.reshape(e1 - e0, rows, values // 2)),
-                            torch.from_numpy(scales.reshape(e1 - e0, rows, values // 32)))
+        data = np.asarray(t.data[e0 * rows : e1 * rows])
+        if device is not None and torch.device(device).type == "cuda":
+            from .upload import to_device
+
+            codes, scales = unpack_mxfp4_torch(to_device(torch.from_numpy(data), device), values)
+        else:
+            mapped.prefetch(data)
+            codes, scales = (torch.from_numpy(x) for x in unpack_mxfp4(data, values))
+        return StackedMxfp4(codes.reshape(e1 - e0, rows, values // 2), scales.reshape(e1 - e0, rows, values // 32))
 
     def tensor(self, name: str):
         import torch
@@ -480,6 +695,11 @@ class NemoChonkGGUF:
         return torch.from_numpy(np.array(self._value(name)))
 
     def shape(self, name: str) -> tuple[int, ...]:
+        """The checkpoint shape of a tensor; from the GGUF dimensions alone when the layout keeps them (no
+        dequantization)."""
+        entry = self.names_map.get(name)
+        if entry is not None and not entry[1].startswith("conv_"):
+            return tuple(self.raw[entry[0]].shape)
         return tuple(self._value(name).shape)
 
     def rows(self, name: str, start: int, stop: int):
@@ -494,11 +714,14 @@ class NemoChonkGGUF:
             from .ops import kernels, kernels_available
 
             if kernels_available():
-                data = torch.from_numpy(np.ascontiguousarray(t.data[start:stop])).cuda()
+                from .upload import to_device
+
+                data = to_device(torch.from_numpy(np.ascontiguousarray(t.data[start:stop])), "cuda")
                 return kernels.gguf_dequant(data, t.type, t.dims[0]).reshape(stop - start, t.dims[0])
         if suffix in ("token_embd.weight", "output.weight"):
             from .gguf import dequantize
 
+            mapped.prefetch(t.data[start:stop])
             return torch.from_numpy(dequantize(t.data[start:stop], t.type).reshape(stop - start, t.dims[0]))
         return torch.from_numpy(np.array(self._value(name)[start:stop]))
 
@@ -508,7 +731,7 @@ class NemoChonkGGUF:
         if entry is None or entry[1].startswith("conv_"):
             return None
         t = self.raw[entry[0]]
-        return None if t.type in ("F32", "F16", "BF16") or len(t.dims) != 2 and t.dims[2] != 1 else t.type
+        return None if t.type in ("F32", "F16", "BF16") or len(t.dims) != 2 else t.type
 
     def gguf_part(self, module: str, rows: tuple[int, int] | None = None, cols: tuple[int, int] | None = None):
         """Rows and columns [start, stop) of a linear module's weight in its GGUF blocks, rows in the checkpoint's
@@ -526,6 +749,8 @@ class NemoChonkGGUF:
         if c0 % values or c1 % values:
             return None
         order = self._row_order(name, n)
+        mapped.prefetch(t.data[int(order[r0:r1].min()) : int(order[r0:r1].max()) + 1]
+                        if order is not None and r1 > r0 else t.data[r0:r1])
         data = t.data[order[r0:r1]] if order is not None else t.data[r0:r1]
         return np.ascontiguousarray(data[:, c0 // values * size : c1 // values * size]), kind, c1 - c0
 

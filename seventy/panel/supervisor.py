@@ -10,6 +10,10 @@ ignore SIGINT, so all ranks tear down together); SIGKILL to the whole process se
 A crash is an exit nobody asked for, or 8 failed health checks in a row once ready. The supervisor then writes a
 report (settings, exit code, the end of the log, GPU readings) and, when automatic restart is on, starts again
 with the last settings that reached ready: at most 3 times in 10 minutes.
+
+The last settings that reached ready are in last_good.json, without the engine's API key: the key of those settings
+is in the file api_key (mode 0600, as the panel's ui_token), so that a restart after a crash or at the panel's start
+uses it. A last_good.json of 2.0.1 with the key in it moves the key to api_key when it is read.
 """
 
 from __future__ import annotations
@@ -22,12 +26,21 @@ import sys
 import threading
 import time
 import urllib.request
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 from ..config import ENGINE_SAMPLING_KEYS, SAMPLING_KEYS
+from . import hardware, store
 
 STAGES = ("process", "workers", "weights", "drafter", "cache", "graphs", "server", "ready")
+
+
+def engine_host(host: str) -> str:
+    """The address that an engine of the setting host (Listen on) listens on: host, except a loopback address in a
+    container (hardware.in_container), which becomes 0.0.0.0. Docker and Podman forward a published port (docker run
+    -p 127.0.0.1:8000:8000) to the container's network address, never to its loopback address: there the publish
+    flags decide who reaches the API."""
+    return "0.0.0.0" if hardware.is_loopback(host) and hardware.in_container() else host
 
 
 @dataclass
@@ -39,12 +52,16 @@ class Settings:
     mtp_experts: str = "model"
     gguf_int8: bool = False
     dense_q8: bool = False
+    nano_fp8: bool = False
+    mxfp8_rows: bool = False
+    repeatable: bool = False
     ngram_table: str = "auto"
     max_model_len: int | None = None
-    max_num_seqs: int = 8
+    max_num_seqs: int | None = None
     gpu_memory_utilization: float = 1.0
+    gpu_memory: float | None = None
     prefill_budget: int = 8192
-    kv_cache_dtype: str = "int8"
+    kv_cache_dtype: str | None = None
     host: str = "127.0.0.1"
     port: int = 8000
     api_key: str | None = None
@@ -57,8 +74,13 @@ class Settings:
     cuda_graphs: bool = True
     prefix_cache: bool = True
     vision: bool = True
+    vision_precision: str = "fp16"
     expert_offload: float = 0.0
     expert_profile: str | None = None
+    expert_compute: str = "gpu"
+    expert_cache: str = "auto"
+    expert_disk: float = 0.0
+    expert_prefetch: int = 0
     yarn_factor: float | None = None
     activation_reserve: float | None = None
     cache_entries: int = 0
@@ -79,8 +101,15 @@ class Settings:
     loop_passes: int = 1
 
     @staticmethod
-    def from_dict(raw: dict) -> "Settings":
+    def from_dict(raw: dict, strict: bool = False, extra: tuple[str, ...] = ()) -> "Settings":
+        """Settings from a dict. strict (a request of the panel's page or of a client): a key that is not a setting
+        and not one of extra (the request's own keys) raises ValueError with its name, so a misspelled or newer
+        setting never starts with the default. Without strict (saved settings of an older version) such keys are
+        left out."""
         known = {f for f in Settings.__dataclass_fields__}
+        unknown = sorted(k for k in raw if k not in known and k not in extra)
+        if strict and unknown:
+            raise ValueError(f"unknown settings: {', '.join(unknown)}")
         s = Settings(**{k: v for k, v in raw.items() if k in known})
         s.gpus = [int(g) for g in s.gpus]
         return s
@@ -92,11 +121,17 @@ class Settings:
 
     def command(self) -> list[str]:
         cmd = [sys.executable, "-m", "seventy", "engine", "--model", self.model,
-               "--gpus", ",".join(map(str, self.gpus)), "--host", self.host, "--port", str(self.port),
-               "--max-num-seqs", str(self.max_num_seqs), "--gpu-memory-utilization", str(self.gpu_memory_utilization),
-               "--prefill-budget", str(self.prefill_budget), "--kv-cache-dtype", self.kv_cache_dtype,
+               "--gpus", ",".join(map(str, self.gpus)), "--host", engine_host(self.host), "--port", str(self.port),
+               "--gpu-memory-utilization", str(self.gpu_memory_utilization),
+               "--prefill-budget", str(self.prefill_budget),
                "--max-images-per-request", str(self.max_images_per_request),
                "--max-videos-per-request", str(self.max_videos_per_request)]
+        if self.kv_cache_dtype is not None:
+            cmd += ["--kv-cache-dtype", self.kv_cache_dtype]
+        if self.max_num_seqs is not None:
+            cmd += ["--max-num-seqs", str(self.max_num_seqs)]
+        if self.gpu_memory:
+            cmd += ["--gpu-memory", f"{self.gpu_memory:.4f}"]
         if self.max_model_len:
             cmd += ["--max-model-len", str(self.max_model_len)]
         if self.draft_model:
@@ -109,6 +144,12 @@ class Settings:
             cmd += ["--gguf-int8"]
         if self.dense_q8:
             cmd += ["--dense-q8"]
+        if self.nano_fp8:
+            cmd += ["--nano-fp8"]
+        if self.mxfp8_rows:
+            cmd += ["--mxfp8-rows"]
+        if self.repeatable:
+            cmd += ["--repeatable"]
         if self.ngram_table != "auto":
             cmd += ["--ngram-table", self.ngram_table]
         if self.served_model_name:
@@ -147,10 +188,20 @@ class Settings:
             cmd.append("--no-prefix-cache")
         if not self.vision:
             cmd.append("--no-vision")
+        elif self.vision_precision != "fp16":
+            cmd += ["--vision-precision", self.vision_precision]
         if self.expert_offload > 0:
             cmd += ["--expert-offload", f"{self.expert_offload:g}"]
         if self.expert_profile:
             cmd += ["--expert-profile", self.expert_profile]
+        if self.expert_offload > 0 and self.expert_compute == "cpu":
+            cmd += ["--expert-compute", "cpu"]
+            if self.expert_cache != "auto":
+                cmd += ["--expert-cache", self.expert_cache]
+        if self.expert_offload > 0 and self.expert_disk > 0:
+            cmd += ["--expert-disk", f"{self.expert_disk:g}"]
+        if self.expert_offload > 0 and self.expert_prefetch:
+            cmd += ["--expert-prefetch", str(self.expert_prefetch)]
         return cmd
 
     def environment(self) -> dict[str, str]:
@@ -186,8 +237,9 @@ class Status:
 
 
 class Supervisor:
-    def __init__(self, home: Path, gpu_snapshot=None):
+    def __init__(self, home: Path, gpu_snapshot=None, problems: store.Problems | None = None):
         self.home = Path(home)
+        self.problems = problems
         (self.home / "runs").mkdir(parents=True, exist_ok=True)
         (self.home / "reports").mkdir(parents=True, exist_ok=True)
         self.status = Status()
@@ -203,11 +255,61 @@ class Supervisor:
     def last_good_file(self) -> Path:
         return self.home / "last_good.json"
 
+    @property
+    def key_file(self) -> Path:
+        """The API key of the last good settings (mode 0600), or no file when they have none."""
+        return self.home / "api_key"
+
     def last_good(self) -> Settings | None:
-        try:
-            return Settings.from_dict(json.loads(self.last_good_file.read_text()))
-        except (OSError, ValueError, TypeError):
+        """The last settings that reached ready, with their API key from key_file (a key that a 2.0.1 last_good.json
+        holds moves to key_file first). A last_good.json that cannot be read or holds no settings is kept aside and
+        reported (store.read_json, store.keep_aside)."""
+        raw = store.read_json(self.last_good_file, None, self.problems)
+        if raw is None:
             return None
+        try:
+            s = Settings.from_dict(raw)
+        except (ValueError, TypeError, AttributeError) as e:
+            store.keep_aside(self.last_good_file, e, self.problems)
+            return None
+        if raw.get("api_key"):
+            self._save_good(s)
+        try:
+            s.api_key = self.key_file.read_text().strip() or None
+        except FileNotFoundError:
+            s.api_key = None
+        except OSError as e:
+            if self.problems is not None:
+                self.problems.add("file:api_key", f"{self.key_file} cannot be read ({e}); the panel does not use the "
+                                  "last good settings without their API key")
+            return None
+        return s
+
+    def _save_good(self, settings: Settings) -> None:
+        """Write settings as the last good settings: last_good.json without the API key, the key in key_file."""
+        if settings.api_key:
+            store.write_text(self.key_file, settings.api_key, mode=0o600)
+        else:
+            self.key_file.unlink(missing_ok=True)
+        store.write_json(self.last_good_file, {**asdict(settings), "api_key": None}, indent=None)
+
+    def move_model(self, old: str, new: str) -> None:
+        """Make the last good settings and the settings of the last start (which Restart uses) use the folder new
+        where they use the model or drafter folder old (an update that moved the model to a new snapshot folder; the
+        in-use guard keeps an update from a model that an engine uses)."""
+        same = lambda x: bool(x) and x != "mtp" and os.path.realpath(x) == os.path.realpath(old)
+        with self.lock:
+            last = self.settings
+            if last is not None and (same(last.model) or same(last.draft_model)):
+                self.settings = replace(last, model=new if same(last.model) else last.model,
+                                        draft_model=new if same(last.draft_model) else last.draft_model)
+        good = self.last_good()
+        if good is None:
+            return
+        if same(good.model) or same(good.draft_model):
+            good.model = new if same(good.model) else good.model
+            good.draft_model = new if same(good.draft_model) else good.draft_model
+            self._save_good(good)
 
     def log_path(self) -> Path | None:
         return self.home / "runs" / self.status.run / "engine.log" if self.status.run else None
@@ -304,10 +406,10 @@ class Supervisor:
                 if self._health(settings.url):
                     failures = 0
                     if self.status.state == "starting":
+                        self._save_good(settings)
                         with self.lock:
                             self.status.state, self.status.stage = "ready", "ready"
                             self.status.ready_at, self.status.detail = time.time(), "serving"
-                        self.last_good_file.write_text(json.dumps(asdict(settings)))
                 elif self.status.state == "ready":
                     failures += 1
                     if failures >= 8:
@@ -320,11 +422,18 @@ class Supervisor:
             time.sleep(2.0)
 
     def _follow(self, log: Path, offset: int) -> int:
+        """Read the engine log from offset for the start stages; the new offset. A log that is not there yet gives
+        nothing; one that cannot be read is a problem of the panel (the stages then stay where they are)."""
         try:
             with open(log, "rb") as f:
                 f.seek(offset)
                 data = f.read()
-        except OSError:
+        except FileNotFoundError:
+            return offset
+        except OSError as e:
+            if self.problems is not None:
+                self.problems.add("engine-log", f"the panel cannot read the engine log {log} ({e}); the start "
+                                  "stages are not shown")
             return offset
         if not data:
             return offset
@@ -339,10 +448,6 @@ class Supervisor:
                     with self.lock:
                         if self.status.state == "starting":
                             self.status.stage, self.status.detail = stage, detail.strip()
-            elif "Uvicorn running on" in line:
-                with self.lock:
-                    if self.status.state == "starting":
-                        self.status.stage = "server"
         return offset + len(text[: end + 1].encode())
 
     def _crash(self, folder: Path, reason: str) -> None:
@@ -375,22 +480,43 @@ class Supervisor:
                 if self.status.state == "crashed":
                     self._launch(good)
 
+    def start_failed(self, settings: Settings, error: BaseException) -> None:
+        """Record a start that failed before the engine process ran (the automatic start of the last good settings
+        when the panel starts): an error report with the traceback, and the status "crashed" with the reason, as a
+        crash of the engine process (_crash)."""
+        import traceback
+
+        reason = f"the engine did not start: {type(error).__name__}: {error}"
+        name = time.strftime("start-%Y%m%d-%H%M%S") + ".json"
+        report = {"time": time.time(), "run": None, "reason": reason, "exit_code": None, "stage": None,
+                  "settings": settings.public(),
+                  "log_tail": "".join(traceback.format_exception(type(error), error, error.__traceback__))}
+        (self.home / "reports" / name).write_text(json.dumps(report, indent=2))
+        with self.lock:
+            self.status.state, self.status.detail, self.status.last_report = "crashed", reason, name
+
     def reports(self) -> list[dict]:
+        """The newest 50 error reports (name, time, reason, stage); a report file that cannot be read is listed with
+        its error ("error") instead of left out."""
         out = []
         for f in sorted((self.home / "reports").glob("*.json"), reverse=True)[:50]:
             try:
                 r = json.loads(f.read_text())
                 out.append({"name": f.name, "time": r.get("time"), "reason": r.get("reason"), "stage": r.get("stage")})
-            except (OSError, ValueError):
-                continue
+            except (OSError, ValueError, AttributeError) as e:
+                out.append({"name": f.name, "time": f.stat().st_mtime if f.exists() else None, "reason": None,
+                            "stage": None, "error": f"the report cannot be read ({type(e).__name__}: {e})"})
         return out
 
     def report(self, name: str) -> dict | None:
+        """The error report name; None when there is none; {"name", "error"} when its file cannot be read."""
         f = self.home / "reports" / Path(name).name
         try:
             return json.loads(f.read_text())
-        except (OSError, ValueError):
+        except FileNotFoundError:
             return None
+        except (OSError, ValueError) as e:
+            return {"name": f.name, "error": f"the report cannot be read ({type(e).__name__}: {e})"}
 
     def log_tail(self, lines: int = 400) -> str:
         p = self.log_path()

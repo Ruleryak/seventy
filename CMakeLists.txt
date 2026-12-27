@@ -30,3 +30,35 @@ target_compile_options(seventy_kernels PRIVATE
 target_link_options(seventy_kernels PRIVATE -Wl,--no-undefined)
 
 install(TARGETS seventy_kernels LIBRARY DESTINATION seventy/_lib)
+
+# The CPU expert kernels: Intel CPUs from Skylake to Cascade Lake run a jump that crosses or ends on a 32-byte
+# boundary more slowly (the JCC erratum update), so that a kernel changed speed by up to a third with its place in the
+# library. The assembler keeps the jumps inside 32-byte blocks (binutils 2.34 and later).
+include(CheckCXXCompilerFlag)
+check_cxx_compiler_flag("-Wa,-mbranches-within-32B-boundaries" SEVENTY_CPU_JCC_ALIGN)
+set(SEVENTY_CPU_OPTIONS -O3)
+if(SEVENTY_CPU_JCC_ALIGN)
+  list(APPEND SEVENTY_CPU_OPTIONS -Wa,-mbranches-within-32B-boundaries)
+endif()
+add_library(seventy_cpu SHARED ${CMAKE_CURRENT_SOURCE_DIR}/csrc/cpu/cpu_experts.cpp)
+target_compile_options(seventy_cpu PRIVATE ${SEVENTY_CPU_OPTIONS} -mavx512f -mavx512bw -mavx512vl -mavx512dq -mavx2
+                       -mbmi2 -mfma -mf16c)
+target_link_libraries(seventy_cpu PRIVATE pthread)
+set_target_properties(seventy_cpu PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+install(TARGETS seventy_cpu LIBRARY DESTINATION seventy/_lib)
+add_library(seventy_cpu_avx2 SHARED ${CMAKE_CURRENT_SOURCE_DIR}/csrc/cpu/cpu_experts.cpp)
+target_compile_options(seventy_cpu_avx2 PRIVATE ${SEVENTY_CPU_OPTIONS} -mavx2 -mbmi2 -mfma -mf16c)
+target_link_libraries(seventy_cpu_avx2 PRIVATE pthread)
+set_target_properties(seventy_cpu_avx2 PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+install(TARGETS seventy_cpu_avx2 LIBRARY DESTINATION seventy/_lib)
+
+# Last install step: the glibc check of the wheel (cmake/glibc_check.cmake) against the glibc version of the wheel
+# tag in pyproject.toml. It runs in `uv build --wheel` and in source installs.
+file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/pyproject.toml SEVENTY_WHEEL_TAG REGEX "manylinux_[0-9]+_[0-9]+")
+if(NOT SEVENTY_WHEEL_TAG MATCHES "manylinux_([0-9]+)_([0-9]+)")
+  message(FATAL_ERROR "pyproject.toml has no manylinux wheel tag for the glibc check")
+endif()
+install(CODE "set(SEVENTY_GLIBC_MAX \"${CMAKE_MATCH_1}.${CMAKE_MATCH_2}\")
+set(SEVENTY_OBJDUMP \"${CMAKE_OBJDUMP}\")
+set(SEVENTY_SOURCE_DIR \"${CMAKE_CURRENT_SOURCE_DIR}\")")
+install(SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/cmake/glibc_check.cmake)

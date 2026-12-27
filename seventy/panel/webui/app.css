@@ -55,6 +55,12 @@ pre.page-log { max-height: calc(100vh - 160px); }
 /* Models page */
 .cell.span { min-width: 0; }
 .dl-progress { display: grid; gap: 4px; justify-items: end; }
+.acts { display: inline-grid; gap: 6px; justify-items: stretch; }
+.btn.upd, .dl-progress.upd { min-width: 160px; height: 26px; box-sizing: border-box; text-align: center; }
+.btn.upd { display: inline-flex; align-items: center; justify-content: center; padding-top: 0; padding-bottom: 0; }
+.dl-progress.upd { justify-items: stretch; align-content: center; gap: 3px; }
+.dl-progress.upd .meter-thin { width: 100%; }
+.btn.upd:disabled { opacity: .55; cursor: not-allowed; }
 .meter-thin { width: 140px; height: 5px; border-radius: 3px; background: var(--surface-2); overflow: hidden; }
 .meter-thin > div { height: 100%; background: var(--accent); }
 .downloads { display: grid; gap: var(--sp-3); }
@@ -85,6 +91,13 @@ input.port { width: 120px; }
 .first-pick .btn { margin-left: 6px; }
 .profile-box { padding-top: 16px; gap: 12px; }
 .profile-box .box-title { font-size: var(--fs-l); margin-bottom: 4px; }
+.profile-box .overrides { height: 40px; display: flex; align-items: flex-start; padding-top: 2px; }
+.profile-box .row.overrides { flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; }
+.profile-box .overrides > * { flex: none; }
+.field-head .tag, .field-head .tag-over { margin-left: auto; }
+.note-stack { display: grid; }
+.note-stack > * { grid-area: 1 / 1; }
+.note-stack > .ghost { visibility: hidden; }
 .col-main.stack.tight { gap: 10px; }
 .msg.notice { margin-bottom: var(--sp-4); }
 .confirm-box .strong.ink { color: var(--ink); }
@@ -92,16 +105,27 @@ input.port { width: 120px; }
 /* Dashboard, Log, Error reports and Settings: the content and layout of the earlier panel in the new style */
 .endpoint { font-size: var(--fs-xs); white-space: nowrap; }
 .section-head .head-end { margin-left: auto; display: inline-flex; gap: var(--sp-2); align-items: center; }
-.field.check-row { align-content: center; font-weight: 400; }
-.field.check-row .row { flex-wrap: nowrap; }
+.check-rows { display: grid; gap: 10px; font-weight: 400; }
+.check-rows .row { flex-wrap: nowrap; }
+#s-endpoint:disabled { background: var(--surface-2); border-color: var(--line); color: var(--muted); cursor: not-allowed; }
 .dtable.list td, .dtable.list th { padding: 7px 14px 7px 0; }
 @media (max-width: 760px) { .endpoint { display: none; } }
 
 /* Recalculation: a click shows at once; the numbers that wait for the panel's answer dim and say so */
 .recalc-label { display: none; align-items: center; gap: 6px; font-size: var(--fs-xs); color: var(--muted); font-weight: 400; white-space: nowrap; }
 .recalculating .recalc-label { display: inline-flex; }
-.recalculating .section-body .wyg, .recalculating .section-body .facts, .recalculating .section-body .mem,
+.recalculating .section-body .wyg, .recalculating .section-body .facts, .recalculating .section-body .wyg-facts, .recalculating .section-body .mem,
 #sec-tray.recalculating .og, #sec-tray.recalculating .sets { opacity: .45; transition: opacity .15s; }
 .spin { width: 11px; height: 11px; border-radius: 50%; border: 2px solid var(--line-2); border-top-color: var(--accent); animation: seventy-spin .8s linear infinite; }
 @keyframes seventy-spin { to { transform: rotate(360deg); } }
 .opt.blocked[aria-checked=true] { opacity: 1; border-color: var(--bad); background: var(--bad-soft); }
+.settings-grid { display: grid; grid-template-columns: minmax(0, 1fr) max-content; gap: var(--sp-4); align-items: start; }
+.settings-grid #machine .facts-grid { margin-bottom: var(--sp-3); }
+@media (max-width: 1100px) { .settings-grid { grid-template-columns: minmax(0, 1fr); } }
+.busy-inline { display: inline-flex; align-items: center; gap: 7px; }
+.btn .spin, .cell .spin { display: inline-block; vertical-align: -1px; margin-right: 6px; }
+.cell .spin { margin: 0; }
+.btn.primary .spin { border-color: rgba(255, 255, 255, .45); border-top-color: #fff; }
+.dtable td.fit-note { text-align: center; }
+.btn.link.quiet { color: var(--muted); font-size: var(--fs-s); }
+.btn.link.quiet:hover { color: var(--accent); }

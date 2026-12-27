@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+from huggingface_hub.errors import LocalEntryNotFoundError
 
 import inkling_vision_reference as ref
 from seventy import multimodal as mm
@@ -49,7 +50,7 @@ def checkpoint_path(files: bool = True) -> Path | None:
 
         path = Path(snapshot_download("thinkingmachines/Inkling-2-Mini", local_files_only=True,
                                       allow_patterns=None if files else ["*.json", "*.jinja"]))
-    except Exception:
+    except LocalEntryNotFoundError:
         return None
     return path if (path / "config.json").is_file() else None
 
@@ -304,12 +305,12 @@ def test_gguf_projector_equals_the_checkpoint(tmp_path):
 
 @pytest.mark.gpu
 @pytest.mark.model
-@pytest.mark.parametrize("size", [2, 4])
+@pytest.mark.parametrize("size", [2, 3, 4])
 def test_tensor_parallel_tower_equals_one_rank(size):
-    """The tower split over size ranks (heads, MLP and projector columns; the ranks run in threads on one GPU and the
-    all-reduce is a sum of their partial tensors) gives the embeddings of the whole tower. The threads run inside the
-    tower's own SDPA backend setting: the setting is global, and threads that set and restore it in turn could leave
-    the other backends off for the tests after this one."""
+    """The tower split over size ranks (heads, MLP and projector columns; 6, 5 and 5 of the 16 heads on 3 ranks; the
+    ranks run in threads on one GPU and the all-reduce is a sum of their partial tensors) gives the embeddings of the
+    whole tower. The threads run inside the tower's own SDPA backend setting: the setting is global, and threads that
+    set and restore it in turn could leave the other backends off for the tests after this one."""
     import threading
 
     from seventy.checkpoint import Checkpoint
@@ -359,6 +360,27 @@ def test_tensor_parallel_tower_equals_one_rank(size):
     for got in outputs:
         err = ((got - want).norm() / want.norm()).item()
         assert got.shape == want.shape and err < 2e-3, err
+
+
+def test_the_reserve_measures_the_tower_on_the_largest_image():
+    """The engine measures the tower's peak memory on the largest image the server takes (Engine._vision_peak), not
+    on two smaller images whose line it extrapolated: Inkling 2's probe is one image of whole tiles with the most
+    tokens (103 x 103 tiles of 40 pixels for the 4,096-pixel limit; fewer with --max-image-pixels), and its area is
+    the largest image's."""
+    from seventy.config import load_config
+    from seventy.families import of
+
+    path = checkpoint_path(files=False)
+    if path is None:
+        pytest.skip("needs the Inkling 2 Mini configuration")
+    cfg = load_config(path)
+    for limit, tokens in ((None, 10_609), (4_000_000, 2_500)):
+        probes, largest = of(cfg).vision_probes(cfg, path, limit)
+        assert len(probes) == 1
+        height, width = probes[0].shape[:2]
+        settings = mm.InklingSettings(max_pixels=limit)
+        assert settings.max_tokens() == tokens <= settings.tokens(width, height) < tokens + 103
+        assert largest == width * height
 
 
 def test_the_ported_image_rules_credit_transformers():

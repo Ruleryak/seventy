@@ -34,13 +34,14 @@ from ..checkpoint import Checkpoint
 from ..config import ModelConfig, TextConfig
 from ..engine.cache import ModelCache
 from ..engine.step import StepInput
-from ..parallel import SINGLE, VOCAB_ALIGN, Parallel
+from ..families.qwen import HC_Q8
+from ..parallel import SINGLE, VOCAB_ALIGN, Parallel, reduce_scatter_sum
 from ..rope import frequencies
 from ..upload import to_device
 from .layers import ACTIVE_LORA, Linear, Source, _to_dtype
 from ..split import balanced, head_split, kv_groups
 from .loop import loop_cd
-from .moe import MoE, link_prefill_stage
+from .moe import MoE, join_prefetch, link_prefetch, link_prefill_stage
 from .qwen3_5 import (FINAL, GDN_COMMIT_LAYERS, AttentionLayer, GatedDeltaNetLayer, Qwen35TextModel,
                       gguf_head, load_embedding)
 
@@ -56,6 +57,43 @@ def kernels_hc_rows() -> int:
     return kernels.HC_ROWS
 
 
+def _row_invariant() -> bool:
+    """kernels.ROW_INVARIANT: hyper-connections of 9 to 64 rows then run the fused kernels on groups of their rows,
+    whose results do not depend on the other rows of a launch (cuBLAS sums depend on the number of rows)."""
+    from ..ops import kernels
+
+    return kernels.ROW_INVARIANT
+
+
+
+HC_LAUNCH_ROWS = 256
+"""Rows of each cuBLAS launch of the hyper-connection products in the row-invariant mode (kernels.ROW_INVARIANT), in
+steps of more than kernels.ROW_INVARIANT_ROWS rows (mm_rows). cuBLAS selects its kernel, and so the order of its
+sums, by the number of rows: with launches of one row count, each row of such a step gets the same bits in a step of
+any size, and the sequence-parallel prefill (each GPU its share of the rows) gives the replicated path's streams bit
+for bit. Without the mode, one launch (measured on Flash-Next, 4 layers, 4 V100s: these launches cost 0.6 to 3.3 %
+of a prefill step of 1,024 to 32,768 tokens)."""
+
+
+def mm_rows(a: torch.Tensor, b_t: torch.Tensor) -> torch.Tensor:
+    """a @ b_t in FP32 (FP16 a [m, k] and b_t [k, n], FP32 sums): one launch, or in the row-invariant mode for more
+    than kernels.ROW_INVARIANT_ROWS rows, launches of HC_LAUNCH_ROWS rows of a that write into the output (zero rows
+    fill the last one)."""
+    from ..ops import kernels
+
+    m = a.shape[0]
+    if not kernels.ROW_INVARIANT or m <= kernels.ROW_INVARIANT_ROWS or m == HC_LAUNCH_ROWS:
+        return torch.mm(a, b_t, out_dtype=torch.float32)
+    out = torch.empty(m, b_t.shape[1], dtype=torch.float32, device=a.device)
+    full = m - m % HC_LAUNCH_ROWS
+    for r in range(0, full, HC_LAUNCH_ROWS):
+        torch.mm(a[r : r + HC_LAUNCH_ROWS], b_t, out_dtype=torch.float32, out=out[r : r + HC_LAUNCH_ROWS])
+    if full < m:
+        part = torch.cat((a[full:], a.new_zeros(HC_LAUNCH_ROWS - (m - full), a.shape[1])))
+        out[full:] = torch.mm(part, b_t, out_dtype=torch.float32)[: m - full]
+    return out
+
+
 def grouped_rms_norm(x: torch.Tensor, weight: torch.Tensor, group: int, eps: float) -> torch.Tensor:
     """RMS norm of each group of `group` values of x [T, n], times weight [n] (already 1 + w), in FP32."""
     f = x.float().view(x.shape[0], -1, group)
@@ -66,6 +104,28 @@ def grouped_rms_norm(x: torch.Tensor, weight: torch.Tensor, group: int, eps: flo
 HC_SPLIT = os.environ.get("SEVENTY_HC_SPLIT", "1") == "1"
 """Hyper-connections of 1 to 8 rows on the fused kernels with the sliced first product (seventy_hc_down_split);
 0: the unsliced one up to kernels.HC_ROWS rows, cuBLAS above (SEVENTY_HC_SPLIT)."""
+HC_Q8_FUSED_ROWS = 8
+"""Most rows of a Q8_0 hyper-connection on the fused kernels with FP32 activations (seventy_hc_down_split_q8,
+seventy_hc_up_combine_q8; at most 8)."""
+HC_Q8_ROWS = 32
+"""Most rows of the first product of a Q8_0 hyper-connection on hc_down_q8_mma (launches of kernels.HC_MMA_ROWS rows);
+more rows take HC_Q8_DOWN_PLANS."""
+HC_Q8_DOWN_PLANS = ((112, (2, 0, 0, 2)), (320, (2, 0, 0, 4)))
+"""The first product of a Q8_0 hyper-connection above HC_Q8_ROWS rows: (most rows, (kind, warps, slices, n-tiles)
+of kernels.hc_down_q8_rows); above the last, cuBLAS on FP16 values that the call dequantizes (kernels.hc_q8_dequant).
+Whole calls on one V100 (hidden 2048 and 2560, all variants interleaved): the fastest plan per range or within 4 %
+of it at both hidden sizes (16-row blocks up to 112 rows, 32-row blocks above; 24-row blocks were slower at 161 to
+168 rows). Against the FP16 copies the whole call is faster at every measured row count but 161 to 176 rows at
+hidden 2048 (+0.1 to +2.3 %: one row block more than at 160 rows in both products)."""
+HC_Q8_DOWN_PLANS_K = {10240: ((112, (2, 0, 0, 2)), (768, (2, 0, 0, 4)))}
+"""HC_Q8_DOWN_PLANS for the first product's width k (hc x hidden) where the measured plans differ: at hidden 2560
+(k 10240) the 32-row blocks beat the dequantized weights up to 768 rows (321 to 768 rows: 2 to 8 % faster whole
+calls), at hidden 2048 the dequantized weights win from 321 rows."""
+HC_Q8_UP_ROWS = 32
+"""Most rows of the second product of a Q8_0 hyper-connection on hc_up_q8_mma; more rows take hc_up_q8_rows (4
+streams, rank 256 or 320; else cuBLAS on dequantized values and seventy_hc_combine)."""
+HC_Q8_UP_LANES = 0
+"""The blocks per column group of hc_up_q8_rows (0: chosen by the library)."""
 
 
 class HyperConnection:
@@ -73,12 +133,17 @@ class HyperConnection:
         e = cfg.exp
         self.hc, self.hidden, self.eps = e.hc_count, cfg.hidden_size, cfg.rms_norm_eps
         self.norm = _grouped_norm_weight(ckpt, f"{p}.hc_norm.weight", device)
+        self.q8 = None
+        on_gpu = torch.device(device).type == "cuda" and dtype == torch.float16
+        if on_gpu and HC_Q8 and hasattr(ckpt, "gguf_part") and self._q8(ckpt, p, device, combine):
+            return
         self.down = Linear(ckpt, [Source(f"{p}.input_mix_weight_down")], torch.float32, device, keep_dense=True)
         self.up = Linear(ckpt, [Source(f"{p}.input_mix_weight_up")], torch.float32, device, keep_dense=True)
         self.inject = (Linear(ckpt, [Source(f"{p}.block_inject_weight")], torch.float32, device, keep_dense=True)
                        if combine else None)
         self.rank = self.down.dense.shape[0]
         self.packed = None
+        self.work = None
         if torch.device(device).type == "cuda" and dtype == torch.float16:
             first = torch.cat([self.down.dense] + ([self.inject.dense] if combine else []))
             self.used = first.shape[0]
@@ -86,7 +151,6 @@ class HyperConnection:
             if pad:
                 first = torch.cat((first, first.new_zeros(pad, first.shape[1])))
             self.packed = (first.half().contiguous(), self.up.dense.half().contiguous())
-            self.work = None
             if HC_SPLIT:
                 from ..ops import kernels
 
@@ -96,15 +160,118 @@ class HyperConnection:
                 self.inject.dense = None
             torch.cuda.empty_cache()
 
+    def _q8(self, ckpt: Checkpoint, p: str, device, combine: bool) -> bool:
+        """Keep the weights in their GGUF Q8_0 blocks (HC_Q8) when the file stores all of them in Q8_0: the first
+        product's rows (the mix rows, then the injection rows) and the up rows, each in Q8_0P (kernels.gguf_planar).
+        False, and nothing kept, otherwise."""
+        names = [f"{p}.input_mix_weight_down"] + ([f"{p}.block_inject_weight"] if combine else [])
+        parts = [ckpt.gguf_part(name) for name in names + [f"{p}.input_mix_weight_up"]]
+        if any(part is None or part[1] != "Q8_0" for part in parts):
+            return False
+        from ..ops import kernels
+
+        k = parts[0][2]
+        first = np.concatenate([part[0] for part in parts[:-1]])
+        self.rank, self.used = parts[0][0].shape[0], first.shape[0]
+        self.q8 = (kernels.gguf_planar(to_device(torch.from_numpy(first), device), "Q8_0"),
+                   kernels.gguf_planar(to_device(torch.from_numpy(parts[-1][0]), device), "Q8_0"))
+        self.k, self.combine = k, combine
+        self.work = kernels.hc_split_work(device, self.used, k)
+        self.packed = self.down = self.up = self.inject = None
+        return True
+
+    def _call_q8(self, h: torch.Tensor):
+        """__call__ on the Q8_0 weights. Up to HC_Q8_FUSED_ROWS rows: the fused kernels with FP32 activations
+        (seventy_hc_down_split_q8, seventy_hc_up_combine_q8). More rows: seventy_hc_norm, then the first product with
+        the act step on tensor cores: seventy_hc_down_q8_mma (in launches of up to kernels.HC_MMA_ROWS rows of nearly
+        equal size: each row's sums do not depend on the others) up to HC_Q8_ROWS rows, the GEMM-shaped
+        seventy_hc_down_q8_rows (HC_Q8_DOWN_PLANS, HC_Q8_DOWN_PLANS_K) above, and above the last plan cuBLAS with the
+        FP16 values of the weight (kernels.hc_q8_dequant, the rows padded with zero rows to a multiple of 32) and
+        seventy_hc_act; the second product with the combine step on tensor cores: seventy_hc_up_q8_mma up to
+        HC_Q8_UP_ROWS rows, seventy_hc_up_q8_rows above. In the row-invariant mode: _call_q8_invariant."""
+        from ..ops import kernels
+
+        if _row_invariant():
+            return self._call_q8_invariant(h)
+        first, up = self.q8
+        rows = h.shape[0]
+        if rows <= HC_Q8_FUSED_ROWS:
+            s, inject, rs = kernels.hc_down_q8(h, self.norm, first, self.used, self.rank, self.hc, self.eps, self.work)
+            return kernels.hc_up_combine_q8(s, up, h, self.norm, rs, self.hc), inject
+        n = kernels.hc_norm(h, self.norm, self.hc, self.eps)
+        plan = next((p for most, p in HC_Q8_DOWN_PLANS_K.get(self.k, HC_Q8_DOWN_PLANS) if rows <= most), None)
+        if rows <= HC_Q8_ROWS or plan is not None:
+            s = torch.empty(rows, self.rank, dtype=torch.float16, device=h.device)
+            inject = (torch.empty(rows, self.hc, dtype=torch.float32, device=h.device) if self.used > self.rank
+                      else None)
+            if rows <= HC_Q8_ROWS:
+                parts = -(-rows // kernels.HC_MMA_ROWS)
+                for i in range(parts):
+                    a, b = rows * i // parts, rows * (i + 1) // parts
+                    kernels.hc_down_q8_mma(n[a:b], first, self.used, self.rank, self.hc, self.work, s[a:b],
+                                           inject[a:b] if inject is not None else None)
+            else:
+                kind, warps, slices, nt = plan
+                kernels.hc_down_q8_rows(n, first, self.used, self.rank, self.hc, s, inject, warps, slices, nt,
+                                        kind=kind)
+        else:
+            w1 = kernels.hc_q8_dequant(first, self.k, -(-self.used // 32) * 32)
+            s, inject = kernels.hc_act(torch.mm(n, w1.T, out_dtype=torch.float32), self.rank, self.hc,
+                                       self.used > self.rank)
+            del w1
+        if rows <= HC_Q8_UP_ROWS:
+            x = torch.empty(rows, self.hidden, dtype=torch.float16, device=h.device)
+            kernels.hc_up_q8_mma(s, up, n, self.hc, x)
+            return x, inject
+        if self.hc == 4 and self.rank in (256, 320):
+            x = torch.empty(rows, self.hidden, dtype=torch.float16, device=h.device)
+            kernels.hc_up_q8_rows(s, up, n, self.hc, x, HC_Q8_UP_LANES)
+            return x, inject
+        u = torch.mm(s, kernels.hc_q8_dequant(up, self.rank, up.shape[0]).T, out_dtype=torch.float32)
+        return kernels.hc_combine(u, n, self.hc), inject
+
+    def _call_q8_invariant(self, h: torch.Tensor):
+        """_call_q8 in the row-invariant mode (kernels.ROW_INVARIANT), where each row gets the same bits in every
+        step. Up to kernels.ROW_INVARIANT_ROWS rows: seventy_hc_norm, seventy_hc_down_q8_mma in one launch and
+        seventy_hc_up_q8_mma in launches of up to HC_Q8_UP_ROWS rows (a row of these kernels does not depend on the
+        other rows of the launch). More rows (prompt steps): cuBLAS on the dequantized weights in launches of
+        HC_LAUNCH_ROWS rows (mm_rows)."""
+        from ..ops import kernels
+
+        first, up = self.q8
+        rows = h.shape[0]
+        n = kernels.hc_norm(h, self.norm, self.hc, self.eps)
+        if rows > kernels.ROW_INVARIANT_ROWS:
+            w1 = kernels.hc_q8_dequant(first, self.k, -(-self.used // 32) * 32)
+            s, inject = kernels.hc_act(mm_rows(n, w1.T), self.rank, self.hc, self.used > self.rank)
+            del w1
+            u = mm_rows(s, kernels.hc_q8_dequant(up, self.rank, up.shape[0]).T)
+            return kernels.hc_combine(u, n, self.hc), inject
+        s = torch.empty(rows, self.rank, dtype=torch.float16, device=h.device)
+        inject = torch.empty(rows, self.hc, dtype=torch.float32, device=h.device) if self.used > self.rank else None
+        kernels.hc_down_q8_mma(n, first, self.used, self.rank, self.hc, self.work, s, inject)
+        x = torch.empty(rows, self.hidden, dtype=torch.float16, device=h.device)
+        for a in range(0, rows, HC_Q8_UP_ROWS):
+            b = min(rows, a + HC_Q8_UP_ROWS)
+            kernels.hc_up_q8_mma(s[a:b], up, n[a:b], self.hc, x[a:b])
+        return x, inject
+
     def __call__(self, h: torch.Tensor):
         """(block input [T, hidden] (FP16 on the GPU, FP32 on the CPU), injection weights [T, hc] FP32 or None) of the
         streams h [T, hc x hidden] FP32. On the GPU (FP16 row-major weights, FP32 sums): for 1 to 8 rows (HC_SPLIT;
         else kernels.HC_ROWS) all of it in two launches with FP32 activations (seventy_hc_down_split or seventy_hc_down,
-        seventy_hc_up_combine); else seventy_hc_norm,
-        then cuBLAS tensor cores between seventy_hc_act and seventy_hc_combine.
-        The first product's weight (the mix and injection rows) has zero rows up to a multiple of 8, so that cuBLAS
-        takes its aligned kernels."""
-        if self.packed is not None and 0 < h.shape[0] <= (8 if self.work is not None else kernels_hc_rows()):
+        seventy_hc_up_combine); else seventy_hc_norm, then cuBLAS tensor cores between seventy_hc_act and
+        seventy_hc_combine (mm_rows: in the row-invariant mode, launches of HC_LAUNCH_ROWS rows). The first
+        product's weight (the mix and injection rows) has zero rows up to a multiple of 8, so that cuBLAS takes its
+        aligned kernels. GGUF Q8_0 weights: _call_q8."""
+        if self.q8 is not None:
+            return self._call_q8(h)
+        fused = 8 if self.work is not None else kernels_hc_rows()
+        if self.packed is not None and fused < h.shape[0] <= 64 and _row_invariant():
+            parts = [self(h[r : r + fused]) for r in range(0, h.shape[0], fused)]
+            inject = None if parts[0][1] is None else torch.cat([p[1] for p in parts])
+            return torch.cat([p[0] for p in parts]), inject
+        if self.packed is not None and 0 < h.shape[0] <= fused:
             from ..ops import kernels
 
             first, up = self.packed
@@ -116,9 +283,9 @@ class HyperConnection:
 
             first, up = self.packed
             n = kernels.hc_norm(h, self.norm, self.hc, self.eps)
-            d = torch.mm(n, first.T, out_dtype=torch.float32)
+            d = mm_rows(n, first.T)
             s, inject = kernels.hc_act(d, self.rank, self.hc, self.inject is not None)
-            u = torch.mm(s, up.T, out_dtype=torch.float32)
+            u = mm_rows(s, up.T)
             return kernels.hc_combine(u, n, self.hc), inject
         n = grouped_rms_norm(h, self.norm, self.hidden, self.eps)
         mix = torch.sigmoid(F.linear(F.silu(F.linear(n, self.down.dense) / self.hc), self.up.dense))
@@ -130,13 +297,15 @@ class HyperConnection:
 
 class NGramTable:
     """The n-gram embedding table of one PLE layer, read where the checkpoint stores it (memory-mapped shards, no
-    copy): NVFP4 rows (packed values, E4M3 block scales of 16, one global scale) or dense rows (BF16, FP16, or FP8
-    with one scale). rows(ids) dequantizes the rows of ids [n] to FP32 [n, dim]."""
+    copy): NVFP4 rows (packed values, E4M3 block scales of 16, one global scale), dense rows (BF16, FP16, or FP8
+    with one scale), or the rows of a GGUF file (its blocks; an F8_E4M3 table with its one scale, ple_scale).
+    rows(ids) dequantizes the rows of ids [n] to FP32 [n, dim] and applies the scale."""
 
     def __init__(self, ckpt: Checkpoint, p: str):
         self.gguf = ckpt.ple_table() if hasattr(ckpt, "ple_table") else None
         if self.gguf is not None:
             self.nvfp4, self.dim, self.shards, self.starts = False, self.gguf.dims[0], [], [0, self.gguf.data.shape[0]]
+            self.scale, self.dtype = ckpt.ple_scale(), self.gguf.type
             return
         names = [n for n in ckpt.names(f"{p}.shard_") if n.endswith(".weight")]
         names.sort(key=lambda n: int(n[len(f"{p}.shard_") :].split(".")[0]))
@@ -161,6 +330,11 @@ class NGramTable:
     def num_rows(self) -> int:
         return self.starts[-1]
 
+    def gguf_kind(self) -> dict:
+        """The gather kernel's type of a GGUF table (kernels.gguf_gather: its GGUF type, ROW_E4M3 for F8_E4M3) and the
+        scale of the gathered rows."""
+        return dict(kind="ROW_E4M3" if self.dtype == "F8_E4M3" else self.dtype, scale=self.scale)
+
     @property
     def nbytes(self) -> int:
         """Bytes of the whole table in its files."""
@@ -173,7 +347,8 @@ class NGramTable:
         if self.gguf is not None:
             from .. import gguf
 
-            return torch.from_numpy(gguf.dequantize(self.gguf.data[flat], self.gguf.type)).to(ids.device)
+            v = torch.from_numpy(gguf.dequantize(self.gguf.data[flat], self.gguf.type))
+            return (v * self.scale if self.scale != 1.0 else v).to(ids.device)
         shard = np.searchsorted(self.starts_np, flat, side="right") - 1
         out = np.empty((flat.size, self.shards[0][0].shape[1]), dtype=self.shards[0][0].dtype)
         sc = np.empty((flat.size, self.shards[0][1].shape[1]), dtype=np.uint8) if self.nvfp4 else None
@@ -195,6 +370,11 @@ class NGramTable:
             t = t.view(torch.float8_e4m3fn)
         return (t.float() * self.scale).to(ids.device)
 
+
+NGRAM_MODE: str | None = None
+"""The n-gram table mode of this start (memory.NGRAM_MODES without auto), which the engine's start check chooses for
+all ranks (engine._check_weights_fit; worker.load_shard sets it). None: the table chooses it when it loads
+(memory.ngram_mode of SEVENTY_NGRAM_TABLE with the host memory that is available then)."""
 
 _NP_DTYPES = {"U8": np.uint8, "F8_E4M3": np.uint8, "BF16": np.uint16, "F16": np.uint16, "F32": np.float32}
 
@@ -265,8 +445,9 @@ class PLE:
     def _to_gpu(self, ckpt: Checkpoint, p: str, device, dtype) -> None:
         """The GPU path: this rank's heads (split.balanced) of the table in pinned host memory, which the gather
         kernel reads directly: NVFP4 rows, GGUF blocks, or FP8 E4M3 and BF16 values (ROW_E4M3 with its one scale
-        applied to the gathered rows, ROW_BF16). The ranks sum their heads' columns of the embedding (an all-gather
-        through the all-reduce) and each computes the key and value projections in full."""
+        applied to the gathered rows, ROW_BF16; a GGUF F8_E4M3 table is ROW_E4M3 with its scale too). The ranks sum
+        their heads' columns of the embedding (an all-gather through the all-reduce) and each computes the key and
+        value projections in full."""
         heads = self.vocab_sizes.numel()
         h0, h1 = balanced(heads, self.par.size, self.par.rank)
         dim = self.table.dim // 1
@@ -279,7 +460,7 @@ class PLE:
                       sizes=self.vocab_sizes.to(device), offsets=self.offsets.to(device), head_dim=head_dim)
         from .. import memory
 
-        mode = memory.ngram_mode(os.environ.get("SEVENTY_NGRAM_TABLE"), self.table.nbytes)
+        mode = NGRAM_MODE or memory.ngram_mode(os.environ.get("SEVENTY_NGRAM_TABLE"), self.table.nbytes)
         if self.par.rank == 0:
             how = {"preload": "copied into pinned host memory", "mapped": "read from its mapped file as used",
                    "stream": "streamed from its file for each step"}[mode]
@@ -293,7 +474,7 @@ class PLE:
             for a in range(r0, r1, 1 << 22):
                 b = min(r1, a + (1 << 22))
                 rows.numpy()[a - r0 : b - r0] = src.data[a:b].view(np.uint8)
-            self.gpu = dict(common, rows=rows, kind=src.type)
+            self.gpu = dict(common, rows=rows, **self.table.gguf_kind())
             self.key_proj = self.value_proj = None
             self.table = None
             torch.cuda.empty_cache()
@@ -335,7 +516,7 @@ class PLE:
         t = self.table
         if t.gguf is not None:
             planes = [[(0, t.gguf.data)]]
-            extra = dict(kind=t.gguf.type)
+            extra = t.gguf_kind()
         elif not t.nvfp4:
             planes = [[(t.starts[s], v) for s, (v, _) in enumerate(t.shards)]]
             extra = dict(kind="ROW_E4M3" if t.dtype == "F8_E4M3" else "ROW_BF16", scale=t.scale)
@@ -347,7 +528,10 @@ class PLE:
         for segs in planes:
             spans = [(first, a.shape[0], a.ctypes.data, *_file_span(a)) for first, a in segs]
             row_bytes = segs[0][1].shape[1] * segs[0][1].itemsize
-            stagers.append((kernels.PleStager(mode, spans, row_bytes), row_bytes))
+            stager = kernels.PleStager(mode, spans, row_bytes)
+            if self.par.rank != 0:
+                stager.exit_on_failure()
+            stagers.append((stager, row_bytes))
         self.gpu = dict(common, **extra, stage=stagers, bufs=None, old=[])
         self.key_proj = self.value_proj = None
         torch.cuda.empty_cache()
@@ -364,11 +548,28 @@ class PLE:
             if b is not None:
                 g["old"].append(b)
             b = g["bufs"] = self._stage_buffers(g, max(t, 256), ids.shape[1], ids.device)
-        if not torch.cuda.is_current_stream_capturing() and any(s.failed() for s, _ in g["stage"]):
-            print("seventy: reading rows of the n-gram table from its files failed; zeros were used", flush=True)
+        if not torch.cuda.is_current_stream_capturing():
+            problem = PLE._stage_error(g)
+            if problem:
+                raise RuntimeError(f"the n-gram table could not be read: {problem}. The step that read it computed "
+                                   "with zeros")
         for i, (stager, _) in enumerate(g["stage"]):
             stager.stage(ids, b["ids_host"], g["h0"], g["h1"], b["staging"][i], copy_ids=i == 0)
         return b["sids"][:t], b["staging"]
+
+    @staticmethod
+    def _stage_error(g: dict | None) -> str | None:
+        """The reason of the first failed read of the stagers since the last call (a row outside the table, a failed
+        read or the end of a truncated file), or None."""
+        problem = None
+        for stager, _ in (g or {}).get("stage", ()):
+            problem = stager.error() or problem
+        return problem
+
+    def read_error(self) -> str | None:
+        """The reason of a failed read of the n-gram table rows from its files since the last call, or None (the table
+        in host memory cannot fail). Call after the step synchronized: the step that read the rows used zeros."""
+        return PLE._stage_error(self.gpu) if getattr(self, "gpu", None) else None
 
     @staticmethod
     def _stage_buffers(g: dict, cap: int, heads: int, device) -> dict:
@@ -385,7 +586,8 @@ class PLE:
                   par: Parallel | None, stash: list | None = None, shard=None) -> torch.Tensor:
         """shard (sequence-parallel prefill): (r0, r1, gather) when h holds only the rows r0 .. r1 - 1 of this rank
         (padded to its share), and gather all-gathers each rank's share of a tensor into all rows. The gates of the
-        rank's rows come from its streams and are gathered; the rest runs on all rows; returns the rank's rows."""
+        rank's rows come from its streams and are gathered (the factors of kernels.ple_gate_scales: the bits of
+        kernels.ple_gate, which the replicated path takes); the rest runs on all rows; returns the rank's rows."""
         from ..ops import kernels
 
         g = self.gpu
@@ -416,6 +618,12 @@ class PLE:
         if shard is None and key16.dtype == torch.float16 and value16.dtype == torch.float16:
             gated, normed = kernels.ple_gate(key16, value16, h, self.norm_key, self.norm_query, self.norm_conv,
                                              self.hc, self.eps)
+        elif key16.dtype == torch.float16 and value16.dtype == torch.float16:
+            r0, r1, gather = shard
+            scales = torch.zeros(h.shape[0], 2 * self.hc, dtype=torch.float32, device=h.device)
+            kernels.ple_gate_scales(key16[r0:r1], value16[r0:r1], h[: r1 - r0], self.norm_key, self.norm_query,
+                                    self.hc, self.eps, out=scales[: r1 - r0])
+            gated, normed = kernels.ple_gate_apply(value16, gather(scales), self.norm_conv, self.hc)
         else:
             key = grouped_rms_norm(key16.float(), self.norm_key, self.hidden, self.eps)
             value = value16.float()
@@ -683,18 +891,28 @@ class ExpAttention:
         else:
             iq16 = index()
         top = e.indexer_budget // e.indexer_compress
-        ld = cache.num_blocks * cache.block_size // e.indexer_compress
+        ld = select_blocks(cache, step, e.indexer_compress)
         parts = []
         if t > PREFILL_ROWS and step.query_start and len(step.query_start) == len(step.context_lens) + 1:
+            most = prefill_key_blocks(cache, step, e.indexer_compress)
+            pooled = cache.pooled[layer]
+            pool = torch.empty(most, pooled.shape[-1], dtype=pooled.dtype, device=x.device)
+            room = select_score_values(most)
             for b in range(len(step.context_lens)):
                 q0, q1 = step.query_start[b], step.query_start[b + 1]
                 if q1 == q0:
                     continue
-                keys = self._pooled_keys(cache, layer, step, b, (step.context_lens[b] + q1 - q0) // e.indexer_compress)
+                blocks = (step.context_lens[b] + q1 - q0) // e.indexer_compress
+                keys = self._pooled_keys(cache, layer, step, b, blocks, pool[:blocks])
+                rows = select_prefill_rows(blocks)
                 for r0 in range(q0, q1, SELECT_ROWS):
                     r1 = min(q1, r0 + SELECT_ROWS)
-                    sel = kernels.qsa_select_prefill(iq16[r0:r1], keys, step.query_start_t, step.context_lens_t,
-                                                     e.indexer_compress, top, r0)
+                    ws = torch.empty(room, dtype=torch.float32, device=x.device)
+                    sels = [kernels.qsa_select_prefill(iq16[s0:min(r1, s0 + rows)], keys, step.query_start_t,
+                                                       step.context_lens_t, e.indexer_compress, top, s0, scores=ws)
+                            for s0 in range(r0, r1, rows)]
+                    del ws
+                    sel = sels[0] if len(sels) == 1 else torch.cat(sels)
                     parts.append(kernels.qsa_attention(q[r0:r1], qkv[r0:r1], cache.k[layer], cache.v[layer], ks, vs,
                                                        sel, step.block_tables, step.query_start_t, a.scale, row0=r0,
                                                        kv_split=g, kv_part=part, merge=merge))
@@ -709,14 +927,16 @@ class ExpAttention:
         o = parts[0] if len(parts) == 1 else torch.cat(parts)
         return a.o_proj(o if g > 1 else a._owned(o))
 
-    def _pooled_keys(self, cache: ModelCache, layer: int, step: StepInput, b: int, blocks: int) -> torch.Tensor:
-        """The pooled block keys FP16 [blocks, dim] of blocks 0 .. blocks - 1 of sequence b, from the paged cache."""
-        c, bs = self.cfg.exp.indexer_compress, cache.block_size
+    def _pooled_keys(self, cache: ModelCache, layer: int, step: StepInput, b: int, blocks: int,
+                     out: torch.Tensor) -> torch.Tensor:
+        """The pooled block keys [blocks, dim] of blocks 0 .. blocks - 1 of sequence b, from the paged cache, written
+        to out (a tensor of that shape). Each cache block holds block_size // compress pooled keys, so key i is row
+        i % per of the pooled keys of table block i // per (per = block_size // compress)."""
         pooled = cache.pooled[layer]
-        pos = torch.arange(blocks, device=pooled.device) * c
-        table = step.block_tables[b].to(pooled.device).long()
-        idx = table[pos // bs] * (bs // c) + (pos % bs) // c
-        return pooled.view(-1, pooled.shape[-1])[idx]
+        per = cache.block_size // self.cfg.exp.indexer_compress
+        table = step.block_tables[b, : -(-blocks // per)].to(pooled.device).long()
+        idx = (table[:, None] * per + torch.arange(per, device=pooled.device)).view(-1)[:blocks]
+        return torch.index_select(pooled.view(-1, pooled.shape[-1]), 0, idx, out=out)
 
     def dense(self, step: StepInput) -> bool:
         """Whether every query of the step attends to all its visible tokens (each sequence has no more than
@@ -782,17 +1002,57 @@ SP_ROWS = int(os.environ.get("SEVENTY_SP_ROWS", "256"))
 off (SEVENTY_SP_ROWS)."""
 QUERY_CHUNK = 64
 SELECT_ROWS = 256
+SELECT_SCORE_BYTES = 64 << 20
+"""The most bytes of block scores that one prefill selection call holds (select_prefill_rows). Up to 262,144 tokens
+of context, SELECT_ROWS rows fit; at 1,048,576 tokens, 64 rows (64 MiB instead of 256 MiB for 256 rows). The score
+workspace of a prompt step has the size of the longest context (select_score_values, prefill_key_blocks)."""
 PREFILL_ROWS = 64
 INDEXER_SIDE = os.environ.get("SEVENTY_INDEXER_SIDE", "1") == "1"
 """Steps of up to PREFILL_ROWS rows run each attention layer's indexer (its queries and pooled keys) on a side stream
 of the device, beside the QKV product (SEVENTY_INDEXER_SIDE)."""
 
 
+def select_blocks(cache: ModelCache, step: StepInput, compress: int) -> int:
+    """The row length (pooled key blocks) of the score matrix of kernels.qsa_select: the most blocks that a row of the
+    step can see, which is the width of the step's block tables (in a CUDA graph, the captured width for the longest
+    context) times the tokens per cache block, never more than the whole cache. A row scores only the blocks it
+    sees, so a longer row only takes memory (FP32 per row and block) and thread blocks that end at once: with a cache
+    of millions of tokens, the whole cache as the row length took hundreds of MiB per step and tens of thousands of
+    empty thread blocks per row."""
+    return max(1, min(cache.num_blocks, step.block_tables.shape[1]) * cache.block_size // compress)
+
+
+def prefill_key_blocks(cache: ModelCache, step: StepInput, compress: int) -> int:
+    """The pooled key blocks that the buffers of a prefill selection (ExpAttention._kernels) hold: the blocks of the
+    longest context of the cache (cache.max_context), or of the step's longest sequence when that is more. Every
+    prompt step then holds the buffers of a prompt at the longest context: the engine's profile reads short prompts
+    and measures them as they are at the longest context (FP16 keys and FP32 scores: 128 MiB at 1,048,576 tokens)."""
+    step_blocks = max(((step.context_lens[b] + step.query_start[b + 1] - step.query_start[b]) // compress
+                       for b in range(len(step.context_lens))), default=0)
+    return max(1, step_blocks, cache.max_context // compress)
+
+
+def select_score_values(blocks: int) -> int:
+    """The FP32 values of a score workspace for kernels.qsa_select_prefill calls of select_prefill_rows(n) rows on n
+    <= blocks pooled key blocks: the most values that such a call scores."""
+    edge = SELECT_SCORE_BYTES // (4 * SELECT_ROWS)
+    return max(SELECT_ROWS * min(blocks, edge), select_prefill_rows(blocks) * blocks)
+
+
+def select_prefill_rows(blocks: int) -> int:
+    """Rows per kernels.qsa_select_prefill call for a sequence with this many pooled key blocks: SELECT_ROWS, or
+    fewer (whole tiles of 32 rows of the score kernel, at least one) so that the FP32 scores of one call (rows x
+    blocks x 4 bytes) stay within SELECT_SCORE_BYTES. Each row selects from its own scores, so the parts give the same
+    positions as one call over all rows."""
+    fit = SELECT_SCORE_BYTES // (4 * max(1, blocks))
+    return max(32, min(SELECT_ROWS, fit // 32 * 32))
+
+
 def _read_cache(c: torch.Tensor, scale: torch.Tensor | None, flat: torch.Tensor) -> torch.Tensor:
     rows = c.view(-1, *c.shape[2:])[flat]
     if scale is None:
         return rows
-    return rows.float() * scale.view(-1, scale.shape[-1])[flat][..., None]
+    return ops.reference.dequantize_kv(rows, scale.view(-1, *scale.shape[2:])[flat])
 
 
 class ExpLayer:
@@ -829,6 +1089,7 @@ class Qwen4ExpTextModel(Qwen35TextModel):
         count = t.num_layers if layers is None else layers
         self.layers = [ExpLayer(t, ckpt, i, par, dtype, device, keep_dense, eos) for i in range(count)]
         self.prefill_stage = link_prefill_stage([layer.mlp for layer in self.layers])
+        link_prefetch([layer.mlp for layer in self.layers])
         half = t.rotary_dim // 2
         inv_freq, self.rope_scale = frequencies(t)
         self.inv_freq = inv_freq.to(device)
@@ -860,6 +1121,15 @@ class Qwen4ExpTextModel(Qwen35TextModel):
             self.lm_head_packed = q8 if q8 is not None else DenseWeight(self.lm_head)
             self.lm_head = None
             torch.cuda.empty_cache()
+
+    def read_error(self) -> str | None:
+        """The reason of a failed read of weight rows that stay in their files (the n-gram table, --ngram-table mapped
+        or stream) since the last call, or None. Call after the step synchronized."""
+        problem = None
+        for layer in self.layers:
+            if layer.ple is not None:
+                problem = layer.ple.read_error() or problem
+        return problem
 
     def _inject(self, h: torch.Tensor, y: torch.Tensor, inject: torch.Tensor) -> torch.Tensor:
         """h + the block output y added to every stream with its injection weight."""
@@ -906,8 +1176,7 @@ class Qwen4ExpTextModel(Qwen35TextModel):
         else:
             slots = ops.kv_slots(step.query_start, step.context_lens, step.block_tables, step.block_size)
         cache.positions.view(-1, 3)[slots] = step.positions.T.to(cache.positions.dtype)
-        if (x0.is_cuda and stash is None and self.loop is None and self.par.size > 1 and 0 < SP_ROWS <= x0.shape[0]
-                and all(layer.ple is None or layer.ple.gpu is not None for layer in self.layers)):
+        if x0.is_cuda and stash is None and self.splits(x0.shape[0]):
             return self._forward_sp(step, cache, capture, top, x0, rope, slots)
         h = x0.repeat(1, e.hc_count)
         captured = {}
@@ -925,8 +1194,11 @@ class Qwen4ExpTextModel(Qwen35TextModel):
                 if i in capture and i not in self._tap_layers:
                     captured[i] = h.clone()
             self._tap_layers = ()
+            self._tap_into = None
         else:
             h = self._looped(h, run, capture, captured)
+        if h.is_cuda:
+            join_prefetch(h.device)
         if ple_stash:
             stash["ple"] = ple_stash
         if STREAMS in capture:
@@ -942,6 +1214,10 @@ class Qwen4ExpTextModel(Qwen35TextModel):
 
     tap = False
     _tap_layers = ()
+    _tap_into = None
+    """The captured tensors of the step that runs (forward): set for its layer loop only, so that no step's tensors
+    stay referenced by the model after it (one GPU, MTP drafter: the step's FP32 streams, 335,544,320 bytes for
+    Flash-Next at 8192 rows, stayed allocated until the next prompt step and through the MTP layer's pass)."""
 
     def _taps(self, captured: dict) -> None:
         """With tap (the features of a DFlash2 drafter, hidden_size values per layer, as RadixArk's drafters for
@@ -1027,13 +1303,26 @@ class Qwen4ExpTextModel(Qwen35TextModel):
             ACTIVE_LORA.clear()
         return h
 
+    def splits(self, rows: int) -> bool:
+        """Whether a step of rows rows without a stash (a prompt step, or a decode step outside the row-invariant
+        mode) splits its streams by rows (_forward_sp): several GPUs, no loop adapter, at least SP_ROWS rows (in the
+        row-invariant mode more than kernels.ROW_INVARIANT_ROWS rows per GPU) and the PLE tables on the GPUs. Only
+        the rows and the engine's settings decide it; in the row-invariant mode the rows of a prompt step follow
+        from the prompt's length and the prefill budget (Scheduler single_prefill, exact_reuse)."""
+        from ..ops import kernels
+
+        return (self.loop is None and self.par.size > 1 and 0 < SP_ROWS <= rows
+                and (not kernels.ROW_INVARIANT or -(-rows // self.par.size) > kernels.ROW_INVARIANT_ROWS)
+                and all(layer.ple is None or layer.ple.gpu is not None for layer in self.layers))
+
     def _forward_sp(self, step: StepInput, cache: ModelCache, capture: tuple[int, ...], top: int, x0: torch.Tensor,
                     rope, slots):
         """forward for a prefill step on several GPUs with the streams split by rows (sequence parallel): rank r
         keeps the streams of rows r S .. (r + 1) S - 1 (S = ceil(rows / ranks); rows past the step are zeros) and runs
         the hyper-connections, the injections and the PLE gates only for them, which every rank ran for all rows
         before (about a third of a prefill step). Each block input is all-gathered for the block, and the block's
-        partial sums go back with a reduce-scatter instead of an all-reduce (the same NCCL traffic). The PLE layer
+        partial sums go back with a reduce-scatter instead of an all-reduce (the same NCCL traffic;
+        parallel.reduce_scatter_sum, NCCL's sums also in the prompt steps of the row-invariant mode). The PLE layer
         gathers its gates and runs the rest for all rows; captured streams are gathered."""
         par, e = self.par, self.cfg.exp
         rows = x0.shape[0]
@@ -1049,8 +1338,7 @@ class Qwen4ExpTextModel(Qwen35TextModel):
             if y.shape[0] != share * par.size:
                 y = torch.cat((y, y.new_zeros(share * par.size - y.shape[0], *y.shape[1:])))
             out = torch.empty(share, *y.shape[1:], dtype=y.dtype, device=y.device)
-            torch.distributed.reduce_scatter_tensor(out, y.contiguous())
-            return out
+            return reduce_scatter_sum(out, y)
 
         h = torch.zeros(share, e.hc_count * x0.shape[1], dtype=torch.float32, device=x0.device)
         h[: r1 - r0] = x0[r0:r1].repeat(1, e.hc_count)

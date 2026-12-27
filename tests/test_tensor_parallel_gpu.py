@@ -10,6 +10,7 @@ from conftest import from_ranks
 from seventy.ops import kernels_available
 
 pytestmark = [
+    pytest.mark.gpu,
     pytest.mark.model,
     pytest.mark.skipif(not (torch.cuda.is_available() and torch.cuda.device_count() >= 2 and kernels_available()),
                        reason="needs 2 CUDA GPUs and the kernel library"),
@@ -18,16 +19,11 @@ pytestmark = [
 PROMPT = [9707, 11, 1052, 374, 264, 1273, 315, 279, 5662, 13, 576, 3974, 13876, 38835, 34208, 916]
 
 
-def run_rank(rank, size, port, path, peer, queue, narrow=True):
+def run_rank(rank, size, port, path, peer, queue):
     """One rank: load the first 4 layers, prefill the prompt in two steps, and send rank 0's logits (FP32) and
-    whether the shard uses the custom all-reduce. narrow False: every rank computes all query heads of its KV heads
-    (HeadSplit.narrow off)."""
+    whether the shard uses the custom all-reduce."""
     if not peer:
         torch.cuda.can_device_access_peer = lambda a, b: False
-    if not narrow:
-        from seventy.split import HeadSplit
-
-        HeadSplit.narrow = lambda self: self
     from seventy.engine import distributed
     from seventy.engine.cache import ModelCache
     from seventy.engine.runner import build_step
@@ -49,20 +45,22 @@ def run_rank(rank, size, port, path, peer, queue, narrow=True):
     distributed.shutdown()
 
 
-def logits_with(size, path, peer, narrow=True):
+def logits_with(size, path, peer):
     """(whether rank 0 used the custom all-reduce, its logits) for size ranks; peer False fakes GPUs without peer
-    access; narrow as run_rank."""
+    access."""
     from seventy.engine import distributed
 
     ctx = mp.get_context("spawn")
     queue = ctx.Queue()
     port = distributed.free_port()
-    procs = [ctx.Process(target=run_rank, args=(r, size, port, path, peer, queue, narrow)) for r in range(size)]
+    procs = [ctx.Process(target=run_rank, args=(r, size, port, path, peer, queue)) for r in range(size)]
     for p in procs:
         p.start()
     custom, logits = from_ranks(queue, procs, 600)
     for p in procs:
         p.join(timeout=120)
+    codes = [p.exitcode for p in procs]
+    assert codes == [0] * size, f"rank processes ended with exit codes {codes}"
     return custom, torch.from_numpy(logits)
 
 
@@ -97,15 +95,3 @@ def test_three_gpus_match_one(model_path):
     assert custom
     assert close(single, three), (single - three).abs().max().item()
 
-
-def test_four_gpus_split_the_query_heads_of_a_shared_kv_head(moe_model_path):
-    """4 GPUs and 2 KV heads (the 35B-A3B): the two ranks of a KV head each compute only their own 4 of its 8 query
-    heads (HeadSplit.narrow), and the logits match those of the ranks computing all 8. (Against one GPU, the routing
-    of this checkpoint picks another expert at one position on 4 GPUs either way, where two score almost the same.)"""
-    from seventy.engine.distributed import peer_access
-
-    if torch.cuda.device_count() < 4 or not peer_access(4):
-        pytest.skip("needs 4 GPUs with peer access")
-    _, whole = logits_with(4, str(moe_model_path), True, narrow=False)
-    _, four = logits_with(4, str(moe_model_path), True)
-    assert close(whole, four), (whole - four).abs().max().item()

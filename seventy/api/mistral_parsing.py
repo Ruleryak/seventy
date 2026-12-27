@@ -5,11 +5,14 @@ The reply format:
 
     [THINK]reasoning[/THINK]content[TOOL_CALLS]name[ARGS]{"arg": 1}[TOOL_CALLS]name2[ARGS]{...}</s>
 
-The reply text holds the four tags as text (seventy.api.tekken.TEXT_TAGS). The rules are those of the reference's
+The reply text holds the four tags as text (seventy.api.tekken.TEXT_TAGS), or, with marks, as the characters of
+seventy.api.tekken.TAG_MARKS: then the parser finds the tags by token, and a tag that the model writes with ordinary
+tokens is text, as in the reference, which matches the tags by token id. The rules are those of the reference's
 reasoning and tool-call parser (`--reasoning-parser mistral`, `--tool-call-parser mistral`: vllm/parser/mistral.py and
 the parser engine of Mistral's vLLM fork, Apache-2.0, Copyright the vLLM project):
 
-- The reply starts as content. [THINK] starts reasoning; [/THINK] ends it. A second [THINK] inside reasoning and a
+- The reply starts as content (as reasoning when the prompt continues an open thinking part, which the reference
+  does not do). [THINK] starts reasoning; [/THINK] ends it. A second [THINK] inside reasoning and a
   [/THINK] outside it are dropped. [TOOL_CALLS] also ends reasoning.
 - [TOOL_CALLS] starts a tool call. The text up to [ARGS] (or up to a "{") is the name; the text after it holds the
   arguments: the first complete JSON value of it, or the text itself when it is not JSON, or {} when it is empty.
@@ -31,6 +34,7 @@ import string
 from dataclasses import dataclass, field
 
 from .parsing import Delta, ToolCall
+from .tekken import TAG_MARKS
 
 THINK, THINK_END, CALLS, ARGS = "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]"
 TAGS = (THINK, THINK_END, CALLS, ARGS)
@@ -181,6 +185,26 @@ def tool_properties(tools: list[dict] | None) -> dict[str, dict]:
     return out
 
 
+def argument_problems(arguments: str, properties: dict) -> str:
+    """Why the arguments of a tool call are not valid ("" when they are): text that is not a JSON object, or a
+    value whose schema does not allow strings but that stayed text (fix_arguments could not convert it)."""
+    try:
+        args = json.loads(arguments)
+    except ValueError:
+        return f"the arguments are not JSON: {arguments[:200]!r}"
+    if not isinstance(args, dict):
+        return "the arguments are not a JSON object"
+    problems = []
+    for key, value in args.items():
+        schema = properties.get(key)
+        if not isinstance(value, str) or not isinstance(schema, dict):
+            continue
+        types = {TYPE_ALIASES.get(t.strip().lower(), t.strip().lower()) for t in schema_types(schema)}
+        if types and "string" not in types:
+            problems.append(f"parameter {key}: {value!r} is not of type {'/'.join(sorted(types))}")
+    return "; ".join(problems)
+
+
 def fix_arguments(arguments: str, properties: dict) -> str:
     """The arguments with each value in the type of its schema property (unchanged text when nothing changes)."""
     if not properties:
@@ -246,28 +270,30 @@ class _Call:
 
 class MistralParser:
     """The reply parser of a Mistral model: feed(text, final) -> Delta (module docstring). reasoning: not used (a
-    Mistral reply opens its own reasoning with [THINK]); tools: the request's tools (None: tool calls stay text).
+    Mistral reply opens its own reasoning with [THINK]); tools: the request's tools (None: tool calls stay text);
+    inside: the reply starts inside the reasoning (the prompt continues an open thinking part), else as content.
 
     The same deltas serve streamed and whole replies: trailing white space of the reasoning and of the content is
     held back until more text shows whether it is inside the text (then it is sent) or at its end (then the
     reasoning drops it, and the content drops it when a tool call follows)."""
 
-    def __init__(self, reasoning: bool = True, tools: list[dict] | None = None):
+    def __init__(self, reasoning: bool = True, tools: list[dict] | None = None, marks: bool = False,
+                 inside: bool = False):
+        self.tags = {TAG_MARKS[t]: t for t in TAGS} if marks else {t: t for t in TAGS}
         self.tools_enabled = bool(tools)
         self.properties = tool_properties(tools)
-        self.state = "content"
+        self.state = "reasoning" if inside else "content"
         self.buffer = ""
         self.held_reasoning = ""
         self.held_content = ""
         self.call: _Call | None = None
         self.calls: list[ToolCall] = []
 
-    @staticmethod
-    def _hold(text: str) -> int:
+    def _hold(self, text: str) -> int:
         """Length of the end of `text` that could be the start of a tag (held back until it is known)."""
-        for n in range(min(max(len(t) for t in TAGS) - 1, len(text)), 0, -1):
+        for n in range(min(max(len(t) for t in self.tags) - 1, len(text)), 0, -1):
             tail = text[-n:]
-            if any(t.startswith(tail) for t in TAGS):
+            if any(t.startswith(tail) for t in self.tags):
                 return n
         return 0
 
@@ -286,8 +312,9 @@ class MistralParser:
     def _finish_call(self, out: Delta) -> None:
         call, self.call = self.call, None
         name = call.name.strip()
-        made = ToolCall(name=name, arguments=fix_arguments(first_json(call.args), self.properties.get(name, {})),
-                        id=call.id)
+        props = self.properties.get(name, {})
+        arguments = fix_arguments(first_json(call.args), props)
+        made = ToolCall(name=name, arguments=arguments, id=call.id, error=argument_problems(arguments, props))
         out.tool_calls.append(made)
         self.calls.append(made)
         self.state = "after_call"
@@ -331,12 +358,12 @@ class MistralParser:
         out = Delta()
         self.buffer += text
         while self.buffer:
-            found = min(((self.buffer.find(t), t) for t in TAGS if t in self.buffer), default=None)
+            found = min(((self.buffer.find(t), t) for t in self.tags if t in self.buffer), default=None)
             if found is not None:
                 i, tag = found
                 self._text(self.buffer[:i], out)
                 self.buffer = self.buffer[i + len(tag):]
-                self._tag(tag, out)
+                self._tag(self.tags[tag], out)
                 continue
             keep = 0 if final else self._hold(self.buffer)
             self._text(self.buffer[: len(self.buffer) - keep], out)

@@ -68,6 +68,10 @@ class LlamaFamily(MiniCPM5Family):
 
     name = "llama"
     title = "Llama"
+    cpu_experts = False
+    """Dense models: no experts."""
+    expert_disk = False
+
     architectures = ARCHITECTURES
     model_types = MODEL_TYPES
     gguf_architectures = {"llama": "LlamaForCausalLM"}

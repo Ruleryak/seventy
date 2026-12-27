@@ -40,6 +40,44 @@ def test_mix(blocks, queries, tokens):
     torch.testing.assert_close(normed.float().cpu(), expected_normed.transpose(0, 1), atol=2e-3, rtol=2e-3)
 
 
+@pytest.mark.parametrize("tokens", [1, 5, 64, 300])
+def test_rms(tokens):
+    """ops.inkling_model.rms against model.inkling2.rms: FP32 rows without and with a weight, FP16 rows with a weight,
+    and both from one launch (the first layer's block state and attention input), into a given output."""
+    from seventy.ops import inkling_model
+
+    gen = torch.Generator().manual_seed(tokens)
+    x = torch.randn(tokens, DIM, generator=gen) * 3
+    w = torch.rand(DIM, generator=gen) + 0.5
+    xc, wc = x.cuda(), w.cuda()
+    got, none = inkling_model.rms(xc, f32=(1e-6, None))
+    assert none is None
+    torch.testing.assert_close(got.cpu(), rms(x, 1e-6), atol=2e-6, rtol=2e-6)
+    got = inkling_model.rms(xc, f32=(1e-5, wc))[0]
+    torch.testing.assert_close(got.cpu(), rms(x, 1e-5, w), atol=2e-6, rtol=2e-6)
+    out = torch.empty(tokens, DIM, device="cuda")
+    got32, got16 = inkling_model.rms(xc, (1e-6, None), (1e-5, wc), out=out)
+    assert got32.data_ptr() == out.data_ptr()
+    torch.testing.assert_close(got32.cpu(), rms(x, 1e-6), atol=2e-6, rtol=2e-6)
+    torch.testing.assert_close(got16.float().cpu(), rms(x, 1e-5, w).half().float(), atol=2e-3, rtol=2e-3)
+
+
+@pytest.mark.parametrize("tokens", [2, 8, 24, 64])
+def test_rms_rows_do_not_depend_on_the_step(tokens):
+    """Each row of ops.inkling_model.rms gets the same bits alone (a plain step) and in a call of more rows (a verify
+    step). PyTorch's mean (model.inkling2.rms) gave 1 to 4 rows other bits in calls of 4 to 64 rows on a V100."""
+    from seventy.ops import inkling_model
+
+    gen = torch.Generator().manual_seed(100 + tokens)
+    x = (torch.randn(tokens, DIM, generator=gen) * 3).cuda()
+    w = (torch.rand(DIM, generator=gen) + 0.5).cuda()
+    full32, full16 = inkling_model.rms(x, (1e-6, None), (1e-5, w))
+    for j in range(tokens):
+        one32, one16 = inkling_model.rms(x[j : j + 1], (1e-6, None), (1e-5, w))
+        assert torch.equal(one32, full32[j : j + 1]), f"row {j}"
+        assert torch.equal(one16, full16[j : j + 1]), f"row {j}"
+
+
 @pytest.mark.parametrize("tokens", [1, 7, 64, 300])
 def test_route(tokens):
     from seventy.model.moe import ROUTE_EPS
@@ -111,6 +149,23 @@ def test_fused_message_gates(gates, tokens):
     torch.testing.assert_close(got.float().cpu(), expected, atol=3e-3, rtol=3e-3)
 
 
+@pytest.mark.parametrize("gates,tokens", [(3, 1), (1, 2), (3, 16), (4, 16)])
+def test_fused_message_gates_are_repeatable(gates, tokens):
+    """gates_fused gives the same bits in every run: the last block of a row sums the squares in a fixed order (an
+    atomic sum over the blocks gave other bits in about 1 of 20 runs at 16 tokens)."""
+    from seventy.ops import inkling_model
+
+    gen = torch.Generator(device="cuda").manual_seed(gates * 1000 + tokens)
+    x = torch.randn(gates, tokens, DIM, device="cuda", generator=gen) * 2
+    m = torch.randn(gates, tokens, DIM, device="cuda", generator=gen)
+    down = (torch.randn(gates, 64, 2 * DIM, device="cuda", generator=gen) * 0.02).bfloat16()
+    fg = (torch.randn(gates, 2, DIM, 64, device="cuda", generator=gen) * 0.1).bfloat16()
+    weight = torch.rand(gates, DIM, device="cuda", generator=gen) + 0.5
+    first = inkling_model.gates_fused(x, m, down, fg, weight, 1e-6)
+    for _ in range(100):
+        assert torch.equal(inkling_model.gates_fused(x, m, down, fg, weight, 1e-6), first)
+
+
 @pytest.mark.parametrize("tokens", [1, 2])
 def test_moe_mma_situ_is_moe_mma_then_situ(tokens):
     """seventy_moe_mma_situ on experts whose gate and up rows alternate: the SiTU-GLU of each pair from the FP32
@@ -140,3 +195,27 @@ def test_moe_mma_situ_is_moe_mma_then_situ(tokens):
     got = torch.empty(pairs, width, dtype=torch.float16, device="cuda")
     kernels.moe_mma_situ(x, k, stack, plan, got, 8, 4.0, 25.0)
     torch.testing.assert_close(got.float(), want, rtol=1e-2, atol=1e-2 * want.abs().max().item())
+
+
+@pytest.mark.parametrize("gates,tokens", [(3, 24), (3, 64), (1, 40)])
+def test_fused_message_gates_take_more_tokens_on_the_row_path(gates, tokens):
+    """gates_fused takes up to 256 / gates tokens on the kernel's row path (the row-invariant mode), with the result of
+    the PyTorch definition, and each token gets the same bits alone and in the larger step."""
+    from seventy.ops import inkling_model
+
+    gen = torch.Generator().manual_seed(gates * 300 + tokens)
+    mods = [MessageGate(_Tensors(gen), "g.x", 1e-6, "cpu") for _ in range(gates)]
+    for g in mods:
+        g.down, g.forget, g.gain = (w.bfloat16().float() for w in (g.down, g.forget, g.gain))
+    x = torch.randn(gates, tokens, DIM, generator=gen)
+    m = torch.randn(tokens, 4, DIM, generator=gen)
+    weight = torch.rand(gates, DIM, generator=gen) + 0.5
+    expected = torch.stack([rms(mods[g](x[g], m[:, g]), 1e-6, weight[g]) for g in range(gates)])
+    down = torch.stack([g.down for g in mods]).bfloat16().cuda()
+    fg = torch.stack([torch.stack((g.forget, g.gain)) for g in mods]).bfloat16().cuda()
+    xc, mc, wc = x.cuda(), m.cuda().transpose(0, 1)[:gates], weight.cuda()
+    got = inkling_model.gates_fused(xc, mc, down, fg, wc, 1e-6)
+    torch.testing.assert_close(got.float().cpu(), expected, atol=3e-3, rtol=3e-3)
+    for t in range(tokens):
+        one = inkling_model.gates_fused(xc[:, t : t + 1], mc[:, t : t + 1], down, fg, wc, 1e-6)
+        assert torch.equal(one, got[:, t : t + 1]), f"token {t}"

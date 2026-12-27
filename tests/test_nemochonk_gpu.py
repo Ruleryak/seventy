@@ -1,8 +1,10 @@
 """seventy's NemoChonk text model on one GPU (FP16, INT8 K/V cache, the kernels that exist) against the FP32
 reference on the CPU (tests/nemochonk_reference.py), with the first SEVENTY_TEST_NANO_BLOCKS blocks (default 4) of the
 real checkpoint: a prompt in two chunks, then decode steps, with the indexer top at 8 so that the sparse selection
-runs. The logits must agree to 2 % of their largest value, and pick the same token in every row whose two best
-reference logits are further apart than twice the largest difference (a truncated model has near ties)."""
+runs. The logits must agree to 2 % of their largest value and pick the reference's token in every row whose two best
+reference logits are further apart than twice the largest difference; at most one row of the prompt may fall under
+that gap (a truncated model has near ties: on the GPU one of 25 rows had another token at a largest difference of
+0.005)."""
 
 import dataclasses
 import os
@@ -55,7 +57,10 @@ def test_first_blocks_on_the_gpu():
           f"argmax agree {(got.argmax(-1) == expected.argmax(-1)).float().mean().item():.3f}")
     assert diff < 0.02 * max(scale, 1.0)
     top2 = expected.topk(2, dim=-1).values
-    clear = (top2[:, 0] - top2[:, 1]) > 2 * diff
+    gap = top2[:, 0] - top2[:, 1]
+    clear = gap > 2 * diff
+    print(f"rows under the gap of {2 * diff:.4f}: {(~clear).nonzero().view(-1).tolist()} (gaps {gap[~clear].tolist()})")
+    assert int((~clear).sum()) <= 1
     assert torch.equal(got.argmax(-1)[clear], expected.argmax(-1)[clear])
 
 
@@ -126,6 +131,36 @@ def test_mtp_layer_on_the_gpu():
     scale = expected.abs().max().item()
     print(f"\nMTP layer on the GPU: max |output diff| {diff:.3f} (max |output| {scale:.1f})")
     assert diff < 0.02 * scale
+
+
+def test_mtp_overlap_gives_the_same_bits(monkeypatch):
+    """The MTP layer with its routed experts on a side stream beside the attention (nemochonk_mtp.MOE_OVERLAP) gives
+    the same output bits as with the experts after the attention."""
+    from seventy.model import nemochonk_mtp
+    from seventy.model.nemochonk import NemoChonkTextModel
+    from seventy.model.qwen3_5 import FINAL
+
+    path = checkpoint_path()
+    if path is None:
+        pytest.skip("needs the NemoChonk checkpoint")
+    cfg = load_config(path)
+    dev = torch.device("cuda")
+    with Checkpoint(path) as ckpt:
+        ours = NemoChonkTextModel(cfg, ckpt, dev, torch.float16, layers=BLOCKS)
+    drafter = nemochonk_mtp.NanoMtpDrafter(path, ours, dev, torch.float16)
+    blocks = -(-len(PROMPT) // 16)
+    cache = ModelCache(cfg.text, num_blocks=blocks + 2, block_size=16, num_slots=2, dtype=torch.float16, device=dev,
+                       extra_attention_layers=(cfg.text.num_layers,))
+    step = StepInput.build([SequenceChunk(PROMPT[:-1], 0, list(range(1, blocks + 1)), 1, logits="all")], 16, dev)
+    _, captured = ours.forward(step, cache, capture=(FINAL,))
+    hidden = captured[FINAL]
+    tokens = torch.tensor(PROMPT[1:], device=dev)
+    outs = {}
+    for overlap in (False, True, False):
+        monkeypatch.setattr(nemochonk_mtp, "MOE_OVERLAP", overlap)
+        outs.setdefault(overlap, []).append(drafter.run(tokens, hidden, step, cache).clone())
+    assert torch.equal(outs[False][0], outs[False][1])
+    assert torch.equal(outs[True][0], outs[False][0])
 
 
 def test_decode_graphs_match_eager():

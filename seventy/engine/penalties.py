@@ -33,6 +33,10 @@ CLOSE_MAX = 32
 """Most closing tokens of a thinking budget (the graphs' close inputs are this wide)."""
 NO_FORCE = 1 << 30
 """force_off of a sequence that takes no forced token in a step."""
+BIAS_SLOTS = 32
+"""Most logit bias entries of a sequence in the graphs (the kernel's bias slots, csrc/penalties.cu)."""
+BAN_SLOTS = 32
+"""Most tokens that min_tokens bans in the graphs (the end tokens and the request's stop tokens)."""
 
 
 def has_penalty(params) -> bool:
@@ -158,11 +162,19 @@ class SlotPenalties:
 
     def context(self, slots: torch.Tensor, tokens: torch.Tensor | None, rows_per_seq: int, presence: torch.Tensor,
                 frequency: torch.Tensor, repetition: torch.Tensor, leaving: torch.Tensor | None = None,
-                force: tuple[torch.Tensor, ...] | None = None) -> dict:
+                force: tuple[torch.Tensor, ...] | None = None,
+                mask: tuple[torch.Tensor, torch.Tensor] | None = None, wait=None,
+                bias: tuple[torch.Tensor, torch.Tensor] | None = None,
+                ban: tuple[torch.Tensor, torch.Tensor] | None = None) -> dict:
         """What Qwen35TextModel.penalize takes, for the rows of a step (static tensors of a graph). leaving: the
-        tokens that leave each sequence's window before each row; force: (force_off, close, close_len, think_end)."""
+        tokens that leave each sequence's window before each row; force: (force_off, close, close_len, think_end);
+        mask: (mask words, mask row of each logits row) of the grammars (seventy.engine.constrain); wait: (MaskBoard,
+        the step's number int64 [1] on the GPU) or None: the penalties first wait until the host has written the
+        masks of the step (MaskBoard.wait); bias: (tokens, values) of the logit bias slots of each sequence; ban:
+        (tokens, rows) of min_tokens (kernels.apply_penalties)."""
         return {"state": self, "slots": slots, "tokens": tokens, "rows_per_seq": rows_per_seq, "presence": presence,
-                "frequency": frequency, "repetition": repetition, "leaving": leaving, "force": force}
+                "frequency": frequency, "repetition": repetition, "leaving": leaving, "force": force, "mask": mask,
+                "wait": wait, "bias": bias, "ban": ban}
 
 
 def apply(logits: torch.Tensor, ctx: dict) -> None:
@@ -170,21 +182,39 @@ def apply(logits: torch.Tensor, ctx: dict) -> None:
     from ..ops import kernels
 
     s = ctx["state"]
+    if ctx.get("wait") is not None:
+        board, want = ctx["wait"]
+        board.wait(want)
     kernels.apply_penalties(logits, s.counts, s.prompt, ctx["slots"].int(), ctx["tokens"], ctx["rows_per_seq"],
                             s.lo, ctx["presence"], ctx["frequency"], ctx["repetition"], ctx.get("leaving"),
-                            ctx.get("force"))
+                            ctx.get("force"), ctx.get("mask"), ctx.get("bias"), ctx.get("ban"))
 
 
 def reference_penalties(logits: torch.Tensor, counts: torch.Tensor, prompt: torch.Tensor, slots: torch.Tensor,
                         tokens: torch.Tensor | None, rows_per_seq: int, lo: int, presence: torch.Tensor,
                         frequency: torch.Tensor, repetition: torch.Tensor, leaving: torch.Tensor | None = None,
-                        force: tuple[torch.Tensor, ...] | None = None) -> torch.Tensor:
+                        force: tuple[torch.Tensor, ...] | None = None,
+                        mask: tuple[torch.Tensor, torch.Tensor] | None = None,
+                        bias: tuple[torch.Tensor, torch.Tensor] | None = None,
+                        ban: tuple[torch.Tensor, torch.Tensor] | None = None) -> torch.Tensor:
     """seventy_apply_penalties in torch (a new tensor): row r is position r % rows_per_seq of sequence
     r // rows_per_seq, whose output is its slot's counts plus the drafts before the position, less the tokens that
-    leave its window (leaving); force: the rows that take a forced token."""
+    leave its window (leaving); force: the rows that take a forced token; mask: (mask words, mask row of each row) of
+    the grammars, applied after the penalties to the rows without a forced token; bias: (tokens, values) of each
+    sequence's logit bias slots (-1: empty), added in slot order before the penalties to the rows without a forced
+    token; ban: (tokens, rows) of min_tokens, -inf for the tokens of ban[0][b] on the first ban[1][b] rows of
+    sequence b, after everything else (the host's ban_early_stops)."""
     out = logits.clone()
     rows, width = logits.shape
+    if mask is not None:
+        from .constrain import unpack
+
+        bits, mask_row = mask
+        keep = unpack(bits, lo + width)[:, lo:]
     for r in range(rows):
+        refuse = None
+        if mask is not None and int(mask_row[r]) >= 0:
+            refuse = ~keep[int(mask_row[r])]
         b, j = divmod(r, rows_per_seq)
         if force is not None:
             off, close, close_len, think_end = (int(force[0][b]), force[1][b], int(force[2][b]), int(force[3][b]))
@@ -197,8 +227,14 @@ def reference_penalties(logits: torch.Tensor, counts: torch.Tensor, prompt: torc
                     if 0 <= t < width:
                         out[r, t] = 0.0
                     continue
+        if bias is not None:
+            for t, v in zip(bias[0][b].tolist(), bias[1][b].tolist()):
+                if t >= 0 and 0 <= t - lo < width:
+                    out[r, t - lo] += v
         p, f, rp = float(presence[b]), float(frequency[b]), float(repetition[b])
         if p == 0.0 and f == 0.0 and rp == 1.0:
+            if refuse is not None:
+                out[r] = out[r].masked_fill(refuse, float("-inf"))
             continue
         c = counts[int(slots[b]), :width].clone().long()
         if tokens is not None:
@@ -215,4 +251,13 @@ def reference_penalties(logits: torch.Tensor, counts: torch.Tensor, prompt: torc
             x[seen] = torch.where(x[seen] > 0, x[seen] / rp, x[seen] * rp)
         x -= f * c.float()
         x -= p * (c > 0).float()
+        if refuse is not None:
+            x.masked_fill_(refuse, float("-inf"))
+    if ban is not None:
+        for r in range(rows):
+            b, j = divmod(r, rows_per_seq)
+            if j < int(ban[1][b]):
+                for t in ban[0][b].tolist():
+                    if t >= 0 and 0 <= t - lo < width:
+                        out[r, t - lo] = float("-inf")
     return out

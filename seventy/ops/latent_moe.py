@@ -15,6 +15,8 @@ vllm/models/mistral/mistral_large5/nvidia/moe.py and mlp.py).
 
 from __future__ import annotations
 
+import ctypes
+
 import torch
 
 from ._lib import check, lib
@@ -362,9 +364,13 @@ def fp8_block_config(m: int, tiles: int, ksteps: int) -> tuple[int, int, int]:
     """(warps per block, k splits, staged) of seventy_fp8_block_gemm for m rows, tiles 32-column tiles and ksteps
     64-k steps, from a sweep on Nano's shapes (3072 or 12288 by 3072 to 12288): up to 32 rows the warp-split kernel
     (8, 4 or 2 warps by width; k split once per 64 steps from 9 rows), more rows the staged kernel (blocks of 4
-    warps share the activations) with k split for about 160 blocks, at most 6 ways."""
-    if m <= 32:
-        if m <= 8:
+    warps share the activations) with k split for about 160 blocks, at most 6 ways. The warps and k splits set the
+    order of a row's sums: in the row-invariant mode (kernels.ROW_INVARIANT) every step of up to 64 rows takes the
+    configuration of 1 to 8 rows."""
+    from . import kernels
+
+    if m <= 32 or (kernels.ROW_INVARIANT and m <= 64):
+        if m <= 8 or kernels.ROW_INVARIANT:
             return (8 if tiles <= 100 else 4 if tiles <= 200 else 2), 1, 0
         return (4 if tiles <= 200 else 2), max(1, ksteps // 64), 0
     groups = -(-tiles // 4)
@@ -373,25 +379,86 @@ def fp8_block_config(m: int, tiles: int, ksteps: int) -> tuple[int, int, int]:
 
 def fp8_block_gemm(x: torch.Tensor, w: Fp8BlockWeight, out_fp32: bool = False, act: int = 0, clamp: float = 0.0,
                    row_scale: torch.Tensor | None = None, out: torch.Tensor | None = None,
-                   config: tuple[int, int, int] | None = None) -> torch.Tensor:
+                   config: tuple[int, int, int] | None = None, addend: torch.Tensor | None = None) -> torch.Tensor:
     """x [m <= 64, k] FP16 times w^T on the tensor cores: FP32 or FP16 [m, n], optionally times row_scale (FP32
-    [m]), then relu2_clamp(., clamp) for act 1. config: (warps, splits, staged), default fp8_block_config."""
+    [m]), then relu2_clamp(., clamp) for act 1. config: (warps, splits, staged), default fp8_block_config. addend:
+    FP16 [m, n] (FP16 output only), added to the FP16 result as the FP16 sum of two tensors, in the same launch
+    (seventy_fp8_block_gemm_add) on the warp-split kernel (staged 0), else by a second launch."""
     _expect(x, "x", torch.float16)
     m, k = x.shape
     if k != w.k or not 0 < m <= FP8_BLOCK_GEMM_ROWS:
         raise ValueError(f"fp8_block_gemm: x [{m}, {k}] for a weight with k = {w.k} (1 to 64 rows)")
+    if addend is not None:
+        _expect(addend, "addend", torch.float16)
+        if out_fp32 or tuple(addend.shape) != (m, w.n) or not addend.is_contiguous():
+            raise ValueError("fp8_block_gemm: addend must be a contiguous FP16 [m, n] with an FP16 output")
     tiles = w.n_padded // 32
     warps, splits, staged = config or fp8_block_config(m, tiles, k // 64)
+    if addend is not None and staged:
+        return fp8_block_gemm(x, w, act=act, clamp=clamp, row_scale=row_scale, config=config) + addend
     out = out if out is not None else torch.empty(m, w.n, dtype=torch.float32 if out_fp32 else torch.float16,
                                                   device=x.device)
     need = lib().seventy_fp8_block_gemm_workspace(m, w.n_padded, splits)
     ws = torch.empty(need // 4 + 1, dtype=torch.float32, device=x.device) if need else None
-    check("fp8_block_gemm", lib().seventy_fp8_block_gemm(
-        out.data_ptr(), int(out_fp32), x.data_ptr(), w.wpk.data_ptr(), w.wex.data_ptr(), w.col_scale.data_ptr(), m,
-        w.n, w.n_padded, k, splits, warps, staged, ws.data_ptr() if ws is not None else None, need,
-        w.counters.data_ptr(), row_scale.data_ptr() if row_scale is not None else None, act, clamp, w.fmt,
-        _stream(x)))
+    tail = (x.data_ptr(), w.wpk.data_ptr(), w.wex.data_ptr(), w.col_scale.data_ptr(), m, w.n, w.n_padded, k, splits,
+            warps, staged, ws.data_ptr() if ws is not None else None, need, w.counters.data_ptr(),
+            row_scale.data_ptr() if row_scale is not None else None, act, clamp, w.fmt, _stream(x))
+    if addend is not None:
+        check("fp8_block_gemm_add", lib().seventy_fp8_block_gemm_add(out.data_ptr(), addend.data_ptr(), *tail))
+    else:
+        check("fp8_block_gemm", lib().seventy_fp8_block_gemm(out.data_ptr(), int(out_fp32), *tail))
     return out
+
+
+def fp8_block_group_warps(m: int, weights: list) -> int | None:
+    """The warps per block for fp8_block_gemm_group of these Fp8BlockWeights at m rows, or None when they cannot share
+    a launch: more than 32 rows, different block formats, or fp8_block_config choosing different warps or the staged
+    kernel for one of them."""
+    if not 0 < m <= 32 or not weights or len({w.fmt for w in weights}) != 1:
+        return None
+    configs = {fp8_block_config(m, w.n_padded // 32, w.k // 64) for w in weights}
+    warps = {c[0] for c in configs}
+    if len(warps) != 1 or any(c[2] for c in configs):
+        return None
+    return warps.pop()
+
+
+def fp8_block_gemm_group(parts: list[tuple]) -> list[torch.Tensor]:
+    """Up to four fp8_block_gemm products in one launch (seventy_fp8_block_gemm_group). parts: (x FP16 [m, k],
+    Fp8BlockWeight, out_fp32, act, clamp) with the same m and weights that fp8_block_group_warps accepts. Returns
+    the outputs, each with the same bits as fp8_block_gemm(x, w, out_fp32, act, clamp)."""
+    m = parts[0][0].shape[0]
+    warps = fp8_block_group_warps(m, [p[1] for p in parts]) if 0 < len(parts) <= 4 else None
+    if warps is None:
+        raise ValueError("fp8_block_gemm_group: 1 to 4 products that share the warp-split kernel's warps")
+    device = parts[0][0].device
+    plans = []
+    for x, w, _, _, _ in parts:
+        _expect(x, "x", torch.float16)
+        if tuple(x.shape) != (m, w.k) or not x.is_contiguous():
+            raise ValueError("fp8_block_gemm_group: each x must be a contiguous FP16 [m, k]")
+        splits = fp8_block_config(m, w.n_padded // 32, w.k // 64)[1]
+        need = lib().seventy_fp8_block_gemm_workspace(m, w.n_padded, splits)
+        plans.append((splits, -(-need // 16) * 4))
+    total = sum(words for _, words in plans)
+    ws = torch.empty(total + 1, dtype=torch.float32, device=device) if total else None
+    values, acts, clamps, outs, offset = [], [], [], [], 0
+    for (x, w, out_fp32, act, clamp), (splits, words) in zip(parts, plans):
+        out = torch.empty(m, w.n, dtype=torch.float32 if out_fp32 else torch.float16, device=device)
+        outs.append(out)
+        part_ws = ws[offset:].data_ptr() if words else 0
+        offset += words
+        values += [out.data_ptr(), x.data_ptr(), w.wpk.data_ptr(), w.wex.data_ptr(), w.col_scale.data_ptr(), 0,
+                   part_ws, w.counters.data_ptr(), 1 if out_fp32 else 0, w.n, w.n_padded, w.k, splits]
+        acts.append(int(act))
+        clamps.append(float(clamp))
+    table = (ctypes.c_int64 * len(values))(*values)
+    act_table = (ctypes.c_int32 * len(acts))(*acts)
+    clamp_table = (ctypes.c_float * len(clamps))(*clamps)
+    check("fp8_block_gemm_group", lib().seventy_fp8_block_gemm_group(
+        len(parts), ctypes.addressof(table), ctypes.addressof(act_table), ctypes.addressof(clamp_table), m, warps,
+        parts[0][1].fmt, _stream(parts[0][0])))
+    return outs
 
 
 def fp8_block_linear(x: torch.Tensor, w: Fp8BlockWeight, out_fp32: bool = False, act: int = 0,

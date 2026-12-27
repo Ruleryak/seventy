@@ -18,7 +18,8 @@ def routes(tokens, k, experts, seed):
     return torch.stack([torch.randperm(experts, generator=g)[:k] for _ in range(tokens)]).int().cuda()
 
 
-@pytest.mark.parametrize("tokens,k,experts,e0,e1", [(1, 8, 256, 0, 256), (64, 10, 512, 0, 171), (3, 8, 16, 5, 9)])
+@pytest.mark.parametrize("tokens,k,experts,e0,e1", [(1, 8, 256, 0, 256), (40, 8, 256, 64, 128), (64, 10, 512, 0, 171),
+                                                    (3, 8, 16, 5, 9)])
 def test_plan_sorts_local_pairs_into_slots(tokens, k, experts, e0, e1):
     from seventy.ops import kernels
 
@@ -39,7 +40,7 @@ def test_plan_sorts_local_pairs_into_slots(tokens, k, experts, e0, e1):
 
 
 @pytest.mark.parametrize("fmt", ["nvfp4", "fp16"])
-@pytest.mark.parametrize("tokens,k,n,kk", [(1, 8, 1024, 2048), (64, 10, 1280, 2560)])
+@pytest.mark.parametrize("tokens,k,n,kk", [(1, 8, 1024, 2048), (37, 8, 2048, 512), (64, 10, 1280, 2560)])
 def test_grouped_gemm_matches_dense_products(fmt, tokens, k, n, kk):
     from seventy.ops import kernels
 
@@ -74,7 +75,7 @@ def test_grouped_gemm_matches_dense_products(fmt, tokens, k, n, kk):
         assert (got32[p] - ref * pw[p]).abs().max().item() < tol
 
 
-@pytest.mark.parametrize("tokens,experts,k", [(1, 256, 8), (64, 512, 10)])
+@pytest.mark.parametrize("tokens,experts,k", [(1, 256, 8), (40, 256, 8), (64, 512, 10), (3, 16, 4)])
 @pytest.mark.parametrize("renorm", [True, False])
 def test_route_matches_softmax_topk(tokens, experts, k, renorm):
     from seventy.ops import kernels
@@ -90,7 +91,7 @@ def test_route_matches_softmax_topk(tokens, experts, k, renorm):
     torch.testing.assert_close(w, want_w, rtol=1e-5, atol=1e-6)
 
 
-@pytest.mark.parametrize("tokens", [1, 64])
+@pytest.mark.parametrize("tokens", [1, 5, 64])
 def test_route_reads_strided_logits_and_breaks_ties_low(tokens):
     """Logits that are the first columns of a wider product (row stride > experts), with exact ties."""
     from seventy.ops import kernels
@@ -223,7 +224,7 @@ def test_gpu_moe_matches_the_per_expert_loop(fmt):
         got = m(x)
         ids, weights = m.route(x)
         want = m._loop(x, ids, weights, m._shared(x)).to(torch.float16)
-        torch.testing.assert_close(got.float(), want.float(), rtol=3e-3, atol=3e-3)
+        torch.testing.assert_close(got.float(), want.float(), rtol=2e-3, atol=2e-3)
     if fmt == "nvfp4-cache":
         owners = m.cache.residents()
         assert sorted(e for e in owners if e >= 0) == sorted(set(e for e in owners if e >= 0))
@@ -240,7 +241,7 @@ def test_gpu_moe_matches_the_per_expert_loop(fmt):
                     assert ptrs[e] == stack.host[0][stack.host_index[e]].data_ptr()
 
 
-@pytest.mark.parametrize("pairs,per", [(30, 8), (40960, 8)])
+@pytest.mark.parametrize("pairs,per", [(30, 8), (3000, 8), (40960, 8)])
 def test_large_plan_slots_cover_each_local_pair_once(pairs, per):
     from seventy.ops import kernels
 
@@ -261,9 +262,9 @@ def test_large_plan_slots_cover_each_local_pair_once(pairs, per):
     assert sorted(seen) == sorted(((ids >= e0) & (ids < e1)).nonzero().view(-1).tolist())
 
 
-def _offloaded_moe(g, resident, pool):
+def _offloaded_moe(g, resident, pool, stage=0):
     """A small MoE (32 experts, ranks' local experts 8 .. 23, NVFP4 repacked) with the local experts outside
-    resident in pinned host memory and pool GPU slots."""
+    resident in pinned host memory and pool GPU slots (stage of them for the prefetch)."""
     from types import SimpleNamespace
 
     from seventy.model.moe import ExpertCache, ExpertStack, MoE
@@ -287,7 +288,7 @@ def _offloaded_moe(g, resident, pool):
     m.gate_up.to_gemm(resident, pool)
     m.down.to_gemm(resident, pool)
     if pool:
-        m.cache = ExpertCache(m.gate_up, m.down, [e for e in range(local) if e not in resident])
+        m.cache = ExpertCache(m.gate_up, m.down, [e for e in range(local) if e not in resident], stage=stage)
     wgu = (torch.randn(2 * width, hidden, generator=g) * 0.05).half().cuda()
     wd = (torch.randn(hidden, width, generator=g) * 0.05).half().cuda()
     m.shared_gate_up = lambda x: x @ wgu.T
@@ -312,8 +313,33 @@ def test_prefill_stage_feeds_each_layer_its_experts():
             got = m(x)
             ids, weights = m.route(x)
             want = m._loop(x, ids, weights, m._shared(x)).to(torch.float16)
-            torch.testing.assert_close(got.float(), want.float(), rtol=3e-3, atol=3e-3)
+            torch.testing.assert_close(got.float(), want.float(), rtol=2e-3, atol=2e-3)
     assert stage.held[0] in (0, 2) and stage.held[1] == 1
+
+
+def test_prefill_stage_follows_the_visit_order():
+    """Layers that a forward pass visits more than once (Inkling 2's loop core): with order, the stage copies the
+    next visit's layer after each layer, so the visits of layers 1 and 2 that take turns find their experts in their
+    banks without a copy (in layer order, each turn from 2 back to 1 would copy both again); the next pass copies
+    layer 0 (its bank held layer 2) and then layer 2 once. The outputs match the per-expert loop."""
+    from seventy.model.moe import PrefillStage
+
+    g = torch.Generator().manual_seed(12)
+    layers = [_offloaded_moe(g, list(range(0, 16, 3)), pool) for pool in (0, 2, 4)]
+    order = [0, 1, 2, 1, 2, 1, 2]
+    stage = PrefillStage(layers, order)
+    copies = []
+    copy = stage._copy
+    stage._copy = lambda i, b: (copies.append(i), copy(i, b))
+    for _ in range(2):
+        for i in order:
+            m = layers[i]
+            x = torch.randn(130, 256, generator=g).half().cuda()
+            got = m(x)
+            ids, weights = m.route(x)
+            want = m._loop(x, ids, weights, m._shared(x)).to(torch.float16)
+            torch.testing.assert_close(got.float(), want.float(), rtol=2e-3, atol=2e-3)
+    assert copies == [0, 1, 2, 0, 2]
 
 
 def test_cache_counts_every_local_pair():
@@ -332,3 +358,187 @@ def test_cache_counts_every_local_pair():
         want += torch.bincount(local[(local >= 0) & (local < 16)], minlength=16)
         m(x)
     assert torch.equal(m.cache.uses.cpu().long(), want)
+
+
+def _host_copy_in_slot(m, e, slot):
+    """Whether pool slot `slot` of m holds host expert e (all four arrays)."""
+    for stack in (m.gate_up, m.down):
+        i = stack.host_index[e]
+        for a, bank in enumerate((stack.gemm.wpk, stack.gemm.wsc)):
+            if not torch.equal(bank[stack.on_gpu + slot].cpu(), stack.host[a][i]):
+                return False
+    return True
+
+
+def test_prefetch_stages_ranked_host_experts_and_a_step_adopts_the_used_ones():
+    """seventy_expert_prefetch copies the best-ranked local experts that are only in host memory into the stage
+    slots and publishes them for the requested step; that step takes the one it uses into the pool (the least
+    recently used slot it does not use becomes the stage slot, its expert goes back to host memory), leaves the
+    other one staged, and gives the per-expert loop's outputs."""
+    from seventy.ops import kernels
+
+    g = torch.Generator().manual_seed(31)
+    m = _offloaded_moe(g, list(range(0, 16, 2)), 5, stage=2)
+    c = m.cache
+    assert c.stage == 2 and c.stage_slot.tolist() == [3, 4]
+    assert c.residents() == [1, 3, 5, -1, -1]
+    c.stamp[:3] = torch.tensor([5, 2, 9], dtype=torch.int32)
+    c.clock.fill_(9)
+    logits = torch.zeros(2, 33, device="cuda")
+    for e, v in ((8 + 7, 9), (8 + 3, 8), (8 + 2, 7), (8 + 11, 6)):
+        logits[0, e] = v
+    for e, v in ((8 + 9, 9), (1, 8), (0, 7), (8 + 13, 5)):
+        logits[1, e] = v
+    kernels.expert_prefetch_request(c)
+    kernels.expert_prefetch(logits, 32, 8, 24, 4, 2, c)
+    torch.cuda.synchronize()
+    assert c.mailbox.tolist() == [10, 10, 2, 0, 2, 7, 9]
+    assert _host_copy_in_slot(m, 7, 3) and _host_copy_in_slot(m, 9, 4)
+    assert c.residents() == [1, 3, 5, -1, -1]
+    x = torch.randn(1, 256, generator=g).half().cuda()
+    m.router.zero_()
+    m.router[8 + 9] = 1.0
+    m.router[8 + 0] = 0.5
+    m.router[8 + 4] = 0.25
+    m.router[8 + 6] = 0.125
+    m.use_fp16_gates()
+    x = x.abs() + 0.1
+    ids, weights = m.route(x)
+    assert sorted(ids.reshape(-1).tolist()) == [8, 12, 14, 17]
+    got = m(x)
+    want = m._loop(x, ids, weights, m._shared(x)).to(torch.float16)
+    torch.testing.assert_close(got.float(), want.float(), rtol=3e-3, atol=3e-3)
+    assert c.residents() == [1, -1, 5, -1, 9]
+    assert c.stage_slot.tolist() == [3, 1]
+    assert c.prefetch_counts() == (2, 1)
+    assert c.slot_of.tolist()[9] == 4 and c.slot_of.tolist()[3] == -1
+    assert int(m.gate_up.gemm_ptrs[0][9]) == m.gate_up.gemm.wpk[m.gate_up.on_gpu + 4].data_ptr()
+    assert int(m.gate_up.gemm_ptrs[0][3]) == m.gate_up.host[0][m.gate_up.host_index[3]].data_ptr()
+
+
+def _layers(seed, stage, count=4):
+    g = torch.Generator().manual_seed(seed)
+    return [_offloaded_moe(g, list(range(0, 16, 4)), 6, stage=stage) for _ in range(count)]
+
+
+def _steps(seed, count, rows):
+    g = torch.Generator().manual_seed(seed)
+    return [[torch.randn(rows[i % len(rows)], 256, generator=g).half().cuda() for _ in range(4)] for i in range(count)]
+
+
+@pytest.mark.parametrize("wait", [False, True])
+@pytest.mark.parametrize("ahead", [1, 2])
+@pytest.mark.parametrize("delay", ["none", "side", "main"])
+def test_prefetch_keeps_the_bits_of_steps_without_it(wait, ahead, delay, monkeypatch):
+    """Four MoE layers with offloaded experts, linked for the decode prefetch, give over 40 decode steps of 1 to 16
+    rows the same bits as the same layers without prefetch (a cache of more slots): whether the plan waits for the
+    copies (wait) or takes only complete ones, and whether the side stream starts late (its copies are never complete
+    in time: no expert is adopted; the side stream sleeps about 14 ms per step, longer than the host takes to issue
+    the four layers) or the main stream is slow (every copy is complete in time). Each pass ends with join_prefetch,
+    as a forward pass does."""
+    from seventy.model import moe
+
+    monkeypatch.setattr(moe, "PREFETCH_AHEAD", ahead)
+    monkeypatch.setattr(moe, "PREFETCH_WAIT", wait)
+    monkeypatch.setattr(moe, "EXPERT_PREFETCH", 2)
+    base = _layers(41, 0)
+    layers = _layers(41, 2)
+    assert moe.link_prefetch(base) == 0
+    assert moe.link_prefetch(layers) == 4 - ahead
+    side = moe.side_stream(torch.device("cuda"), moe.PREFETCH_STREAM)
+    adopted = 0
+    for xs in _steps(42, 40, (1, 4, 16, 3, 8)):
+        want = [m(x) for m, x in zip(base, xs)]
+        before = [m.cache.stage_slot.tolist() for m in layers]
+        got = []
+        for i, (m, x) in enumerate(zip(layers, xs)):
+            if delay == "side" and i == 0:
+                with torch.cuda.stream(side):
+                    torch.cuda._sleep(20_000_000)
+            got.append(m(x))
+            if delay == "main":
+                torch.cuda._sleep(2_000_000)
+        moe.join_prefetch(torch.device("cuda"))
+        torch.cuda.synchronize()
+        for a, b in zip(got, want):
+            assert torch.equal(a, b)
+        adopted += sum(m.cache.stage_slot.tolist() != b for m, b in zip(layers, before))
+    assert not any(m.pf_pending for m in layers)
+    if delay == "side" and not wait:
+        assert adopted == 0
+    else:
+        assert adopted > 0
+
+
+def test_prefetch_in_a_cuda_graph_keeps_the_bits():
+    """The four linked layers captured in one CUDA graph (the prefetch on its side stream, joined at the end) give
+    the bits of the layers without prefetch over 30 replays, and the replays adopt staged experts."""
+    from seventy.model import moe
+
+    moe_prefetch = (moe.PREFETCH_AHEAD, moe.PREFETCH_WAIT, moe.EXPERT_PREFETCH)
+    try:
+        moe.PREFETCH_AHEAD, moe.PREFETCH_WAIT, moe.EXPERT_PREFETCH = 1, False, 2
+        base = _layers(51, 0)
+        layers = _layers(51, 2)
+        assert moe.link_prefetch(layers) == 3
+        static = [torch.zeros(4, 256, dtype=torch.float16, device="cuda") for _ in layers]
+        torch.cuda.synchronize()
+        warm = torch.cuda.Stream()
+        warm.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(warm):
+            [m(s) for m, s in zip(layers, static)]
+            moe.join_prefetch(torch.device("cuda"))
+        torch.cuda.current_stream().wait_stream(warm)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            outs = [m(s) for m, s in zip(layers, static)]
+            moe.join_prefetch(torch.device("cuda"))
+        adopted = 0
+        for xs in _steps(52, 30, (4,)):
+            before = [m.cache.stage_slot.tolist() for m in layers]
+            for s, x in zip(static, xs):
+                s.copy_(x)
+            graph.replay()
+            want = [m(x) for m, x in zip(base, xs)]
+            torch.cuda.synchronize()
+            for a, b in zip(outs, want):
+                assert torch.equal(a, b)
+            adopted += sum(m.cache.stage_slot.tolist() != b for m, b in zip(layers, before))
+        assert adopted > 0
+    finally:
+        moe.PREFETCH_AHEAD, moe.PREFETCH_WAIT, moe.EXPERT_PREFETCH = moe_prefetch
+
+
+@pytest.mark.parametrize("delay", ["none", "side", "main", "both"])
+def test_prefetch_in_a_loop_keeps_the_bits(delay, monkeypatch):
+    """Four linked MoE layers visited in three passes per forward pass (the core layers of a looped model: each layer
+    requests the prefetch of the next one once per pass) give over 30 decode steps the bits of the same visits without
+    prefetch, whether the side stream starts late in each pass, the main stream is slow, or both alternate; each
+    forward pass ends with join_prefetch."""
+    from seventy.model import moe
+
+    monkeypatch.setattr(moe, "PREFETCH_AHEAD", 1)
+    monkeypatch.setattr(moe, "PREFETCH_WAIT", False)
+    monkeypatch.setattr(moe, "EXPERT_PREFETCH", 2)
+    base = _layers(61, 0)
+    layers = _layers(61, 2)
+    assert moe.link_prefetch(layers) == 3
+    side = moe.side_stream(torch.device("cuda"), moe.PREFETCH_STREAM)
+    g = torch.Generator().manual_seed(62)
+    for step in range(30):
+        rows = (1, 4, 16, 3, 8)[step % 5]
+        xs = [torch.randn(rows, 256, generator=g).half().cuda() for _ in range(12)]
+        want = [base[v % 4](x) for v, x in enumerate(xs)]
+        got = []
+        for v, x in enumerate(xs):
+            if delay in ("side", "both") and v % 4 == 0 and (delay == "side" or step % 2):
+                with torch.cuda.stream(side):
+                    torch.cuda._sleep(1_000_000)
+            got.append(layers[v % 4](x))
+            if delay in ("main", "both") and (delay == "main" or not step % 2):
+                torch.cuda._sleep(300_000)
+        moe.join_prefetch(torch.device("cuda"))
+        torch.cuda.synchronize()
+        for v, (a, b) in enumerate(zip(got, want)):
+            assert torch.equal(a, b), (step, v)
+    assert not any(m.pf_pending or m.pf_open for m in layers)

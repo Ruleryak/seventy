@@ -39,10 +39,11 @@ __all__ = ["IDX_RING", "HOST_COPY_BYTES", "KVGroup", "StateGroup", "ModelCache"]
 
 @dataclass
 class KVGroup:
-    """The stacked tensors of one KV cache name: k (keys), v (values or None), k_scale and v_scale (the FP32 scales
-    of the INT8 KV format, or None), with the layer (index 0) first, then the block (or for a windowed cache the
-    slot), the row, and the vector. index: the stack position of each cache index (readers of a shared cache map to
-    the owner's position)."""
+    """The stacked tensors of one KV cache name: k (keys), v (values or None), k_scale and v_scale (the scales of
+    the INT8 KV formats: FP32 per row and head for int8, BF16 per group of KV_GROUP values for int8g32 (one more
+    dimension); else None), with the layer (index 0) first, then the block (or for a windowed cache the slot), the
+    row, and the vector. index: the stack position of each cache index (a layer that reads another layer's cache
+    maps to the position of that cache)."""
 
     spec: KVSpec
     k: torch.Tensor
@@ -96,9 +97,12 @@ class ModelCache:
         kv_dtype: torch.dtype | None = None,
         extra_attention_layers: tuple[int, ...] = (),
         kv_split: int = 1,
+        max_context: int = 0,
+        kv_group: int = 0,
     ):
         """kv_dtype: the attention KV cache format, torch.int8 (with per-token, per-head FP32 scales) or the activation
-        dtype. Default: int8 on CUDA, the activation dtype elsewhere.
+        dtype. Default: int8 on CUDA, the activation dtype elsewhere. kv_group > 0 (with torch.int8): one BF16 scale
+        per group of kv_group values of each head instead (the int8g32 format).
 
         One extra block (index num_blocks) and one extra state slot (index num_slots) take the writes of padding
         rows in CUDA-graph steps.
@@ -111,15 +115,23 @@ class ModelCache:
         kv_split: the ranks of each group that shares a KV head (split.kv_groups, memory.kv_split) keep one share of
         its tokens each: this rank, index kv_part of its group, keeps the keys and values of slots s with
         s % kv_split == kv_part, at row s // kv_split (blocks of block_size // kv_split rows). The pooled indexer
-        keys and the positions stay per token on every rank."""
+        keys and the positions stay per token on every rank.
+
+        max_context: the longest context of a sequence (the engine's max_model_len; 0: not known). Layers whose
+        prompt-step buffers grow with the context make them this size in every prompt step (the Qwen4-Exp prefill
+        selection: qwen4_exp.prefill_key_blocks), so that the profile of the engine measures them."""
         device = torch.device(device)
         self.device = device
         self.block_size = block_size
         self.num_blocks = num_blocks
         self.num_slots = num_slots
+        self.max_context = max_context
         self.scratch_block = num_blocks
         self.scratch_slot = num_slots
         self.kv_dtype = kv_dtype or (torch.int8 if device.type == "cuda" else dtype)
+        if kv_group and self.kv_dtype != torch.int8:
+            raise ValueError("KV scale groups need an int8 KV cache")
+        self.kv_group = kv_group
         self.kv_split, self.kv_part = kv_split, 0
         if kv_split > 1:
             groups = kv_groups(cfg.num_heads, cfg.num_kv_heads, par.size)
@@ -144,8 +156,13 @@ class ModelCache:
             v = torch.zeros(shape, dtype=data_dtype, device=device) if spec.values else None
             k_scale = v_scale = None
             if spec.dtype == KV_FORMAT and int8:
-                k_scale = torch.zeros(shape[:-1], dtype=torch.float32, device=device)
-                v_scale = torch.zeros(shape[:-1], dtype=torch.float32, device=device) if spec.values else None
+                if kv_group and spec.head_dim % kv_group:
+                    raise ValueError(f"cache {spec.name}: heads of {spec.head_dim} values do not split into groups of "
+                                     f"{kv_group}")
+                sshape, sdtype = ((shape[:-1] + (spec.head_dim // kv_group,), torch.bfloat16) if kv_group
+                                  else (shape[:-1], torch.float32))
+                k_scale = torch.zeros(sshape, dtype=sdtype, device=device)
+                v_scale = torch.zeros(sshape, dtype=sdtype, device=device) if spec.values else None
             index = {layer: i for i, layer in enumerate(owners)}
             index.update({reader: index[owner] for reader, owner in readers.items()})
             group = KVGroup(spec, k, v, k_scale, v_scale, index)

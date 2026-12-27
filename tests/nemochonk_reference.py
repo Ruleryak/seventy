@@ -10,8 +10,8 @@ indexer.py, sparse_mqa.py, moe.py, mlp.py, wide_residual.py, mtp.py and model.py
 vllm/third_party/flash_linear_attention/ops/fused_recurrent.py (flash-linear-attention, MIT); the block structure
 also from llama.cpp (MIT), src/models/nemochonk.cpp.
 
-Numerics: FP32 for all activations, states and caches. The FP8 layers use the FP8 E4M3 values that the reference
-serves (round of w / qscale, clamp to 448), or the BF16 master weights with fp8_weights=False. The MXFP4 experts are
+Numerics: FP32 for all activations, states and caches. The FP8 layers use the BF16 master weights, or with
+fp8_weights the FP8 E4M3 values that the reference serves (round of w / qscale, clamp to 448). The MXFP4 experts are
 exact. Options emulate the FP8 indexer and the FP8 K/V cache of the reference (off by default).
 """
 
@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import struct
 from dataclasses import dataclass, field
@@ -95,6 +96,38 @@ class Shards:
         return torch.frombuffer(raw, dtype=dtype).reshape(shape)
 
 
+class GGUFShards:
+    """The Shards lookup over a nemochonk GGUF folder (seventy.gguf_nemochonk.NemoChonkGGUF): every tensor under its
+    checkpoint name as its dequantized FP32 values; the routed experts of any GGUF type through expert_values."""
+
+    def __init__(self, folder: Path):
+        from seventy.gguf_nemochonk import NemoChonkGGUF
+
+        self.ckpt = NemoChonkGGUF(folder)
+
+    def __contains__(self, name: str) -> bool:
+        return name in self.ckpt.names_map
+
+    def names(self) -> list[str]:
+        """All tensor names but the experts'."""
+        return list(self.ckpt.names_map)
+
+    def get(self, name: str) -> torch.Tensor:
+        """The FP32 tensor (rows of the embedding table and the output head on the CPU)."""
+        return self.ckpt.tensor(name).float()
+
+    def expert_values(self, prefix: str, expert: int, proj: str) -> torch.Tensor:
+        """FP32 weight of routed expert expert of proj ("w1" or "w2") under prefix ("layers.5.")."""
+        from seventy.gguf import dequantize
+
+        rows, kind, k = self.ckpt.gguf_experts(prefix.rstrip("."), proj, expert, expert + 1)
+        return torch.from_numpy(dequantize(rows[0], kind).reshape(rows.shape[1], k)).float()
+
+    def embed(self, tokens: list[int]) -> torch.Tensor:
+        """Rows of the embedding table in FP32."""
+        return torch.stack([self.ckpt.rows("tok_embeddings.weight", t, t + 1)[0].float().cpu() for t in tokens])
+
+
 def fp8_e4m3_values(weight: torch.Tensor, qscale: torch.Tensor) -> torch.Tensor:
     """FP32 weight of a block-scaled FP8 layer as the reference serves it: fp8_e4m3(clamp(w / s, 448)) * s, with one
     scale per row and block of in / qscale.shape[1] inputs."""
@@ -146,9 +179,10 @@ def clamped_relu2(x: torch.Tensor, clamp: float) -> torch.Tensor:
 
 @dataclass
 class Options:
-    """Numerics of a reference run. The defaults give the exact FP32 math of the served weights."""
+    """Numerics of a reference run. The defaults give the exact FP32 math of the weights that the engine serves: the
+    BF16 masters of the FP8 layers, or their FP8 serving form when SEVENTY_NANO_FP8=1 (seventy's --nano-fp8)."""
 
-    fp8_weights: bool = True
+    fp8_weights: bool = field(default_factory=lambda: os.environ.get("SEVENTY_NANO_FP8", "0") == "1")
     fp8_indexer: bool = False
     fp8_kv: bool = False
     threads: int = 16
@@ -174,7 +208,7 @@ class NemoChonkReference:
         self.folder = Path(folder)
         self.options = options or Options()
         self.params = json.loads((self.folder / "params.json").read_text())
-        self.shards = Shards(self.folder)
+        self.shards = GGUFShards(self.folder) if any(self.folder.glob("*.gguf")) else Shards(self.folder)
         self.blocks = parse_blocks(self.params["hybrid_layer_pattern"])
         if blocks is not None:
             self.blocks = self.blocks[:blocks]
@@ -314,10 +348,13 @@ class NemoChonkReference:
         mixed = torch.zeros_like(latent)
         for expert in chosen.unique().tolist():
             token_rows, slots = (chosen == expert).nonzero(as_tuple=True)
-            up = mxfp4_values(self.shards.get(prefix + f"experts.{expert}.w1.weight"),
-                              self.shards.get(prefix + f"experts.{expert}.w1.weight_scale"))
-            down = mxfp4_values(self.shards.get(prefix + f"experts.{expert}.w2.weight"),
-                                self.shards.get(prefix + f"experts.{expert}.w2.weight_scale"))
+            if isinstance(self.shards, GGUFShards):
+                up, down = (self.shards.expert_values(prefix, expert, proj) for proj in ("w1", "w2"))
+            else:
+                up = mxfp4_values(self.shards.get(prefix + f"experts.{expert}.w1.weight"),
+                                  self.shards.get(prefix + f"experts.{expert}.w1.weight_scale"))
+                down = mxfp4_values(self.shards.get(prefix + f"experts.{expert}.w2.weight"),
+                                    self.shards.get(prefix + f"experts.{expert}.w2.weight_scale"))
             hidden = clamped_relu2(latent[token_rows] @ up.T, self.clamp)
             mixed.index_add_(0, token_rows, weights[token_rows, slots, None] * (hidden @ down.T))
         if trace:
@@ -387,6 +424,8 @@ class NemoChonkReference:
 
     def embed(self, tokens: list[int]) -> torch.Tensor:
         """Rows of tok_embeddings in FP32."""
+        if isinstance(self.shards, GGUFShards):
+            return self.shards.embed(tokens)
         name = "tok_embeddings.weight"
         if name not in self.shards:
             name = "mm_embeddings.tok_embeddings.weight"

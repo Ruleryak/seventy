@@ -47,12 +47,14 @@ class _AliasHandle:
 
 
 class Checkpoint:
-    """Lazy access to the tensors of a checkpoint folder. Only the requested tensors or slices are read. A folder
-    with GGUF files (and no safetensors) opens as a gguf.GGUFCheckpoint, which has the same reading methods."""
+    """Lazy access to the tensors of a checkpoint folder. Only the requested tensors or slices are read. A GGUF folder
+    (config.is_gguf_folder) opens as a gguf.GGUFCheckpoint, which has the same reading methods."""
 
     def __new__(cls, path: str | Path):
+        from .config import is_gguf_folder
+
         p = Path(path)
-        if p.is_dir() and any(p.glob("*.gguf")) and not any(p.glob("*.safetensors")):
+        if is_gguf_folder(p):
             from .gguf import open_checkpoint
 
             return open_checkpoint(p)
@@ -78,6 +80,7 @@ class Checkpoint:
                                     f"in {self.path}")
         self._handles: dict[Path, object] = {}
         self._aliases: dict[str, str] = {}
+        self._headers: dict[Path, tuple[int, dict]] = {}
 
     def add_alias(self, alias: str, name: str) -> None:
         """Make tensor `name` readable as `alias` too (for example a weight stored without the ".weight" suffix that
@@ -112,6 +115,19 @@ class Checkpoint:
 
     def shape(self, name: str) -> tuple[int, ...]:
         return tuple(self._handle(name).get_slice(name).get_shape())
+
+    def tensor_span(self, name: str) -> tuple[str, int, int]:
+        """(file path, byte offset in the file, bytes) of a tensor's data, from the safetensors header of its file:
+        where the expert disk tier reads an expert (seventy.model.expert_disk)."""
+        real = self._aliases.get(name, name)
+        file = self._files[name]
+        if file not in self._headers:
+            with open(file, "rb") as f:
+                size = int.from_bytes(f.read(8), "little")
+                self._headers[file] = (8 + size, json.loads(f.read(size)))
+        start, meta = self._headers[file]
+        a, z = meta[real]["data_offsets"]
+        return str(file), start + a, z - a
 
     def tensor(self, name: str) -> torch.Tensor:
         return self._handle(name).get_tensor(name)
@@ -148,6 +164,12 @@ class Checkpoint:
 
     def is_nvfp4(self, module: str) -> bool:
         return self.kind(module) in ("nvfp4", "modelopt-nvfp4")
+
+    def has_masters(self, module: str) -> bool:
+        """Whether an "mxfp8" module holds 16-bit master weights with a power-of-two FP8 scale per 32 columns
+        (qscale_weight, Mistral's format), not FP8 values: linear_part gives the masters (exact), mxfp8_blocks the FP8
+        values that Mistral's reference serves (rounded from the masters: lossy)."""
+        return f"{module}.qscale_weight" in self._files and f"{module}.weight_scale" not in self._files
 
     def out_rows(self, module: str) -> int:
         """Rows (output features) of a linear module's weight, in any format."""
@@ -246,12 +268,13 @@ class Checkpoint:
     def linear_part(self, module: str, rows: tuple[int, int] | None = None,
                     cols: tuple[int, int] | None = None) -> torch.Tensor:
         """Rows and columns [start, stop) of a linear module's weight that is not NVFP4: dense as stored, or FP8,
-        block-scaled FP8 and MXFP8 dequantized to FP32 (exact: E4M3 values times their scales)."""
+        block-scaled FP8 and MXFP8 dequantized to FP32 (exact: E4M3 values times their scales). A module with master
+        weights (has_masters) gives the masters as stored (not their FP8 serving form)."""
         kind = self.kind(module)
-        if kind == "mxfp8":
+        if kind == "mxfp8" and not self.has_masters(module):
             return self._mxfp8_values(module, rows, cols)
         weight = self.dense_part(f"{module}.weight", rows=rows, cols=cols)
-        if kind == "dense":
+        if kind == "dense" or kind == "mxfp8":
             return weight
         values = weight.float()
         if kind == "fp8-block":

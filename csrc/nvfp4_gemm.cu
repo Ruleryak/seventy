@@ -620,7 +620,8 @@ __global__ void __launch_bounds__(256) nvfp4_gemm_dequantize_kernel(half *out, c
  * of each expert's wpk and wsc, which may point into mapped host memory for experts kept off the GPU). blockIdx.y is a
  * slot (at most MT * 8 pairs of one expert); blockIdx.x takes W adjacent 32-column tiles; the whole k range runs in one
  * block, with the structure of nvfp4_gemm_kernel (the slot's activation rows, gathered through the order, staged per
- * 64-k step in shared memory, double buffered). Output: FP16, or with pair_weight FP32 times pair_weight[pair].
+ * 64-k step in shared memory, double buffered). Output: FP16, or with pair_weight FP32 times pair_weight[pair]. A
+ * slot without pairs ends at once.
  */
 template <int MT, int W>
 __device__ __forceinline__ void load_rows(uint4 (&r)[Stage<MT, W>::kLoads], const half *x, const int *xrow, int m,
@@ -669,6 +670,7 @@ __global__ void __launch_bounds__(W * 32) moe_mma_kernel(void *out, const half *
   const int slot = blockIdx.y;
   if (slot >= *num_slots) return;
   const int e = slot_expert[slot], start = slot_start[slot], m = min(slot_count[slot], kRows);
+  if (m <= 0) return;
   for (int r = threadIdx.x; r < kRows; r += blockDim.x) {
     const int p = r < m ? order[start + r] : 0;
     pair_of[r] = p;
@@ -1045,6 +1047,59 @@ void moe_mma_launch(void *out, const half *xh, int row_div, const uint4 *wp, con
 
 }  // namespace
 }  // namespace seventy
+
+namespace seventy {
+namespace {
+/*
+ * The row-invariant launch of MT m-tiles: 8 ranges of k, `share` column tiles per block (1, 2 or 4), the largest one
+ * up to share whose shared memory fits in 96 KB (share 4 up to 3 m-tiles, share 2 up to 5; the same bits for each).
+ */
+template <int MT>
+void launch_rows(half *out, const half *x, const uint4 *wpk, const uint32_t *wsc, const float *alpha, int m, int n,
+                 int k, int n_tiles, int share, cudaStream_t stream) {
+  if constexpr (MT >= 2 && MT <= 3) {
+    if (share == 4) return launch_wkc_w<MT, 32, 4>(out, x, wpk, wsc, alpha, m, n, k, n_tiles, stream);
+  }
+  if constexpr (MT >= 2 && MT <= 5) {
+    if (share >= 2) return launch_wkc_w<MT, 16, 2>(out, x, wpk, wsc, alpha, m, n, k, n_tiles, stream);
+  }
+  launch_wk_w<MT, 8>(out, x, wpk, wsc, alpha, m, n, k, n_tiles, stream);
+}
+}  // namespace
+}  // namespace seventy
+
+/*
+ * seventy_nvfp4_gemm in the row-invariant mode: 8 contiguous ranges of k, added in range order, for every batch of up
+ * to 64 rows and every k: nvfp4_gemm_wk with 8 warps (share 1), or nvfp4_gemm_wkc with 8 k-groups of share warps that
+ * take share adjacent column tiles (share 2 or 4 from 9 rows on, where the shared memory allows: launch_rows). The
+ * m-tiles of 8 rows do not share sums and the kernels add the same products in the same order, so a row gets the same
+ * bits in a call of any number of rows (the default launches take other warps, k-groups or kernels by batch).
+ */
+SEVENTY_API int seventy_nvfp4_gemm_rows(void *out, const void *x, const void *wpk, const void *wsc, const float *alpha,
+                                        int m, int n, int n_padded, int k, int share, cudaStream_t stream) {
+  using namespace seventy;
+  if (out == nullptr || x == nullptr || wpk == nullptr || wsc == nullptr || alpha == nullptr)
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  if (m <= 0 || m > 64 || n <= 0 || n_padded < n || n_padded % 32 || k <= 0 || k % kStepK ||
+      (share != 1 && share != 2 && share != 4))
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  auto *o = static_cast<half *>(out);
+  const auto *xh = static_cast<const half *>(x);
+  const auto *wp = static_cast<const uint4 *>(wpk);
+  const auto *sp = static_cast<const uint32_t *>(wsc);
+  const int n_tiles = n_padded / 32;
+  switch ((m + 7) / 8) {
+    case 1: launch_rows<1>(o, xh, wp, sp, alpha, m, n, k, n_tiles, share, stream); break;
+    case 2: launch_rows<2>(o, xh, wp, sp, alpha, m, n, k, n_tiles, share, stream); break;
+    case 3: launch_rows<3>(o, xh, wp, sp, alpha, m, n, k, n_tiles, share, stream); break;
+    case 4: launch_rows<4>(o, xh, wp, sp, alpha, m, n, k, n_tiles, share, stream); break;
+    case 5: launch_rows<5>(o, xh, wp, sp, alpha, m, n, k, n_tiles, share, stream); break;
+    case 6: launch_rows<6>(o, xh, wp, sp, alpha, m, n, k, n_tiles, share, stream); break;
+    case 7: launch_rows<7>(o, xh, wp, sp, alpha, m, n, k, n_tiles, share, stream); break;
+    default: launch_rows<8>(o, xh, wp, sp, alpha, m, n, k, n_tiles, share, stream); break;
+  }
+  return launch_status();
+}
 
 SEVENTY_API int seventy_moe_mma_act(void *out, const void *x, int row_div, const void *wpk, const void *wsc,
                                     const float *alpha, const void *wpk_ptrs, const void *wsc_ptrs, int64_t w_stride,

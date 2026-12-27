@@ -142,7 +142,9 @@ def test_host_tier_size_splits_the_memory_over_ranks_slots_and_blocks(monkeypatc
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
-def test_model_cache_moves_blocks_and_slots_to_the_host_and_back(device):
+@pytest.mark.parametrize("kv_group", [0, 32])
+def test_model_cache_moves_blocks_and_slots_to_the_host_and_back(device, kv_group):
+    """Spilled and fetched blocks and slots come back bit for bit, also with the BF16 group scales of int8g32."""
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("no GPU")
     from seventy.config import parse_config
@@ -158,7 +160,7 @@ def test_model_cache_moves_blocks_and_slots_to_the_host_and_back(device):
          "vocab_size": 1000, "dtype": "bfloat16", "tie_word_embeddings": False}
     cfg = parse_config({"architectures": ["Qwen3_5ForCausalLM"], "text_config": t}).text
     cache = ModelCache(cfg, num_blocks=12, block_size=BS, num_slots=3, dtype=torch.float16, device=device,
-                       kv_dtype=torch.int8 if device == "cuda" else torch.float16)
+                       kv_dtype=torch.int8 if device == "cuda" or kv_group else torch.float16, kv_group=kv_group)
     g = torch.Generator(device="cpu").manual_seed(3)
     for t, _ in cache.block_tensors() + cache.slot_tensors():
         t.copy_((torch.randn(t.shape, generator=g) * 50).to(t.dtype))

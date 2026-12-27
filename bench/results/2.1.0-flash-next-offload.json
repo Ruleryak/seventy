@@ -1,0 +1,48 @@
+{
+  "format": 1,
+  "method": 4,
+  "token_count": "exact: the server's usage counts in every stream chunk (stream_options continuous_usage_stats)",
+  "release": "2.1.0",
+  "key": "flash-next-offload",
+  "name": "2.1.0",
+  "note": "Qwen3.8 Flash-Next NVFP4, MTP drafter, 25% of the experts in host memory",
+  "commit": "75e147a",
+  "date": "2026-12-27T01:02Z",
+  "setup": {
+    "gpus": "4 x Tesla V100-SXM2-32GB",
+    "power_limit": "250 W",
+    "tensor_parallel": 4,
+    "server_version": "2.1.0",
+    "model": "Qwen3.8-Flash-Next-FP4-Local",
+    "drafter": "mtp",
+    "kv_cache": "int8g32",
+    "thinking": true,
+    "output_tokens": 1024,
+    "sampling": {
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 20
+    },
+    "prompt": "Python standard library source code"
+  },
+  "decode": [
+    {"context": 2000, "streams": 1, "per_stream": [119.5, 101.9, 117.1, 105.5], "total": [119.5, 101.9, 117.1, 105.5], "ttft_cached": [0.088, 0.064, 0.072, 0.07], "texts": ["db4bd01534df0b63", "c5143dc0e771f5a3", "3ff6025eb29484ee", "bc5592b505e76772"], "steps": [{"plain": 11, "verify": 387, "drafted": 1552, "accepted": 623, "preempted": 0}, {"plain": 6, "verify": 474, "drafted": 1900, "accepted": 537, "preempted": 0}, {"plain": 0, "verify": 408, "drafted": 1636, "accepted": 615, "preempted": 0}, {"plain": 3, "verify": 449, "drafted": 1800, "accepted": 568, "preempted": 0}]},
+    {"context": 2000, "streams": 4, "per_stream": [66.6, 57.2, 64.3, 62.9], "total": [254.9, 227.5, 257.0, 250.0], "ttft_cached": [0.118, 0.106, 0.134, 0.12], "texts": ["afc26c8e19bcec14", "2276c90da5d6ecbd", "a8251d735425078c", "879c9abc31afd622"], "steps": [{"plain": 118, "verify": 1647, "drafted": 6604, "accepted": 2274, "preempted": 0}, {"plain": 835, "verify": 1559, "drafted": 6252, "accepted": 1607, "preempted": 0}, {"plain": 71, "verify": 1657, "drafted": 6644, "accepted": 2321, "preempted": 0}, {"plain": 47, "verify": 1702, "drafted": 6824, "accepted": 2296, "preempted": 0}]},
+    {"context": 2000, "streams": 8, "per_stream": [43.7, 41.6, 45.8, 43.9], "total": [341.1, 331.5, 359.2, 348.8], "ttft_cached": [0.12, 0.148, 0.127, 0.143], "texts": ["e411bef9706b559a", "3fff130c25964471", "e4c2ad1a3ab1ef31", "ff94d3876256fc84"], "steps": [{"plain": 318, "verify": 3397, "drafted": 10520, "accepted": 4330, "preempted": 0}, {"plain": 2167, "verify": 2890, "drafted": 8733, "accepted": 2952, "preempted": 0}, {"plain": 465, "verify": 3103, "drafted": 9487, "accepted": 4521, "preempted": 0}, {"plain": 493, "verify": 3386, "drafted": 10371, "accepted": 4175, "preempted": 0}]},
+    {"context": 32000, "streams": 1, "per_stream": [113.9, 103.1, 115.9, 110.7], "total": [113.9, 103.1, 115.9, 110.7], "ttft_cached": [0.079, 0.079, 0.073, 0.073], "texts": ["78322afc310070b2", "836028a567813f8a", "ca0d50ce93a7c988", "6135b4b74d482835"], "steps": [{"plain": 0, "verify": 414, "drafted": 1660, "accepted": 609, "preempted": 0}, {"plain": 0, "verify": 475, "drafted": 1904, "accepted": 548, "preempted": 0}, {"plain": 0, "verify": 411, "drafted": 1648, "accepted": 612, "preempted": 0}, {"plain": 0, "verify": 434, "drafted": 1740, "accepted": 589, "preempted": 0}]},
+    {"context": 32000, "streams": 4, "per_stream": [64.7, 61.2, 67.3, 63.0], "total": [249.2, 242.3, 264.1, 250.6], "ttft_cached": [0.176, 0.185, 0.153, 0.162], "texts": ["7f3400801e711c39", "e1b5f996f77f1c0e", "1561a99459e7cafe", "3b7ed93951f0a47e"], "steps": [{"plain": 48, "verify": 1557, "drafted": 6244, "accepted": 2439, "preempted": 0}, {"plain": 655, "verify": 1535, "drafted": 6156, "accepted": 1835, "preempted": 0}, {"plain": 91, "verify": 1574, "drafted": 6312, "accepted": 2372, "preempted": 0}, {"plain": 104, "verify": 1656, "drafted": 6640, "accepted": 2284, "preempted": 0}]},
+    {"context": 32000, "streams": 8, "per_stream": [46.3, 46.5, 48.1, 47.2], "total": [365.1, 370.2, 383.4, 377.5], "ttft_cached": [0.202, 0.242, 0.2, 0.206], "texts": ["adaf57948b0f128a", "ae37b6246dc157c8", "2021d79d247160d8", "b785f038116d6e64"], "steps": [{"plain": 408, "verify": 3381, "drafted": 10460, "accepted": 4336, "preempted": 0}, {"plain": 1334, "verify": 3226, "drafted": 9809, "accepted": 3482, "preempted": 0}, {"plain": 366, "verify": 3325, "drafted": 10242, "accepted": 4364, "preempted": 0}, {"plain": 360, "verify": 3442, "drafted": 10418, "accepted": 4254, "preempted": 0}]},
+    {"context": 100000, "streams": 1, "per_stream": [119.2, 101.4, 107.7, 98.6], "total": [119.2, 101.4, 107.7, 98.6], "ttft_cached": [0.114, 0.154, 0.121, 0.112], "texts": ["21ca2bca9474485f", "8e01508b5249247d", "25178dc037d2ff06", "b6ef3ffd471c32ec"], "steps": [{"plain": 2, "verify": 374, "drafted": 1500, "accepted": 645, "preempted": 0}, {"plain": 0, "verify": 468, "drafted": 1876, "accepted": 555, "preempted": 0}, {"plain": 0, "verify": 432, "drafted": 1732, "accepted": 591, "preempted": 0}, {"plain": 3, "verify": 468, "drafted": 1876, "accepted": 549, "preempted": 0}]},
+    {"context": 100000, "streams": 4, "per_stream": [63.0, 59.1, 62.2, 61.2], "total": [243.9, 235.7, 248.8, 243.2], "ttft_cached": [0.219, 0.312, 0.222, 0.193], "texts": ["1950e57ad1bc3bbe", "014465e27ad300f9", "398b96d8d1c5b850", "d071db007c49c2d8"], "steps": [{"plain": 85, "verify": 1708, "drafted": 6848, "accepted": 2242, "preempted": 0}, {"plain": 352, "verify": 1718, "drafted": 6888, "accepted": 1947, "preempted": 0}, {"plain": 144, "verify": 1665, "drafted": 6676, "accepted": 2231, "preempted": 0}, {"plain": 344, "verify": 1550, "drafted": 6216, "accepted": 2134, "preempted": 0}]},
+    {"context": 100000, "streams": 8, "per_stream": [45.3, 46.7, 46.8, 46.3], "total": [359.3, 372.5, 369.1, 370.0], "ttft_cached": [0.366, 0.401, 0.315, 0.329], "texts": ["903c5a3062c3ec03", "7283079c266234b0", "d77e778719ddf3ed", "76e06b4c02b4cbfc"], "steps": [{"plain": 236, "verify": 3657, "drafted": 11155, "accepted": 4146, "preempted": 0}, {"plain": 374, "verify": 3725, "drafted": 11332, "accepted": 3947, "preempted": 0}, {"plain": 106, "verify": 3280, "drafted": 10182, "accepted": 4686, "preempted": 0}, {"plain": 203, "verify": 3527, "drafted": 10686, "accepted": 4349, "preempted": 0}]},
+    {"context": 256000, "streams": 1, "per_stream": [109.0, 86.0, 110.1, 90.8], "total": [109.0, 86.0, 110.1, 90.8], "ttft_cached": [0.154, 0.148, 0.152, 0.141], "texts": ["155206aa9f7142fb", "3ecf94c087b243a8", "a60d48a62b25accf", "0b756af639d1f791"], "steps": [{"plain": 3, "verify": 365, "drafted": 1464, "accepted": 652, "preempted": 0}, {"plain": 6, "verify": 491, "drafted": 1968, "accepted": 520, "preempted": 0}, {"plain": 1, "verify": 381, "drafted": 1528, "accepted": 640, "preempted": 0}, {"plain": 1, "verify": 439, "drafted": 1760, "accepted": 582, "preempted": 0}]},
+    {"context": 256000, "streams": 4, "per_stream": [63.0, 58.8, 60.7, 55.0], "total": [248.6, 229.6, 234.4, 218.3], "ttft_cached": [0.337, 0.325, 0.364, 0.318], "texts": ["f492c0b5806ad1e5", "fe3022f8c44f4699", "698d24ffba970d60", "2a21569271116adf"], "steps": [{"plain": 39, "verify": 1496, "drafted": 6000, "accepted": 2518, "preempted": 0}, {"plain": 44, "verify": 1718, "drafted": 6888, "accepted": 2286, "preempted": 0}, {"plain": 43, "verify": 1508, "drafted": 6048, "accepted": 2498, "preempted": 0}, {"plain": 204, "verify": 1611, "drafted": 6460, "accepted": 2226, "preempted": 0}]},
+    {"context": 256000, "streams": 8, "per_stream": [44.7, 42.7, 42.0, 39.6], "total": [352.1, 337.5, 327.7, 316.7], "ttft_cached": [0.539, 0.733, 0.636, 0.642], "texts": ["54e6f438e00cb472", "509ef10efb149e21", "fcadc00e744d6b92", "c10e9a900046e196"], "steps": [{"plain": 104, "verify": 3251, "drafted": 10209, "accepted": 4719, "preempted": 0}, {"plain": 155, "verify": 3525, "drafted": 10870, "accepted": 4379, "preempted": 0}, {"plain": 235, "verify": 3218, "drafted": 10039, "accepted": 4590, "preempted": 0}, {"plain": 168, "verify": 3625, "drafted": 11016, "accepted": 4297, "preempted": 0}]}
+  ],
+  "prefill": [
+    {"context": 2000, "tokens_per_s": [2079, 2114, 2117, 2121, 2120, 2123, 2113, 2109]},
+    {"context": 32000, "tokens_per_s": [6258, 6326, 6333, 6316, 6325, 6298, 6294, 6288]},
+    {"context": 100000, "tokens_per_s": [5951, 5944, 5935, 5871, 5914, 5922, 5928, 5929]},
+    {"context": 256000, "tokens_per_s": [4929, 4889, 4895, 4883, 4889, 4908, 4900, 4889]}
+  ]
+}

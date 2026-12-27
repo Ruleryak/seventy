@@ -11,7 +11,8 @@
  *
  * Every accumulator sees the products of moe_mma_kernel in the same order (64-k steps in order; inside a step k-groups
  * 0..7, each as the products of its k 0..3 then k 4..7), and the epilogue is the same: alpha, the activation, the pair
- * weight, one rounding. The outputs are therefore bitwise equal to moe_mma_kernel's.
+ * weight, one rounding. The outputs are therefore bitwise equal to moe_mma_kernel's. A slot without pairs ends at
+ * once.
  */
 
 namespace seventy {
@@ -147,6 +148,7 @@ __global__ void __launch_bounds__(W * 32) moe_mma_wide_kernel(void *out, const h
   const int slot = blockIdx.y;
   if (slot >= *num_slots) return;
   const int e = slot_expert[slot], start = slot_start[slot], m = min(slot_count[slot], kWideRows);
+  if (m <= 0) return;
   for (int r = threadIdx.x; r < kWideRows; r += blockDim.x) {
     const int p = r < m ? order[start + r] : 0;
     pair_of[r] = p;

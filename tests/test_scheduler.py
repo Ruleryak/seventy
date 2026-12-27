@@ -93,6 +93,25 @@ def test_prefix_cache_reuses_finished_sequence():
     assert b.blocks[: n // 16] == shared and all(s.blocks.refs[x] == 2 for x in shared)
 
 
+def test_prompt_logprobs_skip_the_prefix_cache():
+    """A request with prompt_logprobs computes its whole prompt (every row's logits) even when the prefix cache holds
+    its start; the same prompt without them reuses the cache."""
+    s = Scheduler(num_blocks=64, block_size=16, num_slots=4, max_model_len=4096, max_running=2, cache_entries=2)
+    a = Request("a", list(range(40)), SamplingParams(max_tokens=3))
+    s.add(a)
+    finish_all(s)
+    turn2 = a.tokens + [900, 901]
+    b = Request("b", turn2, SamplingParams(max_tokens=1, prompt_logprobs=5))
+    s.add(b)
+    plan = s.schedule()
+    assert b.computed == 0 and [(w.count, w.logits) for w in plan.prefill] == [(len(turn2), "all")]
+    finish_all(s)
+    c = Request("c", turn2, SamplingParams(max_tokens=1))
+    s.add(c)
+    s.schedule()
+    assert c.computed > 0
+
+
 def test_prefix_cache_evicts_before_preempting_and_frees_everything():
     s = Scheduler(num_blocks=8, block_size=16, num_slots=3, max_model_len=4096, max_running=2, cache_entries=1)
     a = Request("a", list(range(60)), SamplingParams(max_tokens=2))
@@ -280,10 +299,10 @@ def test_spec_graph_table_updates_track_appends_and_replacements():
     from seventy.engine.spec_graphs import SpecGraphs
 
     g = SpecGraphs.__new__(SpecGraphs)
-    g.sent, g.slot_tables, g.slot_len = {}, {}, {}
+    g.sent, g.slot_tables, g.slot_len, g.table_version = {}, {}, {}, 0
     g.cache = types.SimpleNamespace(scratch_block=0)
     peer = SpecGraphs.__new__(SpecGraphs)
-    peer.sent, peer.slot_tables, peer.slot_len = {}, {}, {}
+    peer.sent, peer.slot_tables, peer.slot_len, peer.table_version = {}, {}, {}, 0
     peer.cache = g.cache
 
     seqs = {3: ("a", 1, list(range(10, 80))), 5: ("b", 1, list(range(200, 205)))}
@@ -296,7 +315,10 @@ def test_spec_graph_table_updates_track_appends_and_replacements():
             if step % 3 == 0:
                 blocks.append(1000 + step)
         rows = [{"slot": s, "table": b, "table_key": (rid, ep)} for s, (rid, ep, b) in seqs.items()]
-        peer._apply_tables(g._table_updates(rows))
+        before = peer.table_version
+        updates = g._table_updates(rows)
+        peer._apply_tables(updates)
+        assert peer.table_version == before + (1 if updates else 0)
         for s, (_, _, b) in seqs.items():
             assert peer.slot_tables[s][: peer.slot_len[s]].tolist() == b
 
@@ -340,3 +362,323 @@ def test_agent_turns_that_diverge_inside_the_output_keep_their_prompt_snapshots(
                     else:
                         del active[c]
         assert misses == 0, (seed, misses)
+
+
+def test_cache_salt_and_cache_prompt():
+    """vLLM's cache_salt: a request reuses only the prefix-cache entries of requests with the same salt. llama.cpp's
+    cache_prompt false: the request does not start from the cache (its own entry is still stored)."""
+    s = Scheduler(num_blocks=128, block_size=16, num_slots=4, max_model_len=4096, max_running=2, cache_entries=8)
+    a = Request("a", list(range(40)), SamplingParams(max_tokens=3, cache_salt="u1"))
+    s.add(a)
+    finish_all(s)
+    turn2 = a.tokens + [900, 901]
+    for rid, salt, hit in (("b", "", False), ("c", "u2", False), ("d", "u1", True)):
+        r = Request(rid, list(turn2), SamplingParams(max_tokens=2, cache_salt=salt))
+        s.add(r)
+        s.schedule()
+        assert (r.computed > 0) == hit, rid
+        finish_all(s)
+    turn3 = turn2 + [7, 7, 902]
+    r = Request("e", list(turn3), SamplingParams(max_tokens=2, cache_prompt=False))
+    s.add(r)
+    s.schedule()
+    assert r.computed == 0
+    finish_all(s)
+    assert any(list(e.tokens[: len(turn3)]) == turn3 for e in s.cache.entries)
+    r = Request("f", list(turn3) + [903], SamplingParams(max_tokens=2))
+    s.add(r)
+    s.schedule()
+    assert r.computed > len(turn2)
+
+
+def _prefill_chunks(single: bool) -> list[list[tuple[str, int, int]]]:
+    """(request, start, count) of the prefill steps of three prompts that arrive together, budget 100."""
+    s = Scheduler(num_blocks=64, block_size=16, num_slots=4, max_model_len=4096, prefill_budget=100,
+                  single_prefill=single)
+    for name, n in (("a", 30), ("b", 150), ("c", 40)):
+        s.add(Request(name, list(range(n)), SamplingParams(max_tokens=2)))
+    steps = []
+    for _ in range(6):
+        plan = s.schedule()
+        if plan.prefill:
+            steps.append([(w.request.id, w.start, w.count) for w in plan.prefill])
+        run_step(s, plan)
+    return steps
+
+
+def test_single_prefill_takes_one_prompt_per_step_in_its_own_chunks():
+    """With single_prefill (the row-invariant mode) each prefill step holds one request, and its chunks start at
+    multiples of the budget, as when the request is alone; by default the prompts share steps and the budget."""
+    assert _prefill_chunks(False) == [[("a", 0, 30), ("b", 0, 70)], [("b", 70, 80), ("c", 0, 20)], [("c", 20, 20)]]
+    assert _prefill_chunks(True) == [[("a", 0, 30)], [("b", 0, 100)], [("b", 100, 50)], [("c", 0, 40)]]
+
+
+def _bounded_evict(monkeypatch, calls: int = 1000) -> None:
+    """PrefixCache.evict raises after `calls` calls: a loop that never ends fails the test instead of hanging it."""
+    from seventy.engine.scheduler import PrefixCache
+
+    real, count = PrefixCache.evict, [0]
+
+    def evict(self):
+        count[0] += 1
+        assert count[0] <= calls, "evict() called again and again: a loop that does not end"
+        return real(self)
+
+    monkeypatch.setattr(PrefixCache, "evict", evict)
+
+
+def test_a_finish_beside_two_new_snapshots_in_a_full_cache_ends(monkeypatch):
+    """Two prompts reach their prompt snapshots in the same step and fill a cache of two entries; a third request
+    finishes in that step. Its entry cannot evict the new snapshots (PrefixCache.fresh): the step must still end.
+    Inkling 2 Mini with DFlash2 on one GPU (4 streams, 2 saved prompt states) stopped its steps for good this way,
+    with /health answering and the engine at full CPU. Every block and slot comes back at the end."""
+    _bounded_evict(monkeypatch)
+    s = Scheduler(num_blocks=512, block_size=16, num_slots=6, max_model_len=8192, prefill_budget=4096,
+                  max_running=4, cache_entries=2)
+    a = Request("a", list(range(600)), SamplingParams(max_tokens=50))
+    b = Request("b", list(range(1000, 1600)), SamplingParams(max_tokens=50))
+    c = Request("c", list(range(5000, 5010)), SamplingParams(max_tokens=2))
+    for r in (a, b, c):
+        s.add(r)
+    run_step(s, s.schedule())
+    plan = s.schedule()
+    assert sorted(w.request.id for w in plan.decode) == ["a", "b", "c"] and len(s.cache.entries) == 2
+    run_step(s, plan)
+    assert c.status is Status.FINISHED
+    finish_all(s, steps=200)
+    assert not s.has_work()
+    s.cache.clear()
+    assert len(s.blocks.free) == 512 and len(s.slots.free) == 6
+
+
+def test_a_third_snapshot_in_one_pass_waits_for_room(monkeypatch):
+    """Three prompts reach their prompt snapshots in the same pass, with free slots but a cache of two entries:
+    the third snapshot is not made (the two new ones stay), and the pass ends."""
+    _bounded_evict(monkeypatch)
+    s = Scheduler(num_blocks=512, block_size=16, num_slots=6, max_model_len=8192, prefill_budget=4096,
+                  max_running=3, cache_entries=2)
+    reqs = [Request(n, list(range(i * 1000, i * 1000 + 600)), SamplingParams(max_tokens=4))
+            for i, n in enumerate("abc")]
+    for r in reqs:
+        s.add(r)
+    run_step(s, s.schedule())
+    plan = s.schedule()
+    assert len(plan.decode) == 3 and len(s.cache.entries) == 2
+    assert sum(1 for c in plan.copies if c[0] == "slot") == 2
+
+
+def test_prompts_that_fill_the_kv_cache_inside_their_prompts_preempt_the_newest():
+    """a stops at its branch point (an earlier prompt shares its first 700 tokens) and b takes the rest of the
+    budget; then the KV cache holds both partial prompts and neither next chunk fits. Nothing would finish, so
+    nothing would free blocks: the newest (b) is preempted, a goes on, and both finish."""
+    s = Scheduler(num_blocks=230, block_size=16, num_slots=8, max_model_len=8192, prefill_budget=2048,
+                  cache_entries=4)
+    base = list(range(10000, 10700))
+    e = Request("e", base + list(range(20000, 20010)), SamplingParams(max_tokens=1))
+    s.add(e)
+    finish_all(s)
+    a = Request("a", base + list(range(30000, 31800)), SamplingParams(max_tokens=4))
+    b = Request("b", list(range(40000, 42900)), SamplingParams(max_tokens=4))
+    s.add(a)
+    s.add(b)
+    plan = s.schedule()
+    assert [(w.request.id, w.count) for w in plan.prefill] == [("a", 699), ("b", 1349)]
+    run_step(s, plan)
+    plan = s.schedule()
+    assert plan.prefill and b.preemptions == 1
+    run_step(s, plan)
+    finish_all(s, steps=100)
+    assert a.status is Status.FINISHED and b.status is Status.FINISHED
+    assert len(a.output) == 4 and len(b.output) == 4
+
+
+def test_drafts_that_go_past_the_kv_cache_are_dropped():
+    """A sequence whose drafts would need more tokens than the whole KV cache holds verifies no drafts in that step
+    (as at the context limit) instead of preempting itself again and again."""
+    s = Scheduler(num_blocks=4, block_size=16, num_slots=2, max_model_len=4096, prefill_budget=4096)
+    r = Request("a", list(range(60)), SamplingParams(max_tokens=100))
+    s.add(r)
+    run_step(s, s.schedule())
+    r.draft = [1, 2, 3, 4, 5, 6, 7]
+    plan = s.schedule()
+    assert [(w.request.id, w.count) for w in plan.decode] == [("a", 1)] and not r.draft and r.preemptions == 0
+
+
+def test_a_sequence_stops_before_it_outgrows_the_kv_cache():
+    """With a KV cache shorter than the context limit (a small cache warns at the start), a sequence stops with
+    "length" when its next step would need more tokens than the whole cache holds, instead of waiting forever."""
+    from types import SimpleNamespace
+
+    from seventy.engine.engine import Engine
+
+    s = Scheduler(num_blocks=4, block_size=16, num_slots=2, max_model_len=4096)
+    engine = SimpleNamespace(config=SimpleNamespace(max_model_len=4096), scheduler=s, eos=())
+    r = Request("a", list(range(60)), SamplingParams(max_tokens=100))
+    r.output = [7] * 4
+    assert Engine._stop_reason(engine, r, 7) is None
+    r.output.append(7)
+    assert Engine._stop_reason(engine, r, 7) == "length"
+
+
+def _holders(s: Scheduler) -> list[str]:
+    """The running requests whose computed tokens end inside one of their images (the engine keeps its embeddings)."""
+    return [r.id for r in s.running if r.images is not None
+            and any(off < r.computed < off + n for off, n in r.images.spans)]
+
+
+def test_at_most_one_sequence_holds_an_image_across_steps():
+    """The activation reserve counts the images inside a prompt step's chunks, one held from the step before and one
+    held after it (memory.pending_image_bytes). a's chunk ends inside its image (prompt log probabilities: 512 rows
+    a step) and b would end inside its own with the rest of the budget: b's chunk stops before its image instead,
+    in every step, and both prompts finish."""
+    from types import SimpleNamespace
+
+    s = Scheduler(num_blocks=512, block_size=16, num_slots=4, max_model_len=8192, prefill_budget=2048)
+    a = Request("a", list(range(1500)), SamplingParams(max_tokens=2, prompt_logprobs=1))
+    b = Request("b", list(range(5000, 8000)), SamplingParams(max_tokens=2))
+    a.images = SimpleNamespace(spans=[(300, 400)], delta=0)
+    b.images = SimpleNamespace(spans=[(1000, 1000)], delta=0)
+    s.add(a)
+    s.add(b)
+    plan = s.schedule()
+    assert [(w.request.id, w.start, w.count) for w in plan.prefill] == [("a", 0, 512), ("b", 0, 1000)]
+    for _ in range(40):
+        run_step(s, plan)
+        assert len(_holders(s)) <= 1
+        if not s.has_work():
+            break
+        plan = s.schedule()
+    assert a.status is Status.FINISHED and b.status is Status.FINISHED
+
+
+def test_a_plan_names_the_requests_it_preempted():
+    """The engine gives back the image embeddings of preempted requests (Plan.preempted): they start again."""
+    s = Scheduler(num_blocks=6, block_size=16, num_slots=4, max_model_len=4096, prefill_budget=4096)
+    a = Request("a", list(range(40)), SamplingParams(max_tokens=100))
+    b = Request("b", list(range(40)), SamplingParams(max_tokens=100))
+    s.add(a)
+    s.add(b)
+    run_step(s, s.schedule())
+    named = []
+    for _ in range(10):
+        plan = s.schedule()
+        named += [r.id for r in plan.preempted]
+        run_step(s, plan)
+    assert named and set(named) == {"b"} and len(named) == b.preemptions
+
+
+def _image_request(rid: str, lead: int, images: list[tuple[int, int]], tail: int, params: SamplingParams) -> Request:
+    """A request whose prompt holds images of the given (tag, tokens): 9 text tokens, then each image between a start
+    and an end token with 8 text tokens after it, then `tail` text tokens. Its cache key gives each image's tokens a
+    negative tag (as PromptImages.cache_key: the same tag is the same image)."""
+    from types import SimpleNamespace
+
+    ids, key, spans = [], [], []
+    ids += [lead + i for i in range(9)]
+    for j, (tag, n) in enumerate(images):
+        ids.append(900)
+        spans.append((len(ids), n))
+        ids += [901] * n
+        ids += [902] + [lead + 20 + 8 * j + i for i in range(8)]
+    ids += [lead + 90 + i for i in range(tail)]
+    key = list(ids)
+    for (off, n), (tag, _) in zip(spans, images):
+        key[off : off + n] = [tag] * n
+    r = Request(rid, ids, params, images=SimpleNamespace(spans=spans, delta=0), cache_key=key)
+    return r
+
+
+class _ImageLedger:
+    """The engine's image embeddings (Engine._encode_images, _release_images) beside a scheduler: a step encodes each
+    image that its chunks reach and keeps it until the request's computed tokens pass it; an abort, a preemption and
+    a finish give a request's images back. most: the most image tokens held at one step's forward."""
+
+    def __init__(self):
+        self.held: dict[tuple[str, int], int] = {}
+        self.most = 0
+
+    def step(self, s: Scheduler, plan) -> None:
+        for r in plan.preempted:
+            self.drop(r)
+        for w in plan.prefill:
+            r = w.request
+            for i, (off, n) in enumerate(r.images.spans if r.images is not None else []):
+                if off < w.start + w.count and w.start < off + n:
+                    self.held[r.id, i] = n
+        self.most = max(self.most, sum(self.held.values()))
+        run_step(s, plan)
+        for w in plan.prefill:
+            r = w.request
+            for i, (off, n) in enumerate(r.images.spans if r.images is not None else []):
+                if r.status is Status.FINISHED or r.computed >= off + n:
+                    self.held.pop((r.id, i), None)
+
+    def drop(self, r: Request) -> None:
+        for k in [k for k in self.held if k[0] == r.id]:
+            del self.held[k]
+
+
+def test_a_step_holds_no_more_image_tokens_than_the_reserve_counts():
+    """The activation reserve counts a prompt step's image embeddings as prefill_budget + 2 x image_rows tokens
+    (memory.pending_image_bytes). x stops inside its image (an abort) and the same prompt comes again three times,
+    in the step where the holder a's 512-row chunk goes from its first image into its second, beside a text prompt c.
+    A request that resumed inside its image would encode the whole image for its last rows: five images in that step
+    (on Qwen4-35B-A3B NVFP4: 167 MiB above the reserve's activation term). No cache entry ends inside an image, so the
+    step holds at most the counted images, and every request finishes."""
+    budget, n = 2048, 4096
+    s = Scheduler(num_blocks=4096, block_size=16, num_slots=8, max_model_len=32768, prefill_budget=budget,
+                  cache_entries=8)
+    ledger = _ImageLedger()
+
+    def go(plan):
+        ledger.step(s, plan)
+
+    x = _image_request("x", 1000, [(-5, n)], 30, SamplingParams(max_tokens=2))
+    s.add(x)
+    go(s.schedule())
+    go(s.schedule())
+    assert 10 < x.computed < 10 + n
+    s.abort("x")
+    ledger.drop(x)
+    a = _image_request("a", 2000, [(-6, n), (-7, n)], 20, SamplingParams(max_tokens=2, prompt_logprobs=1))
+    s.add(a)
+    while a.computed + 512 <= 10 + n:
+        go(s.schedule())
+    assert a.computed < 10 + n < a.computed + 512
+    again = [_image_request(f"r{i}", 1000, [(-5, n)], 30, SamplingParams(max_tokens=2)) for i in range(3)]
+    for r in again:
+        r.prompt = list(x.prompt)
+        s.add(r)
+    s.add(Request("c", [5] * 2000, SamplingParams(max_tokens=2)))
+    for _ in range(200):
+        if not s.has_work():
+            break
+        go(s.schedule())
+    assert not s.has_work() and ledger.most <= budget + 2 * n, ledger.most
+    for e in s.cache.entries:
+        for r in (x, a, *again):
+            if r.key_tokens[: len(e.tokens)] == e.tokens:
+                assert not any(off < len(e.tokens) < off + k for off, k in r.images.spans), (r.id, len(e.tokens))
+
+
+def test_snapshots_and_preemptions_inside_an_image_keep_no_entry():
+    """A grid snapshot of the row-invariant mode (exact_reuse: the prompt's last grid point, 1,024) inside an image
+    and a preemption inside an image (with the host tier) make no cache entry: the request goes on, or starts again
+    from its prompt."""
+    s = Scheduler(num_blocks=512, block_size=16, num_slots=4, max_model_len=4096, prefill_budget=512,
+                  cache_entries=4, single_prefill=True, exact_reuse=True)
+    r = _image_request("g", 3000, [(-8, 1100)], 300, SamplingParams(max_tokens=1))
+    s.add(r)
+    finish_all(s, steps=20)
+    assert r.status is Status.FINISHED and 10 < 1024 < 1110
+    assert all(not 10 < len(e.tokens) < 1110 for e in s.cache.entries), [len(e.tokens) for e in s.cache.entries]
+    s = Scheduler(num_blocks=512, block_size=16, num_slots=4, max_model_len=4096, prefill_budget=512,
+                  cache_entries=4, host_blocks=512, host_slots=4)
+    p = _image_request("p", 4000, [(-9, 1000)], 300, SamplingParams(max_tokens=1))
+    s.add(p)
+    run_step(s, s.schedule())
+    assert 10 < p.computed < 1010
+    s._preempt(p)
+    assert p.computed == 0 and not s.cache.entries and not s.cache.host.entries
+    finish_all(s, steps=20)
+    assert p.status is Status.FINISHED

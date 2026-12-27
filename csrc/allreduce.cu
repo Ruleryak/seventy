@@ -90,8 +90,8 @@ struct Spin {
  * half, a sender writes its 16-byte packs straight into the receiver's slot, and the receiver spins on its own
  * slots until no half is 0x7f7f, then writes 0x7f7f back. A payload half equal to 0x7f7f is sent as the NaN 0x7e00.
  * There is no separate flag store and no fence, so a call costs one NVLink write latency per phase. This is the
- * protocol of 1Cat-vLLM's sm70_cross_device_reduce_1stage_push (Apache-2.0), as the lab kernel for the fused
- * all-reduce and Gemma RMS norm used it. FP32 data (ar_sum_push_kernel) uses whole 32-bit words: empty is
+ * protocol of 1Cat-vLLM's sm70_cross_device_reduce_1stage_push (Apache-2.0). FP32 data (ar_sum_push_kernel) uses
+ * whole 32-bit words: empty is
  * 0x7f7f7f7f and a payload word equal to it is sent as 0x7f7f7f7e. The push slots have their own region of the
  * buffer (after the flag-protocol data areas), filled with 0x7f by seventy_ar_alloc, and every row block has its own
  * epoch bit (push_epochs, local), so the two halves of the region alternate per row from call to call. Row b of a
@@ -547,8 +547,8 @@ __global__ void __launch_bounds__(kThreads) ar_norm_push_kernel(ArContext ctx, h
 }
 
 /*
- * ar_norm_push_all_kernel: the two-shot all-reduce and norm with the structure of the lab kernel for the fused
- * all-reduce and norm (the critical path holds only the sum): the home rank of row b waits for its world slots,
+ * ar_norm_push_all_kernel: the two-shot all-reduce and norm, with only the sum on the critical path: the home rank
+ * of row b waits for its world slots,
  * adds them in FP32 in rank order, rounds once to FP16 and writes the sum into every other rank's phase-2 area at
  * once; then every rank adds the sum to its residual row, takes the RMS norm and writes both. Same rounding as
  * ar_norm_push_kernel (bitwise the same output), with the residual complete on every rank. Without weight, out is
@@ -1190,23 +1190,93 @@ __global__ void __launch_bounds__(kMaxThreads) ar_nano_streams_kernel(
   if (threadIdx.x == 0) ctx.push_epochs[b] += 1;
 }
 
+/*
+ * ar_gather_kernel: the all-gather of a small tensor (seventy_ar_gather), any bits, on the flag protocol. Block b
+ * moves the bytes [b * kGatherChunk, (b + 1) * kGatherChunk) of each rank's input. The gather area (after the pair
+ * area) holds kGatherBlocks x kMaxRanks flags, then two data areas (epoch parity) of world slots of kGatherSlot
+ * bytes. Block b takes epoch = gather_epochs[b] + 1 (local, the same on every rank), writes its words into slot
+ * `rank` of every peer's data area and into the output, sets flag[b][rank] = epoch in every peer's buffer (release,
+ * after the block barrier) and waits for its own flag[b][p] == epoch of every peer (acquire). Then it copies the
+ * peers' slots into the output. Two data areas are enough: a rank writes epoch e + 2 only after every peer set its
+ * flag of e + 1, which a peer does only after its block of call e has read its data. The input is rows of row_words
+ * words; row r of rank p goes to words [(r * world + p) * row_words, + row_words) of the output (row_words = words:
+ * the ranks' inputs one after the other; less: a gather along the last dimension).
+ */
+constexpr int kGatherBlocks = 16;
+constexpr int kGatherThreads = 256;
+constexpr int64_t kGatherChunk = 4096;
+constexpr int64_t kGatherSlot = kGatherBlocks * kGatherChunk;
+constexpr int64_t kGatherFlagBytes = static_cast<int64_t>(kGatherBlocks) * kMaxRanks * sizeof(uint32_t);
+constexpr int64_t kGatherEpochOffset =
+    kCounterBytes + sizeof(Guard) + kPairUnits * static_cast<int64_t>(sizeof(uint32_t));
+
+__host__ __device__ inline int64_t gather_offset(int world, int64_t slot_bytes) {
+  return pair_offset(world, slot_bytes) + kPairBytes;
+}
+
+__host__ __device__ inline int64_t gather_bytes(int world) { return kGatherFlagBytes + 2 * world * kGatherSlot; }
+
+__device__ __forceinline__ int64_t gather_index(int64_t i, int64_t row_words, int world, int p) {
+  const int64_t r = i / row_words;
+  return (r * world + p) * row_words + (i - r * row_words);
+}
+
+__global__ void __launch_bounds__(kGatherThreads) ar_gather_kernel(ArContext ctx, uint32_t *out, const uint32_t *x,
+                                                                   int64_t words, int64_t row_words) {
+  const int b = blockIdx.x;
+  uint32_t *epochs = reinterpret_cast<uint32_t *>(reinterpret_cast<char *>(ctx.counters) + kGatherEpochOffset);
+  const uint32_t epoch = epochs[b] + 1;
+  const int64_t chunk_words = kGatherChunk / static_cast<int64_t>(sizeof(uint32_t));
+  const int64_t w0 = b * chunk_words;
+  const int64_t n = words - w0 < chunk_words ? words - w0 : chunk_words;
+  const int64_t goff = gather_offset(ctx.world, ctx.slot_bytes);
+  const int64_t area = goff + kGatherFlagBytes + static_cast<int64_t>(epoch & 1u) * ctx.world * kGatherSlot;
+  const int64_t slot_words = kGatherSlot / static_cast<int64_t>(sizeof(uint32_t));
+  for (int64_t i = threadIdx.x; i < n; i += kGatherThreads) {
+    const uint32_t v = x[w0 + i];
+    out[gather_index(w0 + i, row_words, ctx.world, ctx.rank)] = v;
+    for (int p = 0; p < ctx.world; ++p)
+      if (p != ctx.rank)
+        st_vol32(reinterpret_cast<uint32_t *>(ctx.buffers[p] + area) + ctx.rank * slot_words + w0 + i, v);
+  }
+  __syncthreads();
+  const int p = threadIdx.x;
+  if (p < ctx.world && p != ctx.rank) {
+    store_release(reinterpret_cast<uint32_t *>(ctx.buffers[p] + goff) + b * kMaxRanks + ctx.rank, epoch);
+    const uint32_t *flag = reinterpret_cast<const uint32_t *>(ctx.buffers[ctx.rank] + goff) + b * kMaxRanks + p;
+    Spin spin;
+    while (load_acquire(flag) != epoch && spin.more(ctx, 8)) {
+    }
+  }
+  __syncthreads();
+  const uint32_t *mine = reinterpret_cast<const uint32_t *>(ctx.buffers[ctx.rank] + area);
+  for (int q = 0; q < ctx.world; ++q) {
+    if (q == ctx.rank) continue;
+    for (int64_t i = threadIdx.x; i < n; i += kGatherThreads)
+      out[gather_index(w0 + i, row_words, ctx.world, q)] = ld_vol32(mine + q * slot_words + w0 + i);
+  }
+  if (threadIdx.x == 0) epochs[b] = epoch;
+}
+
 }  // namespace
 }  // namespace seventy
 
 SEVENTY_API int64_t seventy_ar_buffer_bytes(int world, int64_t slot_bytes) {
   using namespace seventy;
-  return pair_offset(world, slot_bytes) + kPairBytes;
+  return gather_offset(world, slot_bytes) + gather_bytes(world);
 }
 
 SEVENTY_API int seventy_ar_alloc(int world, int64_t slot_bytes, void **ptr, void *handle) {
   using namespace seventy;
   if (world < 2 || world > kMaxRanks || slot_bytes <= 0 || slot_bytes % 32) return SEVENTY_ERR_INVALID_ARGUMENT;
-  const int64_t bytes = pair_offset(world, slot_bytes) + kPairBytes;
+  const int64_t bytes = gather_offset(world, slot_bytes) + gather_bytes(world);
   cudaError_t e = cudaMalloc(ptr, bytes);
   if (e != cudaSuccess) return static_cast<int>(e);
   const int64_t p1 = push_p1_offset(world, slot_bytes);
   e = cudaMemset(*ptr, 0, p1);
-  if (e == cudaSuccess) e = cudaMemset(static_cast<char *>(*ptr) + p1, 0x7f, bytes - p1);
+  if (e == cudaSuccess) e = cudaMemset(static_cast<char *>(*ptr) + p1, 0x7f, gather_offset(world, slot_bytes) - p1);
+  if (e == cudaSuccess)
+    e = cudaMemset(static_cast<char *>(*ptr) + gather_offset(world, slot_bytes), 0, gather_bytes(world));
   if (e == cudaSuccess) e = cudaDeviceSynchronize();
   if (e != cudaSuccess) return static_cast<int>(e);
   e = cudaIpcGetMemHandle(static_cast<cudaIpcMemHandle_t *>(handle), *ptr);
@@ -1229,10 +1299,13 @@ SEVENTY_API int seventy_ar_context(int rank, int world, void *const *buffers, in
   ctx->world = world;
   ctx->slot_bytes = slot_bytes;
   const int64_t pair_epochs = kPairUnits * static_cast<int64_t>(sizeof(uint32_t));
-  cudaError_t e = cudaMalloc(reinterpret_cast<void **>(&ctx->counters), kCounterBytes + sizeof(Guard) + pair_epochs);
+  const int64_t gather_epochs = kGatherBlocks * static_cast<int64_t>(sizeof(uint32_t));
+  cudaError_t e = cudaMalloc(reinterpret_cast<void **>(&ctx->counters),
+                             kCounterBytes + sizeof(Guard) + pair_epochs + gather_epochs);
   if (e == cudaSuccess) e = cudaMemset(ctx->counters, 0, kCounterBytes);
   if (e == cudaSuccess)
-    e = cudaMemset(reinterpret_cast<char *>(ctx->counters) + kCounterBytes + sizeof(Guard), 0, pair_epochs);
+    e = cudaMemset(reinterpret_cast<char *>(ctx->counters) + kCounterBytes + sizeof(Guard), 0,
+                   pair_epochs + gather_epochs);
   const Guard guard{nullptr, kDefaultTimeoutUnits, 0};
   if (e == cudaSuccess)
     e = cudaMemcpy(reinterpret_cast<char *>(ctx->counters) + kCounterBytes, &guard, sizeof(guard),
@@ -1454,3 +1527,19 @@ SEVENTY_API int seventy_ar_nano_streams_latent(void *ctx_ptr, const void *x, int
                                       norm1, static_cast<half *>(out1), nullptr, nullptr, nullptr, eps, lat, lw, lat_w,
                                       static_cast<half *>(lat_out), lat_eps, stream);
 }
+
+SEVENTY_API int seventy_ar_gather(void *ctx_ptr, void *out, const void *x, int64_t bytes, int64_t row_bytes,
+                                  cudaStream_t stream) {
+  using namespace seventy;
+  auto *ctx = static_cast<ArContext *>(ctx_ptr);
+  if (ctx == nullptr || out == nullptr || x == nullptr || bytes <= 0 || bytes % 4 || bytes > kGatherSlot ||
+      row_bytes <= 0 || row_bytes % 4 || bytes % row_bytes)
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  if (!aligned(x, 4) || !aligned(out, 4)) return SEVENTY_ERR_MISALIGNED;
+  const int blocks = static_cast<int>((bytes + kGatherChunk - 1) / kGatherChunk);
+  ar_gather_kernel<<<blocks, kGatherThreads, 0, stream>>>(*ctx, static_cast<uint32_t *>(out),
+                                                          static_cast<const uint32_t *>(x), bytes / 4, row_bytes / 4);
+  return launch_status();
+}
+
+SEVENTY_API int64_t seventy_ar_gather_max_bytes(void) { return seventy::kGatherSlot; }

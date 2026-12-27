@@ -1,9 +1,13 @@
 #include "common.cuh"
 
 #include <fcntl.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -27,10 +31,21 @@
  *
  * seventy_ple_stage enqueues on the stream: a copy of the step's row ids (int64 [tokens, ids_ld] on the GPU) to
  * ids_host (pinned) when copy_ids, then a host function that writes the row ids[t, h] of head h (h0 <= h < h1) of
- * token t to staging row t * (h1 - h0) + h - h0 (pinned, row_bytes each). A row outside the table gives zeros and
- * counts as a failure (seventy_ple_stager_failed), as does a failed read. The host function makes no CUDA calls, so
+ * token t to staging row t * (h1 - h0) + h - h0 (pinned, row_bytes each). The host function makes no CUDA calls, so
  * the stage can be captured in a CUDA graph: each distinct set of arguments gets one job that lives as long as the
  * stager.
+ *
+ * A row outside the table or a read that fails (an error of the file system, or the end of a truncated file) is a
+ * failure: seventy_ple_stager_error gives its reason (the first failure since the last call), and the caller must
+ * discard the step, because the staging row holds zeros. A stager with seventy_ple_stager_exit_on_failure set writes
+ * the reason to stderr and ends the process with code 70 at the failure, before a kernel reads the staging rows (for
+ * tensor-parallel workers, which have no other way to stop the step on all ranks).
+ *
+ * Mode 1 reads through the mappings, where the kernel reports a failed read with SIGBUS (an error of the file system,
+ * or a file that is now shorter than its mapping). The first mapped stager installs a SIGBUS handler (SA_NODEFER) for
+ * the process: during a row copy of a stage job, the handler jumps back to the job (siglongjmp), which then gives the
+ * failure its reason (the file size tells the two causes apart). A SIGBUS at another place goes to the handler that
+ * was installed before (default: the process ends).
  */
 
 namespace seventy {
@@ -60,8 +75,79 @@ struct PleStager {
   std::vector<PleSegment> segs;
   std::vector<std::unique_ptr<PleJob>> jobs;
   std::map<PleJobKey, PleJob *> index;
-  volatile int failed = 0;
+  std::vector<std::string> paths;
+  std::atomic<int> failed{0};
+  int exit_on_failure = 0;
+  char reason[512] = {0};
 };
+
+void ple_fail(PleStager &s, const char *what, int64_t row, int seg, int err) {
+  if (s.failed.load(std::memory_order_acquire) == 0) {
+    const std::string path = seg >= 0 && seg < static_cast<int>(s.paths.size()) ? s.paths[seg] : std::string();
+    if (seg < 0)
+      std::snprintf(s.reason, sizeof(s.reason), "row %lld of the n-gram table: %s", static_cast<long long>(row), what);
+    else
+      std::snprintf(s.reason, sizeof(s.reason), "row %lld of the n-gram table in %s: %s%s%s",
+                    static_cast<long long>(row), path.empty() ? "its mapping" : path.c_str(), what,
+                    err != 0 ? ": " : "", err != 0 ? std::strerror(err) : "");
+    s.failed.store(1, std::memory_order_release);
+  }
+  if (s.exit_on_failure) {
+    std::fprintf(stderr, "seventy: the n-gram table could not be read: %s; stopping\n", s.reason);
+    std::fflush(stderr);
+    _exit(70);
+  }
+}
+
+thread_local sigjmp_buf *t_ple_copy = nullptr;
+struct sigaction g_ple_prev_bus;
+
+void ple_bus(int sig, siginfo_t *info, void *) {
+  sigjmp_buf *copy = t_ple_copy;
+  if (copy != nullptr) {
+    t_ple_copy = nullptr;
+    siglongjmp(*copy, 1);
+  }
+  sigaction(SIGBUS, &g_ple_prev_bus, nullptr);
+  if (info == nullptr || info->si_code <= 0) raise(sig);
+}
+
+/* Install ple_bus as the SIGBUS handler once, in the first call (the other threads wait for it). A function-local
+   static and not std::call_once: on a glibc of 2.34 or newer, call_once links pthread_once of glibc 2.34, and the
+   library must run with glibc 2.28 (cmake/glibc_check.cmake). */
+void ple_install_bus_handler() {
+  static const bool installed = [] {
+    struct sigaction sa;
+    std::memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = ple_bus;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGBUS, &sa, &g_ple_prev_bus);
+    return true;
+  }();
+  (void)installed;
+}
+
+/* The size in bytes of the file at path, or -1 when it does not open. open and lseek and not stat: on a glibc of 2.33
+   or newer, stat links a symbol of glibc 2.33 (the library must run with glibc 2.28). */
+int64_t ple_file_size(const std::string &path) {
+  const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return -1;
+  const off_t end = lseek(fd, 0, SEEK_END);
+  close(fd);
+  return static_cast<int64_t>(end);
+}
+
+/* The reason of a SIGBUS in the copy of row local of segment g: the end of the file when the file is now shorter than
+   the row's end, else a failed read. */
+const char *ple_bus_reason(const PleStager &s, const PleSegment &g, int64_t local) {
+  const int seg = static_cast<int>(&g - s.segs.data());
+  const int64_t size = seg < static_cast<int>(s.paths.size()) && !s.paths[seg].empty() ? ple_file_size(s.paths[seg])
+                                                                                       : -1;
+  if (size >= 0 && size < g.offset + (local + 1) * s.row_bytes)
+    return "the file ends before the row (it is shorter than its mapping)";
+  return "the read of its mapping failed (an error of the file system or the device)";
+}
 
 const PleSegment *ple_segment(const PleStager &s, int64_t row) {
   size_t lo = 0, hi = s.segs.size();
@@ -101,29 +187,48 @@ void ple_job_run(void *data) {
       madvise(reinterpret_cast<void *>(start), a + s.row_bytes - start, MADV_WILLNEED);
     }
   }
-  for (int64_t i = 0; i < n; ++i) {
+  sigjmp_buf copy;
+  volatile int64_t at = 0;
+  if (s.mode == 1 && sigsetjmp(copy, 0) != 0) {
+    t_ple_copy = nullptr;
+    const int64_t row = row_of(at);
+    const PleSegment *g = ple_segment(s, row);
+    std::memset(job->staging + at * s.row_bytes, 0, s.row_bytes);
+    ple_fail(s, ple_bus_reason(s, *g, row - g->first), row, static_cast<int>(g - s.segs.data()), 0);
+    at = at + 1;
+  }
+  for (int64_t i = at; i < n; ++i) {
     const int64_t row = row_of(i);
     uint8_t *dst = job->staging + i * s.row_bytes;
     const PleSegment *g = ple_segment(s, row);
     if (g == nullptr) {
       std::memset(dst, 0, s.row_bytes);
-      s.failed = 1;
+      ple_fail(s, "outside the table", row, -1, 0);
       continue;
     }
     const int64_t local = row - g->first;
     if (s.mode == 1) {
+      at = i;
+      t_ple_copy = &copy;
       std::memcpy(dst, g->map + local * s.row_bytes, s.row_bytes);
+      t_ple_copy = nullptr;
       continue;
     }
     int64_t done = 0;
+    int err = 0;
     while (done < s.row_bytes) {
       const ssize_t got = pread(g->fd, dst + done, s.row_bytes - done, g->offset + local * s.row_bytes + done);
-      if (got <= 0) break;
+      if (got < 0 && errno == EINTR) continue;
+      if (got <= 0) {
+        err = got < 0 ? errno : 0;
+        break;
+      }
       done += got;
     }
     if (done < s.row_bytes) {
       std::memset(dst + done, 0, s.row_bytes - done);
-      s.failed = 1;
+      ple_fail(s, err != 0 ? "the read failed" : "the file ends before the row", row,
+               static_cast<int>(g - s.segs.data()), err);
     }
   }
   if (s.mode == 2) {
@@ -153,6 +258,7 @@ SEVENTY_API void *seventy_ple_stager_new(int mode, int nseg, const int64_t *firs
                  maps != nullptr ? reinterpret_cast<const uint8_t *>(maps[i]) : nullptr, -1};
     if (mode == 1) {
       if (g.map == nullptr) return nullptr;
+      ple_install_bus_handler();
       const uintptr_t a = reinterpret_cast<uintptr_t>(g.map) & ~static_cast<uintptr_t>(s->page - 1);
       madvise(reinterpret_cast<void *>(a), reinterpret_cast<uintptr_t>(g.map) + g.rows * row_bytes - a,
               MADV_RANDOM);
@@ -165,6 +271,7 @@ SEVENTY_API void *seventy_ple_stager_new(int mode, int nseg, const int64_t *firs
       }
       posix_fadvise(g.fd, 0, 0, POSIX_FADV_RANDOM);
     }
+    s->paths.emplace_back(path != nullptr ? path : "");
     if (path != nullptr) path += std::strlen(path) + 1;
     s->segs.push_back(g);
   }
@@ -204,12 +311,17 @@ SEVENTY_API int seventy_ple_stage(void *stager, const int64_t *ids, int64_t *ids
   return static_cast<int>(cudaLaunchHostFunc(stream, ple_job_run, job));
 }
 
-SEVENTY_API int seventy_ple_stager_failed(void *stager) {
+SEVENTY_API int seventy_ple_stager_error(void *stager, char *reason, int len) {
   auto *s = static_cast<seventy::PleStager *>(stager);
-  if (s == nullptr) return 0;
-  const int f = s->failed;
-  s->failed = 0;
-  return f;
+  if (s == nullptr || s->failed.load(std::memory_order_acquire) == 0) return 0;
+  if (reason != nullptr && len > 0) std::snprintf(reason, static_cast<size_t>(len), "%s", s->reason);
+  s->failed.store(0, std::memory_order_release);
+  return 1;
+}
+
+SEVENTY_API void seventy_ple_stager_exit_on_failure(void *stager, int on) {
+  auto *s = static_cast<seventy::PleStager *>(stager);
+  if (s != nullptr) s->exit_on_failure = on;
 }
 
 SEVENTY_API void seventy_ple_stager_free(void *stager) {

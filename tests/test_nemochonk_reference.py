@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from huggingface_hub.errors import LocalEntryNotFoundError
 
 import nemochonk_reference as ref
 from seventy.checkpoint import Checkpoint
@@ -36,7 +37,7 @@ def checkpoint_path() -> Path | None:
         from huggingface_hub import snapshot_download
 
         path = Path(snapshot_download(REPO, local_files_only=True))
-    except Exception:
+    except LocalEntryNotFoundError:
         return None
     return path if len(list(path.glob("consolidated-*.safetensors"))) == 4 else None
 

@@ -58,7 +58,7 @@ def test_a_graph_of_fewer_rows_takes_the_first_drafts():
     g = SpecGraphs.__new__(SpecGraphs)
     g.block, g.top, g.width, g.device = 8, 4, 3, torch.device("cuda")
     g.cache = types.SimpleNamespace(scratch_slot=99, scratch_block=7)
-    g.buckets, g.rows, g.packed, g.sent = (2,), {2: 5}, {}, {}
+    g.buckets, g.rows, g.packed, g.sent, g.host_copied = (2,), {2: 5}, {}, {}, {}
     fields = {name: shape for name, shape, _, _ in g._fields((2, 5))}
     assert fields["tokens"] == (2, 5) and fields["q"] == (2, 4, 4) and fields["u_residual"] == (2, 5)
     assert fields["u_gumbel"] == (2, 7, 4)
@@ -95,7 +95,7 @@ def test_adaptive_rows_choose_the_most_tokens_per_second():
     g.buckets, g.rows, g.options = (1, 2), {1: 8, 2: 8}, {1: (2, 4, 8), 2: (2, 4, 8)}
     g.costs = {(1, 2): 1.0, (1, 4): 1.5, (1, 8): 3.0, (2, 2): 1.0, (2, 4): 2.0, (2, 8): 4.0}
     g.steps, g.seen, g.yields, g.pending, g.adaptive, g.plain = {}, {}, {}, {}, True, False
-    g.samples, g.mode = {}, {}
+    g.samples, g.mode, g.stale = {}, {}, set()
     sure, unsure = [0.95] * 7, [0.3] + [0.9] * 6
     assert g.choose(1, [np.array(sure)]) == 4
     assert g.choose(1, [np.array(unsure)]) == 2
@@ -118,7 +118,7 @@ def test_adaptive_rows_recheck_the_stalest_plausible_option():
     g.buckets, g.rows, g.options = (1,), {1: 8}, {1: (2, 4, 8)}
     g.costs = {(1, 2): 1.0, (1, 4): 1.5, (1, 8): 30.0}
     g.steps, g.seen, g.yields, g.pending, g.adaptive, g.plain = {}, {}, {}, {}, True, False
-    g.samples, g.mode = {}, {}
+    g.samples, g.mode, g.stale = {}, {}, set()
     conf = [np.array([0.95] * 7)]
     picks = []
     for _ in range(3 * spec_graphs.RECHECK_EVERY):
@@ -151,7 +151,7 @@ def test_plain_steps_turn_speculation_off_where_it_does_not_pay():
     g.options = {b: row_options(b, 8, False, True) for b in g.buckets}
     g.costs = {(1, PLAIN): 0.0153, (1, 1): 0.018, (1, 8): 0.025, (4, PLAIN): 0.0215, (4, 1): 0.026, (4, 8): 0.030}
     g.steps, g.seen, g.yields, g.pending, g.adaptive, g.plain = {}, {}, {}, {}, False, True
-    g.samples, g.mode = {}, {}
+    g.samples, g.mode, g.stale = {}, {}, set()
     assert g.choose(4, [None] * 4, 7) == 8
     g.observe(4, 8, 0.0492, 4 * 1.0)
     assert g.yields[8] == 1.0 and g.choose(4, [None] * 4, 7) == 8
@@ -188,7 +188,7 @@ def test_plain_steps_with_adaptive_rows_compare_the_best_measured_option():
     g.options = {1: row_options(1, 8, True, True)}
     g.costs = {(1, v): c for v, c in ((PLAIN, 6.0), (1, 7.5), (2, 8.6), (3, 9.5), (4, 10.5), (6, 48.0), (8, 57.0))}
     g.steps, g.seen, g.pending, g.adaptive, g.plain, g.mode = {}, {(1, 2): 0, (1, 4): 0}, {}, True, True, {}
-    g.yields, g.samples = {2: 1.2, 4: 2.9}, {2: 100, 4: 100}
+    g.yields, g.samples, g.stale = {2: 1.2, 4: 2.9}, {2: 100, 4: 100}, set()
     unsure = [np.array([0.1] + [0.5] * 6)]
     assert g.choose(1, unsure, 7) == 2
     g.yields[4] = 1.5
@@ -212,3 +212,68 @@ def test_batches_above_the_speculative_buckets_get_plain_graphs(monkeypatch):
     monkeypatch.setenv("SEVENTY_SPEC_PLAIN", "0")
     g = SpecGraphs(model, drafter, cache, torch.device("cpu"), 4, spec_buckets(8), (16, 32))
     assert g.buckets == spec_buckets(8) and g.bucket(12) is None
+
+
+def _choices(monkeypatch, plain: str, adaptive: str, seed: int) -> list[int]:
+    """The options that choose() gives over 300 steps of 1 and 4 sequences of a drafter with confidences, when the
+    step times are random numbers from seed."""
+    import numpy as np
+
+    monkeypatch.setenv("SEVENTY_SPEC_PLAIN", plain)
+    monkeypatch.setenv("SEVENTY_SPEC_ADAPTIVE", adaptive)
+    model = types.SimpleNamespace(vocab_span=(0, 100))
+    drafter = types.SimpleNamespace(cfg=types.SimpleNamespace(block=8, top_k=4, target_layers=(1, 2)), conf_w=1.0)
+    cache = types.SimpleNamespace(penalties=lambda span: None)
+    g = SpecGraphs(model, drafter, cache, torch.device("cpu"), 4, (1, 4))
+    times = np.random.default_rng(seed)
+    g.costs = {key: float(times.uniform(0.01, 0.03)) for key in g.keys()}
+    conf = np.linspace(0.9, 0.3, 7)
+    picks = []
+    for step in range(300):
+        n = 1 if step % 3 else 4
+        v = g.choose(n, [conf] * n, 7)
+        g.observe(n, v, float(times.uniform(0.01, 0.03)), n * 2 if v > 1 else None)
+        picks.append(v)
+    return picks
+
+
+def test_repeatable_step_options_without_plain_steps_and_adaptive_rows(monkeypatch):
+    """Plain steps and adaptive rows choose from measured step times, so two runs of the same requests can take
+    different steps (the same tokens, other drafter counters). With SEVENTY_SPEC_PLAIN=0 and SEVENTY_SPEC_ADAPTIVE=0,
+    the options do not depend on the step times."""
+    from seventy.engine.spec_graphs import PLAIN
+
+    timed = [_choices(monkeypatch, "1", "1", seed) for seed in range(4)]
+    assert any(t != timed[0] for t in timed[1:]) and any(PLAIN in t for t in timed)
+    fixed = [_choices(monkeypatch, "0", "0", seed) for seed in range(4)]
+    assert all(f == fixed[0] for f in fixed) and PLAIN not in fixed[0]
+
+
+def test_a_bucket_in_plain_steps_measures_speculation_again():
+    """A bucket in plain steps runs a speculative step at least every STALE_RECHECK_EVERY steps, even when the average
+    tokens per sequence of the speculative option fell below PLAUSIBLE times the plain steps' rate, and that step
+    weighs at least STALE_WEIGHT in the average. So the bucket turns speculation on again when the
+    text starts to draft well (before, it stayed in plain steps for the life of the process). Step costs of one V100:
+    Inkling 2 Mini with DFlash2 at 4 streams."""
+    from seventy.engine.spec_graphs import PLAIN, row_options, verify_rows
+
+    costs = {(4, PLAIN): 0.0219, (4, 1): 0.0242, (4, 8): 0.0604}
+    g = SpecGraphs.__new__(SpecGraphs)
+    g.block, g.buckets = 8, (4,)
+    g.rows, g.options = {4: verify_rows(4, 8)}, {4: row_options(4, 8, False, True)}
+    g.costs = dict(costs)
+    g.steps, g.seen, g.yields, g.pending, g.adaptive, g.plain = {}, {}, {}, {}, False, True
+    g.samples, g.mode, g.stale = {}, {}, set()
+
+    def run(steps: int, tokens_per_verify: int) -> int:
+        drafts, plain = 7, 0
+        for _ in range(steps):
+            v = g.choose(4, [None] * 4, drafts)
+            g.observe(4, v, costs[(4, v)], tokens_per_verify if v > 1 else 4)
+            plain += v == PLAIN
+            drafts = 0 if v == PLAIN else 7
+        return plain
+
+    assert run(300, 5) > 270
+    assert g.yields[8] < 0.7 * 0.0604 / 0.0219
+    assert run(600, 18) < 200

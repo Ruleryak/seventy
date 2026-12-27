@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import math
 import os
 
 import torch
 
+from .. import fallbacks
 from ..nvfp4 import GemmWeight, Nvfp4Weight
 from ._lib import check, lib
 
@@ -94,12 +96,35 @@ def nvfp4_gemm_config(w: GemmWeight, m: int, device: torch.device) -> tuple[int,
     return max(1, min(splits, max(1, ksteps // (4 if small else 8)))), warps
 
 
+NVFP4_ROWS_SHARE = 2
+"""Column tiles per block of the row-invariant NVFP4 GEMM (nvfp4_gemm_rows) from 9 rows on for weights of at least 200
+column tiles (1, 2 or 4; the same bits for each)."""
+
+
+def nvfp4_gemm_rows(x: torch.Tensor, w: GemmWeight, out: torch.Tensor | None = None, share: int | None = None
+                    ) -> torch.Tensor:
+    """nvfp4_gemm in the row-invariant mode (seventy_nvfp4_gemm_rows): FP16 x [m <= 64, k] times the weight, each row
+    with the bits it gets alone. share: column tiles per block (default NVFP4_ROWS_SHARE from 9 rows on for weights of
+    at least 200 column tiles, else 1)."""
+    _expect(x, "x", torch.float16)
+    m, k = x.shape
+    if share is None:
+        share = NVFP4_ROWS_SHARE if m > 8 and w.n_padded // 32 >= 200 else 1
+    out = torch.empty(m, w.n, dtype=torch.float16, device=x.device) if out is None else out
+    check("nvfp4_gemm_rows", lib().seventy_nvfp4_gemm_rows(
+        out.data_ptr(), x.data_ptr(), w.wpk.data_ptr(), w.wsc.data_ptr(), w.alpha.data_ptr(), m, w.n, w.n_padded, k,
+        share, _stream(x)))
+    return out
+
+
 def nvfp4_gemm(x: torch.Tensor, w: GemmWeight, splits: int | None = None, warps: int | None = None,
                out: torch.Tensor | None = None, workspace: torch.Tensor | None = None) -> torch.Tensor:
     _expect(x, "x", torch.float16)
     m, k = x.shape
     if k != w.k:
         raise ValueError(f"x has k = {k}, the weight has k = {w.k}")
+    if ROW_INVARIANT and 0 < m <= 64 and splits is None and warps is None:
+        return nvfp4_gemm_rows(x, w, out)
     auto_splits, auto_warps = nvfp4_gemm_config(w, m, x.device)
     splits = auto_splits if splits is None else splits
     warps = auto_warps if warps is None else warps
@@ -186,10 +211,12 @@ def gdn_recurrent(
     commit_lens: torch.Tensor | None = None,
     sigmoid_gate: bool = False,
     tiled: int = 0,
+    split: int = 0,
 ) -> torch.Tensor | None:
     """Fused Gated DeltaNet decode/verify step; see seventy_gdn_recurrent in csrc/seventy.h. With commit_lens, the
     commit pass of speculative decoding: no outputs, the state takes the first commit_lens[b] rows. tiled > 0: value
-    head h goes out at (h % tiled) * (hv / tiled) + h / tiled (a GGUF output projection kept in its blocks)."""
+    head h goes out at (h % tiled) * (hv / tiled) + h / tiled (a GGUF output projection kept in its blocks). split:
+    value columns of a head in 1, 2 or 4 blocks (the same bits; 0: the kernel library chooses)."""
     _expect(y, "y", torch.float16)
     _expect(conv_state, "conv_state", torch.float16)
     _expect(state, "state", torch.float32)
@@ -207,7 +234,8 @@ def gdn_recurrent(
         y.shape[1], conv_weight.data_ptr(), a_log.data_ptr(), dt_bias.data_ptr(), norm_weight.data_ptr(),
         query_start.data_ptr(), context_lens.data_ptr(), state_slots.data_ptr(),
         commit_lens.data_ptr() if commit_lens is not None else None, 1 if (commit or commit_lens is not None) else 0,
-        context_lens.numel(), hk, hv, dk, dv, conv_weight.shape[1], eps, int(sigmoid_gate), tiled, _stream(y),
+        context_lens.numel(), hk, hv, dk, dv, conv_weight.shape[1], eps, int(sigmoid_gate), tiled, y.shape[0],
+        split, _stream(y),
     )
     check("gdn_recurrent", code)
     return out
@@ -228,11 +256,12 @@ def gdn_commit_layers(
     hk: int,
     hv: int,
     eps: float,
+    split: int = 0,
 ) -> None:
     """The commit pass of gdn_recurrent for the first y_all.shape[0] Gated DeltaNet layers in one launch; see
     seventy_gdn_commit_layers in csrc/seventy.h. y_all: [layers, T, ld]; conv_all, state_all: the caches of all
     layers; the parameters stacked per layer: conv weights [layers, conv_dim, taps], a_log and dt_bias
-    [layers, hv], norm [layers, dv]."""
+    [layers, hv], norm [layers, dv]. split as in gdn_recurrent."""
     _expect(y_all, "y_all", torch.float16)
     _expect(conv_all, "conv_all", torch.float16)
     _expect(state_all, "state_all", torch.float32)
@@ -251,16 +280,35 @@ def gdn_commit_layers(
         conv_all.data_ptr(), state_all.data_ptr(), y_all.data_ptr(), ld, tokens * ld, conv_all.stride(0),
         state_all.stride(0), conv_weight_all.data_ptr(), a_log_all.data_ptr(), dt_bias_all.data_ptr(),
         norm_all.data_ptr(), query_start.data_ptr(), context_lens.data_ptr(), state_slots.data_ptr(),
-        commit_lens.data_ptr(), context_lens.numel(), layers, hk, hv, dk, dv, conv_weight_all.shape[2], eps,
+        commit_lens.data_ptr(), context_lens.numel(), layers, hk, hv, dk, dv, conv_weight_all.shape[2], eps, split,
         _stream(y_all),
     )
     check("gdn_commit_layers", code)
+
+
+KV_GROUP = 32
+"""Values per scale of the grouped INT8 KV cache (KV format int8g32; kKvGroup of csrc/common.cuh)."""
+
+
+def grouped_kv(k_cache: torch.Tensor, k_scale: torch.Tensor | None, v_scale: torch.Tensor | None) -> bool:
+    """Whether the caches are INT8 with one BF16 scale per KV_GROUP values of each head (scales [..., hkv, D /
+    KV_GROUP]); raises for scales of no known layout."""
+    if k_cache.dtype != torch.int8 or k_scale is None or k_scale.dtype != torch.bfloat16:
+        return False
+    want = tuple(k_cache.shape[:-1]) + (k_cache.shape[-1] // KV_GROUP,)
+    for name, sc in (("k_scale", k_scale), ("v_scale", v_scale)):
+        if sc is None or sc.dtype != torch.bfloat16 or tuple(sc.shape) != want or not sc.is_contiguous():
+            raise ValueError(f"grouped INT8 KV caches need contiguous BF16 {name} {list(want)}")
+    return True
 
 
 def _kv_args(k_cache, v_cache, k_scale, v_scale):
     if k_cache.dtype == torch.int8:
         if k_scale is None or v_scale is None:
             raise ValueError("int8 KV caches need their scales")
+        if grouped_kv(k_cache, k_scale, v_scale):
+            raise ValueError("this attention kernel reads INT8 KV caches with one scale per token and head, not the "
+                             "grouped format (int8g32)")
         return k_scale.data_ptr(), v_scale.data_ptr(), 1
     if k_cache.dtype != torch.float16:
         raise ValueError(f"KV caches must be float16 or int8, not {k_cache.dtype}")
@@ -272,16 +320,21 @@ def attn_prep(qkv: torch.Tensor, q_norm: torch.Tensor, k_norm: torch.Tensor, pos
               v_cache: torch.Tensor, hq: int, hkv: int, eps: float, k_scale: torch.Tensor | None = None,
               v_scale: torch.Tensor | None = None, rope_scale: float = 1.0, kv_split: int = 1,
               kv_part: int = 0) -> torch.Tensor:
-    """Normed, rotated queries [T, hq, 256]; keys and values written to the caches at `slots` (int32 [T]).
-    rope_scale multiplies cos and sin (YaRN's attention factor). With kv_split > 1, only the slots s with
-    s % kv_split == kv_part, at row s // kv_split (seventy_attn_prep_split)."""
+    """Normed, rotated queries [T, hq, 256]; keys and values written to the caches at `slots` (int32 [T]): FP16, INT8
+    with FP32 scales per token and KV head, or INT8 with BF16 scales per KV_GROUP values (grouped_kv;
+    seventy_attn_prep_grouped). rope_scale multiplies cos and sin (YaRN's attention factor). With kv_split > 1, only
+    the slots s with s % kv_split == kv_part, at row s // kv_split (seventy_attn_prep_split)."""
     _expect(qkv, "qkv", torch.float16)
     _expect(positions, "positions", torch.int64)
     _expect(slots, "slots", torch.int32)
     t = qkv.shape[0]
     q = torch.empty(t, hq, 256, dtype=torch.float16, device=qkv.device)
-    ks, vs, kind = _kv_args(k_cache, v_cache, k_scale, v_scale)
-    code = lib().seventy_attn_prep_split(
+    if grouped_kv(k_cache, k_scale, v_scale):
+        fn, ks, vs, kind = lib().seventy_attn_prep_grouped, k_scale.data_ptr(), v_scale.data_ptr(), KV_GROUP
+    else:
+        fn = lib().seventy_attn_prep_split
+        ks, vs, kind = _kv_args(k_cache, v_cache, k_scale, v_scale)
+    code = fn(
         q.data_ptr(), k_cache.data_ptr(), v_cache.data_ptr(), ks, vs, kind, qkv.data_ptr(), qkv.shape[1],
         q_norm.data_ptr(), k_norm.data_ptr(), positions.data_ptr(), positions.shape[1], inv_freq.data_ptr(), rope_scale,
         section[1], section[2], 2 * inv_freq.numel(), slots.data_ptr(), t, hq, hkv, 256, eps, kv_split, kv_part,
@@ -303,11 +356,15 @@ VERIFY_MIN_SPLIT_KEYS = 128
 def decode_attention(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor,
                      block_tables: torch.Tensor, query_start: torch.Tensor, context_lens: torch.Tensor,
                      max_query_len: int, max_blocks: int, scale: float, k_scale: torch.Tensor | None = None,
-                     v_scale: torch.Tensor | None = None, min_split_keys: int | None = None) -> torch.Tensor:
-    """Gated attention output [T, hq * 256] for steps with few new tokens per sequence."""
+                     v_scale: torch.Tensor | None = None, min_split_keys: int | None = None, *,
+                     splits: int | None = None) -> torch.Tensor:
+    """Gated attention output [T, hq * 256] for steps with few new tokens per sequence. splits: this split count
+    instead of the one from the step's sequences (max_blocks then does not change it)."""
     t, hq, _ = q.shape
     hkv, block_size = k_cache.shape[2], k_cache.shape[1]
-    if max_query_len > 1:
+    if splits is not None:
+        max_blocks = 0
+    elif max_query_len > 1:
         splits = max(1, min(256, round(_sm_count(q.device) / max(1, context_lens.numel() * hkv))))
     else:
         splits = decode_attention_splits(context_lens.numel(), hkv, q.device)
@@ -441,6 +498,36 @@ def nucleus_select(prefix: torch.Tensor, above: torch.Tensor, floor: torch.Tenso
         _stream(hist)))
 
 
+def draft_noise(ids: torch.Tensor, keys: torch.Tensor, accepted: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
+    """FP32 [B, N, C]: the Gumbel noise of a drafter's candidates ids [B, N, C] (csrc/spec.cu). noise.draft_noise is
+    the reference."""
+    b, n, c = ids.shape
+    ids, keys, accepted = ids.contiguous(), keys.contiguous(), accepted.contiguous()
+    u = u.float()
+    if u.stride(-1) != 1 or u.stride(-2) != c:
+        u = u.contiguous()
+    out = torch.empty(b, n, c, dtype=torch.float32, device=ids.device)
+    code = lib().seventy_draft_noise(out.data_ptr(), ids.data_ptr(), keys.data_ptr(), accepted.data_ptr(),
+                                     u.data_ptr(), u.stride(0), b, n, c, _stream(ids))
+    check("draft_noise", code)
+    return out
+
+
+def keyed_vocab_best(x: torch.Tensor, lo: int, top: torch.Tensor, temp: torch.Tensor, min_p: torch.Tensor,
+                     keys: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """(best FP32 [rows], token int64 [rows]): keyed sampling over this rank's vocabulary span from lo for logits x
+    [rows, n] (csrc/vocab_sample.cu). spec.keyed_vocab_best is the reference."""
+    rows, n = x.shape
+    best = torch.empty(rows, dtype=torch.float32, device=x.device)
+    best_id = torch.empty(rows, dtype=torch.int64, device=x.device)
+    keys = keys.contiguous()
+    code = lib().seventy_keyed_vocab_best(best.data_ptr(), best_id.data_ptr(), x.data_ptr(), x.stride(0), rows, n, lo,
+                                          top.data_ptr(), temp.data_ptr(), min_p.data_ptr(), keys.data_ptr(),
+                                          _stream(x))
+    check("keyed_vocab_best", code)
+    return best, best_id
+
+
 def vocab_row_stats(sums: torch.Tensor, x: torch.Tensor, lo: int, probe: torch.Tensor, top: torch.Tensor,
                     temp: torch.Tensor, min_p: torch.Tensor) -> torch.Tensor:
     """FP32 [rows, 2]: (sum of each row's chunk sums, the kept weight of its probe token in this rank's vocabulary
@@ -495,8 +582,8 @@ def full_vocab_pick(every: torch.Tensor, rank: int, n: torch.Tensor, corr: torch
 def full_vocab_finish(n_io: torch.Tensor, new_io: torch.Tensor, picks: torch.Tensor, owner: torch.Tensor,
                       n_full: torch.Tensor, drafts: torch.Tensor, stop: torch.Tensor, limit: torch.Tensor,
                       wide_temp: torch.Tensor) -> None:
-    """For the sequences with wide_temp > 0: new_io [B, k + 1] = the drafts up to n_full, then the owner's token of
-    picks int64 [size, B]; n_io [B] = n_full cut at stop tokens and at limit (cut_at_stops). In place."""
+    """For the sequences with wide_temp > 0: new_io [B, k + 1] = the drafts up to n_full, then the token of the rank in
+    owner from picks int64 [size, B]; n_io [B] = n_full cut at stop tokens and at limit (cut_at_stops). In place."""
     b, k = drafts.shape
     code = lib().seventy_full_vocab_finish(n_io.data_ptr(), new_io.data_ptr(), picks.data_ptr(), owner.data_ptr(),
                                            n_full.data_ptr(), drafts.data_ptr(), drafts.stride(0), stop.data_ptr(),
@@ -507,14 +594,23 @@ def full_vocab_finish(n_io: torch.Tensor, new_io: torch.Tensor, picks: torch.Ten
 def apply_penalties(logits: torch.Tensor, counts: torch.Tensor, prompt: torch.Tensor, slots: torch.Tensor,
                     tokens: torch.Tensor | None, rows_per_seq: int, vocab_lo: int, presence: torch.Tensor,
                     frequency: torch.Tensor, repetition: torch.Tensor, leaving: torch.Tensor | None = None,
-                    force: tuple[torch.Tensor, ...] | None = None) -> None:
+                    force: tuple[torch.Tensor, ...] | None = None,
+                    mask: tuple[torch.Tensor, torch.Tensor] | None = None,
+                    bias: tuple[torch.Tensor, torch.Tensor] | None = None,
+                    ban: tuple[torch.Tensor, torch.Tensor] | None = None) -> None:
     """Repetition, frequency and presence penalties on FP32 logits [rows, width] of the vocabulary shard from
     vocab_lo, in place (seventy.engine.penalties.reference_penalties is the reference). counts int32 and prompt uint8
     [slots, >= width]: per state slot, the times each token is in the output and whether it is in the prompt. slots
     int32 [rows / rows_per_seq]; tokens int64 [rows / rows_per_seq, rows_per_seq] (the newest token and the drafts of
     each verify block) or None; presence, frequency, repetition FP32 [rows / rows_per_seq]. leaving int64
     [rows / rows_per_seq, rows_per_seq] or None: the tokens that leave each sequence's penalty window. force:
-    (force_off int32 [B], close int64 [B, C], close_len int32 [B], think_end int64 [B]) or None: forced tokens."""
+    (force_off int32 [B], close int64 [B, C], close_len int32 [B], think_end int64 [B]) or None: forced tokens. mask:
+    (mask_bits int32 [M, words], mask_row int32 [rows]) or None: grammar masks of the whole vocabulary, row mask_row[r]
+    for logits row r (-1: none; seventy.engine.constrain). mask_bits may be a CPU tensor in mapped host memory (the
+    mask board of the speculative graphs, constrain.MaskBoard). bias: (tokens int64, values FP32 [rows / rows_per_seq,
+    S <= 32]) or None: logit bias slots (-1: empty), added before the penalties. ban: (tokens int64 [rows /
+    rows_per_seq, L], rows int32 [rows / rows_per_seq]) or None: min_tokens, -inf for the tokens on the first rows of
+    each sequence."""
     rows, width = logits.shape
     if (logits.dtype != torch.float32 or logits.stride(1) != 1 or counts.dtype != torch.int32
             or prompt.dtype != torch.uint8 or counts.stride() != prompt.stride() or counts.stride(1) != 1
@@ -529,22 +625,86 @@ def apply_penalties(logits: torch.Tensor, counts: torch.Tensor, prompt: torch.Te
         if (off.dtype != torch.int32 or close.dtype != torch.long or close.stride(1) != 1
                 or close_len.dtype != torch.int32 or think_end.dtype != torch.long):
             raise ValueError("apply_penalties takes int32 force offsets and lengths, int64 close and think_end")
+    bits = row = None
+    if mask is not None:
+        bits, row = mask
+        if (bits.dtype != torch.int32 or bits.stride(1) != 1 or row.dtype != torch.int32 or not row.is_contiguous()
+                or row.numel() != rows):
+            raise ValueError("apply_penalties takes int32 mask words and one int32 mask row per logits row")
+    bias_tok = bias_val = ban_tok = ban_rows = None
+    if bias is not None:
+        bias_tok, bias_val = bias
+        if (bias_tok.dtype != torch.long or bias_val.dtype != torch.float32 or not bias_tok.is_contiguous()
+                or not bias_val.is_contiguous() or bias_tok.shape != bias_val.shape
+                or not 1 <= bias_tok.shape[1] <= 32):
+            raise ValueError("apply_penalties takes int64 bias tokens and FP32 values, 1 to 32 slots")
+    if ban is not None:
+        ban_tok, ban_rows = ban
+        if (ban_tok.dtype != torch.long or ban_rows.dtype != torch.int32 or not ban_tok.is_contiguous()
+                or ban_tok.shape[1] < 1):
+            raise ValueError("apply_penalties takes int64 ban tokens and int32 ban rows")
     ptr = lambda t: t.data_ptr() if t is not None else None
     code = lib().seventy_apply_penalties(logits.data_ptr(), logits.stride(0), rows, width, counts.data_ptr(),
                                          prompt.data_ptr(), counts.stride(0), slots.data_ptr(), ptr(tokens),
                                          rows_per_seq, vocab_lo, presence.data_ptr(), frequency.data_ptr(),
                                          repetition.data_ptr(), ptr(leaving), ptr(off), ptr(close),
                                          close.stride(0) if close is not None else 1, ptr(close_len),
-                                         ptr(think_end), _stream(logits))
+                                         ptr(think_end), ptr(bits), bits.stride(0) if bits is not None else 0,
+                                         ptr(row), ptr(bias_tok), ptr(bias_val),
+                                         bias_tok.shape[1] if bias_tok is not None else 0, ptr(ban_tok),
+                                         ban_tok.shape[1] if ban_tok is not None else 0, ptr(ban_rows),
+                                         _stream(logits))
     check("apply_penalties", code)
+
+
+def apply_token_mask(logits: torch.Tensor, bits: torch.Tensor, mask_row: torch.Tensor) -> None:
+    """Grammar masks on FP32 logits [rows, width] of the whole vocabulary, in place: row r takes bits[mask_row[r]]
+    (int32 words; bit t % 32 of word t // 32 allows token t), its refused tokens get -inf; mask_row -1 leaves the row
+    (seventy.engine.constrain.apply_masks). bits and mask_row may be CPU tensors in pinned (mapped) host memory: the
+    kernel reads them there (constrain.MaskStage)."""
+    rows, width = logits.shape
+    if (logits.dtype != torch.float32 or logits.stride(1) != 1 or bits.dtype != torch.int32 or bits.stride(1) != 1
+            or mask_row.dtype != torch.int32 or not mask_row.is_contiguous() or mask_row.numel() != rows):
+        raise ValueError("apply_token_mask takes FP32 logits, int32 mask words and one int32 mask row per row")
+    code = lib().seventy_apply_token_mask(logits.data_ptr(), logits.stride(0), rows, width, bits.data_ptr(),
+                                          bits.stride(0), mask_row.data_ptr(), _stream(logits))
+    check("apply_token_mask", code)
+
+
+def apply_token_mask_host(logits: torch.Tensor, host: torch.Tensor, mask_rows: int, words: int) -> None:
+    """apply_token_mask with its inputs in one pinned host buffer, read where they are: host (int32, CPU, pinned) holds
+    mask_rows rows of `words` mask words and after them the mask row of each logits row (constrain.MaskStage). One
+    library call with the buffer's addresses: no tensor views of the buffer (each costs microseconds of host time)."""
+    rows, width = logits.shape
+    if (logits.dtype != torch.float32 or logits.stride(1) != 1 or not logits.is_cuda or host.dtype != torch.int32
+            or host.is_cuda or host.numel() < mask_rows * words + rows or words < (width + 31) // 32):
+        raise ValueError("apply_token_mask_host takes FP32 GPU logits and an int32 host buffer with room for the masks "
+                         "and one mask row per logits row")
+    at = host.data_ptr()
+    code = lib().seventy_apply_token_mask(logits.data_ptr(), logits.stride(0), rows, width, at, words,
+                                          at + 4 * mask_rows * words, _stream(logits))
+    check("apply_token_mask", code)
+
+
+def wait_host_value(value: torch.Tensor, abort: torch.Tensor, want: torch.Tensor, timeout_ns: int) -> None:
+    """Wait on want's current stream until value[0] is at least want[0]; want[0] <= 0 does not wait. value int64 and
+    abort int32: CPU tensors in mapped host memory (registered page-locked memory, seventy.engine.constrain.MaskBoard);
+    want int64 on the GPU (a graph input). After timeout_ns, 1 goes to abort[0] and the stream goes on."""
+    if (value.dtype != torch.long or abort.dtype != torch.int32 or want.dtype != torch.long or not want.is_cuda
+            or value.is_cuda or abort.is_cuda or timeout_ns <= 0):
+        raise ValueError("wait_host_value takes an int64 host value, an int32 host abort word, an int64 GPU target "
+                         "and a positive time limit")
+    code = lib().seventy_wait_host_value(value.data_ptr(), abort.data_ptr(), want.data_ptr(), int(timeout_ns),
+                                         _stream(want))
+    check("wait_host_value", code)
 
 
 def spec_accept(pred: torch.Tensor, vals: torch.Tensor, idx: torch.Tensor, drafts: torch.Tensor, q: torch.Tensor,
                 cand: torch.Tensor, temp: torch.Tensor, top_k: torch.Tensor, top_p: torch.Tensor, min_p: torch.Tensor,
-                u_accept: torch.Tensor, u_residual: torch.Tensor, stop: torch.Tensor, limit: torch.Tensor
-                ) -> tuple[torch.Tensor, torch.Tensor]:
+                u_accept: torch.Tensor, u_residual: torch.Tensor, stop: torch.Tensor, limit: torch.Tensor,
+                keys: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
     """device_accept_top followed by cut_at_stops (seventy/engine/spec.py) in one kernel: (accepted drafts after the
-    cut int64 [B], new tokens int64 [B, k + 1])."""
+    cut int64 [B], new tokens int64 [B, k + 1]). keys: int64 [B, 3] of keyed rows (device_accept_top) or None."""
     b, k1, top = vals.shape
     k = k1 - 1
     c = q.shape[-1]
@@ -557,8 +717,10 @@ def spec_accept(pred: torch.Tensor, vals: torch.Tensor, idx: torch.Tensor, draft
             top_p.float().contiguous(), min_p.float().contiguous(), u_accept.float().contiguous(),
             u_residual.float().contiguous()]
     st, lim = stop.contiguous(), limit.contiguous()
+    keys = keys.contiguous() if keys is not None else None
     code = lib().seventy_spec_accept(n.data_ptr(), new.data_ptr(), *(x.data_ptr() for x in t), drafts.data_ptr(),
-                                     drafts.stride(0), *(x.data_ptr() for x in rest), st.data_ptr(), st.shape[1],
+                                     drafts.stride(0), *(x.data_ptr() for x in rest),
+                                     keys.data_ptr() if keys is not None else None, st.data_ptr(), st.shape[1],
                                      lim.data_ptr(), b, k, top, c, _stream(vals))
     check("spec_accept", code)
     return n, new
@@ -605,14 +767,15 @@ def dspark_walk(anchors: torch.Tensor, values: torch.Tensor, ids: torch.Tensor, 
 _last_tiles: tuple = (None, None)
 
 
-def prefill_tiles(query_start: list[int], device) -> torch.Tensor:
-    """(sequence, first new token) of every 64-token query tile, int32 [tiles, 2]. The last result is kept, so the
-    layers of one step copy it to the device once."""
+def prefill_tiles(query_start: list[int], device, size: int = 64) -> torch.Tensor:
+    """(sequence, first new token) of every query tile of `size` tokens, int32 [tiles, 2]. The last result is kept, so
+    the layers of one step copy it to the device once."""
     global _last_tiles
-    key = (tuple(query_start), str(device))
+    key = (tuple(query_start), str(device), size)
     if _last_tiles[0] == key:
         return _last_tiles[1]
-    tiles = [(b, q0) for b in range(len(query_start) - 1) for q0 in range(0, query_start[b + 1] - query_start[b], 64)]
+    tiles = [(b, q0) for b in range(len(query_start) - 1)
+             for q0 in range(0, query_start[b + 1] - query_start[b], size)]
     out = torch.tensor(tiles, dtype=torch.int32, device=device).view(-1, 2)
     _last_tiles = (key, out)
     return out
@@ -660,7 +823,8 @@ def grouped_attention(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor,
     ws = torch.empty(t * hq * splits * 258 + 1, dtype=torch.float32, device=q.device)
     out = torch.empty(t, hq * 256, dtype=torch.float16, device=q.device)
     code = lib().seventy_grouped_attention(
-        out.data_ptr(), q.data_ptr(), k_cache.data_ptr(), v_cache.data_ptr(), k_scale.data_ptr(), v_scale.data_ptr(),
+        out.data_ptr(), q.data_ptr(), k_cache.data_ptr(), v_cache.data_ptr(),
+        *_kv_args(k_cache, v_cache, k_scale, v_scale)[:2],
         qkv.data_ptr(), qkv.shape[1], block_tables.data_ptr(), block_tables.shape[1], groups[0].data_ptr(),
         groups[1].data_ptr(), groups[2].data_ptr(), n, t, size, block_size, hq, hkv, 256, splits,
         VERIFY_MIN_SPLIT_KEYS, scale, ws.data_ptr(), ws.numel() * 4, _stream(q),
@@ -737,7 +901,8 @@ def prefill_attention(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor,
     ws = torch.empty(t * hq * splits * 258 if splits > 1 else 1, dtype=torch.float32, device=q.device)
     out = torch.empty(t, hq * 256, dtype=torch.float16, device=q.device)
     code = lib().seventy_prefill_attention(
-        out.data_ptr(), q.data_ptr(), k_cache.data_ptr(), v_cache.data_ptr(), k_scale.data_ptr(), v_scale.data_ptr(),
+        out.data_ptr(), q.data_ptr(), k_cache.data_ptr(), v_cache.data_ptr(),
+        *_kv_args(k_cache, v_cache, k_scale, v_scale)[:2],
         qkv.data_ptr(), qkv.shape[1], tiles.data_ptr(), n, block_tables.data_ptr(), block_tables.shape[1],
         query_start_t.data_ptr(), context_lens_t.data_ptr(), t, block_size, hq, hkv, 256, splits, 1, 0, 64, scale,
         ws.data_ptr() if splits > 1 else None, ws.numel() * 4 if splits > 1 else 0, _stream(q),
@@ -781,13 +946,58 @@ def verify_attention(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, 
     ws = torch.empty(t * hq * splits * 258, dtype=torch.float32, device=q.device)
     out = torch.empty(t, hq * 256, dtype=torch.float16, device=q.device)
     code = lib().seventy_verify_attention_hybrid(
-        out.data_ptr(), q.data_ptr(), k_cache.data_ptr(), v_cache.data_ptr(), k_scale.data_ptr(), v_scale.data_ptr(),
+        out.data_ptr(), q.data_ptr(), k_cache.data_ptr(), v_cache.data_ptr(),
+        *_kv_args(k_cache, v_cache, k_scale, v_scale)[:2],
         qkv.data_ptr(), qkv.shape[1], tiles.data_ptr(), n, block_tables.data_ptr(), block_tables.shape[1],
         query_start_t.data_ptr(), context_lens_t.data_ptr(), seqs, t, tokens, block_size, hq, hkv, splits,
         VERIFY_MIN_SPLIT_TILES, 2 if splits >= 40 else 0, VERIFY_MIN_SPLIT_KEYS, split_context, scale,
         ws.data_ptr(), ws.numel() * 4, _stream(q),
     )
     check("verify_attention", code)
+    return out
+
+
+VERIFY_CANON = 40
+"""Most key ranges per row of the row-invariant attention (canon_attention): at one sequence, about as many blocks
+per KV head as the decode kernel takes at every context length."""
+_canon_groups: dict = {}
+
+
+def canon_attention(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor,
+                    block_tables: torch.Tensor, query_start_t: torch.Tensor, context_lens_t: torch.Tensor, tokens: int,
+                    scale: float, k_scale: torch.Tensor, v_scale: torch.Tensor) -> torch.Tensor:
+    """Gated causal attention [T, hq * 256] over INT8 caches for steps with `tokens` new tokens per sequence (decode
+    and verify steps, at most 64 rows per KV head) in the row-invariant mode (seventy_verify_attention_canon): a row
+    gets the same bits in a step of any number of rows and sequences. A sequence with more than 48 rows per KV head
+    runs its tokens in groups (rows of their own that share the sequence's block-table row)."""
+    t, hq, _ = q.shape
+    hkv, block_size = k_cache.shape[2], k_cache.shape[1]
+    seqs = context_lens_t.numel()
+    per = max(1, 48 // (hq // hkv))
+    query_start, context, table_rows, num, longest = query_start_t, context_lens_t, None, seqs, tokens
+    if tokens > per:
+        groups = -(-tokens // per)
+        key = (seqs, tokens, per, str(q.device))
+        fixed = _canon_groups.get(key)
+        if fixed is None:
+            starts = [b * tokens + j * per for b in range(seqs) for j in range(groups)] + [seqs * tokens]
+            fixed = _canon_groups[key] = (
+                torch.tensor(starts, dtype=torch.int32, device=q.device),
+                torch.tensor([j * per for j in range(groups)], dtype=torch.int32, device=q.device),
+                torch.tensor([b for b in range(seqs) for _ in range(groups)], dtype=torch.int32, device=q.device))
+        query_start, offsets, table_rows = fixed
+        context = (context_lens_t.view(seqs, 1) + offsets.view(1, groups)).reshape(-1).contiguous()
+        num, longest = seqs * groups, per
+    ws = torch.empty(t * hq * VERIFY_CANON * 258, dtype=torch.float32, device=q.device)
+    out = torch.empty(t, hq * 256, dtype=torch.float16, device=q.device)
+    code = lib().seventy_verify_attention_canon(
+        out.data_ptr(), q.data_ptr(), k_cache.data_ptr(), v_cache.data_ptr(),
+        *_kv_args(k_cache, v_cache, k_scale, v_scale)[:2],
+        qkv.data_ptr(), qkv.shape[1], block_tables.data_ptr(), block_tables.shape[1],
+        table_rows.data_ptr() if table_rows is not None else None, query_start.data_ptr(), context.data_ptr(), num,
+        t, longest, block_size, hq, hkv, VERIFY_CANON, scale, ws.data_ptr(), ws.numel() * 4, _stream(q),
+    )
+    check("verify_attention_canon", code)
     return out
 
 
@@ -936,6 +1146,14 @@ class DenseWeightFP8:
         vals = q.view(torch.float8_e4m3fn).float() * (self.col_scale / 256.0)[:, None]
         return vals[: self.n]
 
+    def scaled_fp16(self) -> torch.Tensor:
+        """FP16 [n, k] of the E4M3 values times 2^-8, as the GEMM decodes them (exact): times col_scale per row it is
+        the weight. Prefill multiplies with it in FP32 and applies col_scale after (no rounding of the weight)."""
+        inv = torch.empty(32, dtype=torch.long)
+        inv[torch.tensor(_LANES)] = torch.arange(32)
+        q = self.wpk.permute(0, 2, 1, 3)[:, inv.to(self.wpk.device)].reshape(self.n_padded, self.k)[: self.n]
+        return q.view(torch.float8_e4m3fn).to(torch.float16) * (2.0 ** -8)
+
 
 FP8_WK = os.environ.get("SEVENTY_DRAFTER_FP8_WK", "1") != "0"
 _COUNTERS: dict = {}
@@ -950,6 +1168,72 @@ def _tile_counters(device: torch.device, tiles: int) -> torch.Tensor:
     if c is None:
         c = _COUNTERS[device] = torch.zeros(1 << 16, dtype=torch.int32, device=device)
     return c
+
+
+ROW_INVARIANT = os.environ.get("SEVENTY_ROW_INVARIANT", "0") == "1"
+"""Row-invariant mode (SEVENTY_ROW_INVARIANT=1): each row of a decode or verify step gets the same bits in a step of
+any number of rows and sequences, so that plain steps and verify steps (and batches of other sizes) give the same
+tokens. The kernels give this for steps of 1 to ROW_INVARIANT_ROWS rows; the engine runs a decode step of more rows
+in parts of at most that many (seventy.engine.engine.step_parts). dense_gemm and dense_gemm_seg take the launch shape of 16 rows up to 64 rows, nvfp4_gemm one k
+split for every batch (seventy_nvfp4_gemm_rows), the FP8 block GEMM the configuration of 8 rows
+(latent_moe.fp8_block_config), the GDP decode kernel a fixed split count (gdp.ROW_INVARIANT_SPLITS); the attention of
+Inkling 2 Mini (seventy.ops.inkling.CANON_RANGES), of the Qwen3.5 family (canon_attention) and of heads of 128
+(attention_hd.decode_canon) takes key ranges from each row's own position (heads of 128 by default: each token as a
+plain step, attention_hd.decode_tokens; SEVENTY_HD_ROW_INVARIANT=ranges: decode_canon); the Inkling 2 message gates
+take the fused kernels up to 64 tokens; a prefill step holds the prompt of one request (Scheduler single_prefill). The
+drafters run the default shapes (row_variant): their bits change only which drafts they propose. Off by default: it
+costs speed at some shapes."""
+
+
+ROW_INVARIANT_ROWS = 64
+"""Most rows of a step that the row-invariant mode covers (ROW_INVARIANT)."""
+
+
+def pad_rows(x: torch.Tensor) -> torch.Tensor:
+    """x [m, k] for a cuBLAS product: in the row-invariant mode (ROW_INVARIANT), on the GPU, with 0 < m <=
+    ROW_INVARIANT_ROWS, the same rows and zeros up to ROW_INVARIANT_ROWS rows, so that every step takes the product of
+    one shape (cuBLAS chooses its kernel, and with it the order of a row's sums, from the shape); else x. The caller
+    keeps the first m rows of the product."""
+    m = x.shape[0]
+    if not (ROW_INVARIANT and x.is_cuda and 0 < m <= ROW_INVARIANT_ROWS) or m == ROW_INVARIANT_ROWS:
+        return x
+    out = torch.zeros(ROW_INVARIANT_ROWS, *x.shape[1:], dtype=x.dtype, device=x.device)
+    out[:m] = x
+    return out
+
+
+def by_token_count(fn, q: torch.Tensor, qkv: torch.Tensor, block_tables: torch.Tensor, query_start: list[int],
+                   context_lens_t: torch.Tensor, width: int) -> torch.Tensor:
+    """The attention [T, width] of a step whose sequences have other numbers of new tokens (a host verify step), for
+    attention kernels of the row-invariant mode that take the same number n for every sequence: for each n, its
+    sequences' rows gathered, fn(q, qkv, block_tables, query_start_t, context_lens_t, n), the rows put back. The
+    kernels give a row the same bits in a step of any sequences, so the result is that of one step."""
+    out = torch.empty(q.shape[0], width, dtype=torch.float16, device=q.device)
+    groups: dict[int, list[int]] = {}
+    for b in range(len(query_start) - 1):
+        groups.setdefault(query_start[b + 1] - query_start[b], []).append(b)
+    for n, seqs in groups.items():
+        if n == 0:
+            continue
+        rows = torch.tensor([query_start[b] + j for b in seqs for j in range(n)], device=q.device)
+        idx = torch.tensor(seqs, device=q.device)
+        starts = torch.arange(len(seqs) + 1, dtype=torch.int32, device=q.device) * n
+        out[rows] = fn(q[rows], qkv[rows], block_tables[idx].contiguous(), starts,
+                       context_lens_t[idx].contiguous(), n)
+    return out
+
+
+@contextlib.contextmanager
+def row_variant():
+    """The default launch shapes inside, also in the row-invariant mode (ROW_INVARIANT off for the block). For the
+    drafters: their bits change which drafts they propose, never the tokens of greedy and seeded rows (acceptance
+    takes the target's token: seventy.engine.noise)."""
+    global ROW_INVARIANT
+    saved, ROW_INVARIANT = ROW_INVARIANT, False
+    try:
+        yield
+    finally:
+        ROW_INVARIANT = saved
 
 
 DENSE_WK_SPLIT = os.environ.get("SEVENTY_DENSE_WK_SPLIT", "1") == "1"
@@ -970,23 +1254,77 @@ def fp8_wk_config(m: int, tiles: int, ksteps: int) -> tuple[int, int] | None:
     return (8 if tiles <= 100 else 4 if tiles <= 200 else 2), 1
 
 
+def dense_wk_splits(m: int, w: "DenseWeight | DenseWeightFP8") -> int | None:
+    """The k splits of dense_gemm's warp-split path (seventy_dense_gemm_wk with 4 warps, DENSE_WK_SPLIT) for m rows
+    and the weight w, or None when dense_gemm takes another kernel."""
+    tiles = w.n_padded // 32
+    if not (DENSE_WK_SPLIT and not isinstance(w, DenseWeightFP8) and 0 < m <= 64 and tiles < 100 and w.k // 64 >= 4
+            and getattr(w, "counters", None) is not None):
+        return None
+    return max(1, min(round(80 / tiles), (w.k // 64) // 4))
+
+
+def dense_gemm_group(parts: list[tuple]) -> list[torch.Tensor]:
+    """Up to four dense_gemm products in one launch (seventy_dense_gemm_wk_group). parts: (x FP16 [m, k], DenseWeight,
+    out_fp32, row_scale FP32 [m] or None) with the same m, each on dense_gemm's warp-split path (dense_wk_splits).
+    Returns the outputs, each with the same bits as dense_gemm(x, w, out_fp32, row_scale)."""
+    if not 0 < len(parts) <= 4:
+        raise ValueError("dense_gemm_group: 1 to 4 products")
+    m = parts[0][0].shape[0]
+    plans = []
+    for x, w, out_fp32, row_scale in parts:
+        _expect(x, "x", torch.float16)
+        splits = dense_wk_splits(m, w)
+        if x.shape != (m, w.k) or not x.is_contiguous() or splits is None or w.counters.device != x.device:
+            raise ValueError("dense_gemm_group: each product needs a contiguous x [m, k] on the warp-split path")
+        if row_scale is not None:
+            _expect(row_scale, "row_scale", torch.float32)
+        need = lib().seventy_dense_gemm_wk_workspace(m, w.n_padded, splits)
+        plans.append((splits, -(-need // 16) * 4))
+    device = parts[0][0].device
+    total = sum(words for _, words in plans)
+    ws = torch.empty(total + 1, dtype=torch.float32, device=device) if total else None
+    values, outs, offset = [], [], 0
+    for (x, w, out_fp32, row_scale), (splits, words) in zip(parts, plans):
+        out = torch.empty(m, w.n, dtype=torch.float32 if out_fp32 else torch.float16, device=device)
+        outs.append(out)
+        part_ws = ws[offset:].data_ptr() if words else 0
+        offset += words
+        values += [out.data_ptr(), x.data_ptr(), w.wpk.data_ptr(),
+                   row_scale.data_ptr() if row_scale is not None else 0, part_ws, w.counters.data_ptr(),
+                   1 if out_fp32 else 0, w.n, w.n_padded, w.k, splits, w.n]
+    table = (ctypes.c_int64 * len(values))(*values)
+    check("dense_gemm_wk_group", lib().seventy_dense_gemm_wk_group(len(parts), ctypes.addressof(table), m, 4,
+                                                                   _stream(parts[0][0])))
+    return outs
+
+
 def dense_gemm(x: torch.Tensor, w: "DenseWeight | DenseWeightFP8", out_fp32: bool = True,
                row_scale: torch.Tensor | None = None, fp8_config: tuple[int, int] | None = None,
                out: torch.Tensor | None = None) -> torch.Tensor:
     """x [m <= 64, k] (FP16) @ w^T, FP32 accumulation, times row_scale[m] (FP32) when given. FP8 weights
     (DenseWeightFP8) use seventy_dense_gemm_fp8_wk with (warps, splits) from fp8_wk_config or fp8_config. out: FP16
-    weights only, a [m, n] tensor (rows may be strided, as the columns of a wider output) in the dtype of out_fp32."""
-    _expect(x, "x", torch.float16)
+    weights only, a [m, n] tensor (rows may be strided, as the columns of a wider output) in the dtype of out_fp32.
+    x may have strided rows (a column slice of a wider tensor): the single-pass FP16 kernel reads them in place
+    (seventy_dense_gemm_x), other paths read a contiguous copy."""
+    if not x.is_cuda or x.dtype != torch.float16 or x.dim() != 2:
+        raise ValueError("dense_gemm: x must be a 2-D FP16 CUDA tensor")
     m, k = x.shape
+    x_ld = x.stride(0) if m > 1 else k
+    strided = not x.is_contiguous() and x.stride(1) == 1 and x_ld >= k and x_ld % 8 == 0 and x.data_ptr() % 16 == 0
+    if not x.is_contiguous() and not strided:
+        x = x.contiguous()
     if k != w.k:
         raise ValueError(f"x has k = {k}, the weight has k = {w.k}")
     if row_scale is not None:
         _expect(row_scale, "row_scale", torch.float32)
     tiles = w.n_padded // 32
     counters = getattr(w, "counters", None)
-    if (DENSE_WK_SPLIT and not isinstance(w, DenseWeightFP8) and m <= 64 and tiles < 100 and k // 64 >= 4
-            and counters is not None and counters.device == x.device):
-        splits = max(1, min(round(80 / tiles), (k // 64) // 4))
+    splits = dense_wk_splits(m, w)
+    mc = 16 if ROW_INVARIANT and m <= 64 else m
+    if strided and (splits is not None or isinstance(w, DenseWeightFP8)):
+        x, strided = x.contiguous(), False
+    if splits is not None and counters.device == x.device:
         if out is not None and (out.stride(1) != 1 or tuple(out.shape) != (m, w.n)
                                 or out.dtype != (torch.float32 if out_fp32 else torch.float16)):
             raise ValueError("dense_gemm: out must be [m, n] with unit column stride, in the output dtype")
@@ -999,14 +1337,14 @@ def dense_gemm(x: torch.Tensor, w: "DenseWeight | DenseWeightFP8", out_fp32: boo
             ws.data_ptr() if ws is not None else None, need, counters.data_ptr(),
             row_scale.data_ptr() if row_scale is not None else None, out.stride(0), _stream(x)))
         return out
-    small = m <= 16
+    small = mc <= 16
     warps = 8 if small else 4
     splits = max(1, min(round((1088 if small else 900) / tiles), max(1, (k // 64) // (4 if small else 8))))
     if not isinstance(w, DenseWeightFP8) and tiles >= 100 and k // 64 >= 8:
         splits = 1
         if tiles >= 1000:
             warps = 8 if small else 2
-        elif m > 32 and tiles >= 200:
+        elif mc > 32 and tiles >= 200:
             splits = max(1, min(round(900 / tiles), max(1, (k // 64) // 8)))
         else:
             warps = 2 if small or tiles >= 200 else 4
@@ -1016,7 +1354,7 @@ def dense_gemm(x: torch.Tensor, w: "DenseWeight | DenseWeightFP8", out_fp32: boo
     out = out if out is not None else torch.empty(m, w.n, dtype=torch.float32 if out_fp32 else torch.float16,
                                                   device=x.device)
     rs = row_scale.data_ptr() if row_scale is not None else None
-    wk = fp8_config or (fp8_wk_config(m, tiles, k // 64) if isinstance(w, DenseWeightFP8) and FP8_WK else None)
+    wk = fp8_config or (fp8_wk_config(mc, tiles, k // 64) if isinstance(w, DenseWeightFP8) and FP8_WK else None)
     if isinstance(w, DenseWeightFP8) and wk is not None:
         warps, splits = wk
         need = lib().seventy_dense_gemm_fp8_wk_workspace(m, w.n_padded, splits)
@@ -1036,10 +1374,135 @@ def dense_gemm(x: torch.Tensor, w: "DenseWeight | DenseWeightFP8", out_fp32: boo
                                             rs, _stream(x))
         check("dense_gemm_fp8", code)
         return out
+    if strided:
+        code = lib().seventy_dense_gemm_x(out.data_ptr(), 1 if out_fp32 else 0, x.data_ptr(), x_ld, w.wpk.data_ptr(), m,
+                                          w.n, w.n_padded, k, splits, warps, wsp, need, rs, out.stride(0), _stream(x))
+        check("dense_gemm_x", code)
+        return out
     code = lib().seventy_dense_gemm(out.data_ptr(), 1 if out_fp32 else 0, x.data_ptr(), w.wpk.data_ptr(), m, w.n,
                                     w.n_padded, k, splits, warps, wsp, need, rs, out.stride(0), _stream(x))
     check("dense_gemm", code)
     return out
+
+
+def top_merge(parts: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """(argmax int64 [rows], values FP32 [rows, k], ids int64 [rows, k]) of the shards' top-k candidates after their
+    all-gather, in one launch (seventy_top_merge): parts FP32 [size, rows, 2 k], each rank's k values and then its k
+    ids (int32 bits). The same order and values as topk over the concatenated candidates (size * k <= 256)."""
+    _expect(parts, "parts", torch.float32)
+    size, rows, width = parts.shape
+    if width != 2 * k or size * k > 256:
+        raise ValueError("top_merge: parts must be [size, rows, 2 k] with size * k <= 256")
+    argmax = torch.empty(rows, dtype=torch.int64, device=parts.device)
+    values = torch.empty(rows, k, dtype=torch.float32, device=parts.device)
+    ids = torch.empty(rows, k, dtype=torch.int64, device=parts.device)
+    check("top_merge", lib().seventy_top_merge(argmax.data_ptr(), values.data_ptr(), ids.data_ptr(), parts.data_ptr(),
+                                               size, rows, k, _stream(parts)))
+    return argmax, values, ids
+
+
+def argmax_rows(x: torch.Tensor, id_offset: int = 0) -> torch.Tensor:
+    """FP32 [rows, 2] of FP16 rows x [rows, n] (n % 8 == 0, unit column stride) in one launch (seventy_argmax_rows):
+    each row's largest value in FP32 and its id id_offset + column as int32 bits. The same value and id as topk with
+    k = 1 on x.float() (value descending, then id ascending)."""
+    rows, n = x.shape
+    if not x.is_cuda or x.dtype != torch.float16 or x.stride(1) != 1 or n % 8 or x.stride(0) % 8:
+        raise ValueError("argmax_rows takes CUDA FP16 rows of a multiple of 8 values with unit column stride")
+    out = torch.empty(rows, 2, dtype=torch.float32, device=x.device)
+    check("argmax_rows", lib().seventy_argmax_rows(out.data_ptr(), x.data_ptr(), x.stride(0), rows, n, id_offset,
+                                                   _stream(x)))
+    return out
+
+
+def embed_rows(ids: torch.Tensor, table: torch.Tensor, v0: int = 0, v1: int | None = None) -> torch.Tensor:
+    """FP16 rows [T, dim] of an embedding table [rows, dim] (FP16, contiguous) for int64 token ids [T] in one launch
+    (seventy_embed_rows): table[id - v0] for ids in [v0, v1) (v1 default v0 + rows), else that clamped row times 0,
+    as the vocabulary-parallel gather of Qwen35TextModel.embed_tokens before its all-reduce."""
+    _expect(table, "table", torch.float16)
+    if ids.dtype != torch.int64 or ids.dim() != 1 or table.dim() != 2:
+        raise ValueError("embed_rows: int64 ids [T] and a table [rows, dim]")
+    v1 = v0 + table.shape[0] if v1 is None else v1
+    ids = ids.contiguous()
+    out = torch.empty(ids.shape[0], table.shape[1], dtype=torch.float16, device=table.device)
+    if not ids.shape[0]:
+        return out
+    check("embed_rows", lib().seventy_embed_rows(out.data_ptr(), ids.data_ptr(), table.data_ptr(), v0, v1,
+                                                 ids.shape[0], table.shape[1], _stream(table)))
+    return out
+
+
+HADAMARD_BLOCKS = (256, 8192)
+"""The block sizes (powers of two) that seventy_hadamard_rows takes; hadamard_rows computes other sizes, rows on the
+CPU and other dtypes in PyTorch."""
+
+
+def hadamard_rows(x: torch.Tensor, block: int, signs: torch.Tensor | None = None, after: bool = False,
+                  out: torch.Tensor | None = None) -> torch.Tensor:
+    """The block Walsh-Hadamard transform of the rows of x [..., width] (width a multiple of block, a power of two):
+    on each run of block values v, H (s v), or with after s (H v); H the normalized Sylvester-Walsh-Hadamard matrix
+    (entry (r, c) = (-1)^popcount(r & c) / sqrt(block)), s the signs [width] (+1 or -1; None: all +1). The input of a
+    weight with a Hadamard rotation (gguf.Rotation, prism.hadamard) and, with after, the rows of its latent embedding
+    table. FP16 rows on the GPU: seventy_hadamard_rows (FP32 sums), into out when given (out may be x); else PyTorch in
+    FP32, the result in x's dtype."""
+    width = x.shape[-1]
+    if block < 2 or block & (block - 1) or width % block:
+        raise ValueError(f"hadamard_rows: block {block} must be a power of two that divides the width {width}")
+    lo, hi = HADAMARD_BLOCKS
+    rows = x.reshape(-1, width) if x.dim() != 2 else x
+    fast = (rows.is_cuda and rows.dtype == torch.float16 and lo <= block <= hi and rows.stride(-1) == 1
+            and rows.stride(0) % 8 == 0 and rows.data_ptr() % 16 == 0
+            and (signs is None or (signs.dtype == torch.float16 and signs.is_contiguous()
+                                   and signs.data_ptr() % 16 == 0)))
+    if fast:
+        dst = (out.reshape(-1, width) if out is not None
+               else torch.empty_like(rows, memory_format=torch.contiguous_format))
+        if dst.stride(-1) != 1 or dst.stride(0) % 8 or dst.data_ptr() % 16:
+            fast = False
+    if not fast:
+        y = rows.float()
+        if signs is not None and not after:
+            y = y * signs.float()
+        n = y.shape[0]
+        h = 1
+        while h < block:
+            v = y.reshape(n, width // (2 * h), 2, h)
+            y = torch.stack((v[:, :, 0] + v[:, :, 1], v[:, :, 0] - v[:, :, 1]), dim=2).reshape(n, width)
+            h *= 2
+        y = y * (1.0 / math.sqrt(block))
+        if signs is not None and after:
+            y = y * signs.float()
+        y = y.to(x.dtype).reshape(x.shape)
+        return out.copy_(y) if out is not None else y
+    check("hadamard_rows", lib().seventy_hadamard_rows(
+        dst.data_ptr(), dst.stride(0), rows.data_ptr(), rows.stride(0),
+        signs.data_ptr() if signs is not None else None, rows.shape[0], width, block, int(after), _stream(rows)))
+    return out if out is not None else dst.reshape(x.shape)
+
+
+def step_rows(starts: torch.Tensor, delta: torch.Tensor, tables: torch.Tensor, block_size: int, rows: int,
+              slots: torch.Tensor, scratch_block: int) -> tuple[torch.Tensor, ...]:
+    """The device inputs of a step of `rows` consecutive rows per sequence from int64 starts [b] in one launch
+    (seventy_step_rows): (kv slots int32 [b * rows], positions int64 [3, b * rows] (plus int64 delta [b]),
+    context lengths int32 [b] (= starts), state slots int32 [b] (int64 slots [b]), logit rows int64 [b * rows],
+    query starts int32 [b + 1]). tables: int32 [b, width]; a row past a table's width writes to scratch_block."""
+    for t, name in ((starts, "starts"), (delta, "delta"), (slots, "slots")):
+        if t.dtype != torch.int64 or t.dim() != 1 or not t.is_contiguous():
+            raise ValueError(f"step_rows: {name} must be a contiguous int64 [b]")
+    if tables.dtype != torch.int32 or tables.dim() != 2 or not tables.is_contiguous():
+        raise ValueError("step_rows: tables must be a contiguous int32 [b, width]")
+    b, dev = starts.shape[0], starts.device
+    n = b * rows
+    kv = torch.empty(n, dtype=torch.int32, device=dev)
+    positions = torch.empty(3, n, dtype=torch.int64, device=dev)
+    context = torch.empty(b, dtype=torch.int32, device=dev)
+    slots_out = torch.empty(b, dtype=torch.int32, device=dev)
+    logit_rows = torch.empty(n, dtype=torch.int64, device=dev)
+    query_start = torch.empty(b + 1, dtype=torch.int32, device=dev)
+    check("step_rows", lib().seventy_step_rows(
+        starts.data_ptr(), delta.data_ptr(), tables.data_ptr(), tables.shape[1], block_size, scratch_block,
+        slots.data_ptr(), b, rows, kv.data_ptr(), positions.data_ptr(), context.data_ptr(), slots_out.data_ptr(),
+        logit_rows.data_ptr(), query_start.data_ptr(), _stream(starts)))
+    return kv, positions, context, slots_out, logit_rows, query_start
 
 
 def drafter_norm(x: torch.Tensor, weight: torch.Tensor, eps: float,
@@ -1104,23 +1567,28 @@ def drafter_qk(q: torch.Tensor | None, kv: torch.Tensor, q_norm: torch.Tensor | 
 
 
 def drafter_attention(q: torch.Tensor, k_ring: torch.Tensor, v_ring: torch.Tensor, slots: torch.Tensor,
-                      starts: torch.Tensor, block: int, window: int, scale: float) -> torch.Tensor:
+                      starts: torch.Tensor, block: int, window: int, scale: float,
+                      per_block: bool = False) -> torch.Tensor:
     """Block attention of the drafter over its rings: q FP16 [seqs * block, heads, 128] -> FP16
-    [seqs * block, heads * 128]."""
+    [seqs * block, heads * 128]. Row t of a block at start sees the block and the context from start + t - window + 1
+    on (each row its own window), or with per_block the window positions before the block (every row the same:
+    seventy_drafter_attention_step with row_step 0)."""
     _expect(q, "q", torch.float16)
     rows, heads, d = q.shape
     seqs = rows // block
     kv_heads, ring = k_ring.shape[2], k_ring.shape[1]
     slots = slots.to(torch.int64).contiguous()
     starts = starts.to(torch.int64).contiguous()
+    span = window + 1 if per_block else window
     groups = lib().seventy_drafter_attention_groups(heads, kv_heads, block)
-    splits = lib().seventy_drafter_attention_splits(seqs, groups, block, window)
+    splits = lib().seventy_drafter_attention_splits(seqs, groups, block, span)
     need = lib().seventy_drafter_attention_workspace(seqs, groups, splits)
     ws = torch.empty(need // 4 + 1, dtype=torch.float32, device=q.device)
     out = torch.empty(rows, heads * d, dtype=torch.float16, device=q.device)
-    code = lib().seventy_drafter_attention(out.data_ptr(), q.data_ptr(), k_ring.data_ptr(), v_ring.data_ptr(),
-                                           slots.data_ptr(), starts.data_ptr(), seqs, heads, kv_heads, d, block,
-                                           window, ring, scale, ws.data_ptr(), need, _stream(q))
+    code = lib().seventy_drafter_attention_step(out.data_ptr(), q.data_ptr(), k_ring.data_ptr(), v_ring.data_ptr(),
+                                                slots.data_ptr(), starts.data_ptr(), seqs, heads, kv_heads, d, block,
+                                                span, ring, scale, 0 if per_block else 1, ws.data_ptr(), need,
+                                                _stream(q))
     check("drafter_attention", code)
     return out
 
@@ -1170,8 +1638,9 @@ LORA_RANK = 256
 
 class LoraParts:
     """The parts of one lora_add launch, up to LORA_PARTS: (first output column, first column of u, b) each, b FP16
-    [r, n] contiguous on the GPU with r a multiple of 16 up to LORA_RANK and n and the column even. Holds the host
-    arrays of seventy_lora_add (made once) and keeps the b tensors alive."""
+    [r, n] contiguous on the GPU with r a multiple of 16 up to LORA_RANK and n and the column even. Keeps b in lane
+    order (lora_pack, for seventy_lora_add_lanes; the caller may drop its own b) and the host arrays of the launch
+    (made once)."""
 
     def __init__(self, parts: list[tuple[int, int, torch.Tensor]]):
         if not 1 <= len(parts) <= LORA_PARTS:
@@ -1183,28 +1652,79 @@ class LoraParts:
                 raise ValueError(f"lora_add: ranks must be multiples of 16 up to {LORA_RANK}, columns and widths "
                                  "even")
         n = len(parts)
-        self.b = [b for _, _, b in parts]
+        rs = (ctypes.c_int * n)(*[b.shape[0] for _, _, b in parts])
+        self.slices = lora_slices([b.shape[0] for _, _, b in parts])
+        self.shapes = [tuple(b.shape) for _, _, b in parts]
+        self.b = [lora_pack(b, self.slices) for _, _, b in parts]
         self.ptrs = (ctypes.c_void_p * n)(*[b.data_ptr() for b in self.b])
         self.cols = (ctypes.c_int * n)(*[col for col, _, _ in parts])
-        self.ns = (ctypes.c_int * n)(*[b.shape[1] for b in self.b])
+        self.ns = (ctypes.c_int * n)(*[b.shape[1] for _, _, b in parts])
         self.r0s = (ctypes.c_int * n)(*[r0 for _, r0, _ in parts])
-        self.rs = (ctypes.c_int * n)(*[b.shape[0] for b in self.b])
+        self.rs = rs
         self.count = n
         self.width = max(col + b.shape[1] for col, _, b in parts)
         self.rank = max(r0 + b.shape[0] for _, r0, b in parts)
+
+    def dense(self, i: int) -> torch.Tensor:
+        """b of part i as FP16 [r, n] (a new tensor, lora_unpack)."""
+        return lora_unpack(self.b[i], self.slices, *self.shapes[i])
+
+    def addmm(self, y: torch.Tensor, u: torch.Tensor) -> None:
+        """y[:, col : col + n] += u[:, r0 : r0 + r] b with cuBLAS for each part in order (any number of rows)."""
+        for i in range(self.count):
+            col, r0, r = self.cols[i], self.r0s[i], self.rs[i]
+            y[:, col : col + self.ns[i]].addmm_(u[:, r0 : r0 + r], self.dense(i))
+
+
+def lora_slices(ranks: list[int]) -> int:
+    """KS of a lora_add launch with these ranks (seventy_lora_slices): 16 when all are multiples of 256, 4 when all
+    are multiples of 64, else 1."""
+    n = len(ranks)
+    return lib().seventy_lora_slices((ctypes.c_int * n)(*ranks), n)
+
+
+def lora_pack(b: torch.Tensor, slices: int) -> torch.Tensor:
+    """b FP16 [r, n] in the lane order of seventy_lora_add_lanes for KS = slices: FP16 [groups, r / (4 KS), 32 / KS,
+    KS, 4, 2] (rank s L + 4 q + i of column pair (32 / KS) g + c at [g, q, c, s, i]), the last group padded with
+    zeros."""
+    r, n = b.shape
+    per = 32 // slices
+    groups = -(-(n // 2) // per)
+    v = b.view(r, n // 2, 2)
+    if groups * per != n // 2:
+        v = torch.cat((v, v.new_zeros(r, groups * per - n // 2, 2)), dim=1)
+    v = v.view(slices, r // (4 * slices), 4, groups, per, 2)
+    return v.permute(3, 1, 4, 0, 2, 5).contiguous()
+
+
+def lora_unpack(packed: torch.Tensor, slices: int, r: int, n: int) -> torch.Tensor:
+    """FP16 [r, n] from lora_pack's lane order."""
+    v = packed.permute(3, 1, 4, 0, 2, 5)
+    return v.reshape(r, -1)[:, :n].contiguous()
 
 
 def lora_add(y: torch.Tensor, u: torch.Tensor, parts: LoraParts) -> None:
     """y[:, col : col + n] += u[:, r0 : r0 + r] b in place for each part (col, r0, b) in one launch: FP16 y [rows, >=
     parts.width] and u [rows, >= parts.rank] (rows may be strided, as the columns of a wider tensor), up to LORA_ROWS
-    rows (seventy_lora_add)."""
+    rows (seventy_lora_add_lanes; seventy_lora_add with b in rank order when u is not 16-byte aligned or the rows or
+    first ranks are not multiples of 8 values). Bit for bit the same sums either way."""
     for t, name in ((y, "y"), (u, "u")):
         if not t.is_cuda or t.dtype != torch.float16 or t.dim() != 2 or t.stride(1) != 1:
             raise ValueError(f"lora_add: {name} must be an FP16 CUDA matrix with contiguous rows")
     if y.shape[0] != u.shape[0] or y.shape[1] < parts.width or u.shape[1] < parts.rank:
         raise ValueError("lora_add: y or u is smaller than the parts")
+    lanes = u.data_ptr() % 16 == 0 and u.stride(0) % 8 == 0 and all(r0 % 8 == 0 for r0 in parts.r0s)
+    if lanes:
+        check("lora_add", lib().seventy_lora_add_lanes(y.data_ptr(), y.stride(0), u.data_ptr(), u.stride(0),
+                                                       ctypes.addressof(parts.ptrs), ctypes.addressof(parts.cols),
+                                                       ctypes.addressof(parts.ns), ctypes.addressof(parts.r0s),
+                                                       ctypes.addressof(parts.rs), parts.count, y.shape[0],
+                                                       _stream(y)))
+        return
+    dense = [parts.dense(i) for i in range(parts.count)]
+    ptrs = (ctypes.c_void_p * parts.count)(*[b.data_ptr() for b in dense])
     check("lora_add", lib().seventy_lora_add(y.data_ptr(), y.stride(0), u.data_ptr(), u.stride(0),
-                                             ctypes.addressof(parts.ptrs), ctypes.addressof(parts.cols),
+                                             ctypes.addressof(ptrs), ctypes.addressof(parts.cols),
                                              ctypes.addressof(parts.ns), ctypes.addressof(parts.r0s),
                                              ctypes.addressof(parts.rs), parts.count, y.shape[0], _stream(y)))
 
@@ -1285,19 +1805,26 @@ class _ExpertCacheDev(ctypes.Structure):
                 ("clock", ctypes.c_void_p), ("host_index", ctypes.c_void_p), ("uses", ctypes.c_void_p),
                 ("ptrs", ctypes.c_int64 * 4),
                 ("host", ctypes.c_int64 * 4), ("pool", ctypes.c_int64 * 4), ("bytes", ctypes.c_int64 * 4),
-                ("pool_size", ctypes.c_int32), ("pad", ctypes.c_int32)]
+                ("pool_size", ctypes.c_int32), ("stage_count", ctypes.c_int32), ("stage_slot", ctypes.c_void_p),
+                ("mailbox", ctypes.c_void_p)]
 
 
-def expert_cache_struct(slot_of, owner, stamp, clock, host_index, uses, ptrs, hosts, pools, pool: int) -> torch.Tensor:
+def expert_cache_struct(slot_of, owner, stamp, clock, host_index, uses, ptrs, hosts, pools, pool: int,
+                        stage_slot: torch.Tensor | None = None, mailbox: torch.Tensor | None = None) -> torch.Tensor:
     """The device struct of an expert cache (ExpertCacheDev in csrc/moe.cu) as a uint8 GPU tensor: the state tensors
     (int32; uses may be None), and with pool > 0 the 4 pointer tables (int64 [experts]), the 4 host banks (pinned,
-    [hosted, ...]) and the 4 slot banks ([pool, ...]) of gate_up wpk, gate_up wsc, down wpk, down wsc."""
+    [hosted, ...]) and the 4 slot banks ([pool, ...]) of gate_up wpk, gate_up wsc, down wpk, down wsc. stage_slot
+    (int32 [S], S <= 8) and mailbox (int32 [5 + S]): the prefetch's stage slots among the pool and its mailbox."""
     c = _ExpertCacheDev()
     if ctypes.sizeof(c) != lib().seventy_expert_cache_bytes():
         raise RuntimeError("the expert cache struct does not match the kernel library")
     c.slot_of, c.owner, c.stamp, c.clock, c.host_index = (t.data_ptr() for t in (slot_of, owner, stamp, clock,
                                                                                     host_index))
     c.uses = uses.data_ptr() if uses is not None else None
+    if stage_slot is not None and stage_slot.numel():
+        if stage_slot.numel() > 8 or mailbox is None or mailbox.numel() < 5 + stage_slot.numel():
+            raise ValueError("expert cache: at most 8 stage slots and a mailbox of 5 + stage slots")
+        c.stage_count, c.stage_slot, c.mailbox = stage_slot.numel(), stage_slot.data_ptr(), mailbox.data_ptr()
     for a in range(4 if pool else 0):
         per_expert = hosts[a][0].numel() * hosts[a].element_size()
         if per_expert % 16 or pools[a][0].numel() * pools[a].element_size() != per_expert:
@@ -1307,6 +1834,26 @@ def expert_cache_struct(slot_of, owner, stamp, clock, host_index, uses, ptrs, ho
     c.pool_size = pool
     raw = bytes(c)
     return torch.tensor(list(raw), dtype=torch.uint8).to(slot_of.device)
+
+
+def expert_prefetch_request(cache) -> None:
+    """The request of the next cache step of cache (an ExpertCache with stage slots) in its mailbox, on the current
+    stream before a side stream starts expert_prefetch (csrc/moe.cu, ExpertCacheDev)."""
+    check("expert_prefetch_request", lib().seventy_expert_prefetch_request(cache.dev.data_ptr(),
+                                                                           _stream(cache.dev)))
+
+
+def expert_prefetch(logits: torch.Tensor, experts: int, e0: int, e1: int, top: int, count: int, cache) -> None:
+    """Copy up to count of the local experts [e0, e1) that are only in host memory into the stage slots of cache
+    (csrc/moe.cu, expert_prefetch_kernel) and publish them for the requested step: the experts in the top `top` of a
+    row of logits (FP32 [rows <= 16, >= experts], rows may be strided: the layer's router on the input of an earlier
+    layer), best rank first."""
+    _expect(logits, "logits", torch.float32)
+    if logits.stride(1) != 1:
+        raise ValueError("expert_prefetch: logits need contiguous columns")
+    check("expert_prefetch", lib().seventy_expert_prefetch(logits.data_ptr(), logits.stride(0), logits.shape[0],
+                                                           experts, e0, e1, top, count, cache.dev.data_ptr(),
+                                                           _stream(logits)))
 
 
 def moe_route_plan(logits: torch.Tensor, k: int, renorm: bool, experts: int, e0: int, e1: int, per: int | None = None,
@@ -1359,12 +1906,15 @@ def moe_plan(ids: torch.Tensor, e0: int, e1: int, per: int | None = None, cache=
 
 def moe_gemm(x: torch.Tensor, row_div: int, weight: torch.Tensor, scales: torch.Tensor | None,
              alpha: torch.Tensor | None, plan: tuple, pairs: int, pair_weight: torch.Tensor | None = None,
-             out: torch.Tensor | None = None, rows: int | None = None, compact: int = 0) -> torch.Tensor:
+             out: torch.Tensor | None = None, rows: int | None = None, compact: int = 0,
+             ptrs: torch.Tensor | None = None) -> torch.Tensor:
     """For every pair of the plan: x[pair / row_div] times its expert's weight (NVFP4 packed [E, n, k / 2] with
     scales [E, n, k / 16] and alpha [E, n], or FP16 [E, n, k]). FP16 [pairs, n], or FP32 [pairs, n] scaled by
     pair_weight. Rows of pairs outside the plan are left as they are in out (zeros when out is new). rows: pairs
     per slot of the plan (default MOE_ROWS_PER_SLOT). compact: bit 0, x rows in plan order; bit 1, out rows in plan
-    order (then out needs only the plan's pairs, [plan pairs, n])."""
+    order (then out needs only the plan's pairs, [plan pairs, n]). ptrs (FP16 weights only): the pointer table
+    (int64 [E], each expert's [n, k] weight in GPU or mapped host memory) to read the experts through; weight then
+    gives only n and k (seventy_moe_gemm_ptrs)."""
     _expect(x, "x", torch.float16)
     x = x.contiguous()
     nvfp4 = weight.dtype == torch.uint8
@@ -1373,6 +1923,18 @@ def moe_gemm(x: torch.Tensor, row_div: int, weight: torch.Tensor, scales: torch.
     if out is None:
         out = torch.zeros(pairs, n, dtype=torch.float32 if pair_weight is not None else torch.float16, device=x.device)
     order, slot_expert, slot_start, slot_count, num, max_slots = plan
+    if ptrs is not None:
+        if nvfp4 or ptrs.dtype != torch.int64:
+            raise ValueError("moe_gemm reads FP16 experts through an int64 pointer table only")
+        code = lib().seventy_moe_gemm_ptrs(out.data_ptr(), x.data_ptr(), row_div,
+                                           weight.data_ptr() if weight.numel() else None, None, None, 0, n, k,
+                                           order.data_ptr(), slot_expert.data_ptr(), slot_start.data_ptr(),
+                                           slot_count.data_ptr(), num.data_ptr(), max_slots,
+                                           rows or MOE_ROWS_PER_SLOT,
+                                           pair_weight.data_ptr() if pair_weight is not None else None, compact,
+                                           ptrs.data_ptr(), _stream(x))
+        check("moe_gemm_ptrs", code)
+        return out
     code = lib().seventy_moe_gemm(out.data_ptr(), x.data_ptr(), row_div, weight.data_ptr(),
                                   scales.data_ptr() if nvfp4 else None, alpha.data_ptr() if nvfp4 else None,
                                   int(nvfp4), n, k, order.data_ptr(), slot_expert.data_ptr(), slot_start.data_ptr(),
@@ -1405,6 +1967,55 @@ def moe_mma(x: torch.Tensor, row_div: int, stack, plan: tuple, out: torch.Tensor
     return out
 
 
+def fp8_expert_pack(values: torch.Tensor) -> torch.Tensor:
+    """E4M3 bytes of experts (uint8 or float8_e4m3fn [experts, n, k], k a multiple of 64) in the layout of
+    seventy_moe_fp8: per expert [n_padded / 32, k / 64, 32 lanes, 64 bytes] as seventy_dense_gemm_fp8 packs a weight
+    (DenseWeightFP8; rows past n are zero), flattened: uint8 [experts, n_padded * k]."""
+    values = values.view(torch.uint8)
+    experts, n, k = values.shape
+    if k % 64:
+        raise ValueError("FP8 expert weights need k a multiple of 64")
+    n_padded = -(-n // 32) * 32
+    if n_padded != n:
+        values = torch.cat((values, values.new_zeros(experts, n_padded - n, k)), dim=1)
+    lanes = torch.tensor(_LANES, device=values.device)
+    tiles = values.view(experts, n_padded // 32, 32, k // 64, 64)[:, :, lanes]
+    return tiles.permute(0, 1, 3, 2, 4).reshape(experts, n_padded * k).contiguous()
+
+
+def moe_fp8(x: torch.Tensor, row_div: int, experts, plan: tuple, out: torch.Tensor, rows: int,
+            pair_weight: torch.Tensor | None = None, compact: int = 0, ptrs=None) -> torch.Tensor:
+    """The grouped product of FP8 experts (seventy_moe_fp8; experts: moe.Fp8Experts) for the plan's slots of up to
+    rows pairs (8 or 16), into out (FP16 [rows of out, n], or FP32 times pair_weight); compact as in moe_gemm. ptrs:
+    the (values, scales) pointer tables to read the experts through (default: the stacked arrays of experts, or its
+    own tables when its experts are offloaded)."""
+    _expect(x, "x", torch.float16)
+    x = x.contiguous()
+    order, slot_expert, slot_start, slot_count, num, max_slots = plan
+    ptrs = ptrs if ptrs is not None else experts.ptrs
+    w_all, s_all = experts.values, experts.scales
+    check("moe_fp8", lib().seventy_moe_fp8(
+        out.data_ptr(), x.data_ptr(), row_div,
+        w_all.data_ptr() if ptrs is None else None, s_all.data_ptr() if ptrs is None else None,
+        ptrs[0].data_ptr() if ptrs is not None else None, ptrs[1].data_ptr() if ptrs is not None else None,
+        w_all.shape[1], s_all.shape[1] if s_all.dtype == torch.float32 else s_all.shape[1] // 4, experts.n,
+        experts.n_padded, experts.k, experts.scale_kind, order.data_ptr(), slot_expert.data_ptr(),
+        slot_start.data_ptr(), slot_count.data_ptr(), num.data_ptr(), max_slots, rows,
+        pair_weight.data_ptr() if pair_weight is not None else None, compact, _stream(x)))
+    return out
+
+
+def moe_fp8_dequant(values: torch.Tensor, scales: torch.Tensor, n: int, n_padded: int, k: int,
+                    scale_kind: int) -> torch.Tensor:
+    """One FP8 expert's FP16 weight [n, k] (seventy_moe_fp8_dequant) from its packed values (uint8, fp8_expert_pack)
+    and its scales (FP32, or their bytes): FP16(FP32(e4m3) * scale), the values of the FP16 copy of the weight."""
+    scales = scales.view(torch.float32) if scales.dtype == torch.uint8 else scales
+    out = torch.empty(n, k, dtype=torch.float16, device=values.device)
+    check("moe_fp8_dequant", lib().seventy_moe_fp8_dequant(out.data_ptr(), values.data_ptr(), scales.data_ptr(), n,
+                                                           n_padded, k, scale_kind, _stream(values)))
+    return out
+
+
 def dense_gemm_seg(xs: tuple, w: DenseWeight, seg_ends: tuple[int, int], out_fp32: bool = False) -> torch.Tensor:
     """dense_gemm of up to three inputs in one launch (seventy_dense_gemm_wk_seg): xs = (x0, x1, x2), each FP16
     [m <= 64, k] (one tensor may repeat); the 32-row tiles of w before seg_ends[0] read x0, those before seg_ends[1]
@@ -1416,11 +2027,12 @@ def dense_gemm_seg(xs: tuple, w: DenseWeight, seg_ends: tuple[int, int], out_fp3
     if m > 64 or k != w.k or any(tuple(x.shape) != (m, k) for x in xs):
         raise ValueError("dense_gemm_seg: inputs of the same shape [m <= 64, k of the weight] are needed")
     tiles, ksteps = w.n_padded // 32, k // 64
+    mc = 16 if ROW_INVARIANT else m
     if tiles < 100 and ksteps >= 4:
         splits, warps = max(1, min(round(80 / tiles), ksteps // 4)), 4
     else:
         splits = 1
-        warps = (8 if m <= 16 else 2) if tiles >= 1000 else 2 if m <= 16 or tiles >= 200 else 4
+        warps = (8 if mc <= 16 else 2) if tiles >= 1000 else 2 if mc <= 16 or tiles >= 200 else 4
     while warps > 2 and splits * warps > ksteps:
         warps //= 2
     out = torch.empty(m, w.n, dtype=torch.float32 if out_fp32 else torch.float16, device=xs[0].device)
@@ -1436,10 +2048,12 @@ def dense_gemm_seg(xs: tuple, w: DenseWeight, seg_ends: tuple[int, int], out_fp3
 def moe_mma_situ(x: torch.Tensor, row_div: int, stack, plan: tuple, out: torch.Tensor, rows: int, gate_cap: float,
                  up_cap: float, compact: int = 0, ptrs=None, wk_steps: int = 8) -> torch.Tensor:
     """moe_mma of experts whose gate and up rows alternate, with the SiTU-GLU activation in the epilogue
-    (seventy_moe_mma_situ): out FP16 [rows of out, n / 2]; slots of 8 or 16 pairs (rows)."""
+    (seventy_moe_mma_situ): out FP16 [rows of out, n / 2]; slots of 8 or 16 pairs (rows). wk_steps: at most the k
+    steps of 64 values that the rows hold (the kernel refuses more)."""
     _expect(x, "x", torch.float16)
     x = x.contiguous()
     g = stack.gemm
+    wk_steps = max(1, min(wk_steps, g.k // 64))
     e = stack.gemm_experts
     n_padded = g.alpha.numel() // e
     order, slot_expert, slot_start, slot_count, num, max_slots = plan
@@ -1458,7 +2072,11 @@ GGUF_TYPE_IDS = {"Q4_0": 2, "Q4_1": 3, "Q5_0": 6, "Q5_1": 7, "Q8_0": 8, "Q2_K": 
                  "Q5_K": 13, "Q6_K": 14, "IQ2_XXS": 16, "IQ2_XS": 17, "IQ3_XXS": 18, "IQ1_S": 19, "IQ4_NL": 20,
                  "IQ3_S": 21, "IQ2_S": 22, "IQ4_XS": 23, "IQ1_M": 29, "MXFP4": 39, "Q2_0": 42, "Q6_KP": 114,
                  "Q8_0P": 108, "IQ4_NLP": 120, "Q2_0P": 142, "Q8_0T": 208, "Q4_KT": 212, "Q5_KT": 213,
-                 "Q6_KT": 214, "ROW_BF16": 30, "ROW_E4M3": 200}
+                 "Q6_KT": 214, "IQ2_XXST": 216, "IQ2_XST": 217, "IQ3_XXST": 218, "IQ1_ST": 219, "IQ3_ST": 221,
+                 "IQ2_ST": 222, "IQ4_XST": 223, "IQ1_MT": 229, "ROW_BF16": 30, "ROW_E4M3": 200}
+GGUF_DEQUANT_TYPE_IDS = {**GGUF_TYPE_IDS, "NVFP4": 40}
+"""The type ids of gguf_dequant and gguf_gather (csrc/gguf.cu): the types of GGUF_TYPE_IDS and NVFP4, which the
+product kernels do not take (dense NVFP4 weights take the NVFP4 GEMM: layers.Linear, nvfp4.from_gguf_blocks)."""
 
 
 def gguf_planar(rows: torch.Tensor, kind: str) -> torch.Tensor:
@@ -1529,6 +2147,78 @@ GGUF_TILED_CHUNKS = {"Q4_K": 9, "Q5_K": 11, "Q6_K": 13}
 scales, then 3 per unit, and the 2 bytes of d of each row after the chunks of the 32 rows)."""
 
 
+GGUF_IQ_TILED = {"IQ2_XXS": "IQ2_XXST", "IQ2_XS": "IQ2_XST", "IQ2_S": "IQ2_ST", "IQ3_XXS": "IQ3_XXST",
+                 "IQ3_S": "IQ3_ST", "IQ1_S": "IQ1_ST", "IQ1_M": "IQ1_MT", "IQ4_XS": "IQ4_XST"}
+"""i-quant types of routed experts that load as 8-row tiles (gguf_tile_k) for the decode kernel (csrc/gguf_gemv.cu,
+gguf_iq_kernel), and the tiled type names. The layers whose experts the CPU computes keep the GGUF rows (the CPU
+kernels read them as stored)."""
+GGUF_IQ_PLANES = {
+    "IQ2_XXS": (66, (("lane", ((2, 16, 16),)), ("row", ((0, 2),)))),
+    "IQ2_XS": (74, (("lane", ((2, 16, 16),)), ("lane", ((66, 2, 2),)), ("row", ((0, 2),)))),
+    "IQ2_S": (82, (("lane", ((2, 8, 8), (34, 8, 8))), ("lane", ((66, 2, 2), (74, 2, 2))), ("row", ((0, 2),)))),
+    "IQ3_XXS": (98, (("lane", ((2, 16, 16),)), ("lane", ((66, 8, 8),)), ("row", ((0, 2),)))),
+    "IQ3_S": (110, (("lane", ((2, 16, 16),)), ("lane", ((74, 8, 8),)), ("lane", ((66, 2, 2),)),
+                    ("lane", ((106, 1, 1),)), ("row", ((0, 2),)))),
+    "IQ1_S": (50, (("lane", ((2, 8, 8),)), ("lane", ((34, 4, 4),)), ("row", ((0, 2),)))),
+    "IQ1_M": (56, (("lane", ((0, 8, 8),)), ("lane", ((32, 4, 4),)), ("row", ((48, 8),)))),
+    "IQ4_XS": (136, (("lane", ((8, 16, 32),)), ("lane", ((24, 16, 32),)), ("row", ((0, 8),)))),
+}
+"""Per type of GGUF_IQ_TILED: (bytes per block, the planes of a record). A tile of 8 rows holds per block of 256 values
+one record of the 8 rows' blocks, plane after plane. A lane plane holds, for lane l = 0 .. 31 of the decode kernel's
+warp in order, unit p = (l >> 2) & 3 of row i = (l & 3) + 4 (l >> 4): the bytes start + u p .. start + u p + z - 1 of
+the block for each range (start, z, u). A row plane holds the bytes start .. start + z - 1 of each of the 8 rows'
+blocks in order. The traits GIQ2_XXST .. GIQ4_XST of csrc/gguf_gemv.cu read the planes at the same offsets."""
+
+
+GGUF_EXPERT_TILED = {**GGUF_TILED, **GGUF_IQ_TILED}
+"""GGUF types of routed experts that load as tiles (gguf_tile_k), and the tiled type names."""
+
+
+GGUF_IQ_SWIGLU_GRID = {"IQ2_XXS": 512, "IQ2_XS": 1024, "IQ2_S": 2048, "IQ3_XXS": 256, "IQ3_S": 512, "IQ1_S": 2048}
+"""The i-quant types whose fused gate, up and SwiGLU over 8-row tiles can run on gguf_iq_kernel (csrc/gguf_gemv.cu,
+iq_dual_type), with the 32-bit codebook entries that a block stages (the traits' kGrid)."""
+
+
+def gguf_iq_swiglu_fused(kind: str, k: int) -> bool:
+    """Whether gguf_gemv_swiglu over the 8-row tiles of kind with rows of k values runs on gguf_iq_kernel (the rule of
+    iq_decode in csrc/gguf_gemv.cu): a type of GGUF_IQ_SWIGLU_GRID, more than 4 steps of 256 values, an even step
+    count, and the staged activation rows (8 rows of iq_pitch(steps) 16-byte units), the codebook and the partial sums
+    within 48 KiB. Otherwise the general kernel reads the tiles."""
+    steps = k // 256
+    if kind not in GGUF_IQ_SWIGLU_GRID or k % 256 or steps <= 4 or steps % 2:
+        return False
+    pitch = 36 * steps + (2 - 4 * steps) % 8
+    return 8 * pitch * 16 + 4 * GGUF_IQ_SWIGLU_GRID[kind] + 4 * 8 * 16 * 4 <= 48 * 1024
+
+
+def _iq_perm(kind: str, nb: int, device) -> torch.Tensor:
+    """The byte order of an 8-row tile of kind with nb blocks per row (GGUF_IQ_PLANES): tile byte t is byte perm[t] of
+    the 8 rows (row-major [8, nb * block bytes])."""
+    key = (kind, nb, str(device))
+    perm = _IQ_PERMS.get(key)
+    if perm is None:
+        size, planes = GGUF_IQ_PLANES[kind]
+        b = torch.arange(nb).view(nb, 1, 1)
+        parts = []
+        for plane, ranges in planes:
+            if plane == "lane":
+                lane = torch.arange(32)
+                p, i = (lane >> 2) & 3, (lane & 3) + 4 * (lane >> 4)
+                rows = torch.cat([(i * nb * size + start + u * p).view(32, 1) + torch.arange(z).view(1, z)
+                                  for start, z, u in ranges], dim=1)
+            else:
+                i = torch.arange(8)
+                rows = torch.cat([(i * nb * size + start).view(8, 1) + torch.arange(z).view(1, z)
+                                  for start, z in ranges], dim=1)
+            parts.append((rows.unsqueeze(0) + b * size).reshape(nb, -1))
+        perm = torch.cat(parts, dim=1).reshape(-1).to(device)
+        _IQ_PERMS[key] = perm
+    return perm
+
+
+_IQ_PERMS: dict = {}
+
+
 def _kt_words(b: torch.Tensor) -> torch.Tensor:
     """b [..., chunks, 4, 4] (16-byte chunks as 4-byte words) with the bytes of each word of chunks 1 .. in the order
     0, 2, 1, 3 (the order is its own inverse)."""
@@ -1570,7 +2260,12 @@ def gguf_tile_k(rows: torch.Tensor, kind: str) -> torch.Tensor:
     16-byte chunks of the block one after the other, each as the chunks of the 32 rows in the order of the lanes that
     hold them (row 32 t + 8 qp + 4 h + j at lane 16 h + 4 qp + j), the bytes of each 4-byte word of qh and qs in the
     order 0, 2, 1, 3 (Q6_K: the chunks of _q6_chunks, then the d of the 32 rows in the same order). Same shape;
-    lossless (gguf_untile_k)."""
+    lossless (gguf_untile_k). The types of GGUF_IQ_TILED (n a multiple of 8) go to the 8-row tiles of
+    GGUF_IQ_PLANES."""
+    if kind in GGUF_IQ_TILED:
+        n, width = rows.shape[-2:]
+        perm = _iq_perm(kind, width // GGUF_IQ_PLANES[kind][0], rows.device)
+        return rows.reshape(-1, n // 8, 8 * width)[..., perm].reshape(rows.shape)
     c = GGUF_TILED_CHUNKS[kind]
     n, width = rows.shape[-2:]
     if kind == "Q6_K":
@@ -1588,6 +2283,11 @@ def gguf_tile_k(rows: torch.Tensor, kind: str) -> torch.Tensor:
 
 def gguf_untile_k(rows: torch.Tensor, kind: str) -> tuple[torch.Tensor, str]:
     """The GGUF rows of rows tiled by gguf_tile_k (kind: the tiled type), and their GGUF type."""
+    iq = next((b for b, t in GGUF_IQ_TILED.items() if t == kind), None)
+    if iq is not None:
+        n, width = rows.shape[-2:]
+        inv = torch.argsort(_iq_perm(iq, width // GGUF_IQ_PLANES[iq][0], rows.device))
+        return rows.reshape(-1, n // 8, 8 * width)[..., inv].reshape(rows.shape), iq
     base = next(b for b, t in GGUF_TILED.items() if t == kind)
     c = GGUF_TILED_CHUNKS[base]
     n, width = rows.shape[-2:]
@@ -1604,7 +2304,10 @@ def gguf_untile_k(rows: torch.Tensor, kind: str) -> tuple[torch.Tensor, str]:
 
 
 def gguf_untile_k_gpu(rows: torch.Tensor, kind: str, k: int) -> tuple[torch.Tensor, str]:
-    """gguf_untile_k of tiles [n, bytes] on the GPU in one launch (seventy_gguf_untile_k)."""
+    """gguf_untile_k of tiles [n, bytes] on the GPU in one launch (seventy_gguf_untile_k; the 8-row tiles of
+    GGUF_IQ_TILED: one gather)."""
+    if kind in GGUF_IQ_TILED.values():
+        return gguf_untile_k(rows, kind)
     out = torch.empty_like(rows)
     check("gguf_untile_k", lib().seventy_gguf_untile_k(out.data_ptr(), rows.data_ptr(), rows.shape[0], k,
                                                         GGUF_TYPE_IDS[kind], _stream(rows)))
@@ -1613,10 +2316,10 @@ def gguf_untile_k_gpu(rows: torch.Tensor, kind: str, k: int) -> tuple[torch.Tens
 
 def gguf_select(rows: torch.Tensor, kind: str, k: int, index: torch.Tensor) -> torch.Tensor:
     """The weight rows index (in that order) of GGUF rows of kind, in the same layout. Q8_0T tiles are taken apart
-    and tiled again GGUF_SELECT_ROWS rows at a time; K-quant tiles (GGUF_TILED) are taken apart whole (index: a
-    multiple of 32 rows)."""
-    if kind in GGUF_TILED.values():
-        base, (plain, _) = next(b for b, t in GGUF_TILED.items() if t == kind), gguf_untile_k_gpu(rows, kind, k)
+    and tiled again GGUF_SELECT_ROWS rows at a time; K-quant tiles (GGUF_TILED) and i-quant tiles (GGUF_IQ_TILED)
+    are taken apart whole (index: a multiple of 32 or 8 rows)."""
+    if kind in GGUF_TILED.values() or kind in GGUF_IQ_TILED.values():
+        plain, base = gguf_untile_k_gpu(rows, kind, k)
         out = plain.index_select(0, index)
         del plain
         for r in range(0, out.shape[0], GGUF_SELECT_ROWS):
@@ -1660,11 +2363,11 @@ def gguf_dequant(rows: torch.Tensor, kind: str, k: int) -> torch.Tensor:
     GGUF type first)."""
     if kind in GGUF_PLANAR.values():
         rows, kind = gguf_unplanar(rows, kind, k)
-    elif kind in GGUF_TILED.values():
+    elif kind in GGUF_TILED.values() or kind in GGUF_IQ_TILED.values():
         rows, kind = gguf_untile_k_gpu(rows, kind, k) if rows.is_cuda else gguf_untile_k(rows, kind)
     out = torch.empty(rows.shape[0], k, dtype=torch.float16, device=rows.device)
     check("gguf_dequant", lib().seventy_gguf_dequant(out.data_ptr(), rows.data_ptr(), rows.shape[0], k,
-                                                     GGUF_TYPE_IDS[kind], _stream(rows)))
+                                                     GGUF_DEQUANT_TYPE_IDS[kind], _stream(rows)))
     return out
 
 
@@ -1676,7 +2379,8 @@ GGUF_PLANES = {"Q6_K": (210, ((0, 128), (128, 192), (192, 208), (208, 210))),
 by plane the ranges of all its blocks, padded to a multiple of 16 bytes (the kernel's GQ6_KP and GPlanarHeadD traits
 read them)."""
 GGUF_MMVQ_TYPE_IDS = {k: v for k, v in GGUF_TYPE_IDS.items()
-                      if k not in GGUF_PLANAR.values() and k not in GGUF_TILED.values() and k != "Q8_0T"
+                      if k not in GGUF_PLANAR.values() and k not in GGUF_TILED.values()
+                      and k not in GGUF_IQ_TILED.values() and k != "Q8_0T"
                       and not k.startswith("ROW_")}
 
 
@@ -1767,13 +2471,15 @@ def gguf_moe_gemm(x: torch.Tensor, weight: torch.Tensor, kind: str, k: int, out:
 
 def gguf_gemv_swiglu(x: torch.Tensor, gate: torch.Tensor, up: torch.Tensor, kind: str, k: int, out: torch.Tensor,
                      plan: tuple, row_div: int = 1, compact: int = 0, gate_ptrs: torch.Tensor | None = None,
-                     up_ptrs: torch.Tensor | None = None) -> torch.Tensor:
+                     up_ptrs: torch.Tensor | None = None, variant: int = 0) -> torch.Tensor:
     """silu(x gate^T) * (x up^T) of a plan's experts in one launch of the exact kernel (seventy_gguf_gemv_swiglu):
     gate and up uint8 [experts, n, bytes per row] of one GGUF type, out FP16 [pairs, n] (as gguf_gemv into the two
-    halves of one row, then silu_mul, bit for bit)."""
+    halves of one row, then silu_mul, bit for bit). variant: the kernel of the i-quant tiles (gguf_swiglu_variant;
+    every variant gives the same bits)."""
     _expect(x, "x", torch.float16)
     x = x.contiguous()
     n = gate.shape[-2]
+    compact |= variant << 16
     order, slot_expert, slot_start, slot_count, num, max_slots = plan
     check("gguf_gemv_swiglu", lib().seventy_gguf_gemv_swiglu(
         out.data_ptr(), out.stride(0), x.data_ptr(), row_div, k, n, 0, GGUF_TYPE_IDS[kind],
@@ -1789,17 +2495,221 @@ def gguf_gemv_fits(kind: str, k: int) -> bool:
     return kind in GGUF_TYPE_IDS and bool(lib().seventy_gguf_gemv_type(GGUF_TYPE_IDS[kind], k))
 
 
+def gguf_exact(kind: str, k: int, what: str, instead: str) -> bool:
+    """gguf_gemv_fits(kind, k) for the weights `what` of a model on a GPU. When the exact kernel does not take them,
+    reports the reason and the path that they take instead (seventy.fallbacks). The kernel has every GGUF block type
+    and takes rows of a multiple of 64 values."""
+    if gguf_gemv_fits(kind, k):
+        return True
+    reason = (f"rows of {k} values (the exact kernel takes multiples of 64)" if gguf_gemv_fits(kind, 1 << 14)
+              else "the exact kernel does not have this type")
+    fallbacks.report(f"{what} in GGUF {kind}: {reason}; {instead}")
+    return False
+
+
+GGUF_SPLIT_ROWS = {"Q2_K": 16, "Q3_K": 16} if os.environ.get("SEVENTY_GGUF_SPLIT_ROWS", "1") != "0" else {}
+"""Dense products of these types with more activation rows than the value run in launches of that many rows: the
+kernel variants for 17 to 32 rows of these types spill registers (Q2_K at 32 rows: 196 us in one launch, 127 us in
+two). Each row keeps its bits. SEVENTY_GGUF_SPLIT_ROWS=0: one launch."""
+
+
+GGUF_PAIR_STEPS = (2, 4, 8, 16, 32, 64, 128, 256, 512)
+"""Local pairs of a decode step (local_pairs: tokens x experts per token x the rank's share of the experts) of the
+entries of GGUF_INT8_TABLE, GGUF_INT8_SWIGLU_TABLE and GGUF_SWIGLU_TABLE: a step takes the entry of the least of these
+that holds its local pairs (0, the exact or default kernel, past the last). The speed of the planned kernels follows
+the pairs of a launch, not the tokens: the same best config and gain at 8 local pairs from 1 token over all 256 experts
+of a rank and from 2 tokens over 128 of 256 (one V100, Qwen4 35B-A3B down, Q4_K, Q5_K and Q6_K)."""
+
+
+def local_pairs(tokens: int, top_k: int, local: int, experts: int) -> int:
+    """The expected token-expert pairs of a decode step of tokens tokens on this rank's local of experts experts (top_k
+    experts per token), at least 1; 0 without tokens."""
+    return max(1, math.ceil(tokens * top_k * local / experts)) if tokens > 0 else 0
+
+
+def _pair_entry(table: dict, kind: str, n: int, k: int, pairs: int) -> int:
+    """The entry of table for layout kind (n rows of k values) and a step of pairs local pairs (GGUF_PAIR_STEPS); 0 for
+    a shape outside the table, no pairs or more than the last step."""
+    entries = table.get((kind, n, k))
+    if entries is None or not 0 < pairs <= GGUF_PAIR_STEPS[-1]:
+        return 0
+    return entries[next(i for i, p in enumerate(GGUF_PAIR_STEPS) if p >= pairs)]
+
+
+GGUF_INT8_TABLE: dict[tuple[str, int, int], tuple[int, ...]] = {
+    ('IQ1_MT', 768, 4096): (0, 0, 0, 3, 3, 3, 7, 11, 11),
+    ('IQ1_MT', 2048, 512): (25, 21, 21, 17, 17, 17, 17, 17, 1),
+    ('IQ1_MT', 2304, 2304): (29, 25, 21, 17, 21, 17, 17, 17, 1),
+    ('IQ1_MT', 4096, 768): (0, 25, 21, 17, 17, 17, 17, 17, 17),
+    ('IQ1_ST', 768, 4096): (0, 0, 0, 0, 0, 3, 7, 11, 11),
+    ('IQ1_ST', 2048, 512): (9, 21, 21, 17, 17, 17, 17, 17, 17),
+    ('IQ1_ST', 2304, 2304): (29, 25, 5, 17, 17, 17, 17, 17, 1),
+    ('IQ1_ST', 4096, 768): (0, 25, 17, 17, 17, 17, 17, 17, 17),
+    ('IQ2_ST', 768, 4096): (0, 0, 0, 3, 3, 3, 7, 11, 11),
+    ('IQ2_ST', 2048, 512): (9, 9, 5, 1, 1, 1, 1, 1, 1),
+    ('IQ2_ST', 2304, 2304): (13, 9, 5, 1, 1, 1, 1, 1, 1),
+    ('IQ2_ST', 4096, 768): (0, 9, 7, 1, 1, 1, 1, 1, 1),
+    ('IQ2_XST', 768, 4096): (0, 0, 0, 3, 5, 3, 5, 17, 5),
+    ('IQ2_XST', 2048, 512): (9, 9, 5, 17, 17, 17, 17, 17, 17),
+    ('IQ2_XST', 2304, 2304): (29, 9, 5, 17, 17, 17, 17, 17, 17),
+    ('IQ2_XST', 4096, 768): (0, 0, 17, 17, 17, 17, 17, 17, 17),
+    ('IQ2_XXST', 768, 4096): (0, 0, 9, 9, 5, 9, 5, 5, 5),
+    ('IQ2_XXST', 2048, 512): (9, 5, 5, 1, 1, 1, 1, 1, 1),
+    ('IQ2_XXST', 2304, 2304): (9, 9, 5, 5, 5, 5, 5, 1, 1),
+    ('IQ2_XXST', 4096, 768): (0, 5, 1, 1, 1, 1, 17, 17, 17),
+    ('IQ3_ST', 768, 4096): (0, 0, 0, 0, 0, 0, 7, 11, 11),
+    ('IQ3_ST', 2048, 512): (25, 0, 7, 1, 0, 1, 1, 1, 0),
+    ('IQ3_ST', 2304, 2304): (0, 0, 0, 1, 11, 11, 11, 11, 1),
+    ('IQ3_ST', 4096, 768): (0, 0, 0, 0, 0, 0, 0, 11, 1),
+    ('IQ3_XXST', 768, 4096): (0, 0, 0, 0, 0, 0, 7, 11, 11),
+    ('IQ3_XXST', 2048, 512): (0, 0, 5, 17, 17, 17, 17, 17, 17),
+    ('IQ3_XXST', 2304, 2304): (0, 0, 0, 17, 17, 17, 1, 1, 1),
+    ('IQ3_XXST', 4096, 768): (0, 0, 0, 0, 17, 17, 17, 17, 17),
+    ('IQ4_XST', 768, 4096): (0, 0, 0, 0, 0, 0, 7, 11, 11),
+    ('IQ4_XST', 2048, 512): (0, 0, 7, 0, 0, 0, 0, 0, 11),
+    ('IQ4_XST', 2304, 2304): (0, 0, 0, 11, 11, 11, 11, 11, 11),
+    ('Q4_KT', 768, 4096): (0, 13, 0, 9, 5, 1, 1, 1, 1),
+    ('Q4_KT', 2048, 512): (9, 5, 1, 1, 0, 0, 0, 0, 0),
+    ('Q4_KT', 2304, 2304): (13, 9, 1, 1, 1, 1, 1, 1, 1),
+    ('Q4_KT', 4096, 768): (0, 5, 0, 0, 0, 0, 0, 0, 0),
+    ('Q5_0', 2304, 1152): (3, 3, 7, 11, 11, 11, 11, 11, 11),
+    ('Q5_0', 2560, 640): (0, 0, 0, 0, 0, 0, 0, 11, 11),
+    ('Q5_KT', 768, 4096): (0, 0, 0, 9, 5, 0, 0, 0, 0),
+    ('Q5_KT', 2048, 512): (9, 9, 0, 0, 0, 0, 0, 0, 0),
+    ('Q5_KT', 2304, 2304): (9, 0, 5, 1, 0, 0, 0, 0, 0),
+    ('Q5_KT', 4096, 768): (0, 5, 0, 0, 0, 0, 0, 0, 0),
+    ('Q6_KT', 768, 4096): (0, 0, 0, 9, 0, 0, 0, 0, 0),
+    ('Q6_KT', 2048, 512): (9, 9, 5, 0, 0, 0, 0, 0, 0),
+    ('Q6_KT', 2304, 2304): (13, 9, 9, 5, 0, 0, 0, 5, 5),
+    ('Q6_KT', 4096, 768): (0, 5, 0, 0, 0, 0, 0, 0, 0),
+    ('Q8_0P', 2048, 512): (0, 0, 7, 11, 0, 0, 0, 0, 0),
+    ('Q8_0P', 2304, 1152): (3, 3, 11, 13, 13, 13, 13, 7, 7),
+    ('Q8_0P', 2560, 640): (0, 0, 3, 9, 9, 0, 0, 0, 0),
+}
+"""The int8 configs of gguf_gemv (its int8 argument) per expert layout, rows n and values per row k, one per entry of
+GGUF_PAIR_STEPS: the fastest of the 11 configs of the int8 kernels where it measured at least 2 % faster than the
+exact kernel (5 % for a step that one run alone measured: single runs vary up to 5 %), else 0 (the exact products).
+Kernel benchmarks on one V100 (CUDA graphs of 16 routings, median of 3 rounds), synthetic weights of each layout,
+with all experts local (1 to 64 tokens) and with a quarter, a third or half of them (1 to 8 tokens): the routed
+experts of Mistral 5 Nano (4096 x 768, 768 x 4096), Inkling 2 Mini (2304 x 2304; 2304 x 1152 down in Q5_0 and
+Q8_0), the down projection of Qwen4 35B-A3B (2048 x 512) and of Qwen3.8 Flash-Next (2560 x 640 in Q8_0 and Q5_0).
+The gate and up of the Qwen-family MoE: see GGUF_INT8_SWIGLU_TABLE. A layout and shape that is not in the table keeps
+the exact products."""
+
+
+GGUF_SWIGLU_TABLE: dict[tuple[str, int, int], tuple[int, ...]] = {
+    ('IQ1_MT', 512, 2048): (0, 0, 0, 0, 2, 2, 2, 2, 2),
+    ('IQ2_ST', 512, 2048): (1, 0, 0, 0, 0, 0, 0, 0, 0),
+    ('IQ2_XST', 640, 2560): (0, 0, 0, 0, 3, 3, 3, 3, 3),
+    ('IQ3_ST', 512, 2048): (1, 0, 1, 1, 1, 1, 1, 0, 0),
+    ('IQ3_XXST', 512, 2048): (1, 0, 0, 0, 0, 0, 0, 0, 0),
+}
+"""The kernel of gguf_gemv_swiglu (its variant argument) per i-quant tile layout, rows n and values per row k, one per
+entry of GGUF_PAIR_STEPS: 0 the default rule of iq_decode in csrc/gguf_gemv.cu; 1 the general kernel; 2
+gguf_iq_kernel with all steps staged; 3 gguf_iq_kernel with the steps staged in chunks of 2. Every variant adds the
+same sums as the general kernel (the same bits in any step). Entries where a variant measured at least 5 % faster
+than the default (the spread of single runs), with all experts local and with a quarter of them, as GGUF_INT8_TABLE:
+the gate and up of Qwen4 35B-A3B (512 x 2048: IQ1_M -6 to -11 % from 32 pairs; IQ3_S -5 to -9 % on the general
+kernel; IQ2_S and IQ3_XXS -8 to -9 % on it at 2 pairs) and Qwen3.8 Flash-Next (640 x 2560: IQ2_XS -5 to -8 % from 32
+pairs)."""
+
+
+GGUF_INT8_SWIGLU_TABLE: dict[tuple[str, int, int], tuple[int, ...]] = {
+    ('IQ1_MT', 512, 2048): (0, 0, 0, 0, 0, 0, 21, 21, 17),
+    ('IQ1_MT', 640, 2560): (0, 0, 0, 0, 0, 0, 21, 21, 21),
+    ('IQ1_ST', 512, 2048): (0, 0, 0, 0, 0, 0, 0, 17, 17),
+    ('IQ1_ST', 640, 2560): (0, 0, 0, 0, 0, 0, 21, 21, 21),
+    ('IQ2_ST', 512, 2048): (0, 0, 0, 0, 0, 0, 7, 7, 1),
+    ('IQ2_ST', 640, 2560): (0, 0, 0, 0, 0, 0, 7, 7, 7),
+    ('IQ2_XST', 512, 2048): (0, 0, 0, 0, 0, 0, 0, 17, 17),
+    ('IQ2_XST', 640, 2560): (0, 0, 0, 0, 0, 0, 9, 7, 5),
+    ('IQ2_XXST', 512, 2048): (0, 0, 0, 0, 0, 9, 5, 5, 1),
+    ('IQ2_XXST', 640, 2560): (0, 0, 0, 0, 0, 0, 5, 5, 5),
+    ('IQ3_XXST', 640, 2560): (0, 0, 0, 0, 0, 0, 0, 0, 7),
+}
+"""The int8 configs of gguf_gemv for gate and up of the Qwen-family MoE (moe.MoE, one GGUF type) per layout, rows n
+and values per row k, one per entry of GGUF_PAIR_STEPS: gate and up each on the int8 kernel, then SwiGLU, where that
+measured faster than the fastest exact variant (2 %, 5 % for a step of one run), else 0 (the fused exact kernel).
+Same benchmarks as GGUF_SWIGLU_TABLE: faster only from 64 local pairs (8 to 27 %), slower below for every layout of
+the two shapes."""
+
+
+def gguf_int8_swiglu_config(kind: str, n: int, k: int, pairs: int) -> int:
+    """The int8 config of gate and up (GGUF_INT8_SWIGLU_TABLE) for a decode step of pairs local pairs (local_pairs); 0:
+    the fused exact kernel (also in the row-invariant mode, as gguf_int8_config)."""
+    return 0 if ROW_INVARIANT else _pair_entry(GGUF_INT8_SWIGLU_TABLE, kind, n, k, pairs)
+
+
+def gguf_swiglu_variant(kind: str, n: int, k: int, pairs: int) -> int:
+    """The variant of gguf_gemv_swiglu (GGUF_SWIGLU_TABLE) for a decode step of pairs local pairs (local_pairs) on gate
+    and up of layout kind (n rows of k values); 0: the default rule."""
+    return _pair_entry(GGUF_SWIGLU_TABLE, kind, n, k, pairs)
+
+
+GGUF_DENSE_ROWS = (1, 2, 4, 8)
+"""Rows of x of the entries of GGUF_INT8_DENSE_TABLE (a product takes the entry of the least of these that holds its
+rows; more than 8 rows stay exact)."""
+GGUF_INT8_DENSE_TABLE: dict[tuple[str, int, int], tuple[int, ...]] = {
+}
+"""The int8 configs of gguf_gemv for dense GGUF products (layers.Linear, the plan of one slot: gguf_row_plan) per
+layout, rows n and values per row k, one per entry of GGUF_DENSE_ROWS, where they decode faster than the exact kernel
+in the engine; else 0. Empty: on the per-GPU dense products of Mistral 5 Nano UD-IQ2_XXS on 3 GPUs the int8 configs
+were 7 to 52 % faster in a kernel benchmark (each product alone), but the engine with them decoded 5.6 % slower at 1
+stream and the same within the spread between starts at 4 and 8 streams (two starts of each setting)."""
+_ROW_PLANS: dict = {}
+
+
+def gguf_row_plan(rows: int, device: torch.device) -> tuple:
+    """The plan of one slot of rows rows of x in order (1 to 8; compact 3 in gguf_gemv) for the dense int8 products,
+    made once per device (the first call: when a layer loads, outside CUDA graph capture)."""
+    key = device.index if device.index is not None else torch.cuda.current_device()
+    if key not in _ROW_PLANS:
+        order = torch.arange(8, dtype=torch.int32, device=device)
+        zero = torch.zeros(1, dtype=torch.int32, device=device)
+        one = torch.ones(1, dtype=torch.int32, device=device)
+        _ROW_PLANS[key] = [(order, zero, zero, torch.full((1,), r, dtype=torch.int32, device=device), one, 1)
+                           for r in range(1, 9)]
+    return _ROW_PLANS[key][rows - 1]
+
+
+def gguf_int8_dense_config(kind: str, n: int, k: int, rows: int) -> int:
+    """The int8 config of a dense product of rows rows of x on layout kind (n rows of k values):
+    GGUF_INT8_DENSE_TABLE, 0 (exact) for a shape outside it, more than 8 rows or the row-invariant mode (as
+    gguf_int8_config)."""
+    entries = GGUF_INT8_DENSE_TABLE.get((kind, n, k))
+    if ROW_INVARIANT or entries is None or not 0 < rows <= GGUF_DENSE_ROWS[-1]:
+        return 0
+    return entries[next(i for i, r in enumerate(GGUF_DENSE_ROWS) if r >= rows)]
+
+
+def gguf_int8_config(kind: str, n: int, k: int, pairs: int) -> int:
+    """The int8 config of gguf_gemv (GGUF_INT8_TABLE) for the decode products of a plan of pairs local pairs
+    (local_pairs) on experts of layout kind (n rows of k values); 0: the exact products. Always 0 in the row-invariant
+    mode (ROW_INVARIANT, --repeatable): the tables pick by the step size, so a row would change its products with the
+    batch."""
+    return 0 if ROW_INVARIANT else _pair_entry(GGUF_INT8_TABLE, kind, n, k, pairs)
+
+
 def gguf_gemv(x: torch.Tensor, weight: torch.Tensor, kind: str, k: int, out: torch.Tensor, plan: tuple | None = None,
               row_div: int = 1, pair_weight: torch.Tensor | None = None, compact: int = 0,
-              ptrs: torch.Tensor | None = None, rows: int = 8) -> torch.Tensor:
+              ptrs: torch.Tensor | None = None, rows: int = 8, int8: int = 0) -> torch.Tensor:
     """GGUF weights times FP16 activation rows x [*, k], exact (seventy_gguf_gemv): the arguments and the output of
     gguf_mmvq, with x itself instead of its Q8_1 blocks; without a plan, out may also be FP32 (logits). rows: pairs per
-    slot of the plan, 8 or 32 (prefill, moe_plan_large)."""
+    slot of the plan, 8 or 32 (prefill, moe_plan_large). int8: an int8 config (gguf_int8_config) for a plan of slots of
+    up to 8 pairs: the products of the layouts of the int8 kernels on int8 dot products, the activations rounded to
+    Q8_1 per 32 values (as gguf_q8_1); 0 or another layout: exact."""
     if rows > 8:
         compact |= 8
+    elif plan is not None and int8:
+        compact |= int8 << 16
     _expect(x, "x", torch.float16)
     x = x.contiguous()
     n = weight.shape[-2] if plan is not None else weight.shape[0]
+    if plan is None and kind in GGUF_SPLIT_ROWS and x.shape[0] > GGUF_SPLIT_ROWS[kind]:
+        part = GGUF_SPLIT_ROWS[kind]
+        for r0 in range(0, x.shape[0], part):
+            gguf_gemv(x[r0 : r0 + part], weight, kind, k, out[r0 : r0 + part])
+        return out
     if plan is None:
         code = lib().seventy_gguf_gemv(out.data_ptr(), out.stride(0), x.data_ptr(), 1, k, n, x.shape[0],
                                        GGUF_TYPE_IDS[kind], None, weight.data_ptr(), 0, None, None, None, None, None,
@@ -1822,7 +2732,8 @@ def gguf_gather(ids: torch.Tensor, h0: int, h1: int, rows: torch.Tensor, row_bas
     t = ids.shape[0]
     out = torch.empty(t, (h1 - h0) * dim, dtype=torch.float16, device=ids.device)
     check("gguf_gather", lib().seventy_gguf_gather(out.data_ptr(), ids.data_ptr(), ids.shape[1], h0, h1, t,
-                                                   rows.data_ptr(), row_base, dim, GGUF_TYPE_IDS[kind], _stream(ids)))
+                                                   rows.data_ptr(), row_base, dim, GGUF_DEQUANT_TYPE_IDS[kind],
+                                                   _stream(ids)))
     return out
 
 
@@ -1846,7 +2757,7 @@ def gguf_moe(x: torch.Tensor, row_div: int, weight: torch.Tensor, kind: str, k: 
 def moe_plan_large(ids: torch.Tensor, e0: int, e1: int, per: int) -> tuple:
     """moe_plan for any number of pairs, with PyTorch on the GPU (no host synchronization): the local pairs in
     order of (local expert, pair), slots of at most per pairs, and rows int32 [pairs] (each local pair's position in
-    the order, -1 for other pairs). Returns (plan, rows, local pairs upper bound = pairs)."""
+    the order, -1 for other pairs). Returns (plan, rows, local pairs = the GPU count of the local pairs)."""
     pairs = ids.numel()
     dev = ids.device
     experts = e1 - e0
@@ -1915,11 +2826,11 @@ _HC_WORK: dict = {}
 
 
 def hc_split_work(device: torch.device, c_used: int, k: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """The workspace and zeroed counters of the sliced hc_down (seventy_hc_down_split) on device, shared by the
-    hyper-connections of the device (one stream at a time) and grown to fit c_used rows of k values. Call it when
-    the model loads: a CUDA graph capture must not make it."""
+    """The workspace and zeroed counters of the sliced hc_down (seventy_hc_down_split, seventy_hc_down_split_q8) and of
+    hc_down_q8_mma on device, shared by the hyper-connections of the device (one stream at a time) and grown to fit
+    c_used rows of k values. Call it when the model loads: a CUDA graph capture must not make it."""
     device = torch.device(device)
-    need = lib().seventy_hc_split_workspace(c_used, k)
+    need = max(lib().seventy_hc_split_workspace(c_used, k), lib().seventy_hc_q8_mma_workspace(c_used, k))
     groups = (c_used + 7) // 8
     have = _HC_WORK.get(device)
     if have is None or have[0].numel() * 4 < need or have[1].numel() < groups:
@@ -1971,6 +2882,111 @@ def hc_up_combine(s: torch.Tensor, up: torch.Tensor, h: torch.Tensor, norm: torc
                                                        h.contiguous().data_ptr(), norm.data_ptr(), rs.data_ptr(), rows,
                                                        rank, hc, hidden, _stream(s)))
     return x
+
+
+HC_MMA_ROWS = 128
+"""Most rows of one launch of hc_down_q8_mma (hc_up_q8_mma takes any number of rows)."""
+
+
+def hc_down_q8(h: torch.Tensor, norm: torch.Tensor, first: torch.Tensor, c_used: int, rank: int, hc: int, eps: float,
+               work: tuple[torch.Tensor, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    """hc_down with work on GGUF Q8_0 weights (seventy_hc_down_split_q8): first holds the c_used rows in Q8_0P
+    (gguf_planar: uint8 [c_used, bytes per row]); each weight is d q in FP32."""
+    _expect(h, "h", torch.float32)
+    _expect(first, "first", torch.uint8)
+    h = h.contiguous()
+    rows, k = h.shape
+    rs = torch.empty(rows, hc, dtype=torch.float32, device=h.device)
+    s = torch.empty(rows, rank, dtype=torch.float32, device=h.device)
+    w = torch.empty(rows, hc, dtype=torch.float32, device=h.device) if c_used > rank else None
+    ws, counters = work
+    check("hc_down_split_q8", lib().seventy_hc_down_split_q8(
+        rs.data_ptr(), s.data_ptr(), w.data_ptr() if w is not None else None, h.data_ptr(), norm.data_ptr(),
+        first.data_ptr(), first.stride(0), rows, k, k // hc, c_used, rank, hc, eps, ws.data_ptr(), ws.numel() * 4,
+        counters.data_ptr(), _stream(h)))
+    return s, w, rs
+
+
+def hc_up_combine_q8(s: torch.Tensor, up: torch.Tensor, h: torch.Tensor, norm: torch.Tensor, rs: torch.Tensor,
+                     hc: int) -> torch.Tensor:
+    """hc_up_combine on GGUF Q8_0 weights (seventy_hc_up_combine_q8): up holds the hc x hidden rows in Q8_0P."""
+    _expect(s, "s", torch.float32)
+    _expect(up, "up", torch.uint8)
+    rows, rank = s.shape
+    hidden = up.shape[0] // hc
+    x = torch.empty(rows, hidden, dtype=torch.float16, device=s.device)
+    check("hc_up_combine_q8", lib().seventy_hc_up_combine_q8(
+        x.data_ptr(), s.contiguous().data_ptr(), up.data_ptr(), up.stride(0), h.contiguous().data_ptr(),
+        norm.data_ptr(), rs.data_ptr(), rows, rank, hc, hidden, _stream(s)))
+    return x
+
+
+def hc_down_q8_mma(n: torch.Tensor, first: torch.Tensor, c_used: int, rank: int, hc: int,
+                   work: tuple[torch.Tensor, torch.Tensor], s: torch.Tensor, inject: torch.Tensor | None) -> None:
+    """The first product and the act step of a hyper-connection for 1 to HC_MMA_ROWS rows of the normed streams n
+    (FP16 [rows, hc x hidden], hc_norm) on GGUF Q8_0 weights first (c_used Q8_0P rows) with tensor cores
+    (seventy_hc_down_q8_mma): writes s = silu(d / hc) (FP16 [rows, rank]) and, when c_used > rank, inject =
+    2 sigmoid(d / hc) (FP32 [rows, hc])."""
+    _expect(n, "n", torch.float16)
+    rows, k = n.shape
+    ws = work[0]
+    check("hc_down_q8_mma", lib().seventy_hc_down_q8_mma(
+        s.data_ptr(), inject.data_ptr() if inject is not None else None, n.data_ptr(), first.data_ptr(),
+        first.stride(0), rows, k, c_used, rank, hc, ws.data_ptr(), ws.numel() * 4, _stream(n)))
+
+
+def hc_up_q8_mma(s: torch.Tensor, up: torch.Tensor, n: torch.Tensor, hc: int, x: torch.Tensor) -> None:
+    """The second product and the combine step of a hyper-connection on GGUF Q8_0 weights up
+    (hc x hidden Q8_0P rows) with tensor cores (seventy_hc_up_q8_mma): x (FP16 [rows, hidden]) = the mean over
+    streams of sigmoid(up s) n, for s FP16 [rows, rank] and the normed streams n."""
+    _expect(s, "s", torch.float16)
+    _expect(n, "n", torch.float16)
+    rows, rank = s.shape
+    hidden = up.shape[0] // hc
+    check("hc_up_q8_mma", lib().seventy_hc_up_q8_mma(x.data_ptr(), s.data_ptr(), up.data_ptr(), up.stride(0),
+                                                     n.data_ptr(), rows, rank, hc, hidden, _stream(s)))
+
+
+def hc_down_q8_rows(n: torch.Tensor, first: torch.Tensor, c_used: int, rank: int, hc: int, s: torch.Tensor,
+                    inject: torch.Tensor | None, warps: int = 0, slices: int = 0, nt: int = 0,
+                    work: torch.Tensor | None = None, kind: int = 0) -> None:
+    """hc_down_q8_mma for any number of rows, in the shape of a GEMM (seventy_hc_down_q8_rows): a block takes weight
+    tiles of 32 rows and 8 nt rows of n over a slice of the k steps; kind 1: one tile per warp (warps per block), 2:
+    two tiles per warp, the next step loaded during the current one (0: chosen by the library, as warps, slices and
+    nt). The workspace of the slice sums: work (FP32, large enough) or a new tensor of the caching allocator."""
+    _expect(n, "n", torch.float16)
+    rows, k = n.shape
+    need = lib().seventy_hc_down_q8_rows_workspace(rows, k, c_used, kind, warps, slices, nt)
+    ws = work if work is not None else torch.empty(need // 4, dtype=torch.float32, device=n.device)
+    if ws.numel() * 4 < need:
+        raise ValueError(f"hc_down_q8_rows: the workspace holds {ws.numel() * 4} bytes, the launch needs {need}")
+    check("hc_down_q8_rows", lib().seventy_hc_down_q8_rows(
+        s.data_ptr(), inject.data_ptr() if inject is not None else None, n.data_ptr(), first.data_ptr(),
+        first.stride(0), rows, k, c_used, rank, hc, kind, warps, slices, nt, ws.data_ptr(), ws.numel() * 4,
+        _stream(n)))
+
+
+def hc_up_q8_rows(s: torch.Tensor, up: torch.Tensor, n: torch.Tensor, hc: int, x: torch.Tensor,
+                  lanes: int = 0) -> None:
+    """hc_up_q8_mma for any number of rows with the weights in registers (seventy_hc_up_q8_rows; hc 4, rank 256 or
+    320): each block holds the weight rows of 32 columns of x for its 4 streams and walks row blocks of 16 rows;
+    lanes: the blocks per column group (0: chosen by the library)."""
+    _expect(s, "s", torch.float16)
+    _expect(n, "n", torch.float16)
+    rows, rank = s.shape
+    hidden = up.shape[0] // hc
+    check("hc_up_q8_rows", lib().seventy_hc_up_q8_rows(x.data_ptr(), s.data_ptr(), up.data_ptr(), up.stride(0),
+                                                       n.data_ptr(), rows, rank, hc, hidden, lanes, _stream(s)))
+
+
+def hc_q8_dequant(rows: torch.Tensor, k: int, out_rows: int) -> torch.Tensor:
+    """FP16 [out_rows, k] of GGUF Q8_0 weight rows in Q8_0P (uint8 [nrows, bytes per row]): d q rounded to FP16 (the
+    FP16 copy of the weight), the rows past nrows zero (seventy_hc_q8_dequant)."""
+    _expect(rows, "rows", torch.uint8)
+    out = torch.empty(out_rows, k, dtype=torch.float16, device=rows.device)
+    check("hc_q8_dequant", lib().seventy_hc_q8_dequant(out.data_ptr(), rows.data_ptr(), rows.stride(0),
+                                                       rows.shape[0], out_rows, k, _stream(rows)))
+    return out
 
 
 def hc_inject(h: torch.Tensor, y: torch.Tensor, w: torch.Tensor, hc: int) -> torch.Tensor:
@@ -2036,24 +3052,30 @@ def qsa_index_prep(qk: torch.Tensor, q_norm: torch.Tensor, cos: torch.Tensor, si
 
 
 def qsa_select_prefill(q: torch.Tensor, keys: torch.Tensor, query_start_t: torch.Tensor, context_lens_t: torch.Tensor,
-                       compress: int, top: int, row0: int) -> torch.Tensor:
+                       compress: int, top: int, row0: int, scores: torch.Tensor | None = None) -> torch.Tensor:
     """qsa_select for the rows row0 .. row0 + rows - 1 of one sequence (prefill), with the scores of the tensor-core
     score kernel (seventy_qsa_prefill_scores; with more than 4 heads or another dim, cuBLAS per head): keys FP16
     [blocks, dim] are the sequence's pooled block keys (all blocks the rows can see), and each block's score is sum
-    over heads of relu(q_h . key) / sqrt(dim) from FP16 tensor-core products with FP32 sums."""
+    over heads of relu(q_h . key) / sqrt(dim) from FP16 tensor-core products with FP32 sums. scores: an FP32
+    workspace of at least rows x blocks values for the scores (default: a new tensor)."""
     _expect(q, "q", torch.float16)
     rows, heads, dim = q.shape
     width = top * compress + compress - 1
     sel = torch.empty(rows, width, dtype=torch.int32, device=q.device)
     nb = keys.shape[0]
+    ws = scores
+    if ws is not None and (ws.dtype != torch.float32 or ws.numel() < rows * nb):
+        raise ValueError(f"a score workspace of {ws.numel()} {ws.dtype} values for {rows} x {nb} FP32 scores")
+    if nb > top:
+        scores = (torch.empty(rows, nb, dtype=torch.float32, device=q.device) if ws is None
+                  else ws[: rows * nb].view(rows, nb))
     if nb > top and heads <= 4 and dim == 128:
-        scores = torch.empty(rows, nb, dtype=torch.float32, device=q.device)
         check("qsa_prefill_scores", lib().seventy_qsa_prefill_scores(
             scores.data_ptr(), nb, q.contiguous().data_ptr(), heads, keys.contiguous().data_ptr(), nb, rows,
             1.0 / math.sqrt(dim), _stream(q)))
         ld = nb
     elif nb > top:
-        scores = torch.zeros(rows, nb, dtype=torch.float32, device=q.device)
+        scores.zero_()
         for h in range(heads):
             scores.add_(torch.relu(torch.mm(q[:, h], keys.T, out_dtype=torch.float32)))
         scores.mul_(1.0 / math.sqrt(dim))
@@ -2094,7 +3116,8 @@ QSA_STEP_ROWS = 8
 QSA_STEP_POSITIONS = 64
 """Steps of up to QSA_STEP_ROWS rows (decode, verify, MTP) split each row's selection into parts of
 QSA_STEP_POSITIONS entries whatever the number of rows, so that a row's attention sums are the same in any such step
-(a speculative verify then gives the tokens of plain greedy decoding)."""
+(a speculative verify then gives the tokens of plain greedy decoding); in the row-invariant mode (ROW_INVARIANT) steps
+of up to 64 rows."""
 
 
 def qsa_attention(q: torch.Tensor, qkv: torch.Tensor, k_cache, v_cache, k_scale, v_scale, sel: torch.Tensor,
@@ -2102,7 +3125,8 @@ def qsa_attention(q: torch.Tensor, qkv: torch.Tensor, k_cache, v_cache, k_scale,
                   splits: int | None = None, row0: int = 0, kv_split: int = 1, kv_part: int = 0,
                   merge=None) -> torch.Tensor:
     """Attention of each query row of q FP16 [rows, hq, 256] over its selected positions sel, times sigmoid of the
-    gate in qkv: FP16 [rows, hq * 256] (seventy_qsa_attention, then seventy_attention_combine). By default a row's
+    gate in qkv: FP16 [rows, hq * 256] (seventy_qsa_attention, or seventy_qsa_attention_grouped for grouped INT8
+    caches (grouped_kv), then seventy_attention_combine). By default a row's
     selection splits into parts of QSA_STEP_POSITIONS entries in steps of up to QSA_STEP_ROWS rows, else of
     QSA_SPLIT_POSITIONS entries while the launch has fewer than QSA_BLOCKS blocks.
     With a split KV cache (kv_split > 1): attention over the rank's share of the positions only, and the result is
@@ -2112,7 +3136,7 @@ def qsa_attention(q: torch.Tensor, qkv: torch.Tensor, k_cache, v_cache, k_scale,
     hkv = k_cache.shape[2]
     if splits is None:
         entries = -(-sel.shape[1] // kv_split)
-        if rows <= QSA_STEP_ROWS:
+        if rows <= QSA_STEP_ROWS or (ROW_INVARIANT and rows <= 64):
             splits = max(1, -(-entries // QSA_STEP_POSITIONS))
         else:
             splits = max(1, min(-(-entries // QSA_SPLIT_POSITIONS), -(-QSA_BLOCKS // (rows * hkv))))
@@ -2121,11 +3145,16 @@ def qsa_attention(q: torch.Tensor, qkv: torch.Tensor, k_cache, v_cache, k_scale,
     pml = ws[rows * hq * splits * d :]
     bt = block_tables.contiguous()
     int8 = k_cache.dtype == torch.int8
-    check("qsa_attention", lib().seventy_qsa_attention(
-        po.data_ptr(), pml.data_ptr(), q.contiguous().data_ptr(), k_cache.data_ptr(), v_cache.data_ptr(),
-        k_scale.data_ptr() if int8 else None, v_scale.data_ptr() if int8 else None, sel.data_ptr(), sel.shape[1],
-        bt.data_ptr(), bt.shape[1], query_start_t.data_ptr(), query_start_t.numel() - 1, row0, rows,
-        k_cache.shape[1] * kv_split, hq, hkv, splits, scale, kv_split, kv_part, _stream(q)))
+    common = (sel.data_ptr(), sel.shape[1], bt.data_ptr(), bt.shape[1], query_start_t.data_ptr(),
+              query_start_t.numel() - 1, row0, rows, k_cache.shape[1] * kv_split, hq, hkv, splits, scale, kv_split,
+              kv_part, _stream(q))
+    head = (po.data_ptr(), pml.data_ptr(), q.contiguous().data_ptr(), k_cache.data_ptr(), v_cache.data_ptr())
+    if grouped_kv(k_cache, k_scale, v_scale):
+        code = lib().seventy_qsa_attention_grouped(*head, k_scale.data_ptr(), v_scale.data_ptr(), KV_GROUP, *common)
+    else:
+        ks, vs, _ = _kv_args(k_cache, v_cache, k_scale, v_scale) if int8 else (None, None, 0)
+        code = lib().seventy_qsa_attention(*head, ks, vs, *common)
+    check("qsa_attention", code)
     if merge is not None:
         return merge(ws, qkv, rows, hq, splits)
     out = torch.empty(rows, hq * d, dtype=torch.float16, device=q.device)
@@ -2203,9 +3232,18 @@ class PleStager:
         check("ple_stage", lib().seventy_ple_stage(self.handle, ids.data_ptr(), ids_host.data_ptr(), ids.shape[1], h0,
                                                    h1, ids.shape[0], staging.data_ptr(), int(copy_ids), _stream(ids)))
 
-    def failed(self) -> bool:
-        """True once a row was outside the table or a read failed since the last call."""
-        return bool(lib().seventy_ple_stager_failed(self.handle))
+    def error(self) -> str | None:
+        """The reason of the first failure since the last call (a row outside the table, a failed read or the end of
+        a truncated file), or None. The staging rows of a failed read hold zeros: discard the step."""
+        reason = ctypes.create_string_buffer(512)
+        if not lib().seventy_ple_stager_error(self.handle, reason, len(reason)):
+            return None
+        return reason.value.decode(errors="replace")
+
+    def exit_on_failure(self) -> None:
+        """End the process with code 70 and the reason on stderr at a failure, before a kernel reads the zeros
+        (tensor-parallel workers: rank 0 then stops for the lost worker)."""
+        lib().seventy_ple_stager_exit_on_failure(self.handle, 1)
 
 
 def ple_gate(key: torch.Tensor, value: torch.Tensor, h: torch.Tensor, norm_key: torch.Tensor,
@@ -2229,6 +3267,47 @@ def ple_gate(key: torch.Tensor, value: torch.Tensor, h: torch.Tensor, norm_key: 
                                              norm_conv.contiguous().data_ptr(), rows, hc, hidden, eps, _stream(h)))
     return gated, normed
 
+
+
+def ple_gate_scales(key: torch.Tensor, value: torch.Tensor, h: torch.Tensor, norm_key: torch.Tensor,
+                    norm_query: torch.Tensor, hc: int, eps: float, out: torch.Tensor | None = None) -> torch.Tensor:
+    """The factors of ple_gate for each row, FP32 [rows, 2 * hc]: the sigmoid gate of each stream, then the factor of
+    its RMS norm (seventy_ple_gate_parts, the sums of ple_gate). out: a contiguous [rows, 2 * hc] FP32 tensor (may be
+    the first rows of a larger one)."""
+    _expect(key, "key", torch.float16)
+    _expect(value, "value", torch.float16)
+    _expect(h, "h", torch.float32)
+    rows, width = h.shape
+    hidden = width // hc
+    if key.shape != (rows, width) or value.shape != (rows, hidden) or any(
+            n.numel() != width for n in (norm_key, norm_query)):
+        raise ValueError("ple_gate_scales: key [rows, hc * hidden], value [rows, hidden], norms [hc * hidden]")
+    if out is None:
+        out = torch.empty(rows, 2 * hc, dtype=torch.float32, device=h.device)
+    if out.dtype != torch.float32 or tuple(out.shape) != (rows, 2 * hc) or not out.is_contiguous():
+        raise ValueError("ple_gate_scales: out must be a contiguous FP32 [rows, 2 * hc] tensor")
+    check("ple_gate_parts", lib().seventy_ple_gate_parts(
+        None, None, out.data_ptr(), None, key.contiguous().data_ptr(), value.contiguous().data_ptr(),
+        h.contiguous().data_ptr(), norm_key.contiguous().data_ptr(), norm_query.contiguous().data_ptr(), None, rows,
+        hc, hidden, eps, _stream(h)))
+    return out
+
+
+def ple_gate_apply(value: torch.Tensor, scales: torch.Tensor, norm_conv: torch.Tensor, hc: int
+                   ) -> tuple[torch.Tensor, torch.Tensor]:
+    """(gated, normed) of ple_gate from the factors of ple_gate_scales (FP32 [rows, 2 * hc]) and the values (FP16
+    [rows, hidden]): the same bits as ple_gate (seventy_ple_gate_parts)."""
+    _expect(value, "value", torch.float16)
+    _expect(scales, "scales", torch.float32)
+    rows, hidden = value.shape
+    if tuple(scales.shape) != (rows, 2 * hc) or norm_conv.numel() != hc * hidden:
+        raise ValueError("ple_gate_apply: value [rows, hidden], scales [rows, 2 * hc], norm_conv [hc * hidden]")
+    gated = torch.empty(rows, hc * hidden, dtype=torch.float32, device=value.device)
+    normed = torch.empty_like(gated)
+    check("ple_gate_parts", lib().seventy_ple_gate_parts(
+        gated.data_ptr(), normed.data_ptr(), None, scales.contiguous().data_ptr(), None, value.contiguous().data_ptr(),
+        None, None, None, norm_conv.contiguous().data_ptr(), rows, hc, hidden, 0.0, _stream(value)))
+    return gated, normed
 
 def ple_conv(x: torch.Tensor, xn: torch.Tensor, state: torch.Tensor, w: torch.Tensor, slots_t: torch.Tensor,
              query_start_t: torch.Tensor, context_lens_t: torch.Tensor, taps: int, dil: int) -> torch.Tensor:

@@ -6,7 +6,8 @@ The names follow llama.cpp's converter (MIT), conversion/minicpm.py (MiniCPM5MoE
 gate rows of each head of the checkpoint's q_proj (here interleaved again per head: query rows, then gate rows); the
 llama converter permutes the rows of q_proj and k_proj for llama.cpp's interleaved rotary pairs (LlamaModel.permute;
 here undone); the routed experts are stacked (ffn_gate_exps, ffn_up_exps, ffn_down_exps) and stay in their GGUF
-blocks; the norms are stored as they are (no 1 + w offset)."""
+blocks (float experts load as FP16: moe.MoE._load_gguf_float); the norms are stored as they are (no 1 + w
+offset)."""
 
 from __future__ import annotations
 
@@ -14,7 +15,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .gguf import BLOCKS, GGUFCheckpoint, Tensor, model_files, open_model
+from .gguf import BLOCKS, GGUFCheckpoint, model_files, open_model
 
 _LAYER = {
     "attn_norm.weight": "input_layernorm.weight",
@@ -59,13 +60,7 @@ class MiniCPM5GGUF(GGUFCheckpoint):
         self.kv_heads = int(m.get(a + "attention.head_count_kv") or self.heads)
         self.head_dim = int(m.get(a + "attention.key_length") or int(m[a + "embedding_length"]) // self.heads)
         self.layers = int(m[a + "block_count"])
-        self._cache: dict[str, np.ndarray] = {}
-        self.names_map: dict[str, tuple] = {}
-        self.expert_map: dict[str, dict[str, Tensor]] = {}
-        self.slices: dict = {}
-        self.row_views: dict = {}
-        self.stacks: dict = {}
-        self.meta_tensors: dict = {}
+        self._start_maps()
         self.reordered: dict[str, tuple[tuple[str, ...], np.ndarray]] = {}
         p = text_prefix
         self.names_map[f"{p}embed_tokens.weight"] = ("token_embd.weight",)

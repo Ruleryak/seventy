@@ -89,11 +89,14 @@ def _sizes_back(case):
 
 
 def test_conversations_encode_as_the_reference(encoder):
+    """The reference continued the conversations that end with an assistant message (its serving validation needs
+    continue_final_message for them)."""
     cases = json.loads((DATA / "mistral_chat_cases.json").read_text())["cases"]
     assert any(c["image_sizes"] for c in cases) and any(c["tools"] for c in cases)
     for case in cases:
         ids = encoder.encode(case["messages"], case["tools"], reasoning_effort=case["reasoning_effort"],
-                             response_format=case["response_format"], image_sizes=_sizes_back(case))
+                             response_format=case["response_format"], image_sizes=_sizes_back(case),
+                             continue_final_message=case["messages"][-1]["role"] == "assistant")
         assert ids == case["ids"]
 
 
@@ -144,13 +147,17 @@ def test_image_grid(encoder):
     assert ids[ids.index(encoder.inst) + 1 : ids.index(encoder.inst) + 3] == [img, end]
 
 
-def test_lenient_cases_and_errors(encoder):
+def test_request_rules_and_errors(encoder):
+    """A final assistant message is continued when the request says so (continue_final_message, or prefix), as
+    mistral_common's serving validation requires; an assistant message without content and tool calls is refused."""
     msgs = [{"role": "user", "content": "Count: "}, {"role": "assistant", "content": "1, 2, "}]
-    ids = encoder.encode(msgs)
+    with pytest.raises(ValueError, match="continue_final_message"):
+        encoder.encode(msgs)
+    ids = encoder.encode(msgs, continue_final_message=True)
     assert ids[-1] != encoder.eos and encoder.tok.decode(ids).endswith("1, 2,")
-    empty = encoder.encode([{"role": "user", "content": "a"}, {"role": "assistant", "content": ""},
-                            {"role": "user", "content": "b"}])
-    assert empty[empty.index(encoder.inst_end) + 1] == encoder.eos
+    with pytest.raises(ValueError, match="content or tool calls"):
+        encoder.encode([{"role": "user", "content": "a"}, {"role": "assistant", "content": ""},
+                        {"role": "user", "content": "b"}])
     with pytest.raises(ValueError, match="cannot follow a user message"):
         encoder.encode([{"role": "user", "content": "a"}, {"role": "tool", "tool_call_id": "x", "content": "r"}])
     with pytest.raises(ValueError, match="role"):
@@ -177,8 +184,22 @@ def test_chat_setup(tekken, tmp_path):
     assert thinking and '"reasoning_effort": "low"' in setup.tokenizer.decode(ids, skip_special_tokens=False)
     close, end = setup.closing
     assert close[-1] == end == 35 and len(close) <= 32
-    parser = setup.parser(True, None)
-    assert parser.feed("[THINK]a[/THINK]b", final=True).content == "b"
+    tok = setup.tokenizer
+    ids = [tok.special("[THINK]")] + tok.ids("a") + [tok.special("[/THINK]")] + tok.ids("b")
+    d = setup.parser(False, None).feed(setup.reply_tokenizer.decode(ids), final=True)
+    assert (d.reasoning, d.content) == ("a", "b")
+    assert setup.parser(False, None).feed("[THINK]a[/THINK]b", final=True).content == "[THINK]a[/THINK]b"
+    d = setup.parser(True, None).feed(setup.reply_tokenizer.decode(ids[1:]), final=True)
+    assert (d.reasoning, d.content) == ("a", "b")
+    user = [{"role": "user", "content": "hi"}]
+    part = {"type": "thinking", "thinking": "a", "closed": False}
+    continued = setup.prompt(user + [{"role": "assistant", "content": [part]}], None,
+                             {"continue_final_message": True}, False)[0]
+    closed = setup.prompt(user + [{"role": "assistant", "content": [{**part, "closed": True}]}], None,
+                          {"continue_final_message": True}, False)[0]
+    assert setup.continues_reasoning(continued) and not setup.continues_reasoning(continued + [end])
+    assert not setup.continues_reasoning(closed) and not setup.continues_reasoning(setup.prompt(user, None, {},
+                                                                                                False)[0])
 
 
 def tekken_path_of(tekken):
@@ -304,3 +325,13 @@ def test_reply_tokens_through_the_decoder_and_the_parser(tekken):
         assert reasoning == "Paris weather, 3 days. 😀" and content == "Checking."
         assert [(c.name, json.loads(c.arguments)) for c in calls] == [("get_weather", {"city": "Paris", "days": 3}),
                                                                        ("ls", {})]
+
+
+def test_family_sampling_defaults_of_an_unreadable_config_raise(tmp_path):
+    """Without generation_config.json, a configuration that cannot be read raises its error instead of giving the
+    server's generic sampling values."""
+    from seventy.config import model_sampling
+
+    (tmp_path / "config.json").write_text("{broken")
+    with pytest.raises(ValueError):
+        model_sampling(tmp_path)

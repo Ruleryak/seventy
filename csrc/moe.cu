@@ -1,5 +1,6 @@
 #include "common.cuh"
 
+#include <climits>
 #include <cstdlib>
 
 /*
@@ -33,6 +34,10 @@
  * [E, n, k / 2], scales [E, n, k / 16] (E4M3 bytes) and alpha [E, n] (1 / global scale of the row's module);
  * W = e2m1 * e4m3 * alpha. FP16 weights: [E, n, k], alpha ignored. Output: FP16 out[p, n], or with pair_weight FP32
  * out[p, n] * pair_weight[p].
+ *
+ * seventy_moe_gemm_ptrs: seventy_moe_gemm of FP16 weights with a pointer table wptrs (int64 [E], the address of each
+ * expert's [n, k] weight), which may point into mapped host memory for experts kept off the GPU (expert offload). The
+ * products read the same values in the same order as from the stacked weight, so the results are the same bits.
  */
 
 namespace seventy {
@@ -70,6 +75,19 @@ __device__ __forceinline__ uint32_t code_pair_to_half2(uint32_t x) {
  * if any, goes back to host memory); its pointers move to the slot and the kernel copies its arrays from host
  * memory into the slot (one block of 1024 threads keeps PCIe busy). Experts that find no free slot stay in host
  * memory for this step (the products read them over PCIe). The clock then advances.
+ *
+ * Prefetch (stage_count S > 0): S of the slots are stage slots (stamp kStageStamp; stage_slot lists them). They are
+ * never read by the products and never taken by a step. seventy_expert_prefetch (on a side stream, started a few
+ * layers before this layer's step) copies the host experts that the next step most likely uses into the stage slots
+ * and then publishes them in the mailbox: [0] the request (the step's clock value, written on the main stream before
+ * the side stream starts: seventy_expert_prefetch_request), [1] the step whose copies are complete, [2] their number
+ * n, [3] the number of adopted copies so far, [4] the number of copies so far, [5 .. 5 + n) the experts, expert j in
+ * stage_slot[j]. A step whose clock value is in [1] adopts each of those
+ * experts that it uses and that is still in host memory only: the stage slot joins the pool with that expert, and
+ * the least recently used slot that the step does not use becomes the stage slot in its place (its expert goes back
+ * to host memory). A step that finds the copies incomplete does not wait and takes no expert from the stage slots;
+ * the next request then overwrites them. The products always read the same bytes (slot or host memory), so the
+ * outputs do not depend on when a copy completes.
  */
 struct ExpertCacheDev {
   int32_t *slot_of;
@@ -83,10 +101,15 @@ struct ExpertCacheDev {
   int64_t pool[4];
   int64_t bytes[4];
   int32_t pool_size;
-  int32_t pad;
+  int32_t stage_count;
+  int32_t *stage_slot;
+  int32_t *mailbox;
 };
 
 constexpr int kMoeMaxPool = 1024;
+constexpr int kMaxStage = 8;
+constexpr int kMailExperts = 5;
+constexpr uint32_t kStageStamp = 0xffffffffu;
 
 __device__ void copy_expert(const ExpertCacheDev &c, int e, int slot) {
 #pragma unroll 1
@@ -111,6 +134,62 @@ __device__ void copy_expert(const ExpertCacheDev &c, int e, int slot) {
   }
 }
 
+/* The adoption of a cache step (see ExpertCacheDev): after the step's slots took the stamp now. used and snap are
+   scratch arrays of the block (experts and pool entries). Every thread of the block calls it. */
+__device__ void adopt_staged(const ExpertCacheDev &c, int count, int experts, uint32_t now, int *used,
+                             uint32_t *snap) {
+  __shared__ int adopt[kMaxStage];
+  __shared__ int adopt_n;
+  const int tid = threadIdx.x, pool = c.pool_size;
+  __syncthreads();
+  if (tid < experts) used[tid] = count;
+  if (tid < pool) snap[tid] = c.stamp[tid];
+  __syncthreads();
+  if (tid == 0) {
+    int n = 0;
+    if (*reinterpret_cast<volatile int32_t *>(c.mailbox + 1) == static_cast<int32_t>(now)) {
+      __threadfence();
+      const int staged = min(*reinterpret_cast<volatile int32_t *>(c.mailbox + 2), c.stage_count);
+      for (int j = 0; j < staged; ++j) {
+        const int e = reinterpret_cast<volatile int32_t *>(c.mailbox)[kMailExperts + j];
+        if (e >= 0 && e < experts && used[e] > 0 && c.slot_of[e] == -1) adopt[n++] = j;
+      }
+    }
+    adopt_n = n;
+    c.mailbox[3] += n;
+  }
+  __syncthreads();
+  const int n = adopt_n;
+  if (n > 0 && tid < pool) {
+    const uint32_t mine = snap[tid];
+    if (mine != now && mine != kStageStamp) {
+      int rank = 0;
+      for (int s = 0; s < pool; ++s) {
+        const uint32_t o = snap[s];
+        rank += o != now && o != kStageStamp && (o < mine || (o == mine && s < tid));
+      }
+      if (rank < n) {
+        const int j = adopt[rank];
+        const int e = c.mailbox[kMailExperts + j];
+        const int slot = c.stage_slot[j];
+        const int v = c.owner[tid];
+        if (v >= 0) {
+          c.slot_of[v] = -1;
+          for (int a = 0; a < 4; ++a) c.ptrs[a][v] = c.host[a] + static_cast<int64_t>(c.host_index[v]) * c.bytes[a];
+        }
+        c.owner[tid] = -1;
+        c.stamp[tid] = kStageStamp;
+        c.stage_slot[j] = tid;
+        c.owner[slot] = e;
+        c.slot_of[e] = slot;
+        c.stamp[slot] = now;
+        for (int a = 0; a < 4; ++a) c.ptrs[a][e] = c.pool[a] + static_cast<int64_t>(slot) * c.bytes[a];
+      }
+    }
+  }
+  __syncthreads();
+}
+
 __device__ void expert_cache_step(const ExpertCacheDev &c, int count, int experts, int *miss_list, uint32_t *snap,
                                   int *warp_sums, int *n_miss) {
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -118,8 +197,9 @@ __device__ void expert_cache_step(const ExpertCacheDev &c, int count, int expert
   const int pool = c.pool_size;
   if (pool == 0) return;
   const uint32_t now = *c.clock + 1;
-  const bool miss = tid < experts && count > 0 && c.slot_of[tid] == -1;
   if (tid < experts && count > 0 && c.slot_of[tid] >= 0) c.stamp[c.slot_of[tid]] = now;
+  if (c.stage_count > 0) adopt_staged(c, count, experts, now, miss_list, snap);
+  const bool miss = tid < experts && count > 0 && c.slot_of[tid] == -1;
   const unsigned ballot = __ballot_sync(0xffffffffu, miss);
   if (lane == 0) warp_sums[warp] = __popc(ballot);
   __syncthreads();
@@ -140,11 +220,11 @@ __device__ void expert_cache_step(const ExpertCacheDev &c, int count, int expert
   int take = -1;
   if (tid < pool && misses > 0) {
     const uint32_t mine = snap[tid];
-    if (mine != now) {
+    if (mine != now && mine != kStageStamp) {
       int rank = 0;
       for (int s = 0; s < pool; ++s) {
         const uint32_t o = snap[s];
-        rank += o != now && (o < mine || (o == mine && s < tid));
+        rank += o != now && o != kStageStamp && (o < mine || (o == mine && s < tid));
       }
       if (rank < misses) take = miss_list[rank];
     }
@@ -168,6 +248,83 @@ __device__ void expert_cache_step(const ExpertCacheDev &c, int count, int expert
     if (slot >= 0) copy_expert(c, e, slot);
   }
   if (tid == 0) *c.clock = now;
+}
+
+constexpr int kPrefetchRows = 16;
+
+/* The request of a cache's next step in its mailbox (ExpertCacheDev): the step's clock value. */
+__global__ void expert_prefetch_request_kernel(const ExpertCacheDev *cache) {
+  const ExpertCacheDev &c = *cache;
+  c.mailbox[0] = static_cast<int32_t>(*c.clock + 1);
+}
+
+/*
+ * expert_prefetch_kernel (one block of 1024 threads, on a side stream): logits are the layer's router logits of the
+ * next step's rows, computed from the input of an earlier layer. A local expert is a candidate when it is in the top
+ * `top` of a row (its rank: the logits that are larger, ties to the lower id; 8 threads per expert) and only in host
+ * memory. Up to min(count, stage_count) candidates with the best rank (ties: the lower id) are copied into the stage
+ * slots, then published in the mailbox under the request (ExpertCacheDev).
+ */
+__global__ void __launch_bounds__(1024) expert_prefetch_kernel(const float *logits, int64_t ld, int rows, int experts,
+                                                               int e0, int e1, int top, int count,
+                                                               const ExpertCacheDev *cache) {
+  __shared__ float row[kMoeMaxExperts];
+  __shared__ int best[kMoeMaxExperts];
+  __shared__ int picks[kMaxStage];
+  __shared__ int n_picks;
+  const ExpertCacheDev &c = *cache;
+  const int local = e1 - e0, tid = threadIdx.x;
+  const int want = min(count, c.stage_count);
+  for (int i = tid; i < local; i += blockDim.x) best[i] = INT_MAX;
+  if (tid == 0) n_picks = 0;
+  for (int r = 0; r < rows; ++r) {
+    __syncthreads();
+    for (int i = tid; i < experts; i += blockDim.x) row[i] = logits[static_cast<int64_t>(r) * ld + i];
+    __syncthreads();
+    for (int base = 0; base < local; base += blockDim.x >> 3) {
+      const int le = base + (tid >> 3), part = tid & 7;
+      const bool active = le < local;
+      int cnt = 0;
+      if (active) {
+        const int g = e0 + le;
+        const float v = row[g];
+        for (int j = part; j < experts; j += 8) {
+          const float o = row[j];
+          cnt += o > v || (o == v && j < g);
+        }
+      }
+      cnt += __shfl_xor_sync(0xffffffffu, cnt, 1);
+      cnt += __shfl_xor_sync(0xffffffffu, cnt, 2);
+      cnt += __shfl_xor_sync(0xffffffffu, cnt, 4);
+      if (active && part == 0 && cnt < best[le]) best[le] = cnt;
+    }
+  }
+  __syncthreads();
+  for (int i = tid; i < local; i += blockDim.x)
+    if (best[i] >= top || c.slot_of[i] != -1) best[i] = INT_MAX;
+  __syncthreads();
+  for (int i = tid; i < local; i += blockDim.x) {
+    const int b = best[i];
+    if (b == INT_MAX) continue;
+    int rank = 0;
+    for (int j = 0; j < local; ++j) rank += best[j] < b || (best[j] == b && j < i);
+    if (rank < want) {
+      picks[rank] = i;
+      atomicMax(&n_picks, rank + 1);
+    }
+  }
+  __syncthreads();
+  const int n = n_picks;
+  for (int j = 0; j < n; ++j) copy_expert(c, picks[j], c.stage_slot[j]);
+  __threadfence();
+  __syncthreads();
+  if (tid == 0) {
+    for (int j = 0; j < n; ++j) c.mailbox[kMailExperts + j] = picks[j];
+    c.mailbox[2] = n;
+    c.mailbox[4] += n;
+    __threadfence();
+    *reinterpret_cast<volatile int32_t *>(c.mailbox + 1) = c.mailbox[0];
+  }
 }
 
 /*
@@ -381,6 +538,11 @@ __global__ void __launch_bounds__(1024) moe_plan_kernel(int32_t *ids, int pairs,
  * merge their lists pairwise (a bitonic merge of two lists in one warp) until one list remains: the k picks in
  * order. The weights add the k sigmoids in pick order as warp_sum does. The last block to finish (a counter, set
  * back to zero) plans all pairs (plan_pairs).
+ *
+ * The block has only as many threads as the experts need (1024 with an expert cache) and its scratch arrays are sized
+ * to the call in dynamic shared memory: a block of 1024 threads at 64 registers needs a whole SM, so it waited until
+ * the kernels of the other streams left one (about 12 us per MoE block in decode). The results do not depend on the
+ * block size.
  */
 __device__ __forceinline__ uint32_t ordered_key(float v) {
   const uint32_t u = __float_as_uint(v);
@@ -399,24 +561,24 @@ __device__ __forceinline__ uint64_t bitonic_step(uint64_t v, int lane, int strid
   return (lower == descending) ? (v > o ? v : o) : (v < o ? v : o);
 }
 
-constexpr int kRouteMaxLists = 32;
 constexpr int kRouteListK = 16;
 
 __global__ void __launch_bounds__(1024) moe_route_sigmoid_plan_kernel(
     const float *logits, int64_t ld, int all_experts, int k, const float *bias, int bias_on_logits, int renorm,
     float eps, float scale, int32_t *ids, float *weights, int *counter, int pairs, int e0, int e1, int per,
     int max_slots, int32_t *order, int32_t *slot_expert, int32_t *slot_start, int32_t *slot_count,
-    int32_t *num_slots, const ExpertCacheDev *cache) {
-  __shared__ int counts[kMoeMaxExperts];
-  __shared__ int scan_a[kMoeMaxExperts];
-  __shared__ int scan_b[kMoeMaxExperts];
-  __shared__ int pair_ids[kMoeMaxPairs];
-  __shared__ uint64_t lists[2][kRouteMaxLists][kRouteListK];
+    int32_t *num_slots, const ExpertCacheDev *cache, int scratch) {
+  extern __shared__ uint64_t route_smem[];
   __shared__ int last;
+  const int nlists = (all_experts + 31) / 32;
+  uint64_t *list_base = route_smem;
+  int *counts = reinterpret_cast<int *>(route_smem + 2 * nlists * kRouteListK);
+  int *scan_a = counts + scratch;
+  int *scan_b = scan_a + scratch;
+  int *pair_ids = scan_b + scratch;
   float *sig_of = reinterpret_cast<float *>(scan_a);
   const int t = blockIdx.x;
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-  const int nlists = (all_experts + 31) / 32;
   if (warp < nlists) {
     const bool valid = tid < all_experts;
     const float x = valid ? logits[static_cast<int64_t>(t) * ld + tid] : 0.0f;
@@ -431,7 +593,7 @@ __global__ void __launch_bounds__(1024) moe_route_sigmoid_plan_kernel(
 #pragma unroll
       for (int stride = size >> 1; stride > 0; stride >>= 1)
         v = bitonic_step(v, lane, stride, (lane & size) == 0 || size == 32);
-    if (lane < k) lists[0][warp][lane] = v;
+    if (lane < k) list_base[warp * kRouteListK + lane] = v;
   }
   __syncthreads();
   int buf = 0;
@@ -439,20 +601,22 @@ __global__ void __launch_bounds__(1024) moe_route_sigmoid_plan_kernel(
     if (warp < (n + 1) / 2) {
       const int a = 2 * warp, b = 2 * warp + 1;
       uint64_t v = 0ull;
+      const uint64_t *from = list_base + buf * nlists * kRouteListK;
       if (lane < 16) {
-        if (lane < k) v = lists[buf][a][lane];
+        if (lane < k) v = from[a * kRouteListK + lane];
       } else if (b < n && 31 - lane < k) {
-        v = lists[buf][b][31 - lane];
+        v = from[b * kRouteListK + 31 - lane];
       }
 #pragma unroll
       for (int stride = 16; stride > 0; stride >>= 1) v = bitonic_step(v, lane, stride, true);
-      if (lane < k) lists[buf ^ 1][warp][lane] = v;
+      if (lane < k) list_base[((buf ^ 1) * nlists + warp) * kRouteListK + lane] = v;
     }
     buf ^= 1;
     __syncthreads();
   }
   if (warp == 0) {
-    const int id = lane < k ? static_cast<int>(~static_cast<uint32_t>(lists[buf][0][lane])) : 0;
+    const int id = lane < k ? static_cast<int>(~static_cast<uint32_t>(list_base[buf * nlists * kRouteListK + lane]))
+                            : 0;
     const float s = lane < k ? sig_of[id] : 0.0f;
     const float total = warp_sum(s);
     if (lane < k) {
@@ -476,7 +640,7 @@ template <bool kNvfp4, int kRows, int kCols>
 __global__ void __launch_bounds__(kMoeThreads) moe_gemm_kernel(
     void *out, const half *x, int row_div, const uint8_t *weight, const uint8_t *scales, const float *alpha, int n,
     int k, const int32_t *order, const int32_t *slot_expert, const int32_t *slot_start, const int32_t *slot_count,
-    const int32_t *num_slots, const float *pair_weight, int compact) {
+    const int32_t *num_slots, const float *pair_weight, int compact, const int64_t *wptrs) {
   extern __shared__ __align__(16) half xs[];
   __shared__ int pair_of[kRows];
   const int s = blockIdx.y;
@@ -502,6 +666,8 @@ __global__ void __launch_bounds__(kMoeThreads) moe_gemm_kernel(
 #pragma unroll
     for (int c = 0; c < kCols; ++c) acc[r][c] = 0.0f;
   const int64_t row0 = static_cast<int64_t>(e) * n + col0;
+  const half *wexp = wptrs != nullptr ? reinterpret_cast<const half *>(wptrs[e])
+                                      : reinterpret_cast<const half *>(weight) + static_cast<int64_t>(e) * n * k;
   for (int g = lane; g < groups; g += 32) {
     if (kNvfp4) {
       uint2 codes[kCols];
@@ -542,8 +708,7 @@ __global__ void __launch_bounds__(kMoeThreads) moe_gemm_kernel(
       for (int c = 0; c < kCols; ++c) {
         a[c] = b[c] = make_uint4(0, 0, 0, 0);
         if (col0 + c < n) {
-          const uint4 *src =
-              reinterpret_cast<const uint4 *>(reinterpret_cast<const half *>(weight) + (row0 + c) * k) + 2 * g;
+          const uint4 *src = reinterpret_cast<const uint4 *>(wexp + static_cast<int64_t>(col0 + c) * k) + 2 * g;
           a[c] = src[0];
           b[c] = src[1];
         }
@@ -733,6 +898,25 @@ SEVENTY_API int seventy_moe_plan(const int32_t *ids, int pairs, int e0, int e1, 
 
 SEVENTY_API int64_t seventy_expert_cache_bytes() { return sizeof(seventy::ExpertCacheDev); }
 
+SEVENTY_API int seventy_expert_prefetch_request(const void *cache, cudaStream_t stream) {
+  using namespace seventy;
+  if (cache == nullptr) return SEVENTY_ERR_INVALID_ARGUMENT;
+  expert_prefetch_request_kernel<<<1, 1, 0, stream>>>(static_cast<const ExpertCacheDev *>(cache));
+  return launch_status();
+}
+
+SEVENTY_API int seventy_expert_prefetch(const float *logits, int64_t ld, int rows, int experts, int e0, int e1,
+                                        int top, int count, const void *cache, cudaStream_t stream) {
+  using namespace seventy;
+  if (logits == nullptr || cache == nullptr || rows < 1 || rows > kPrefetchRows || experts < 1 ||
+      experts > kMoeMaxExperts || ld < experts || e0 < 0 || e1 <= e0 || e1 > experts || top < 1 || count < 0 ||
+      count > kMaxStage)
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  expert_prefetch_kernel<<<1, 1024, 0, stream>>>(logits, ld, rows, experts, e0, e1, top, count,
+                                                 static_cast<const ExpertCacheDev *>(cache));
+  return launch_status();
+}
+
 SEVENTY_API int seventy_moe_plan_cached(const int32_t *ids, int pairs, int e0, int e1, int per, int max_slots,
                                         int32_t *order, int32_t *slot_expert, int32_t *slot_start,
                                         int32_t *slot_count, int32_t *num_slots, const void *cache, int pool,
@@ -788,21 +972,29 @@ SEVENTY_API int seventy_moe_route_sigmoid_plan(const float *logits, int64_t ld, 
       pairs > kMoeMaxPairs || e1 < e0 || e1 - e0 > kMoeMaxExperts || per < 1 || per > kMoeMaxRows ||
       max_slots < 1 || pool < 0 || pool > kMoeMaxPool || (cache == nullptr && pool != 0))
     return SEVENTY_ERR_INVALID_ARGUMENT;
-  moe_route_sigmoid_plan_kernel<<<tokens, 1024, 0, stream>>>(
+  const int widest = experts > e1 - e0 ? experts : e1 - e0;
+  const int scratch = ((widest > pool ? widest : pool) + 31) / 32 * 32;
+  const int threads = pool > 0 ? 1024 : scratch;
+  const size_t bytes = 2 * ((experts + 31) / 32) * kRouteListK * sizeof(uint64_t) +
+                       (3 * static_cast<size_t>(scratch) + pairs) * sizeof(int);
+  moe_route_sigmoid_plan_kernel<<<tokens, threads, bytes, stream>>>(
       logits, ld, experts, k, bias, bias_on_logits, renorm, eps, scale, ids, weights, counter, pairs, e0, e1, per,
-      max_slots, order, slot_expert, slot_start, slot_count, num_slots, static_cast<const ExpertCacheDev *>(cache));
+      max_slots, order, slot_expert, slot_start, slot_count, num_slots, static_cast<const ExpertCacheDev *>(cache),
+      scratch);
   return launch_status();
 }
 
-SEVENTY_API int seventy_moe_gemm(void *out, const void *x, int row_div, const void *weight, const void *scales,
-                                 const float *alpha, int nvfp4, int n, int k, const int32_t *order,
-                                 const int32_t *slot_expert, const int32_t *slot_start, const int32_t *slot_count,
-                                 const int32_t *num_slots, int max_slots, int rows, const float *pair_weight,
-                                 int compact, cudaStream_t stream) {
+SEVENTY_API int seventy_moe_gemm_ptrs(void *out, const void *x, int row_div, const void *weight, const void *scales,
+                                      const float *alpha, int nvfp4, int n, int k, const int32_t *order,
+                                      const int32_t *slot_expert, const int32_t *slot_start, const int32_t *slot_count,
+                                      const int32_t *num_slots, int max_slots, int rows, const float *pair_weight,
+                                      int compact, const void *wptrs, cudaStream_t stream) {
   using namespace seventy;
-  if (out == nullptr || x == nullptr || weight == nullptr || order == nullptr || n <= 0 || k <= 0 || k % 16 ||
-      row_div < 1 || max_slots < 1 || (nvfp4 && (scales == nullptr || alpha == nullptr)))
+  if (out == nullptr || x == nullptr || (weight == nullptr && wptrs == nullptr) || order == nullptr || n <= 0 ||
+      k <= 0 || k % 16 || row_div < 1 || max_slots < 1 || (nvfp4 && (scales == nullptr || alpha == nullptr)) ||
+      (nvfp4 && wptrs != nullptr))
     return SEVENTY_ERR_INVALID_ARGUMENT;
+  const auto *wp = static_cast<const int64_t *>(wptrs);
   if (!aligned(x, 16) || !aligned(weight, 16)) return SEVENTY_ERR_MISALIGNED;
   const size_t smem = static_cast<size_t>(rows) * k * sizeof(half);
   if (smem > 48 * 1024) return SEVENTY_ERR_INVALID_ARGUMENT;
@@ -816,7 +1008,7 @@ SEVENTY_API int seventy_moe_gemm(void *out, const void *x, int row_div, const vo
 #define SEVENTY_MOE_LAUNCH(NV, R, C)                                                                              \
   moe_gemm_kernel<NV, R, C><<<grid, kMoeThreads, smem, stream>>>(out, xh, row_div, w, sc, alpha, n, k, order,      \
                                                                    slot_expert, slot_start, slot_count, num_slots, \
-                                                                   pair_weight, compact)
+                                                                   pair_weight, compact, wp)
   if (rows != 2 && rows != 4 && rows != 8) return SEVENTY_ERR_INVALID_ARGUMENT;
   if (cols != 2 && cols != 4 && cols != 8) return SEVENTY_ERR_INVALID_ARGUMENT;
 #define SEVENTY_MOE_COLS(NV, R)                 \
@@ -835,6 +1027,15 @@ SEVENTY_API int seventy_moe_gemm(void *out, const void *x, int row_div, const vo
 #undef SEVENTY_MOE_COLS
 #undef SEVENTY_MOE_LAUNCH
   return launch_status();
+}
+
+SEVENTY_API int seventy_moe_gemm(void *out, const void *x, int row_div, const void *weight, const void *scales,
+                                 const float *alpha, int nvfp4, int n, int k, const int32_t *order,
+                                 const int32_t *slot_expert, const int32_t *slot_start, const int32_t *slot_count,
+                                 const int32_t *num_slots, int max_slots, int rows, const float *pair_weight,
+                                 int compact, cudaStream_t stream) {
+  return seventy_moe_gemm_ptrs(out, x, row_div, weight, scales, alpha, nvfp4, n, k, order, slot_expert, slot_start,
+                               slot_count, num_slots, max_slots, rows, pair_weight, compact, nullptr, stream);
 }
 
 SEVENTY_API int seventy_moe_route(const float *logits, int64_t ld, int tokens, int experts, int k, int renorm,

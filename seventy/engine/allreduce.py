@@ -5,100 +5,95 @@ Some hosts report peer access between their GPUs but drop or delay the peer writ
 kernels' waits are bounded, and before first use every rank runs each kernel on known data (check). If any rank
 fails, no rank uses these kernels, and NCCL runs without peer-to-peer transfers (NCCL_P2P_DISABLE=1). The setup
 and the check exchange data through the process group's TCP store, so NCCL makes its communicator only after the
-decision. After the check, a wait that gives up (30 s) marks a word in host memory that all ranks map; the engine
-reads it after each step (failure)."""
+decision. After the check, a wait that gives up (30 s) marks the group's failure word (distributed.FailureWord), in
+host memory that all ranks map: every rank then aborts its NCCL communicators, and the engine reads the word after
+each step (failure). A rank that fails marks the same word, and every wait of these kernels then ends at once."""
 
 from __future__ import annotations
 
 import ctypes
-import itertools
-import mmap
+import functools
 import os
-import tempfile
 
 import torch
 
-from ..ops._lib import check, lib
+from .. import fallbacks
+from ..ops._lib import KernelError, check, lib
 from . import distributed
+from .distributed import SharedPage, describe
 
 CHECK_TIMEOUT_NS = 5 * 10**9
 RUN_TIMEOUT_NS = 30 * 10**9
-SITES = {1: "FP16 push data", 2: "FP32 push data", 3: "one-shot flags", 4: "two-shot flags", 5: "two-shot gather",
-         6: "FP32 flags", 7: "split attention parts"}
-_instances = itertools.count()
-
-
-class SharedPage:
-    """4096 bytes of host memory that all ranks map: a file in /dev/shm (else the temporary directory), removed
-    once every rank has mapped it."""
-
-    def __init__(self, store, key: str, rank: int, world: int):
-        if rank == 0:
-            folder = "/dev/shm" if os.access("/dev/shm", os.W_OK) else tempfile.gettempdir()
-            fd, path = tempfile.mkstemp(prefix="seventy-ar-", dir=folder)
-            os.ftruncate(fd, mmap.PAGESIZE)
-            store.set(f"{key}/page", path)
-        else:
-            path = store.get(f"{key}/page").decode()
-            fd = os.open(path, os.O_RDWR)
-        try:
-            self.map = mmap.mmap(fd, mmap.PAGESIZE)
-        finally:
-            os.close(fd)
-        self._view = ctypes.c_char.from_buffer(self.map)
-        self.address = ctypes.addressof(self._view)
-        store.set(f"{key}/mapped/{rank}", "1")
-        if rank == 0:
-            store.wait([f"{key}/mapped/{r}" for r in range(world)])
-            os.unlink(path)
-
-    def word(self) -> int:
-        return int.from_bytes(self.map[0:4], "little")
-
-
-def describe(word: int) -> str:
-    site, rank = word >> 8, (word & 0xff) - 1
-    return f"rank {rank} waited more than the time limit for {SITES.get(site, f'site {site}')}"
 
 
 class CustomAllReduce:
+    """The peer-to-peer all-reduce of rank of world ranks on device. Every rank must make it at the same time. Its
+    setup (peer buffers, context) and its start check run on every rank; a failure of either on any rank becomes
+    the problem of every rank (usable False, problem names the GPUs and the reasons), so no rank stops or waits for
+    another, and NCCL then runs without peer-to-peer transfers (rank 0 reports it: seventy.fallbacks)."""
+
     def __init__(self, rank: int, world: int, device: torch.device, max_rows: int = 64, dim: int = 5120):
         self.rank, self.world, self.max_rows, self.dim = rank, world, max_rows, dim
         self.device = torch.device(device)
         store = distributed.store()
-        key = f"seventy/ar/{next(_instances)}"
+        key = distributed.store_key("seventy/ar")
         slot = -(-max_rows * dim * 4 // 32) * 32
+        self.ctx = None
+        setup = ""
         ptr = ctypes.c_void_p()
         handle = (ctypes.c_char * 64)()
-        check("ar_alloc", lib().seventy_ar_alloc(world, slot, ctypes.byref(ptr), handle))
-        store.set(f"{key}/handle/{rank}", bytes(handle))
+        try:
+            check("ar_alloc", lib().seventy_ar_alloc(world, slot, ctypes.byref(ptr), handle))
+            store.set(f"{key}/handle/{rank}", bytes(handle))
+        except KernelError as e:
+            setup = str(e)
+            store.set(f"{key}/handle/{rank}", b"")
         ptrs = []
         for r in range(world):
             if r == rank:
                 ptrs.append(ptr.value)
                 continue
+            got = store.get(f"{key}/handle/{r}")
+            if setup or not got:
+                setup = setup or f"GPU {r} has no peer buffer"
+                continue
             peer = ctypes.c_void_p()
-            buf = (ctypes.c_char * 64).from_buffer_copy(store.get(f"{key}/handle/{r}"))
-            check("ar_open", lib().seventy_ar_open(buf, ctypes.byref(peer)))
+            try:
+                check("ar_open", lib().seventy_ar_open((ctypes.c_char * 64).from_buffer_copy(got), ctypes.byref(peer)))
+            except KernelError as e:
+                setup = f"{e} (the buffer of GPU {r})"
+                continue
             ptrs.append(peer.value)
-        arr = (ctypes.c_void_p * world)(*ptrs)
-        ctx = ctypes.c_void_p()
-        check("ar_context", lib().seventy_ar_context(rank, world, arr, slot, ctypes.byref(ctx)))
-        self.ctx = ctx
         self.page = SharedPage(store, key, rank, world)
-        check("ar_guard", lib().seventy_ar_guard(ctx, self.page.address, CHECK_TIMEOUT_NS))
-        store.set(f"{key}/ready/{rank}", "1")
-        store.wait([f"{key}/ready/{r}" for r in range(world)])
-        problem = self.check()
-        store.set(f"{key}/check/{rank}", problem)
+        if not setup:
+            ctx = ctypes.c_void_p()
+            try:
+                check("ar_context", lib().seventy_ar_context(rank, world, (ctypes.c_void_p * world)(*ptrs), slot,
+                                                             ctypes.byref(ctx)))
+                self.ctx = ctx
+                check("ar_guard", lib().seventy_ar_guard(ctx, self.page.address, CHECK_TIMEOUT_NS))
+            except KernelError as e:
+                setup = str(e)
+        store.set(f"{key}/setup/{rank}", setup)
+        setups = {r: store.get(f"{key}/setup/{r}").decode() for r in range(world)}
+        problem = "" if any(setups.values()) else self.check()
+        store.set(f"{key}/check/{rank}", setup or problem)
         problems = {r: store.get(f"{key}/check/{r}").decode() for r in range(world)}
         bad = sorted((r, p) for r, p in problems.items() if p)
         self.problem = "; ".join(f"GPU {r}: {p}" for r, p in bad)
         self.usable = not bad
         if self.usable:
-            check("ar_guard", lib().seventy_ar_guard(ctx, None, RUN_TIMEOUT_NS))
+            group = distributed.failure()
+            if group is not None:
+                self.page = group.page
+            check("ar_guard", lib().seventy_ar_guard(self.ctx, self.page.address if group is not None else None,
+                                                     RUN_TIMEOUT_NS))
         else:
             os.environ.setdefault("NCCL_P2P_DISABLE", "1")
+            if rank == 0:
+                fallbacks.report(f"the GPUs report peer access, but the peer-to-peer check failed ({self.problem}); "
+                                 f"every all-reduce uses NCCL without peer-to-peer transfers "
+                                 f"(NCCL_P2P_DISABLE={os.environ.get('NCCL_P2P_DISABLE')}), which is slower")
 
     def check(self) -> str:
         """Run every kernel of this all-reduce on small integers (exact sums in any order) and compare: '' when all
@@ -136,15 +131,56 @@ class CustomAllReduce:
                 ref_flags = total * torch.rsqrt(total.pow(2).mean(-1, keepdim=True) + 1e-6) * w
                 if (out_flags.float().cpu() - ref_flags).abs().max().item() > 1e-2:
                     return f"wrong one-shot all-reduce ({rows} rows)"
+            for words in (1, 3, 1025, self.gather_max // 4):
+                mine = torch.arange(words, dtype=torch.int32) * 7919 + self.rank * 1_000_003 - 2**30
+                got = self.gather(mine.to(dev)).cpu()
+                want = torch.cat([torch.arange(words, dtype=torch.int32) * 7919 + r * 1_000_003 - 2**30
+                                  for r in range(world)])
+                torch.cuda.synchronize(dev)
+                word = self.page.word()
+                if word:
+                    return describe(word)
+                if not torch.equal(got, want):
+                    return f"wrong all-gather ({words * 4} bytes)"
         except Exception as e:
             return f"{type(e).__name__}: {e}"
         word = self.page.word()
         return describe(word) if word else ""
 
     def failure(self) -> str | None:
-        """Why a wait gave up since the check (on any rank), or None."""
+        """Why a wait gave up since the check, or why a rank stopped (on any rank), or None."""
         word = self.page.word()
-        return describe(word) if word else None
+        if not word:
+            return None
+        group = distributed.failure()
+        return group.reason() if group is not None and group.page is self.page else describe(word)
+
+    @functools.cached_property
+    def gather_max(self) -> int:
+        """The largest tensor in bytes that gather takes."""
+        return int(lib().seventy_ar_gather_max_bytes())
+
+    def gathers(self, x: torch.Tensor, last_dim: bool = False) -> bool:
+        """Whether gather takes x: a CUDA tensor of whole 32-bit words (whole words per row with last_dim), at most
+        gather_max bytes."""
+        n = x.numel() * x.element_size()
+        row = x.shape[-1] * x.element_size() if last_dim and x.dim() else n
+        return (x.is_cuda and 0 < n <= self.gather_max and n % 4 == 0 and row % 4 == 0
+                and os.environ.get("SEVENTY_AR_GATHER") != "0")
+
+    def gather(self, x: torch.Tensor, out: torch.Tensor | None = None, last_dim: bool = False) -> torch.Tensor:
+        """The all-gather of x (any dtype, any bits) from every rank in one launch over peer memory
+        (seventy_ar_gather): [world * rows, ...] in rank order, or with last_dim [..., world * columns] (each rank's
+        columns next to each other in every row), into out when given (contiguous, world times the size of x)."""
+        x = x.contiguous()
+        if out is None:
+            shape = (*x.shape[:-1], self.world * x.shape[-1]) if last_dim else (self.world * x.shape[0], *x.shape[1:])
+            out = torch.empty(shape, dtype=x.dtype, device=x.device)
+        nbytes = x.numel() * x.element_size()
+        row = x.shape[-1] * x.element_size() if last_dim else nbytes
+        check("ar_gather", lib().seventy_ar_gather(self.ctx, out.data_ptr(), x.data_ptr(), nbytes, row,
+                                                   torch.cuda.current_stream(x.device).cuda_stream))
+        return out
 
     def fits(self, x: torch.Tensor) -> bool:
         return (x.is_cuda and x.dtype in (torch.float16, torch.float32) and x.dim() == 2 and x.shape[-1] == self.dim

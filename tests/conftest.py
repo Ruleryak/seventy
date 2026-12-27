@@ -1,19 +1,107 @@
+import faulthandler
+import gc
 import os
+import signal
+import threading
+import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 import torch
+from huggingface_hub.errors import LocalEntryNotFoundError
 
 from seventy.ops import kernels_available
 
 MODEL_REPO = "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4"
 
 
+@pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config, items):
-    gpu_ok = torch.cuda.is_available() and kernels_available()
-    for item in items:
-        if "gpu" in item.keywords and not gpu_ok:
+    """GPU tests skip on a machine without a CUDA GPU. With a GPU, a kernel library that does not load stops the run
+    with its error when GPU tests are selected (they would all skip, and the run would look green)."""
+    gpu = [item for item in items if "gpu" in item.keywords]
+    if not gpu:
+        return
+    if torch.cuda.is_available() and not kernels_available():
+        from seventy.ops import _lib
+
+        try:
+            _lib.lib()
+        except (_lib.KernelError, OSError) as e:
+            raise pytest.UsageError(f"{len(gpu)} GPU tests are selected and CUDA GPUs are visible, but the kernel "
+                                    f"library does not load: {e}") from e
+    if not torch.cuda.is_available():
+        for item in gpu:
             item.add_marker(pytest.mark.skip(reason="needs a CUDA GPU and the kernel library"))
+
+
+TEST_TIMEOUT = float(os.environ.get("SEVENTY_TEST_TIMEOUT", "1800"))
+"""Seconds that one test may take before _hang_guard fails it (0: no limit)."""
+
+
+@contextmanager
+def stall_limit(seconds: float):
+    """Raises TimeoutError in the main thread when the block runs longer than seconds, and first writes the stacks of
+    all threads to stderr. The SIGALRM handler runs when the main thread executes Python again: a wait that a signal
+    interrupts (a lock, a queue, a sleep) ends; a wait inside C code that no signal ends stays. A limit that is
+    already running (an outer block) continues after the block with its remaining time."""
+    if seconds <= 0 or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def expired(signum, frame):
+        faulthandler.dump_traceback(all_threads=True)
+        raise TimeoutError(f"the test ran longer than {seconds:g} s (SEVENTY_TEST_TIMEOUT)")
+
+    started = time.monotonic()
+    before = signal.signal(signal.SIGALRM, expired)
+    outer = signal.setitimer(signal.ITIMER_REAL, seconds)[0]
+    try:
+        yield
+    finally:
+        left = outer - (time.monotonic() - started) if outer else 0.0
+        signal.setitimer(signal.ITIMER_REAL, max(left, 0.001) if outer else 0.0)
+        signal.signal(signal.SIGALRM, before)
+
+
+@pytest.fixture(autouse=True)
+def _hang_guard():
+    """Every test runs under stall_limit(TEST_TIMEOUT), so that a stalled test fails with the stacks of all threads
+    instead of stopping the whole run. For a stall that no signal ends, pytest's faulthandler_timeout
+    (pyproject.toml) writes the stacks."""
+    with stall_limit(TEST_TIMEOUT):
+        yield
+
+
+def release_gpu_memory() -> None:
+    """Give the GPU memory that the test process no longer uses back to the driver: collect unreachable objects, wait
+    for the GPU, empty PyTorch's cache of every device. Engines and rank processes that tests start then find the GPU
+    memory that the earlier tests of the session used."""
+    if not torch.cuda.is_available() or not torch.cuda.is_initialized():
+        return
+    gc.collect()
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _release_gpu_memory_per_module():
+    """Before and after each test module (after its own fixtures end): release_gpu_memory. A module's models and
+    caches stay in PyTorch's cache after its tests; without this, a later module's engine (its own process) found
+    9.3 GiB of GPU 0 held by the test process."""
+    release_gpu_memory()
+    yield
+    release_gpu_memory()
+
+
+@pytest.fixture(autouse=True)
+def _release_gpu_memory_per_test():
+    """After each test: release_gpu_memory. A loaded model's modules refer to each other, so its GPU memory stays
+    until a garbage collection: in one module, Inkling 2 Mini's 24-layer offload test ran out of GPU memory in its
+    GGUF case with the checkpoint case's 30 GiB still allocated, and passed after a collection."""
+    yield
+    release_gpu_memory()
 
 
 def from_ranks(queue, procs, timeout: float):
@@ -32,6 +120,20 @@ def from_ranks(queue, procs, timeout: float):
                 raise RuntimeError(f"the rank processes exited (codes {codes}) without a result") from None
             if time.monotonic() > end:
                 raise
+
+
+def start_check_outcome(checks: dict, world: int, peer: bool) -> None:
+    """The result of a start check that failed (checks: rank -> "check: reason"): it fails on every rank or on none;
+    a skip only where these GPUs have no peer access (the kernels cannot run there; the engine uses NCCL); on GPUs
+    that report peer access (NVLink, or PCIe peer-to-peer) the failed check fails the test with its reason."""
+    if not checks:
+        return
+    assert len(checks) == world, checks
+    reason = checks[0][len("check: "):]
+    if not peer:
+        pytest.skip(f"these {world} GPUs have no peer access ({reason}); the engine uses NCCL here")
+    pytest.fail(f"the start check of the peer-to-peer all-reduce failed on every rank of {world} GPUs that report "
+                f"peer access: {reason}")
 
 
 def available_memory() -> int:
@@ -61,30 +163,8 @@ def _find_model() -> Path | None:
         from huggingface_hub import snapshot_download
 
         return Path(snapshot_download(MODEL_REPO, local_files_only=True))
-    except Exception:
+    except LocalEntryNotFoundError:
         return None
-
-
-MOE_REPO = "empero-ai/Qwen3.8-35B-A3B-Distill"
-
-
-@pytest.fixture(scope="session")
-def moe_model_path() -> Path:
-    """A checkpoint of the qwen3_5_moe architecture: SEVENTY_TEST_MOE_MODEL, else MOE_REPO in the Hugging Face cache."""
-    override = os.environ.get("SEVENTY_TEST_MOE_MODEL")
-    path = None
-    if override:
-        path = Path(override)
-    else:
-        try:
-            from huggingface_hub import snapshot_download
-
-            path = Path(snapshot_download(MOE_REPO, local_files_only=True))
-        except Exception:
-            path = None
-    if path is None or not (path / "config.json").is_file():
-        pytest.skip(f"MoE checkpoint not found (set SEVENTY_TEST_MOE_MODEL or download {MOE_REPO})")
-    return path
 
 
 FLASH_NEXT_REPO = "nvidia/Qwen3.8-Flash-Next-FP4-Local"
@@ -102,7 +182,7 @@ def flash_next_path() -> Path:
             from huggingface_hub import snapshot_download
 
             path = Path(snapshot_download(FLASH_NEXT_REPO, local_files_only=True))
-        except Exception:
+        except LocalEntryNotFoundError:
             path = None
     if path is None or not (path / "config.json").is_file():
         pytest.skip(f"Flash-Next checkpoint not found (set SEVENTY_TEST_FLASH_NEXT or download {FLASH_NEXT_REPO})")
@@ -144,9 +224,6 @@ def loop_adapter_path() -> Path:
     return _cached_loop_adapter("SEVENTY_TEST_LOOP_ADAPTER", LOOP_ADAPTER_REPO)
 
 
-MOE_LOOP_REPO = "SV212/Qwen3.6-35B-A3B-Looped"
-
-
 QWEN4_REPOS = ("Qwen/Qwen4-35B-A3B-FP8", "Qwen/Qwen4-35B-A3B")
 
 
@@ -166,10 +243,27 @@ def qwen4_path() -> Path:
     pytest.skip(f"no Qwen4 checkpoint (set SEVENTY_TEST_QWEN4_MODEL or download {QWEN4_REPOS[0]})")
 
 
+QWEN4_BF16_REPO = "Qwen/Qwen4-35B-A3B"
+
+
 @pytest.fixture(scope="session")
-def moe_loop_path() -> Path:
-    """The 35B-A3B's PEFT loop adapter file (SEVENTY_TEST_MOE_LOOP or MOE_LOOP_REPO)."""
-    return _cached_loop_adapter("SEVENTY_TEST_MOE_LOOP", MOE_LOOP_REPO)
+def qwen4_bf16_path() -> Path:
+    """The BF16 checkpoint of Qwen4-35B-A3B (a mixture of experts with 16-bit experts): SEVENTY_TEST_QWEN4_BF16, else
+    QWEN4_BF16_REPO in the Hugging Face cache."""
+    override = os.environ.get("SEVENTY_TEST_QWEN4_BF16")
+    path = None
+    if override:
+        path = Path(override)
+    else:
+        try:
+            from huggingface_hub import snapshot_download
+
+            path = Path(snapshot_download(QWEN4_BF16_REPO, local_files_only=True))
+        except LocalEntryNotFoundError:
+            path = None
+    if path is None or not (path / "config.json").is_file():
+        pytest.skip(f"Qwen4 BF16 checkpoint not found (set SEVENTY_TEST_QWEN4_BF16 or download {QWEN4_BF16_REPO})")
+    return path
 
 
 @pytest.fixture(scope="session")
@@ -191,5 +285,18 @@ def drafter_path() -> Path:
         from huggingface_hub import snapshot_download
 
         return Path(snapshot_download(DRAFTER_REPO, local_files_only=True))
-    except Exception:
+    except LocalEntryNotFoundError:
         pytest.skip(f"drafter checkpoint not found (set SEVENTY_TEST_DRAFTER or download {DRAFTER_REPO})")
+
+
+def minicpm5_reference_module():
+    """transformers' MiniCPM5 modeling module. Fails (no skip) when transformers has none: the reference extra pins
+    transformers 5.25.0, the first release with it; an older transformers would skip every MiniCPM5 reference test."""
+    transformers = pytest.importorskip("transformers")
+    try:
+        import transformers.models.minicpm5_moe.modeling_minicpm5_moe as mod
+    except ImportError:
+        pytest.fail(f"transformers {transformers.__version__} has no MiniCPM5 model; install the reference extra "
+                    "(transformers 5.25.0)")
+    return mod
+

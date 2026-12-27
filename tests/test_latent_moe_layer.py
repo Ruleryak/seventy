@@ -1,6 +1,6 @@
 """The latent MoE layer of Mistral 5 Nano (seventy/model/latent_moe.py) against its FP32 reference: small random
 layers on the GPU (decode and prefill, one rank and expert-parallel ranks, FP8 and FP16 shared experts, experts in
-host memory), and layer 12 of the checkpoint when it is in the Hugging Face cache."""
+host memory), and layer 12 of the checkpoint (SEVENTY_TEST_NANO_MODEL, else the Hugging Face cache)."""
 
 import os
 from pathlib import Path
@@ -36,6 +36,9 @@ class DictCheckpoint:
 
     def kind(self, module):
         return "mxfp8" if f"{module}.qscale_weight" in self.t else "dense"
+
+    def has_masters(self, module):
+        return self.kind(module) == "mxfp8"
 
     def _cut(self, x, rows, cols):
         r0, r1 = rows or (0, x.shape[0])
@@ -157,21 +160,37 @@ def test_decode_runs_in_a_cuda_graph():
 
 
 def _nano_shard() -> Path | None:
-    root = Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface")) / "hub"
-    snaps = root / f"models--{NANO_REPO.replace('/', '--')}" / "snapshots"
-    for p in sorted(snaps.glob("*/consolidated-00001-of-0000*.safetensors")):
-        return p
+    """The first shard of the Nano checkpoint: in the folder SEVENTY_TEST_NANO_MODEL (as for the other tests of Mistral
+    5 Nano), else in the Hugging Face cache, else None."""
+    override = os.environ.get("SEVENTY_TEST_NANO_MODEL")
+    if override:
+        folders = [Path(override)]
+    else:
+        root = Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface")) / "hub"
+        folders = sorted((root / f"models--{NANO_REPO.replace('/', '--')}" / "snapshots").glob("*"))
+    for folder in folders:
+        for p in sorted(folder.glob("consolidated-00001-of-0000*.safetensors")):
+            return p
     return None
+
+
+def test_the_checkpoint_comes_from_the_variable_of_the_other_nano_tests(tmp_path, monkeypatch):
+    """SEVENTY_TEST_NANO_MODEL names the checkpoint of the layer 12 tests, as of the other tests of Mistral 5 Nano."""
+    shard = tmp_path / "consolidated-00001-of-00004.safetensors"
+    shard.write_bytes(b"")
+    monkeypatch.setenv("SEVENTY_TEST_NANO_MODEL", str(tmp_path))
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "empty"))
+    assert _nano_shard() == shard
 
 
 def _checkpoint_layer_12(offload: float = 0.0):
     """(LatentMoE of layer 12 of the Nano checkpoint on one GPU with the share offload of its experts in host memory,
-    its checkpoint reader, its spec), or a skip when the checkpoint is not in the Hugging Face cache."""
+    its checkpoint reader, its spec), or a skip when the checkpoint is not found."""
     from safetensors import safe_open
 
     shard = _nano_shard()
     if shard is None:
-        pytest.skip("the Nano checkpoint is not in the Hugging Face cache")
+        pytest.skip(f"needs the {NANO_REPO} checkpoint (SEVENTY_TEST_NANO_MODEL or the Hugging Face cache)")
     handle = safe_open(str(shard), framework="pt")
 
     class Shard(DictCheckpoint):
@@ -188,6 +207,9 @@ def _checkpoint_layer_12(offload: float = 0.0):
 
         def kind(self, module):
             return "mxfp8" if f"{module}.qscale_weight" in handle.keys() else "dense"
+
+        def has_masters(self, module):
+            return self.kind(module) == "mxfp8"
 
         def mxfp8_blocks(self, module, rows=None, cols=None):
             self.tensor(f"{module}.weight"), self.tensor(f"{module}.qscale_weight")

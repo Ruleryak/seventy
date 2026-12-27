@@ -1,581 +1,257 @@
-# Advanced installation, startup and tuning
-
-This page covers the requirements, other ways to install, the engine without the panel, the engine options, images,
-model downloads, network access, and the panel as a service.
+# Options and other setups
 
 ## Requirements
 
-- Linux x86_64 with glibc 2.28 or later, for example Ubuntu 20.04, Debian 11 or RHEL 8, or later. The release notes
-  list the systems that each release was tested on.
-- 1, 2, 3 or 4 NVIDIA V100 or V100S GPUs (16 GB or 32 GB), or 8 (not tested). Other GPUs are not supported.
-  - On a machine with more GPUs, choose the GPUs with `--gpus`. For 3 GPUs, see [Three GPUs](#three-gpus).
-  - With more than one GPU, NVLink is recommended. Without NVLink or PCIe peer-to-peer access, every all-reduce goes
-    through NCCL, which is slower. `seventy info` shows the peer access that the driver reports. The engine checks
-    the peer writes when it starts, and uses NCCL if they fail.
-  - GPUs with different memory sizes can work together. Each GPU then gets the KV cache size of the smallest GPU.
-- An NVIDIA driver that lists the GPUs in `nvidia-smi`. Tested with 580.196.07 and 580.178.04 (branch 580, the last
-  branch for Volta) and 570.133.20. Drivers before branch 570 are not tested.
-- Disk space: about 8 GB for the seventy environment, up to 8 GB for the download cache of uv or pip, 20 GB for the
-  NVFP4 27B model, and 4 GB for its DFlash2 drafter.
-- Internet access for the installation and the model downloads.
-- Bash and curl. systemd only for the service.
+- Linux x86_64 with glibc 2.28 or later (for example Ubuntu 20.04, Debian 11, RHEL 8).
+- 1 to 4 NVIDIA V100 or V100S GPUs, 16 or 32 GB. Other GPUs are not supported.
+  - 8 GPUs: only Inkling 2 Mini splits over 8 GPUs (the KV heads of the other families do not divide by 8). 8 GPUs
+    are not tested.
+  - More than one GPU: NVLink or PCIe peer-to-peer access. Without it, every all-reduce goes through NCCL.
+    `seventy info` shows the peer access.
+  - GPUs of different sizes: each GPU gets the KV cache of the smallest.
+- An NVIDIA driver of branch 580 (tested: 580.196.07).
+- Bash and curl; systemd for the service.
 
-You do not need a CUDA toolkit or a compiler. uv installs Python 3.12 if necessary. With pip, you need Python 3.12
-with `venv`.
-
-## Install with uv
-
-If uv is not installed:
-
-```bash
-curl -LsSf https://astral.sh/uv/install.sh | sh
-export PATH="$HOME/.local/bin:$PATH"
-```
-
-Create the environment and install the release:
-
-```bash
-uv venv --python 3.12 ~/seventy-env &&
-uv pip install --python ~/seventy-env --torch-backend=cu129 \
-  "seventy @ https://github.com/Ruleryak/seventy/releases/download/v2.0.1/seventy-2.0.1-py3-none-manylinux_2_28_x86_64.whl"
-```
-
-All examples use the executables in `~/seventy-env`. You do not need to activate the environment.
-
-## Alternative: install with pip
-
-Use this instead of uv:
+## Install with pip
 
 ```bash
 python3.12 -m venv ~/seventy-env &&
 ~/seventy-env/bin/python -m pip install \
-  "seventy @ https://github.com/Ruleryak/seventy/releases/download/v2.0.1/seventy-2.0.1-py3-none-manylinux_2_28_x86_64.whl" \
+  "seventy @ https://github.com/Ruleryak/seventy/releases/download/v2.1.0/seventy-2.1.0-py3-none-manylinux_2_28_x86_64.whl" \
   --extra-index-url https://download.pytorch.org/whl/cu129
 ```
 
-## Check the installation
+## Panel options
 
-```bash
-~/seventy-env/bin/seventy info
-```
+| Option | Effect |
+|---|---|
+| `--host 0.0.0.0` | Opens the panel (not the engine API) to other computers, by IP address or a local name such as `myhost.lan`; other names get 403. |
+| `--home DIR` | Folder of settings, logs and history (default `~/.local/state/seventy`). |
+| `--gpu-memory GIB` | Plans and starts each GPU as a GPU of this size, as `nvidia-smi` shows it. Without it, **GPU size** on the **Settings** page sets the size. |
+| `--require-token` | Each request needs the token of the printed URL. |
 
-This shows the GPUs, the driver and the kernel library. Fix any error that it shows before you start the engine.
+## GPU counts
 
-The commands above install version **2.0.1** with the library versions that were tested with it. To update, run the
-install command again with the wheel URL of the new release.
-
-## Start with the control panel
-
-For a browser on the GPU machine:
-
-```bash
-~/seventy-env/bin/seventy panel
-```
-
-Open [http://127.0.0.1:8270/](http://127.0.0.1:8270/).
-
-For a browser on another computer:
-
-```bash
-~/seventy-env/bin/seventy panel --host 0.0.0.0
-```
-
-Open the printed URL. Anyone who can reach the port can use the panel. On a shared network, add `--require-token`:
-each API request then needs the token in the printed URL, so keep that URL secret. The panel token and the engine's API
-key are separate.
-
-The panel downloads models, makes the memory plan, starts and stops the engine, and shows speed, cache use and GPU
-activity. Its **Start** page has two modes: **Guided** sets the main choices in one sentence, and **Advanced** shows
-every engine option. If the engine fails, the panel saves an error report and restarts the engine with the last good
-settings. After the engine has run once from the panel, the panel starts it with the last good settings each time it
-starts.
-
-Settings, logs and history are in `~/.local/state/seventy`. Use `--home` to choose another folder.
-
-## Start without the panel
-
-`--model` and `--draft-model` take a Hugging Face model ID or a local model folder. With a model ID, the engine
-downloads missing files into the Hugging Face cache.
-
-The commands below start Qwen3.8-27B. For the other model families, see
-[Run Mistral 5 Nano](../README.md#run-mistral-5-nano), [Run Inkling 2 Mini](../README.md#run-inkling-2-mini) and
-[Run MiniCPM5](../README.md#run-minicpm5).
-
-One 32 GB GPU, no drafter (for a larger KV cache, see [One GPU](#one-gpu)):
-
-```bash
-~/seventy-env/bin/seventy engine \
-  --model QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4 \
-  --gpus 0
-```
-
-Four GPUs with the DFlash2 drafter:
-
-```bash
-~/seventy-env/bin/seventy engine \
-  --model QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4 \
-  --draft-model incoai/Qwen3.8-27B-DFlash2 \
-  --gpus 0,1,2,3
-```
-
-Three GPUs with the DFlash2 drafter (see [Three GPUs](#three-gpus)):
-
-```bash
-~/seventy-env/bin/seventy engine \
-  --model QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4 \
-  --draft-model incoai/Qwen3.8-27B-DFlash2 \
-  --gpus 0,1,2
-```
-
-The API listens on port **8000** (`--port` changes it). The engine runs in the foreground; press **Ctrl+C** to stop
-it. All options:
-
-```bash
-~/seventy-env/bin/seventy engine --help
-```
+- One GPU: fewer streams give a larger KV cache (`--max-num-seqs 1`).
+- Three GPUs: decoding is faster than on 2 GPUs and slower than on 4.
+- Without NVLink, each all-reduce crosses PCIe, so more GPUs can decode slower (MiniCPM5 Q4_K_M with DSpark, 4
+  streams: ~930 tokens/s on 2 GPUs, ~490 on 3, ~435 on 4). Use the fewest GPUs that hold the model and the KV cache.
+  The panel selects so by default.
+- A start that does not fit stops before it serves, with the options to change.
 
 ### 16 GB GPUs
 
-The 27B model does not fit on one 16 GB GPU. Two 16 GB GPUs run it with the default options:
+Tested on four Tesla V100-PCIE-16GB GPUs (no NVLink):
 
-```bash
-~/seventy-env/bin/seventy engine \
-  --model QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4 \
-  --gpus 0,1
-```
+| Model | Build | GPUs | Options |
+|---|---|---|---|
+| Qwen3.8-27B | NVFP4 | 2 (DFlash2: `--max-num-seqs 2`), 4 | DFlash2 |
+| Qwen3.8-4B distill | BF16 | 1 | `--max-num-seqs 2` |
+| MiniCPM5-1B, MiniCPM5-2B | GGUF Q8_0 | 1 | 2B: DSpark |
+| MiniCPM5-15B-A2.5B | GGUF Q4_K_M; Q8_0; BF16 | 1 or 2; 2, or 1 with `--expert-offload 0.5`; 3 or 4 | DSpark |
+| Inkling 2 Mini | NVFP4 | 2 (`--max-num-seqs 2`), 4 | DFlash2 (on 2 GPUs also `--prefill-budget 4096`) |
+| Inkling 2 Mini | GGUF UD-Q4_K_XL, NVFP4 | 2 | `--max-num-seqs 2` |
+| Mistral 5 Nano | checkpoint; ggml-org MXFP4 GGUF | 4 | MTP, `--expert-offload 0.5`; GGUF: 0.25 |
 
-With the DFlash2 drafter on two 16 GB GPUs, use 2 streams. With 8 streams there is no memory left for the KV cache,
-and the engine stops with a message that names the options to change:
+## Engine options
 
-```bash
-~/seventy-env/bin/seventy engine \
-  --model QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4 \
-  --draft-model incoai/Qwen3.8-27B-DFlash2 \
-  --gpus 0,1 \
-  --max-num-seqs 2
-```
-
-Four 16 GB GPUs run the 27B model with DFlash2 and the default options.
-
-One 16 GB GPU runs a smaller model, for example `empero-ai/Qwen3.8-4B-Distill` (BF16). Fewer streams give a larger
-KV cache:
-
-```bash
-~/seventy-env/bin/seventy engine \
-  --model empero-ai/Qwen3.8-4B-Distill \
-  --gpus 0 \
-  --max-num-seqs 2
-```
-
-The GGUF files of `empero-ai/Qwen3.8-35B-A3B-Distill-GGUF` (Q4_K_M, see [docs/MOE.md](MOE.md)) run on two 16 GB GPUs
-with their MTP layer as the drafter.
-
-### Three GPUs
-
-The 27B model has 4 KV heads, so on 3 GPUs each GPU keeps 2 of them. The results:
-
-- The KV cache holds more tokens than on 2 GPUs.
-- Decoding is faster than on 2 GPUs and slower than on 4 GPUs.
-- At long context, the gain over 2 GPUs is small.
-
-Inkling 2 Mini does not run on 3 GPUs: its 8 KV heads do not split over 3. Use 1, 2 or 4 GPUs.
-
-### One GPU
-
-On one GPU, the stream states take a large part of the memory: about 147 MiB for each stream of the 27B model, and
-the prefix cache keeps up to 3 more states for each stream (fewer when they would take more than a tenth of the
-memory, see `--cache-entries`). Fewer streams give a larger KV cache. The memory plan of the panel gives the size for
-your settings.
-
-```bash
-~/seventy-env/bin/seventy engine \
-  --model QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4 \
-  --gpus 0 \
-  --max-num-seqs 1
-```
-
-## Tune the engine
-
-**Advanced** on the panel's **Start** page has a control and a help text for most of these options (not for
-`--generation-config` and `--tensor-parallel`). For the engine command, add them to the command line.
+**Advanced** on the panel's **Start** page has these options too; `--gpu-memory` is **GPU size** on the
+**Settings** page.
 
 | Option | Default | Effect |
 |---|---|---|
-| `--max-num-seqs` | `8` | The requests that run at the same time (streams). Each stream keeps a state in GPU memory, and the prefix cache keeps up to 3 more for each stream. Fewer streams give a larger KV cache. |
-| `--max-model-len` | the model's limit (for example 262,144 tokens for Qwen3.8-27B) | The maximum length of one request, prompt and output together. |
-| `--yarn-factor` | off | Extends the context with YaRN by this factor, for example `2`: 262,144 to 524,288 tokens. Answers at short contexts can change a little. Not needed if the model's configuration already has YaRN. |
-| `--expert-offload` | `0` | Mixture-of-experts models with NVFP4, MXFP4 (Mistral 5 Nano) or GGUF experts, except Inkling 2 Mini: the share (0 to 1; the panel: up to 0.95) of each GPU's routed experts that stays in host memory. Not with `--gguf-int8`. With other models, the engine stops before it loads the model. See [docs/MOE.md](MOE.md). |
-| `--expert-profile` | the model's built-in profile | With `--expert-offload`: a file of expert use counts. The most used experts stay on the GPU. The engine adds the counts of each run to the file when it stops. |
-| `--gpu-memory-utilization` | `1.0` | The share of each GPU's memory that seventy uses. Lower it only to leave memory for other programs. |
-| `--activation-reserve` | measured at start | GPU memory (GiB) kept free for activations and CUDA graphs. The log shows the measured value (`keeping ... GiB free on each GPU`). A smaller `--prefill-budget` or `--max-image-pixels`, or `--no-vision`, makes it smaller. |
-| `--kv-cache-dtype` | `int8` | `fp16` keeps the KV cache in FP16, at twice the memory per token. For Inkling 2, it sets the format of the global layers; the local layers always keep their 1,024-token windows in FP16. |
-| `--cache-entries` | 3 per stream, fewer when memory is tight | Earlier conversations that the prefix cache keeps on the GPUs, besides the running requests. Each keeps a state, as a stream does. With the host tier (`--host-cache-gib`, on by default), the default goes down to 1 per stream when the states would take more than a tenth of the memory for the KV cache and the states. The other entries wait in host memory. On one GPU this gives longer contexts (Qwen4-35B-A3B GGUF with DFlash2: 365,000 KV tokens instead of 255,000). Without the host tier (`--host-cache-gib 0`), the default stays 3 per stream when those states leave room for a KV cache of 1,024 tokens; else it goes down in the same way, and then to what fits. When no entry fits, the engine starts without a prefix cache and says so in its log. |
-| `--mtp-tokens` | `4` (`3` for Qwen4 MoE models and Mistral 5 Nano, `2` for Inkling 2) | With `--draft-model mtp`: the tokens (1 to 7) that the MTP layer drafts for each step. The engine stops with other values. For Inkling 2, the MTP drafter is the DSpark drafter in `mtp.safetensors`. |
-| `--mtp-experts` | `model` | GGUF mixture-of-experts models with `--draft-model mtp`: `q2_0` keeps the routed experts of the MTP layer in 2 bits, in about a quarter of the memory. The output does not change; fewer drafts can be accepted. |
-| `--ngram-table` | `auto` | Qwen4-Exp models (Qwen4, Flash-Next): how the GPUs read the n-gram table. `preload` keeps a copy in pinned host memory (fastest). `mapped` reads the rows from the model file through the page cache. `stream` reads them from the file for each step and keeps almost nothing in memory (slowest; for machines with little RAM). `auto` preloads when the table takes at most half of the free host memory (see `--host-cache-gib`), else `mapped`. See [MOE.md](MOE.md). |
-| `--dense-q8` | off | Keeps the dense BF16 and FP16 weights (and a BF16 output head) in 8-bit blocks (Q8_0). This halves their GPU memory, which goes to the KV cache, and decodes one or a few streams faster. The output can change a little. Example: `RadixArk/Qwen4-35B-A3B-NVFP4` on one 32 GB GPU without a drafter has 455,000 KV tokens without it and 606,000 with it. Mistral 5 Nano: see [docs/MOE.md](MOE.md#mistral-5-nano). |
-| `--gguf-int8` | off | GGUF models: multiplies the weights with activations rounded to 8 bits, as llama.cpp does. Faster on some shapes; the output can change a little. |
-| `--host-cache-gib` | a quarter of the free RAM | Host memory (GiB, all GPUs together) for prefix-cache entries that leave the GPUs and for requests that wait for memory. A conversation that comes back is copied back to the GPUs instead of read again. `0` turns it off. The engine locks this memory while it runs. Under a memory limit (cgroup v1 or v2, for example a container's), the free RAM is the part of the limit that is not in use. |
-| `--no-prefix-cache` | the prefix cache is on | Stops the reuse of earlier prompts. The prefix cache reuses a saved prompt only when a new prompt starts with all of it, for example the next turn of the same chat. A new chat with the same system prompt and a different first message does not reuse it: the engine computes the whole prompt again. This option frees the extra states of the prefix cache. |
-| `--prefill-budget` | `8192` | The prompt tokens in one engine step. A smaller value needs less activation memory and reads long prompts more slowly. |
-| `--no-cuda-graphs` | CUDA graphs are on | Runs without CUDA graphs. Decoding is slower. Use it only to find a problem. |
-| `--no-vision` | the vision tower is on | Does not load the vision tower. The engine reads text only and refuses images and videos. The vision weights' memory goes to the KV cache (divided over the GPUs: about 0.9 GiB for the 27B model, 3.3 GB for Mistral 5 Nano and 0.64 GB for Inkling 2 Mini). |
-| `--default-chat-template-kwargs` | none | Chat template settings for all requests, for example `'{"enable_thinking": false}'` or `'{"preserve_thinking": true}'`. A request's own `chat_template_kwargs` replace the same keys. `preserve_thinking` keeps the thinking of earlier replies in the prompt, so each agent request reads the earlier text from the prefix cache. The panel sends `{"preserve_thinking": true}` unless **Keep the thinking of earlier turns** is off. |
-| `--max-tokens-default` | the remaining context | The maximum output tokens for a request that does not set `max_tokens`. |
-| `--generation-config` | `auto` | Where the sampling values come from, as in vLLM: `auto`, the model's `generation_config.json`; `vllm`, none (the values that change nothing); or a folder with a `generation_config.json`. |
-| `--temperature` | model, else `1.0` | Sampling (see below). `0`: always the most likely token. |
-| `--top-p` | model, else `1.0` (off) | Sampling: pick only from the most likely tokens up to this total probability. |
-| `--top-k` | model, else `0` (off) | Sampling: pick only from this many of the most likely tokens. |
-| `--min-p` | model, else `0` (off) | Sampling: drop the tokens below this share of the most likely token's probability. |
-| `--presence-penalty` | model, else `0` (off) | Sampling, `-2` to `2`: subtracted from the logit of each token that is already in the reply. |
-| `--frequency-penalty` | model, else `0` (off) | Sampling, `-2` to `2`: subtracted from the logit of each token once for each time that it is already in the reply. |
-| `--repetition-penalty` | model, else `1.0` (off) | Sampling: divides the positive logits (multiplies the negative logits) of the tokens of the prompt and the reply. |
-| `--penalty-window` | `0` (the whole reply) | Sampling: the three penalties count only the last this many tokens of the reply, as llama.cpp's `--repeat-last-n` (llama.cpp's default is 64). |
-| `--thinking-budget` | `0` (off) | When the thinking of a chat reply reaches this many tokens, the engine ends it (see below). |
-| `--max-image-pixels` | the model's limit | Larger images are made smaller, to this number of pixels. Inkling 2 Mini: an image gets at most this number divided by 1,600 tokens. See [Images](#images). |
-| `--max-images-per-request` | `20` | The maximum images in one request. |
-| `--max-videos-per-request` | `1` | The maximum videos in one request. |
+| `--max-num-seqs` | up to `8` | Requests that run at the same time (streams). Fewer streams give a larger KV cache. Above 64, each decode step runs 64 streams in turn on the CUDA graphs, without drafts. |
+| `--max-model-len` | the model's limit | The longest request, prompt and output together. |
+| `--yarn-factor` | off | Extends the context by this factor with YaRN. Short replies can change a little. |
+| `--kv-cache-dtype` | `int8g32` for Qwen4 and Flash-Next models, else `int8` | `int8`: one scale per token and head, about half the memory of `fp16`. `int8g32` (Qwen4 and Flash-Next models): one scale per 32 values, 4 % more memory than `int8`. `int8` moves each attention layer's output by about 1.4 % on Qwen4-35B-A3B and 1.7 % on Flash-Next, `int8g32` by about 0.6 % and 0.9 % (`fp16`: 0.02 %). |
+| `--gpu-memory` | the GPU's memory | The most memory in use on each GPU, in GiB as CUDA counts it (~0.27 GiB less than `nvidia-smi`). |
+| `--gpu-memory-utilization` | `1.0` | The share of each GPU's memory that seventy uses. |
+| `--activation-reserve` | measured | GPU memory (GiB) kept free for activations and CUDA graphs. |
+| `--prefill-budget` | `8192` | Prompt tokens per step. Smaller values need less activation memory. |
+| `--cache-entries` | 3 per stream, fewer when memory is tight | Earlier conversations that the prefix cache keeps on the GPUs. |
+| `--host-cache-gib` | a quarter of the free RAM | Host memory for prefix-cache entries and waiting requests. `0`: off. |
+| `--no-prefix-cache` | | Turns off the reuse of earlier prompts. |
+| `--no-cuda-graphs` | | Runs without CUDA graphs (slower; to find problems). |
+| `--draft-model` | none | A DFlash2 or DSpark drafter, or `mtp`: the model's MTP layer (Inkling 2: its DSpark drafter). |
+| `--mtp-tokens` | `4` (`3` Qwen4 MoE and Mistral 5 Nano, `2` Inkling 2) | Drafts per step of the MTP drafter, 1 to 7. |
+| `--mtp-experts` | `model` | GGUF builds of Qwen4-35B-A3B and Flash-Next: `q2_0` keeps the MTP layer's experts in 2 bits (~a quarter of the memory). |
+| `--expert-offload` | `0` | MoE models: the share of routed experts in host memory ([MOE.md](MOE.md#experts-in-host-memory)). |
+| `--expert-compute` | `gpu` | `cpu`: the CPU computes the experts in host memory in decode steps. |
+| `--expert-cache` | `auto` | With `--expert-compute cpu`: the GPU's share of the experts is a cache of the last used ones (faster decoding, a copy of each in RAM). `auto`: on for Mistral 5 Nano and Inkling 2 GGUF builds, else off ([MOE.md](MOE.md#the-gpu-expert-cache)). |
+| `--expert-disk` | `0` | MoE models ([MOE.md](MOE.md#experts-on-disk)): the share of the host-memory experts that stays in the files. |
+| `--expert-profile` | built-in, else expert order | A file of expert use counts: the most used experts stay on the GPU. |
+| `--expert-prefetch N` | off | With `--expert-offload`: decode steps of up to 16 rows copy N predicted host experts per layer ahead (the same bits). N = 2, MTP, 2K to 240K: Qwen4-35B-A3B NVFP4 (1 V100) 1.7 % slower to 1.9 % faster with 25 or 50 % of the experts in host memory, 5 % slower to 1.3 % faster with 75 %; Qwen4-35B-A3B UD-Q4_K_XL (1 V100) 5 to 11 % slower; Qwen3.8 Flash-Next NVFP4 (4 V100s) 9 to 19 % slower. |
+| `--ngram-table` | `auto` | Qwen4 and Flash-Next: how the GPUs read the n-gram table ([MOE.md](MOE.md#the-n-gram-table)). |
+| `--dense-q8` | off | Dense BF16 and FP16 weights in Q8_0: half their memory goes to the KV cache. The output can change a little. |
+| `--gguf-int8` | off | GGUF models: int8 decode products (activations in 8 bits, as llama.cpp) where they are faster; off with `--repeatable`. The output can change a little. |
+| `--nano-fp8` | off | Mistral's Nano checkpoint: BF16 masters in FP8 (~1.3 GB less). The output changes. |
+| `--mxfp8-rows` | off | MXFP8 weights with one scale per row. The output can change a little. |
+| `--no-vision` | | No vision tower: text only, and its memory goes to the KV cache. |
+| `--vision-precision` | `fp16` | Mistral 5 Nano: `fp32` vision tower (~0.02 % error instead of ~3 %; an image takes 3 to 5 times as long). |
+| `--max-image-pixels` | the model's limit | Larger images are made smaller to this many pixels. |
+| `--max-images-per-request`, `--max-videos-per-request` | `20`, `1` | Images and videos in one request. |
+| `--default-chat-template-kwargs` | none | Chat template settings for all requests, for example `'{"enable_thinking": false}'`. |
+| `--max-tokens-default` | the rest of the context | The output limit of a request without `max_tokens`. |
+| `--generation-config` | `auto` | Source of the sampling defaults: `auto` (the model's), `vllm` (none) or a folder. |
+| `--temperature`, `--top-p`, `--top-k`, `--min-p` | the model's | Sampling defaults. A request's own values replace them. |
+| `--presence-penalty`, `--frequency-penalty`, `--repetition-penalty` | the model's | Penalty defaults, as in vLLM. |
+| `--penalty-window` | `0` (the whole reply) | The penalties count only the last N tokens of the reply. |
+| `--thinking-budget` | `0` (off) | A chat reply's thinking ends at N tokens. |
+| `--loop-adapter`, `--loop-passes` | none | [Loop adapters](#loop-adapters). |
+| `--repeatable` | off | Repeatable mode: a seeded or greedy reply does not change with the batch, the step kind, CUDA graphs or the prefix cache. Slower. The engine refuses models that the mode does not cover. |
 
-Sampling: "model" is the value in the model's `generation_config.json`, as vLLM and SGLang read it. Mistral 5 Nano
-has no `generation_config.json`: its values are those of its model card (temperature 1.0, top_p 1.0, min_p 0.005).
-A request's own `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `frequency_penalty` or
-`repetition_penalty` replaces the engine's value for that request. The panel shows the model's values and starts the
-engine with the values in its fields. The penalties work as in vLLM: over the whole reply (the repetition penalty also
-over the prompt). A request can also give `logit_bias` (OpenAI API: token id to a value from -100 to 100); such a
-request samples outside the CUDA graphs, which is slower.
+- The KV cache holds the context of all running requests. The engine prints its size at start (`cache N KV tokens
+  on each GPU`); a prompt larger than it gets an error.
+- For a MoE model, the engine prints `seventy: expert placement:`: per group of layers `gpu`, `host` or `cpu`, the
+  layers, the expert formats (`Q4_K+Q5_0`), and the first GPU's experts in host memory (`80/128`) and slots
+  (`slots 16`).
 
-Penalty window: with `--penalty-window N` (or a request's `penalty_window`), the penalties count only the last N
-tokens of the reply. The repetition penalty still counts the whole prompt. Over a long reply, penalties that count
-the whole reply grow until most common words have a penalty, and the model can start to list rare words without end;
-a window keeps the penalty on recent repetition. With Qwen4-35B-A3B, a window of 64 worked best in seventy's tests.
+### Drafters
 
-Thinking budget: with `--thinking-budget N` (or a request's `thinking_budget`, as in Qwen's API), a chat reply whose
-thinking reaches N tokens without its end tag gets the text "Considering the limited time by the user, I have to give
-the solution based on the thinking directly now." and the end tag (the stop-thinking text of the Qwen3 technical
-report). The model then writes its answer or tool call. Only chat requests with thinking on use it. The budget stops
-thinking that repeats one sentence without end; set it above the longest thinking that your work needs (with
-Qwen4-35B-A3B in agent work, 16384 is a safe start).
+- The engine takes plain decode steps when they are faster than verify steps (`SEVENTY_SPEC_PLAIN=0`: never).
+- MiniCPM5's DSpark drafters verify 2 to 8 rows by their confidences (`SEVENTY_SPEC_ADAPTIVE=0`: always 8).
+- Both choose by measured step times: to compare drafter counters of two runs, set both to `0`.
+- A plain step and a verify step can give a row other bits, so a token can change where two candidates are almost
+  equal. `--repeatable` gives the same tokens from any steps.
+- Requests with more than 32 `logit_bias` entries, more than 32 stop tokens, `min_tokens` with more than 32 end
+  and stop tokens, or host-sampled fields step outside the CUDA graphs, which is slower
+  (`seventy:spec_host_steps_total`).
 
-The KV cache holds the context of all running requests together. A prompt larger than the KV cache gets an error.
-The engine prints the size at startup, for example `cache 188256 KV tokens on each GPU`, and the panel shows it in
-its memory plan.
+## Request fields
 
-### Draft with the MTP layer of the model
+The chat and completion endpoints take the request fields of vLLM's and llama.cpp's OpenAI-compatible servers.
 
-The engine can use the model's own MTP layer as the drafter instead of a DFlash2 drafter. You then do not download a
-drafter. With the 27B model on 4 GPUs, the two drafters give about the same speed.
+| Fields | Effect |
+|---|---|
+| `n` (`n_cmpl`) | 1 to 128 choices; with a `seed` s, choice i takes s + i. |
+| `stream`, `stream_options`, `max_tokens`, `min_tokens`, `stop`, `stop_token_ids`, `repetition_detection` | As vLLM. |
+| `logprobs`, `top_logprobs`, `prompt_logprobs`, `logit_bias`, `allowed_token_ids`, `bad_words` | As vLLM. |
+| `typical_p`, `top_n_sigma`, `xtc_*`, `dynatemp_*`, `dry_*`, `mirostat*`, `samplers`, `repeat_last_n` | llama.cpp's sampler chain. |
+| `thinking_token_budget`, `reasoning_budget_tokens`, `cache_salt`, `cache_prompt` | Thinking budget; prefix cache. |
+| `priority` (vLLM), `service_tier` (OpenAI) | Waiting requests start by tier (`priority`, `auto`, `flex`), then `priority` (lower first). |
+| `add_generation_prompt`, `continue_final_message`, `echo` | As vLLM, for every model. A continued assistant message that ends in its reasoning (Qwen4: reasoning and no content; Mistral 5 Nano: an open `thinking` part) continues the reasoning. |
 
-The 27B model on 4 GPUs with its MTP layer as the drafter:
+Format fields: the engine enforces the format while it samples.
 
-```bash
-~/seventy-env/bin/seventy engine \
-  --model QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4 \
-  --draft-model mtp \
-  --gpus 0,1,2,3
-```
+- `response_format` (`json_object`, `json_schema`, `structural_tag`); llama.cpp's `json_schema` and `grammar` (GBNF or
+  Lark); vLLM's `structured_outputs` (`json`, `json_object`, `regex`, `choice`, `grammar`, `structural_tag`). Chat
+  and completion requests. A GBNF literal with the text of a control token (for example `<tool_call>`) also takes
+  that token, as in llama.cpp.
+- `structural_tag`: `structures` (each with `begin`, `schema`, `end`) and `triggers`. The text is free; at a trigger,
+  a structure starts with its `begin`, then a JSON value of its `schema`, then its `end`. Also XGrammar's form with
+  `format` (every format type of XGrammar's structural tags, as vLLM's xgrammar backend). Free text ends at the first
+  string that follows it unless that string ends the output, and takes no control tokens other than those that the
+  format names. HTTP 400: free text before a JSON value, a regular expression, a grammar or a repetition; free
+  tokens before a string; a string `format` in the XML styles.
+- llama.cpp's lazy grammars (`grammar_lazy`, `grammar_triggers`, `preserved_tokens`): the grammar starts at the first
+  trigger. In chat replies the triggers count in the content, not in the reasoning; a lazy grammar with the tool calls
+  of `auto` gets HTTP 400.
+- More than one format field: `response_format` replaces the format of its kind in `structured_outputs` (as vLLM)
+  and the schema of `json_schema` (as llama.cpp). Fields that give different formats get HTTP 400.
+- `tool_choice` (`none`, `auto`, `required`, a named function) and `parallel_tool_calls: false`: the calls match the
+  tool's `parameters` schema.
 
-In the panel: on the **Start** page, open **Advanced**. In **Model and drafter**, set **Drafter** to **MTP layer**.
-**Draft tokens per step** is the same as `--mtp-tokens`. If the model has no MTP layer, this choice is not there.
+Limits:
 
-Other model families:
-
-- Mistral 5 Nano drafts with its MTP layer (3 tokens per step by default).
-- For Inkling 2 Mini, the MTP drafter is the DSpark drafter in `mtp.safetensors` (2 tokens per step by default). On
-  one GPU, its DFlash2 drafter is faster for one stream. At 4 or more streams, both drafters run at about the speed
-  of no drafter ([docs/MOE.md](MOE.md#dflash2-or-dspark)).
-- MiniCPM5 models have no MTP drafter in seventy. They draft with their DSpark drafters, which are separate
-  repositories (see [Adaptive verify rows](#adaptive-verify-rows)).
-
-### Adaptive verify rows
-
-The DSpark drafters of MiniCPM5 (`openbmb/MiniCPM5-15B-A2.5B-DSpark`, `openbmb/MiniCPM5-2B-DSpark`) give each of
-their 7 drafts a confidence. The engine then verifies 2, 3, 4, 6 or 8 rows per sequence (the newest token and up to
-7 drafts) and takes the count that gives the most expected tokens per second: the expected accepted tokens come from
-the confidences, the time of each count from the steps that ran. On prompts that the drafter predicts well (code,
-math) it verifies more rows, on chat fewer. For any count, the verify step accepts only the tokens that the model
-itself picks.
-
-| Setting | Default | Effect |
-|---|---|---|
-| `SEVENTY_SPEC_ADAPTIVE=0` | adaptive | Always verifies all 8 rows. |
-| `SEVENTY_DSPARK_WINDOW` | `4096` | The tokens of context that the DSpark drafter attends to. |
-
-Drafters without confidences (DFlash2, the MTP layers, the DSpark drafter of Inkling 2) verify a fixed number of
-drafts: all of them, or fewer when a step would have more than 32 rows.
-
-### Plain steps
-
-With any drafter, the engine can also take plain decode steps: one token per sequence, no drafts. For each batch
-size, it measures the tokens per second of the speculative steps and of the plain steps, and takes the faster one.
-Example: on one GPU, Inkling 2 Mini with the DFlash2 drafter takes plain steps at 4 or more streams and speculative
-steps at one stream. The metric `seventy:spec_plain_steps_total` of `/metrics` counts the plain steps.
-
-Batches with more sequences than the speculative steps take (64 rows divided by the drafter's block: 8 sequences with
-a DFlash2 drafter) always take plain steps, in CUDA graphs, up to `--max-num-seqs`.
-
-With a drafter, these requests run their steps outside the CUDA graphs, which is slower: requests with `logprobs`,
-`prompt_logprobs` or `logit_bias`, requests that have not reached their `min_tokens`, and requests with more than 8
-stop tokens.
-
-| Setting | Default | Effect |
-|---|---|---|
-| `SEVENTY_SPEC_PLAIN=0` | plain steps on | Every step verifies drafts. |
+- HTTP 400: beam search, `best_of`, `suffix`, LoRA, prompt embeddings, `chat_template`, schema keywords that the
+  grammar cannot apply.
+- JSON strings take no `\/` escape (write `/`). Outside `structural_tag` formats, `\u` escapes are only for
+  control characters (write the character).
+- Qwen and MiniCPM5 XML tool calls enforce only `enum` and `const` on string arguments.
+- A finished reply that does not match its format gets HTTP 500 (a stream: an error event). Replies cut by
+  `max_tokens`, `stop` or `repetition_detection` come back as they are.
+- Requests with llama.cpp's samplers, `repeat_last_n`, `allowed_token_ids`, `bad_words` or `logprob_token_ids`
+  sample on the host in every step, which is slower.
+- Mistral 5 Nano: the last message is a user or tool message, or an assistant message that the request continues.
 
 ## Images
 
-Qwen models, Mistral 5 Nano and Inkling 2 Mini read images in chat requests. A user message holds an `image_url` part
-with a `data:` URL (base64) or an `http(s):` URL. The engine fetches `http(s):` URLs itself. One file can have up to
-64 MiB. [Run Mistral 5 Nano](../README.md#run-mistral-5-nano) has an example request. Only Qwen models read videos
-(`video_url` parts). Mistral 5 Nano and Inkling 2 Mini refuse them.
-
 | Model | Image tokens | Largest image |
 |---|---|---|
-| Qwen | by the checkpoint's `preprocessor_config.json` | the checkpoint's limit |
-| Mistral 5 Nano | one for each 28 x 28 pixels, and one at the end of each row of tokens: a 640 x 488 photo takes 432 tokens | 1540 pixels on the longer side (3,080 tokens) |
-| Inkling 2 Mini | one for each 40 x 40 pixels: a 640 x 480 photo takes 192 tokens, a 1920 x 1080 screenshot 1,296 | 4096 pixels on the longer side (10,609 tokens) |
+| Qwen | the checkpoint's `preprocessor_config.json` | the checkpoint's limit |
+| Mistral 5 Nano | one per 28 x 28 pixels, plus one per row | 1540 pixels on the longer side |
+| Inkling 2 Mini | one per 40 x 40 pixels | 4096 pixels on the longer side |
 
-- The engine makes larger images smaller and keeps their aspect ratio. Mistral 5 Nano and Inkling 2 Mini do not make
-  small images larger.
-- `--max-image-pixels N` sets a lower limit. Qwen models and Mistral 5 Nano make larger images smaller, to N pixels.
-  Inkling 2 Mini gives an image at most N / 1,600 tokens.
-- `--max-images-per-request` (default 20) sets the maximum number of images in one request.
-- Transparent pixels become white. Inkling 2 Mini puts them on a grey checkerboard, as its reference processor does.
-- Each image adds time before the first token, compared with a text prompt of the same length. Mistral 5 Nano on
-  3 GPUs: about 0.15 s for a 640 x 488 photo and 1.1 s for 1540 x 1540 pixels. Inkling 2 Mini on one GPU: about
-  0.1 s for 640 x 640 pixels, 1.4 s for 2560 x 2560 pixels and 6.4 s for 4096 x 4096 pixels.
-- A GGUF model needs its vision projector file in the model folder ([GGUF checkpoints](#gguf-checkpoints)).
-- `--no-vision` leaves the vision tower out: the model reads text only, and its memory goes to the KV cache.
+- Up to 64 MiB per file. The engine makes larger images smaller and keeps the aspect ratio.
+- Transparent pixels become white (Inkling 2 Mini: a grey checkerboard). The EXIF orientation applies.
+- Only Qwen models read videos.
+- A GGUF model needs its vision projector file (a GGUF file with `mmproj` in its name) in the model folder.
 
-## Recurrent depth (loop adapters)
+## Loop adapters
 
-A loop adapter runs the middle (core) layers of the model more than once for each token, with small trained layers
-between the passes. Tokens are slower, and each extra pass keeps its own KV cache and state, so the KV cache holds
-fewer tokens. One pass is the model as it is.
+A loop adapter runs the middle layers more than once per token. Each pass makes tokens slower and the KV cache
+smaller.
 
-seventy downloads only the adapter files:
-
-| Adapter | License | Model | Core layers | Passes (default) | Files |
-|---|---|---|---|---|---|
-| [sliderforthewin/Looped-Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) | MIT | Qwen3.8-27B | 24 to 39 | 1 to 4 (3) | `v3.1/ckpt_200.safetensors` and its JSON file |
-| [sliderforthewin/Looped-Qwen3.8-Flash-Next](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-Flash-Next) | MIT | Qwen3.8 Flash-Next | 16 to 31 | 1 to 9 (2) | `ckpt_final.safetensors` and its JSON file |
-| [SV212/Qwen3.6-35B-A3B-Looped](https://huggingface.co/SV212/Qwen3.6-35B-A3B-Looped) | Apache-2.0 | Qwen3.6-35B-A3B | 12 to 27 | 1 to 3 (3) | `adapter_model.safetensors`, `adapter_config.json`, `train_meta.json`, `router_weights.safetensors` |
-| [sliderforthewin/Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) | MIT | Qwen4-35B-A3B | 12 to 27 | 1 to 3 (3) | `ckpt_best_alesha_v3.safetensors` and its JSON file |
-| [yhfgyyf/loop-Qwen4-35B-A3B-FP8](https://huggingface.co/yhfgyyf/loop-Qwen4-35B-A3B-FP8) (LoopUS) | Apache-2.0 | Qwen4-35B-A3B | 12 to 27 | 1 to 4 (3) | `loopus_adapter.pt`, `adapter_config.json` |
-
-The adapters work with the NVFP4, BF16 and GGUF checkpoints of their model. The Flash-Next adapter does not fit GGUF
-Flash-Next files with half of the experts (the Coder files).
-
-| Option | Default | Effect |
+| Adapter | Model | Passes (default) |
 |---|---|---|
-| `--loop-adapter` | none | A `.safetensors` file (with its JSON file next to it), a folder of the adapter repository, or its Hugging Face model ID. |
-| `--loop-passes` | the adapter's default | The passes of the core layers (1: the model as it is). |
-
-The 27B model on four GPUs with 3 passes:
-
-```bash
-~/seventy-env/bin/seventy engine \
-  --model QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4 \
-  --loop-adapter sliderforthewin/Looped-Qwen3.8-27B \
-  --gpus 0,1,2,3
-```
-
-Qwen3.6-35B-A3B on one GPU with 3 passes and its MTP layer as the drafter:
+| `sliderforthewin/Looped-Qwen3.8-27B` | Qwen3.8-27B | 1 to 4 (3) |
+| `sliderforthewin/Looped-Qwen3.8-Flash-Next` | Qwen3.8 Flash-Next (not the Coder) | 1 to 9 (2) |
+| `sliderforthewin/Looped-Qwen4-35B-A3B` | Qwen4-35B-A3B | 1 to 3 (3) |
+| `yhfgyyf/loop-Qwen4-35B-A3B-FP8` (LoopUS) | Qwen4-35B-A3B | 1 to 4 (3) |
 
 ```bash
-~/seventy-env/bin/seventy engine \
-  --model nvidia/Qwen3.6-35B-A3B-NVFP4 \
-  --loop-adapter SV212/Qwen3.6-35B-A3B-Looped \
-  --draft-model mtp \
-  --gpus 0
+~/seventy-env/bin/seventy engine --model QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4 \
+  --loop-adapter sliderforthewin/Looped-Qwen3.8-27B --gpus 0,1,2,3
 ```
 
-Flash-Next on four GPUs with 2 passes and its MTP layer as the drafter:
+- `--loop-passes N` sets the passes (1: the model as it is).
+- The adapters work with the NVFP4, BF16 and GGUF checkpoints of their model.
+- In the panel: download the adapter on **Models**, then set **Loop passes** in **Advanced**. The panel does not offer
+  the Qwen4 adapters.
 
-```bash
-~/seventy-env/bin/seventy engine \
-  --model nvidia/Qwen3.8-Flash-Next-FP4-Local \
-  --loop-adapter sliderforthewin/Looped-Qwen3.8-Flash-Next \
-  --draft-model mtp \
-  --gpus 0,1,2,3
-```
+## GGUF checkpoints
 
-In the panel, download the adapter on the **Models** page (**Loop adapter**). Then, on the **Start** page, **Loop
-passes** in **Advanced** (**Model and drafter**) offers the passes for the models that an adapter fits, and marks the
-adapter's default. The
-panel does not offer the Qwen4-35B-A3B adapters (see the results below); load them with `--loop-adapter`.
+Architectures: `qwen35` (Qwen3.8-27B, dense Qwen3.5), `qwen4exp` (Flash-Next, Qwen4-35B-A3B), `nemochonk` and
+`mistral5` (Mistral 5 Nano), `inkling2_loop` and its early form `inkling2` (Inkling 2 Mini), `minicpm5_moe`
+(MiniCPM5-15B-A2.5B), `llama` (dense, heads of 128: MiniCPM5-2B, MiniCPM5-1B).
 
-Each adapter takes 0.2 to 0.35 GB on each GPU. The panel's memory plan shows the KV cache size before the start.
+Block formats: Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS,
+IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, MXFP4, NVFP4, F32, F16, BF16; F8_E4M3 only for the Flash-Next n-gram table.
 
-### Speed and KV cache
+- `--model OWNER/NAME:VARIANT` (or the panel's **Download**) makes the model folder in `~/.local/state/seventy/models`:
+  the variant's files, the base model's configuration and tokenizer, and the vision projector file.
+- The variant: a name of the panel's **Check** list, the end of the file name (`UD-Q4_K_M`), a subfolder or a file.
+  A repository with one model needs no variant.
+- A repository with a safetensors model (`config.json` at its top) and GGUF files: `--model OWNER/NAME` (or
+  **Download** of the model) gets the safetensors model without the GGUF files; a variant gets that GGUF build.
+- `--draft-model mtp` uses the MTP layer in the model file, else an `mtp-*.gguf` file (downloaded when missing).
+- A repository that keeps the n-gram table apart as the last file of every build (`ngram/*.gguf`): the folder links
+  the largest table (the exact one) as that file (`NAME-00002-of-00002.gguf`). In the panel, pills on each variant of
+  **Check** select a smaller table, with the disk and host memory that it saves.
+- The command is safe to run again: files in the Hugging Face cache are not downloaded again.
 
-Output tokens per second of all streams together, with a prompt of 2,000 tokens and 256 output tokens.
+## Checkpoint formats
 
-Qwen3.8-27B QUASAR NVFP4, one V100 at 300 W:
-
-| Passes | Drafter | 1 stream | 4 streams | KV cache tokens |
-|---:|---|---:|---:|---:|
-| 1 | MTP | 91 | 259 | 245,584 |
-| 2 | MTP | 75 | 223 | 164,720 |
-| 3 | MTP | 62 | 168 | 122,160 |
-| 4 | MTP | 60 | 152 | 94,368 |
-| 1 | DFlash2 | 97 | 226 | 149,856 |
-| 3 | DFlash2 | 65 | 146 | 52,016 |
-
-Qwen3.8 Flash-Next FP4-Local, four V100 GPUs at 250 W, MTP drafter:
-
-| Passes | 1 stream | 4 streams | KV cache tokens |
-|---:|---:|---:|---:|
-| 1 | 183 | 464 | 2,120,336 |
-| 2 | 117 | 294 | 1,474,688 |
-| 3 | 79 | 228 | 1,159,200 |
-
-Qwen3.6-35B-A3B NVFP4, one V100 at 300 W, MTP drafter:
-
-| Passes | 1 stream | 4 streams | KV cache tokens |
-|---:|---:|---:|---:|
-| 1 | 214 | 533 | 669,952 |
-| 3 | 111 | 260 | 325,408 |
-
-Prompt reading slows down by about as much: the 27B on one GPU reads a prompt of 32,000 tokens at 1,141 tokens/s with
-1 pass and 779 with 3 passes.
-
-### Results
-
-The gain is on hard tasks with a reply limit. AIME 2025 (30 problems), thinking on, replies of up to 16,384 tokens,
-one reply for each problem, MTP drafter:
-
-| Model | GPUs (streams) | Passes | Solved | Mean reply length (tokens) | Replies cut at the limit |
-|---|---|---:|---:|---:|---:|
-| Qwen3.8-27B QUASAR NVFP4 | 1 (4) | 1 | 15 | 10,781 | 15 |
-| | | 3 | 26 | 7,432 | 4 |
-| Qwen3.8 Flash-Next FP4-Local | 4 (8) | 1 | 19 | 10,038 | 11 |
-| | | 2 | 24 | 7,825 | 6 |
-| Qwen3.6-35B-A3B NVFP4 | 1 (4) | 1 | 4 | 16,210 | 26 |
-| | | 3 | 13 | 10,086 | 10 |
-
-- GGUF: Qwen3.6-35B-A3B UD-Q4_K_XL solved 14 with 3 passes (1 pass: 3) with 35 % fewer tokens; Qwen3.8-27B
-  UD-Q4_K_M solved 18 (1 pass: 16) with 21 % fewer tokens.
-- With the 27B and Flash-Next, the 30 problems took about the same time with and without the loop: shorter replies,
-  slower tokens.
-- On easy tasks there is no gain. On the first 60 problems of GSM8K, the 27B solved 59 with 1 pass (333 tokens on
-  average) and 58 with 3 passes (315 tokens).
-- An independent test of the 27B adapter on AIME 2025:
-  [NInfer](https://github.com/iamwavecut/ninfer-all/blob/master/docs/looped-qwen.md).
-- Qwen4-35B-A3B: no gain. With `sliderforthewin/Looped-Qwen4-35B-A3B` and `RadixArk/Qwen4-35B-A3B-NVFP4`, AIME 2025
-  with replies of up to 16,384 tokens and no drafter gave 25 solved with 1 pass, 22 with 2 passes and 21 with 3
-  passes. With the adapter author's own test method (8 suites, 681 problems, `Qwen/Qwen4-35B-A3B-FP8`), 3 passes
-  solved 576 and 1 pass 584, with 2.5 % more tokens.
+- NVFP4 (compressed-tensors, ModelOpt), FP8 (ModelOpt, block-scaled FP8), MXFP8, BF16, FP16, Mistral's format, GGUF.
+- compressed-tensors `mixed-precision`: NVFP4 groups beside FP8 groups with one scale per channel (kept in FP8).
+- Refused: integer weights (GPTQ, AWQ, AutoRound, compressed-tensors INT `pack-quantized`) and drafters with
+  quantized weights. Use the GGUF build of the same model.
 
 ## Download models in advance
-
-To download the models that the panel and the engine use:
 
 ```bash
 ~/seventy-env/bin/hf download QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4
 ```
 
-The drafter:
+Check a model folder, or update a downloaded model (only the changed files; safe to run again):
 
 ```bash
-~/seventy-env/bin/hf download incoai/Qwen3.8-27B-DFlash2
+~/seventy-env/bin/seventy check-model /path/to/checkpoint
+~/seventy-env/bin/seventy update-model Qwen/Qwen4-35B-A3B --fetch
 ```
-
-These commands use the Hugging Face cache. The output ends with `path:` and the downloaded folder, which you can also
-give to the engine.
-
-To keep a model in a folder of your choice:
-
-```bash
-~/seventy-env/bin/hf download QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4 \
-  --local-dir "$HOME/models/seventy/qwen-27b" &&
-~/seventy-env/bin/seventy engine \
-  --model "$HOME/models/seventy/qwen-27b" \
-  --gpus 0
-```
-
-## GGUF checkpoints
-
-seventy reads the GGUF files of llama.cpp for these architectures:
-
-- `qwen35`: Qwen3.8-27B and dense Qwen3.5 models.
-- `qwen35moe`: Qwen3.6-35B-A3B.
-- `qwen4exp`: Qwen3.8 Flash-Next (also with pruned experts, such as
-  `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF`) and Qwen4-35B-A3B.
-- `nemochonk`: Mistral 5 Nano. seventy reads one build: `ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF` (MXFP4). It
-  refuses the other builds (for example unsloth's UD-IQ2_XXS and UD-Q3_K_XL) for now.
-- `inkling2_loop`: Inkling 2 Mini.
-- `minicpm5_moe`: MiniCPM5-15B-A2.5B.
-- `llama`: dense Llama models with heads of 128 values, such as MiniCPM5-2B and MiniCPM5-1B.
-
-Block formats: Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS,
-IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, MXFP4 (the `MXFP4_MOE` variants), NVFP4 (the experts of Inkling 2 files), F32,
-F16 and BF16.
-
-- The weights stay in their GGUF blocks, so they take about the size of the files on the GPUs. A block-quantized
-  embedding table stays in host memory. `--expert-offload` works as with NVFP4 experts.
-- `--draft-model mtp` uses the MTP layer in the model file if it has one (for example unsloth's 27B files and
-  empero-ai's 35B-A3B files), else an MTP file (`mtp-*.gguf`) in the same folder or in its `MTP` subfolder.
-- Images (and the videos of Qwen models) need llama.cpp's vision projector file (`mmproj-*.gguf`) in the model
-  folder. For Mistral 5 Nano, use the Pixtral projector of ggml-org
-  (`mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`). For Inkling 2 Mini, use the projector of unsloth
-  (`mmproj-BF16.gguf`). Without a projector file, the model reads text only.
-- A GGUF model folder holds all shards of one variant, plus the `config.json` and the tokenizer files of the Hugging
-  Face model. For Qwen4 models, it also holds `encoding_qwen4.py` and the `tokenizer-compat` folder. For Mistral 5
-  Nano, it holds `tekken.json` of the Mistral checkpoint instead.
-
-In the panel, open **Models** and then **Find and import**. Enter the repository under **Check a Hub repository**
-and select **Check**. The result lists the variants with their size on the GPUs and in host memory, and on how many of
-your GPUs each one fits. Select **Download** next to a variant. The panel downloads the variant, the configuration and
-tokenizer files of the base model, an MTP file when the variant has no MTP layer, and the vision projector file when
-the repository has one. Then it makes the model folder. When the model card names no base model, the check uses the
-repository of the same owner and name without the GGUF ending (for example `openbmb/MiniCPM5-15B-A2.5B` for
-`openbmb/MiniCPM5-15B-A2.5B-GGUF`). The **Recommended** tab has GGUF builds with a one-click download.
-
-Without the panel, for example `unsloth/Qwen3.8-27B-GGUF` (variant UD-Q4_K_M, 16.6 GB, with its MTP layer):
-
-1. Download the GGUF file and its vision projector file into a new folder (without `mmproj-F16.gguf`, the model reads
-   text only):
-
-   ```bash
-   ~/seventy-env/bin/hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_M.gguf mmproj-F16.gguf \
-     --local-dir "$HOME/models/seventy/qwen3.8-27b-gguf"
-   ```
-
-2. Download the configuration, the tokenizer and the image settings of the Hugging Face model into the same folder:
-
-   ```bash
-   ~/seventy-env/bin/hf download Qwen/Qwen3.8-27B config.json generation_config.json tokenizer.json \
-     tokenizer_config.json vocab.json merges.txt chat_template.jinja preprocessor_config.json \
-     video_preprocessor_config.json --local-dir "$HOME/models/seventy/qwen3.8-27b-gguf"
-   ```
-
-3. Start the engine on one GPU with the MTP layer as the drafter:
-
-   ```bash
-   ~/seventy-env/bin/seventy engine \
-     --model "$HOME/models/seventy/qwen3.8-27b-gguf" \
-     --gpus 0 \
-     --draft-model mtp
-   ```
-
-You can run each download again: `hf download` skips the files that it has. For the GGUF files of Flash-Next,
-Qwen4-35B-A3B, Mistral 5 Nano, Inkling 2 Mini and MiniCPM5, see [docs/MOE.md](MOE.md).
 
 ## Use a Hugging Face mirror
 
-Set `HF_ENDPOINT` before you start a download, the panel or the engine. Enter your mirror's full URL when prompted:
+Set `HF_ENDPOINT` before you start a download, the panel or the engine:
 
 ```bash
 read -r -p 'Hugging Face mirror URL: ' HF_ENDPOINT
 export HF_ENDPOINT
 ```
 
-This applies to programs started from that shell. For the systemd service, add an `Environment=` line to the
-`[Service]` section.
+In the panel: Settings, Download source, Custom mirror.
 
 ## Allow API access from another computer
-
-Set an API key and bind the engine to all network interfaces. This example uses GPUs 2 and 3:
 
 ```bash
 read -r -s -p 'API key: ' SEVENTY_API_KEY
@@ -584,78 +260,45 @@ if [ -z "$SEVENTY_API_KEY" ]; then
   printf 'Error: the API key cannot be empty. Engine not started.\n' >&2
 else
   export SEVENTY_API_KEY
-  ~/seventy-env/bin/seventy engine \
-    --model QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4 \
-    --draft-model incoai/Qwen3.8-27B-DFlash2 \
-    --gpus 2,3 \
-    --host 0.0.0.0
+  ~/seventy-env/bin/seventy engine --model QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4 --gpus 0,1 --host 0.0.0.0
 fi
 ```
 
-Configure your client with the GPU machine's address, port **8000**, the `/v1` base path and the same API key
-(`Authorization: Bearer` header).
-
-The panel's `--host 0.0.0.0` does not open the engine API to the network.
+Clients use port 8000, the `/v1` path and the key as `Authorization: Bearer`.
 
 ## Run the panel as a service
 
-First start the engine once through the panel, so that the panel has settings to restore. Stop the foreground panel
-with **Ctrl+C**.
+1. Start the engine once from the panel, so that the panel has settings to restore. Stop the panel (**Ctrl+C**).
+2. Create the service:
 
-Create the user service:
+   ```bash
+   mkdir -p ~/.config/systemd/user
+   cat > ~/.config/systemd/user/seventy.service <<'EOF'
+   [Unit]
+   Description=seventy control panel
 
-```bash
-mkdir -p ~/.config/systemd/user
-cat > ~/.config/systemd/user/seventy.service <<'EOF'
-[Unit]
-Description=seventy control panel
+   [Service]
+   Type=exec
+   ExecStart=%h/seventy-env/bin/seventy panel
+   Environment=PYTHONUNBUFFERED=1
+   KillMode=mixed
+   TimeoutStopSec=90
+   Restart=on-failure
+   RestartSec=5
 
-[Service]
-Type=exec
-ExecStart=%h/seventy-env/bin/seventy panel
-Environment=PYTHONUNBUFFERED=1
-KillMode=mixed
-TimeoutStopSec=90
-Restart=on-failure
-RestartSec=5
+   [Install]
+   WantedBy=default.target
+   EOF
+   ```
 
-[Install]
-WantedBy=default.target
-EOF
-```
+   For a browser on another computer, write `ExecStart=%h/seventy-env/bin/seventy panel --host 0.0.0.0`.
 
-For access from another computer, change the `ExecStart` line to:
+3. Start it now and at boot:
 
-```ini
-ExecStart=%h/seventy-env/bin/seventy panel --host 0.0.0.0
-```
+   ```bash
+   systemctl --user daemon-reload &&
+   systemctl --user enable --now seventy.service &&
+   sudo loginctl enable-linger "$USER"
+   ```
 
-Start it now, and at boot without a login:
-
-```bash
-systemctl --user daemon-reload &&
-systemctl --user enable --now seventy.service &&
-sudo loginctl enable-linger "$USER"
-```
-
-The panel starts the engine with the last good settings. The service log shows the panel's URL (with the token, if
-you added `--require-token`):
-
-```bash
-journalctl --user -u seventy.service -b -n 50 --no-pager
-```
-
-| Action | Command |
-| --- | --- |
-| Show status | `systemctl --user status seventy.service` |
-| Follow logs | `journalctl --user -u seventy.service -f` |
-| Stop the panel and its engine | `systemctl --user stop seventy.service` |
-| Restart the panel and its engine | `systemctl --user restart seventy.service` |
-| Stop and disable automatic startup | `systemctl --user disable --now seventy.service` |
-
-After you edit the service file:
-
-```bash
-systemctl --user daemon-reload &&
-systemctl --user restart seventy.service
-```
+Logs: `journalctl --user -u seventy.service -f`.

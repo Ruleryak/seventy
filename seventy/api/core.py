@@ -23,6 +23,52 @@ from ..engine.engine import EngineConfig
 from ..engine.sampling import SamplingParams
 
 
+class AllocatorCounters:
+    """The PyTorch allocator counters of one GPU for the engine's stats: allocations that the allocator retried after
+    it gave its cached free memory back to CUDA (memory too full or in pieces too small), allocations that failed
+    (out of memory), the most memory allocated beyond what was allocated when the engine was ready (the steps'
+    activations, which the activation reserve's measured activations hold), and the most growth of the memory in use
+    outside PyTorch's pool since then (kernel code that CUDA loads at a kernel's first run, library buffers, other
+    programs on the GPU: the pool keeps memory.SERVE_KEEP free for it). The engine builds its stats after every
+    step; torch.cuda.memory_stats, which reads all of the allocator's statistics, runs at most once per `period`
+    seconds."""
+
+    def __init__(self, device, period: float = 1.0):
+        self.device, self.period = device, period
+        self.at, self.values = None, {"alloc_retries": 0, "alloc_ooms": 0, "activation_peak": 0, "outside_growth": 0}
+        self.ready = None
+        self.outside = 0
+
+    def _outside(self) -> int:
+        import torch
+
+        free, total = torch.cuda.mem_get_info(self.device)
+        return total - free - torch.cuda.memory_reserved(self.device)
+
+    def mark_ready(self) -> None:
+        """The engine is ready: the activation peak and the growth outside the pool count from now."""
+        import torch
+
+        torch.cuda.synchronize(self.device)
+        self.ready = torch.cuda.memory_allocated(self.device)
+        self.outside = self._outside()
+        torch.cuda.reset_peak_memory_stats(self.device)
+
+    def read(self, now: float) -> dict:
+        """The counters, read again when `period` seconds passed since the last read (now: time.monotonic())."""
+        if self.at is None or now - self.at >= self.period:
+            import torch
+
+            s = torch.cuda.memory_stats(self.device)
+            self.at = now
+            peak = s.get("allocated_bytes.all.peak", 0) - self.ready if self.ready is not None else 0
+            grown = self._outside() - self.outside if self.ready is not None else 0
+            self.values = {"alloc_retries": int(s.get("num_alloc_retries", 0)), "alloc_ooms": int(s.get("num_ooms", 0)),
+                           "activation_peak": max(0, int(peak)),
+                           "outside_growth": max(self.values["outside_growth"], int(grown))}
+        return self.values
+
+
 def engine_process_main(config: dict, req_addr: str, out_addr: str, ready) -> None:
     """The engine process. It ignores SIGINT: the API process stops it with a "shutdown" message, so the
     tensor-parallel ranks tear down together. It also stops when the API process is gone."""
@@ -43,9 +89,10 @@ def engine_process_main(config: dict, req_addr: str, out_addr: str, ready) -> No
                           "vision_off": not c.vision,
                           "draft": engine.drafter is not None, "model_name": display_name(c.model),
                           "draft_name": display_name(c.draft_model) if engine.drafter is not None else None,
+                          "draft_method": engine.drafter.method if engine.drafter is not None else None,
                           "tensor_parallel": c.tensor_parallel,
                           "max_model_len": c.max_model_len, "max_num_seqs": c.max_num_seqs,
-                          "kv_dtype": c.kv_dtype, "memory": engine.memory}))
+                          "kv_dtype": c.kv_dtype, "memory": engine.memory, "fallbacks": engine.fallbacks}))
     ctx = zmq.Context()
     pull = ctx.socket(zmq.PULL)
     pull.connect(req_addr)
@@ -72,13 +119,17 @@ def engine_process_main(config: dict, req_addr: str, out_addr: str, ready) -> No
             return False
         return True
 
+    allocator = AllocatorCounters(engine.device)
+    allocator.mark_ready()
+
     def snapshot() -> dict:
         s = engine.scheduler
         return {
-            **counters, **engine.stats,
+            **counters, **engine.stats, **allocator.read(time.monotonic()),
             "running": len(s.running), "waiting": len(s.waiting),
             "kv_blocks_total": s.blocks.total, "kv_blocks_free": len(s.blocks.free),
             "block_size": engine.cache.block_size, "step_ms": step_ms, "uptime_s": time.time() - started,
+            "memory_in_use": engine.memory.get("in_use"),
         }
 
     alive = True
@@ -105,18 +156,39 @@ def engine_process_main(config: dict, req_addr: str, out_addr: str, ready) -> No
     except BaseException:
         failed = True
         traceback.print_exc()
-        raise
-    finally:
-        print("seventy: stopping the engine", flush=True)
-        _exit_after(60 if failed else 300, 70)
-        engine.close()
-        print("seventy: engine stopped", flush=True)
+    print("seventy: stopping the engine", flush=True)
+    _exit_after(60 if failed else 300, 70)
+    engine.close()
+    print("seventy: engine stopped", flush=True)
+    if failed:
+        raise SystemExit(1)
+
+
+def _first_message(conn, proc) -> tuple:
+    """The first message of the engine process: ("ready", info) or ("error", text). An engine process that ends
+    before it sends one (a fatal signal, os._exit, a killed process) closes the pipe; the error then gives how the
+    process ended, as an exit code or a signal name."""
+    import signal
+
+    try:
+        return conn.recv()
+    except EOFError:
+        proc.join(30)
+        code = proc.exitcode
+        if code is None:
+            how = "it closed its pipe and still runs"
+        elif code < 0:
+            how = f"signal {signal.Signals(-code).name}" if -code in signal.valid_signals() else f"signal {-code}"
+        else:
+            how = f"exit code {code}"
+        raise RuntimeError(f"the engine process stopped before it was ready ({how}); the lines before this one show "
+                           "the last stage that it reached") from None
 
 
 def _exit_after(seconds: float, code: int) -> None:
-    """End this process if it still runs after `seconds`: after a failed step the workers may wait in a collective
-    that never completes, and the shutdown would wait for them. The workers and the API process end when this
-    process is gone."""
+    """End this process if it still runs after `seconds`. A failed step aborts the collectives of every rank
+    (Engine.step, distributed.fail), so the shutdown does not wait for ranks in a collective; this timer only ends
+    a shutdown that still does not finish. The workers and the API process end when this process is gone."""
     import threading
 
     timer = threading.Timer(seconds, lambda: (print("seventy: the engine did not stop; exiting", flush=True),
@@ -231,7 +303,7 @@ class EngineClient:
             child.close()
             child = None
             loop = asyncio.get_running_loop()
-            kind, payload = await loop.run_in_executor(None, parent.recv)
+            kind, payload = await loop.run_in_executor(None, _first_message, parent, proc)
             if kind != "ready":
                 raise RuntimeError(f"the engine failed to start:\n{payload}")
             self.info = payload
@@ -246,17 +318,25 @@ class EngineClient:
             if parent is not None:
                 parent.close()
 
+    def take_stats(self, stats: dict) -> None:
+        """Keep the engine's latest counters, and the memory in use of /info current (the engine checks it again
+        while it serves under a memory cap: Engine._recheck_cap)."""
+        self.stats = stats
+        memory = self.info.get("memory")
+        if isinstance(memory, dict) and stats.get("memory_in_use") is not None:
+            memory["in_use"] = stats["memory_in_use"]
+
     async def _read(self) -> None:
         while True:
             msg = pickle.loads(await self.pull.recv())
             if msg[0] == "out":
-                self.stats = msg[2]
+                self.take_stats(msg[2])
                 for out in msg[1]:
                     q = self.queues.get(out.id)
                     if q is not None:
                         q.put_nowait(out)
             elif msg[0] == "stats":
-                self.stats = msg[1]
+                self.take_stats(msg[1])
             elif msg[0] == "error":
                 q = self.queues.get(msg[1])
                 if q is not None:
@@ -281,6 +361,8 @@ class EngineClient:
         arrival = arrival or time.time()
         first = True
         rid = request_id or uuid.uuid4().hex
+        if rid in self.queues:
+            raise ValueError(f"the request id {rid!r} is in use")
         q: asyncio.Queue = asyncio.Queue()
         self.queues[rid] = q
         await self.push.send(pickle.dumps(("add", rid, list(prompt), asdict(params), images)))

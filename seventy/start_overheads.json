@@ -1,0 +1,1058 @@
+{
+ "about": "Memory outside the weights, the drafter, the KV cache and the activation reserve on the tightest GPU of engine starts (CUDA context, libraries, NCCL buffers, allocator blocks and kept buffers), less the family's workspace (Family.workspace_bytes) and less memory that other programs held: the least and the most of the starts of each family, GPU count and drafter class (none, mtp, draft: a DFlash2 or DSpark checkpoint), and the value of each start (overheads, bytes). Starts of the seventy 2.1.0 code on V100s (2026-12-24 to 2026-12-26) with their settings (default settings, shares of experts in host memory, 2 to 8 streams, CPU expert computation).",
+ "entries": [
+  {
+   "family": "inkling2",
+   "gpus": 1,
+   "drafter": "draft",
+   "least": 848962048,
+   "most": 1082421760,
+   "starts": 32,
+   "overheads": [
+    848962048,
+    848962048,
+    885459968,
+    886112768,
+    890169856,
+    900907008,
+    900907008,
+    900907008,
+    900907008,
+    908165632,
+    909483520,
+    912933888,
+    914055680,
+    916038656,
+    929258496,
+    933274112,
+    936182272,
+    940407808,
+    953084928,
+    976059392,
+    979585536,
+    979585536,
+    1020330496,
+    1020330496,
+    1022291968,
+    1024389120,
+    1052432896,
+    1052432896,
+    1077175808,
+    1077175808,
+    1080324608,
+    1082421760
+   ],
+   "builds": [
+    "AtomicChat/Inkling-2-Mini-GGUF",
+    "AtomicChat/Inkling-2-Mini-Uncensored-GGUF",
+    "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
+    "bartowski/Inkling-2-Mini-GGUF",
+    "ggml-org/Inkling-2-Mini-GGUF",
+    "lmstudio-community/Inkling-2-Mini-GGUF",
+    "thinkingmachines/Inkling-2-Mini",
+    "unsloth/Inkling-2-Mini-GGUF"
+   ],
+   "gpu": [
+    "V100-SXM2-32GB"
+   ],
+   "code": [
+    "2.1.0"
+   ]
+  },
+  {
+   "family": "inkling2",
+   "gpus": 1,
+   "drafter": "mtp",
+   "least": 785170432,
+   "most": 865373696,
+   "starts": 5,
+   "overheads": [
+    785170432,
+    785170432,
+    814530560,
+    820822016,
+    865373696
+   ],
+   "builds": [
+    "thinkingmachines/Inkling-2-Mini",
+    "unsloth/Inkling-2-Mini-GGUF"
+   ],
+   "gpu": [
+    "V100-SXM2-32GB"
+   ],
+   "code": [
+    "2.1.0"
+   ]
+  },
+  {
+   "family": "inkling2",
+   "gpus": 1,
+   "drafter": "none",
+   "least": 549878272,
+   "most": 688992768,
+   "starts": 26,
+   "overheads": [
+    549878272,
+    557701120,
+    557701120,
+    557701120,
+    559798272,
+    568374784,
+    582617088,
+    582617088,
+    586392064,
+    586810368,
+    591363584,
+    591363584,
+    592242688,
+    592242688,
+    593238528,
+    593238528,
+    605821440,
+    607019520,
+    607019520,
+    610660864,
+    610660864,
+    617581056,
+    617581056,
+    618448896,
+    618448896,
+    688992768
+   ],
+   "builds": [
+    "lmstudio-community/Inkling-2-Mini-GGUF",
+    "thinkingmachines/Inkling-2-Mini",
+    "unsloth/Inkling-2-Mini-GGUF"
+   ],
+   "gpu": [
+    "V100-SXM2-32GB"
+   ],
+   "code": [
+    "2.1.0"
+   ]
+  },
+  {
+   "family": "inkling2",
+   "gpus": 2,
+   "drafter": "draft",
+   "least": 1253516288,
+   "most": 1370904064,
+   "starts": 5,
+   "overheads": [
+    1253516288,
+    1253516288,
+    1288682496,
+    1301210624,
+    1370904064
+   ],
+   "builds": [
+    "ggml-org/Inkling-2-Mini-GGUF",
+    "thinkingmachines/Inkling-2-Mini",
+    "unsloth/Inkling-2-Mini-GGUF"
+   ],
+   "gpu": [
+    "V100-SXM2-32GB"
+   ],
+   "code": [
+    "2.1.0"
+   ]
+  },
+  {
+   "family": "inkling2",
+   "gpus": 2,
+   "drafter": "none",
+   "least": 699317760,
+   "most": 728137728,
+   "starts": 3,
+   "overheads": [
+    699317760,
+    699317760,
+    728137728
+   ],
+   "builds": [
+    "ggml-org/Inkling-2-Mini-GGUF",
+    "thinkingmachines/Inkling-2-Mini"
+   ],
+   "gpu": [
+    "V100-SXM2-32GB"
+   ],
+   "code": [
+    "2.1.0"
+   ]
+  },
+  {
+   "family": "inkling2",
+   "gpus": 3,
+   "drafter": "draft",
+   "least": 1373490688,
+   "most": 1400471552,
+   "starts": 2,
+   "overheads": [
+    1373490688,
+    1400471552
+   ],
+   "builds": [
+    "thinkingmachines/Inkling-2-Mini",
+    "unsloth/Inkling-2-Mini-GGUF"
+   ],
+   "gpu": [
+    "V100-SXM2-32GB"
+   ],
+   "code": [
+    "2.1.0"
+   ]
+  },
+  {
+   "family": "inkling2",
+   "gpus": 3,
+   "drafter": "none",
+   "least": 796039168,
+   "most": 796039168,
+   "starts": 1,
+   "overheads": [
+    796039168
+   ],
+   "builds": [
+    "thinkingmachines/Inkling-2-Mini"
+   ],
+   "gpu": [
+    "V100-SXM2-32GB"
+   ],
+   "code": [
+    "2.1.0"
+   ]
+  },
+  {
+   "family": "inkling2",
+   "gpus": 4,
+   "drafter": "draft",
+   "least": 1444507136,
+   "most": 1479081984,
+   "starts": 3,
+   "overheads": [
+    1444507136,
+    1446604288,
+    1479081984
+   ],
+   "builds": [
+    "thinkingmachines/Inkling-2-Mini",
+    "unsloth/Inkling-2-Mini-GGUF"
+   ],
+   "gpu": [
+    "V100-SXM2-32GB"
+   ],
+   "code": [
+    "2.1.0"
+   ]
+  },
+  {
+   "family": "inkling2",
+   "gpus": 4,
+   "drafter": "none",
+   "least": 866600960,
+   "most": 866600960,
+   "starts": 2,
+   "overheads": [
+    866600960,
+    866600960
+   ],
+   "builds": [
+    "thinkingmachines/Inkling-2-Mini"
+   ],
+   "gpu": [
+    "V100-SXM2-32GB"
+   ],
+   "code": [
+    "2.1.0"
+   ]
+  },
+  {
+   "family": "llama",
+   "gpus": 1,
+   "drafter": "draft",
+   "least": 977866240,
+   "most": 1202621952,
+   "starts": 6,
+   "overheads": [
+    977866240,
+    1053396480,
+    1056423424,
+    1056423424,
+    1202621952,
+    1202621952
+   ],
+   "builds": [
+    "Xylolabs/MiniCPM5-2B-GGUF",
+    "openbmb/MiniCPM5-2B",
+    "openbmb/MiniCPM5-2B-GGUF"
+   ],
+   "gpu": [
+    "V100-SXM2-32GB"
+   ],
+   "code": [
+    "2.1.0"
+   ]
+  },
+  {
+   "family": "llama",
+   "gpus": 1,
+   "drafter": "none",
+   "least": 458907136,
+   "most": 606066176,
+   "starts": 11,
+   "overheads": [
+    458907136,
+    458907136,
+    494269952,
+    532018688,
+    532018688,
+    532018688,
+    532018688,
+    532018688,
+    536605696,
+    606066176,
+    606066176
+   ],
+   "builds": [
+    "GnLOLot/MiniCPM5-1B-Claude-Opus-Fable5-V2-Thinking-GGUF",
+    "Xylolabs/MiniCPM5-1B-GGUF",
+    "openbmb/MiniCPM5-1B",
+    "openbmb/MiniCPM5-1B-GGUF",
+    "openbmb/MiniCPM5-1B-GGUF MiniCPM5-1B-Q4_K_M.gguf"
+   ],
+   "gpu": [
+    "V100-SXM2-32GB"
+   ],
+   "code": [
+    "2.1.0"
+   ]
+  },
+  {
+   "family": "minicpm5",
+   "gpus": 1,
+   "drafter": "draft",
+   "least": 982769152,
+   "most": 1321012224,
+   "starts": 9,
+   "overheads": [
+    982769152,
+    1039993856,
+    1045384192,
+    1058106368,
+    1086155776,
+    1091037184,
+    1106482688,
+    1123118080,
+    1321012224
+   ],
+   "builds": [
+    "AtomicChat/MiniCPM5-15B-A2.5B-Uncensored-GGUF",
+    "Xylolabs/MiniCPM5-15B-A2.5B-GGUF",
+    "bartowski/MiniCPM5-15B-A2.5B-GGUF",
+    "maternion/MiniCPM5-15B-A2.5B-GGUF",
+    "openbmb/MiniCPM5-15B-A2.5B",
+    "openbmb/MiniCPM5-15B-A2.5B-GGUF"
+   ],
+   "gpu": [
+    "V100-SXM2-32GB"
+   ],
+   "code": [
+    "2.1.0"
+   ]
+  },
+  {
+   "family": "minicpm5",
+   "gpus": 1,
+   "drafter": "none",
+   "least": 518076416,
+   "most": 988875776,
+   "starts": 5,
+   "overheads": [
+    518076416,
+    632359936,
+    663817216,
+    710252544,
+    988875776
+   ],
+   "builds": [
+    "openbmb/MiniCPM5-15B-A2.5B-GGUF"
+   ],
+   "gpu": [
+    "V100-SXM2-32GB"
+   ],
+   "code": [
+    "2.1.0"
+   ]
+  },
+  {
+   "family": "minicpm5",
+   "gpus": 2,
+   "drafter": "draft",
+   "least": 1603583488,
+   "most": 1605680640,
+   "starts": 3,
+   "overheads": [
+    1603583488,
+    1605680640,
+    1605680640
+   ],
+   "builds": [
+    "openbmb/MiniCPM5-15B-A2.5B",
+    "openbmb/MiniCPM5-15B-A2.5B-GGUF"
+   ],
+   "gpu": [
+    "V100-SXM2-32GB"
+   ],
+   "code": [
+    "2.1.0"
+   ]
+  },
+  {
+   "family": "minicpm5",
+   "gpus": 2,
+   "drafter": "none",
+   "least": 741927936,
+   "most": 763387392,
+   "starts": 2,
+   "overheads": [
+    741927936,
+    763387392
+   ],
+   "builds": [
+    "openbmb/MiniCPM5-15B-A2.5B"
+   ],
+   "gpu": [
+    "V100-SXM2-32GB"
+   ],
+   "code": [
+    "2.1.0"
+   ]
+  },
+  {
+   "family": "minicpm5",
+   "gpus": 3,
+   "drafter": "draft",
+   "least": 1781102080,
+   "most": 1781102080,
+   "starts": 1,
+   "overheads": [
+    1781102080
+   ],
+   "builds": [
+    "openbmb/MiniCPM5-15B-A2.5B"
+   ],
+   "gpu": [
+    "V100-SXM2-32GB"
+   ],
+   "code": [
+    "2.1.0"
+   ]
+  },
+  {
+   "family": "minicpm5",
+   "gpus": 3,
+   "drafter": "none",
+   "least": 996188160,
+   "most": 996188160,
+   "starts": 1,
+   "overheads": [
+    996188160
+   ],
+   "builds": [
+    "openbmb/MiniCPM5-15B-A2.5B"
+   ],
+   "gpu": [
+    "V100-SXM2-32GB"
+   ],
+   "code": [
+    "2.1.0"
+   ]
+  },
+  {
+   "family": "minicpm5",
+   "gpus": 4,
+   "drafter": "draft",
+   "least": 1677497856,
+   "most": 1677497856,
+   "starts": 1,
+   "overheads": [
+    1677497856
+   ],
+   "builds": [
+    "openbmb/MiniCPM5-15B-A2.5B"
+   ],
+   "gpu": [
+    "V100-SXM2-32GB"
+   ],
+   "code": [
+    "2.1.0"
+   ]
+  },
+  {
+   "family": "minicpm5",
+   "gpus": 4,
+   "drafter": "none",
+   "least": 869836800,
+   "most": 869836800,
+   "starts": 1,
+   "overheads": [
+    869836800
+   ],
+   "builds": [
+    "openbmb/MiniCPM5-15B-A2.5B"
+   ],
+   "gpu": [
+    "V100-SXM2-32GB"
+   ],
+   "code": [
+    "2.1.0"
+   ]
+  },
+  {
+   "family": "nemochonk",
+   "gpus": 1,
+   "drafter": "mtp",
+   "least": 1013066752,
+   "most": 1269390848,
+   "starts": 5,
+   "overheads": [
+    1013066752,
+    1013066752,
+    1015163904,
+    1070345216,
+    1269390848
+   ],
+   "builds": [
+    "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+    "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+    "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf"
+   ],
+   "gpu": [
+    "V100-SXM2-32GB"
+   ],
+   "code": [
+    "2.1.0"
+   ]
+  },
+  {
+   "family": "nemochonk",
+   "gpus": 1,
+   "drafter": "none",
+   "least": 674067456,
+   "most": 1084069376,
+   "starts": 9,
+   "overheads": [
+    674067456,
+    680224256,
+    680224256,
+    680224256,
+    725315072,
+    733857280,
+    850986496,
+    1015680512,
+    1084069376
+   ],
+   "builds": [
+    "grokked-it/Mistral-5-Nano-95B-A7B-Preview-GGUF",
+    "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+    "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
+   ],
+   "gpu": [
+    "V100-SXM2-32GB"
+   ],
+   "code": [
+    "2.1.0"
+   ]
+  },
+  {
+   "family": "nemochonk",
+   "gpus": 2,
+   "drafter": "mtp",
+   "least": 1296488448,
+   "most": 1455856640,
+   "starts": 4,
+   "overheads": [
+    1296488448,
+    1297115648,
+    1346246656,
+    1455856640
+   ],
+   "builds": [
+    "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+    "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+    "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
+   ],
+   "gpu": [
+    "V100-SXM2-32GB"
+   ],
+   "code": [
+    "2.1.0"
+   ]
+  },
+  {
+   "family": "nemochonk",
+   "gpus": 2,
+   "drafter": "none",
+   "least": 861254144,
+   "most": 861254144,
+   "starts": 1,
+   "overheads": [
+    861254144
+   ],
+   "builds": [
+    "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
+   ],
+   "gpu": [
+    "V100-SXM2-32GB"
+   ],
+   "code": [
+    "2.1.0"
+   ]
+  },
+  {
+   "family": "nemochonk",
+   "gpus": 3,
+   "drafter": "mtp",
+   "least": 1272030720,
+   "most": 1535310336,
+   "starts": 16,
+   "overheads": [
+    1272030720,
+    1272506880,
+    1296839167,
+    1329461248,
+    1333445632,
+    1348308480,
+    1348308480,
+    1354417152,
+    1354417152,
+    1372281856,
+    1385167360,
+    1400707072,
+    1401381376,
+    1426242560,
+    1436014080,
+    1535310336
+   ],
+   "builds": [
+    "AtomicChat/NemoChonk-Nano-95B-A7B-GGUF",
+    "antirez/mistral-5-nano-gguf",
+    "detectivevoke/Mistral-5-Nano-Concise-GGUF",
+    "foobarbif/Mistral-5-Nano-NemoChonk-95B-A7B-B70-GGUF",
+    "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+    "grokked-it/Mistral-5-Nano-95B-A7B-Preview-GGUF",
+    "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+    "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
+   ],
+   "gpu": [
+    "V100-SXM2-32GB"
+   ],
+   "code": [
+    "2.1.0"
+   ]
+  },
+  {
+   "family": "nemochonk",
+   "gpus": 3,
+   "drafter": "none",
+   "least": 922213888,
+   "most": 949215232,
+   "starts": 2,
+   "overheads": [
+    922213888,
+    949215232
+   ],
+   "builds": [
+    "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+   ],
+   "gpu": [
+    "V100-SXM2-32GB"
+   ],
+   "code": [
+    "2.1.0"
+   ]
+  },
+  {
+   "family": "nemochonk",
+   "gpus": 4,
+   "drafter": "mtp",
+   "least": 1375961088,
+   "most": 1530566656,
+   "starts": 6,
+   "overheads": [
+    1375961088,
+    1409007616,
+    1437097472,
+    1439467520,
+    1511540224,
+    1530566656
+   ],
+   "builds": [
+    "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+    "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+    "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
+   ],
+   "gpu": [
+    "V100-SXM2-32GB"
+   ],
+   "code": [
+    "2.1.0"
+   ]
+  },
+  {
+   "family": "nemochonk",
+   "gpus": 4,
+   "drafter": "none",
+   "least": 1005154304,
+   "most": 1005154304,
+   "starts": 1,
+   "overheads": [
+    1005154304
+   ],
+   "builds": [
+    "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+   ],
+   "gpu": [
+    "V100-SXM2-32GB"
+   ],
+   "code": [
+    "2.1.0"
+   ]
+  },
+  {
+   "family": "qwen",
+   "gpus": 1,
+   "drafter": "draft",
+   "least": 894482432,
+   "most": 1238074368,
+   "starts": 8,
+   "overheads": [
+    894482432,
+    894482432,
+    1170105856,
+    1170105856,
+    1235977216,
+    1235977216,
+    1238074368,
+    1238074368
+   ],
+   "builds": [
+    "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4",
+    "RadixArk/Qwen4-35B-A3B-NVFP4"
+   ],
+   "gpu": [
+    "V100-SXM2-32GB"
+   ],
+   "code": [
+    "2.1.0"
+   ]
+  },
+  {
+   "family": "qwen",
+   "gpus": 1,
+   "drafter": "mtp",
+   "least": 677657088,
+   "most": 1227997184,
+   "starts": 26,
+   "overheads": [
+    677657088,
+    679754240,
+    704234496,
+    724300288,
+    743805952,
+    766305280,
+    821785600,
+    841310720,
+    877786624,
+    879883776,
+    967428096,
+    1012504064,
+    1051185152,
+    1051185152,
+    1172272128,
+    1172272128,
+    1186952192,
+    1189049344,
+    1193243648,
+    1193243648,
+    1210020864,
+    1210020864,
+    1210020864,
+    1222603776,
+    1227459584,
+    1227997184
+   ],
+   "builds": [
+    "ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF",
+    "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF",
+    "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4",
+    "Qwen/Qwen4-35B-A3B-FP8",
+    "cdiamond/Qwen3.8-27B-iMatrix-NVFP4-MTP-GGUF",
+    "empero-ai/Qwen3.8-2B-Distill-GGUF",
+    "empero-ai/Qwen3.8-9B-Distill",
+    "nvidia/Qwen3.8-Flash-Next-FP4-Local",
+    "prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
+    "unsloth/Qwen3.8-27B-GGUF",
+    "unsloth/Qwen4-35B-A3B-GGUF",
+    "unsloth/Qwen4-35B-A3B-GGUF Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+   ],
+   "gpu": [
+    "V100-SXM2-32GB"
+   ],
+   "code": [
+    "2.1.0"
+   ]
+  },
+  {
+   "family": "qwen",
+   "gpus": 1,
+   "drafter": "none",
+   "least": 503581184,
+   "most": 771617280,
+   "starts": 17,
+   "overheads": [
+    503581184,
+    515982848,
+    515982848,
+    565988352,
+    584552960,
+    628593152,
+    630690304,
+    666559488,
+    681435136,
+    683532288,
+    705308160,
+    707405312,
+    719985152,
+    722082304,
+    745701888,
+    747799040,
+    771617280
+   ],
+   "builds": [
+    "ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf",
+    "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4",
+    "RadixArk/Qwen4-35B-A3B-NVFP4",
+    "bartowski/Qwen4-35B-A3B-GGUF",
+    "empero-ai/Qwen3.8-2B-Distill",
+    "empero-ai/Qwen3.8-4B-Distill",
+    "unsloth/Qwen4-35B-A3B-GGUF"
+   ],
+   "gpu": [
+    "V100-SXM2-32GB"
+   ],
+   "code": [
+    "2.1.0"
+   ]
+  },
+  {
+   "family": "qwen",
+   "gpus": 2,
+   "drafter": "draft",
+   "least": 1249536000,
+   "most": 1432397824,
+   "starts": 6,
+   "overheads": [
+    1249536000,
+    1249536000,
+    1430300672,
+    1430300672,
+    1430300672,
+    1432397824
+   ],
+   "builds": [
+    "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4",
+    "RadixArk/Qwen4-35B-A3B-NVFP4"
+   ],
+   "gpu": [
+    "V100-SXM2-32GB"
+   ],
+   "code": [
+    "2.1.0"
+   ]
+  },
+  {
+   "family": "qwen",
+   "gpus": 2,
+   "drafter": "mtp",
+   "least": 1262100480,
+   "most": 1596690944,
+   "starts": 7,
+   "overheads": [
+    1262100480,
+    1297467392,
+    1298227200,
+    1298227200,
+    1308712960,
+    1594593792,
+    1596690944
+   ],
+   "builds": [
+    "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF",
+    "Qwen/Qwen4-35B-A3B-FP8",
+    "nvidia/Qwen3.8-Flash-Next-FP4-Local",
+    "unsloth/Qwen4-35B-A3B-GGUF",
+    "unsloth/Qwen4-35B-A3B-GGUF Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+   ],
+   "gpu": [
+    "V100-SXM2-32GB"
+   ],
+   "code": [
+    "2.1.0"
+   ]
+  },
+  {
+   "family": "qwen",
+   "gpus": 3,
+   "drafter": "draft",
+   "least": 1447877632,
+   "most": 1466837504,
+   "starts": 4,
+   "overheads": [
+    1447877632,
+    1452071936,
+    1458448896,
+    1466837504
+   ],
+   "builds": [
+    "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4",
+    "RadixArk/Qwen4-35B-A3B-NVFP4"
+   ],
+   "gpu": [
+    "V100-SXM2-32GB"
+   ],
+   "code": [
+    "2.1.0"
+   ]
+  },
+  {
+   "family": "qwen",
+   "gpus": 3,
+   "drafter": "mtp",
+   "least": 1313038336,
+   "most": 1770908672,
+   "starts": 10,
+   "overheads": [
+    1313038336,
+    1381655552,
+    1397027840,
+    1404765184,
+    1421542400,
+    1677942784,
+    1726183936,
+    1726183936,
+    1768811520,
+    1770908672
+   ],
+   "builds": [
+    "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF",
+    "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+    "Qwen/Qwen4-35B-A3B",
+    "Qwen/Qwen4-35B-A3B-FP8",
+    "nvidia/Qwen3.8-Flash-Next-FP4-Local",
+    "unsloth/Qwen4-35B-A3B-GGUF"
+   ],
+   "gpu": [
+    "V100-SXM2-32GB"
+   ],
+   "code": [
+    "2.1.0"
+   ]
+  },
+  {
+   "family": "qwen",
+   "gpus": 4,
+   "drafter": "draft",
+   "least": 1413040640,
+   "most": 1587204608,
+   "starts": 7,
+   "overheads": [
+    1413040640,
+    1413040640,
+    1413040640,
+    1583010304,
+    1583010304,
+    1585107456,
+    1587204608
+   ],
+   "builds": [
+    "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4",
+    "RadixArk/Qwen4-35B-A3B-NVFP4"
+   ],
+   "gpu": [
+    "V100-SXM2-32GB"
+   ],
+   "code": [
+    "2.1.0"
+   ]
+  },
+  {
+   "family": "qwen",
+   "gpus": 4,
+   "drafter": "mtp",
+   "least": 1248689152,
+   "most": 1773019648,
+   "starts": 17,
+   "overheads": [
+    1248689152,
+    1248689152,
+    1426856448,
+    1466046976,
+    1519837184,
+    1519837184,
+    1528225792,
+    1593792000,
+    1593792000,
+    1708869120,
+    1710966272,
+    1725393408,
+    1727490560,
+    1765155328,
+    1765155328,
+    1773019648,
+    1773019648
+   ],
+   "builds": [
+    "AtomicChat/Qwen3.8-Flash-Next-GGUF",
+    "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF",
+    "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+    "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4",
+    "Qwen/Qwen4-35B-A3B",
+    "Qwen/Qwen4-35B-A3B-FP8",
+    "nvidia/Qwen3.8-Flash-Next-FP4-Local",
+    "unsloth/Qwen4-35B-A3B-GGUF",
+    "unsloth/Qwen4-35B-A3B-GGUF Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+   ],
+   "gpu": [
+    "V100-SXM2-32GB"
+   ],
+   "code": [
+    "2.1.0"
+   ]
+  },
+  {
+   "family": "qwen",
+   "gpus": 4,
+   "drafter": "none",
+   "least": 985362944,
+   "most": 1019510272,
+   "starts": 4,
+   "overheads": [
+    985362944,
+    1017413120,
+    1019510272,
+    1019510272
+   ],
+   "builds": [
+    "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4",
+    "nvidia/Qwen3.8-Flash-Next-FP4-Local"
+   ],
+   "gpu": [
+    "V100-SXM2-32GB"
+   ],
+   "code": [
+    "2.1.0"
+   ]
+  }
+ ]
+}

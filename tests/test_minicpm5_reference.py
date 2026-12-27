@@ -1,13 +1,14 @@
 """The MiniCPM5 MoE text model (seventy/model/minicpm5.py) against the transformers implementation, both in FP32 on
 the CPU, on a small model with random BF16 weights saved in the names of the Hugging Face checkpoints (q_proj with
-the query and gate rows of each head, one tensor per expert). Needs a transformers with models/minicpm5_moe (after
-5.24); without it, the tests skip."""
+the query and gate rows of each head, one tensor per expert). Needs transformers 5.25.0 (the reference extra), the
+first release with models/minicpm5_moe."""
 
 import json
 
 import pytest
 import torch
 
+from conftest import minicpm5_reference_module
 from seventy.checkpoint import Checkpoint
 from seventy.config import load_config
 from seventy.engine.cache import ModelCache
@@ -24,7 +25,7 @@ SMALL = dict(vocab_size=256, hidden_size=64, intermediate_size=128, num_hidden_l
 
 def hf_model(**over):
     """A small transformers MiniCPM5MoeForCausalLM with random weights rounded to BF16 (FP32 values)."""
-    mod = pytest.importorskip("transformers.models.minicpm5_moe.modeling_minicpm5_moe")
+    mod = minicpm5_reference_module()
     from transformers.models.minicpm5_moe.configuration_minicpm5_moe import MiniCPM5MoeConfig
 
     cfg = MiniCPM5MoeConfig(**{**SMALL, **over})
@@ -148,8 +149,7 @@ def gpu_logits(model, cfg, kv: str) -> torch.Tensor:
 def test_gpu_kernels_match_transformers(tmp_path, monkeypatch):
     """The model on one GPU in FP16 (attention kernels for heads of 128, the MoE kernels with FP16 experts): with an
     FP16 KV cache against transformers in FP32 on the CPU; with an INT8 KV cache against the PyTorch attention of
-    seventy (FP32 products) on its own INT8 cache: the median row and the argmax of 90 % of the rows (in this random
-    model a few rows react strongly to the FP16 rounding of the kernels' keys and probabilities)."""
+    seventy (FP32 products) on its own INT8 cache: every logit to 1 % of the largest one."""
     if not torch.cuda.is_available():
         pytest.skip("needs a GPU")
     from seventy.ops import attention_hd
@@ -172,9 +172,7 @@ def test_gpu_kernels_match_transformers(tmp_path, monkeypatch):
     got = gpu_logits(ours, cfg, "int8")
     monkeypatch.setattr(attention_hd, "fits", lambda head_dim: False)
     want = gpu_logits(ours, cfg, "int8")
-    rows = (got - want).abs().max(-1).values
-    assert rows.median().item() < 1e-2 * max(scale, 1.0), rows
-    assert (got.argmax(-1) == want.argmax(-1)).float().mean().item() >= 0.9
+    assert (got - want).abs().max().item() < 1e-2 * max(scale, 1.0)
 
 
 @pytest.mark.gpu

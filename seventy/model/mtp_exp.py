@@ -5,31 +5,50 @@ The layer works on hyper-connection streams. One pass over rows at positions p: 
 p + 1), pre_fc_norm_embedding)); the streams [rows, hc x hidden] at p get an RMS norm (pre_fc_norm_hidden, one weight of
 hc x hidden; over all streams for Qwen4 MoE, per stream for Flash-Next: ExpConfig.mtp_full_norm) and fc_hidden per
 stream, and e adds to every stream. Then one Qwen4-Exp layer (hyper-connections around a QSA attention layer with its
-own KV cache, indexer and pooled keys at layer index num_layers, and a mixture of experts; no PLE). The streams after
+own KV cache, indexer and pooled keys at layer index num_layers, and a mixture of experts of its own count when
+all the model's experts are on the GPUs: families.qwen.mtp_layer_experts; no PLE). The streams after
 the layer are the next pass's input; their final mix (hyper_connection_mixer, without injection) feeds the LM head and
 predicts the token at p + 2. The streams of the first pass are the target's streams after its last layer, before its
 final mix (capture STREAMS).
 
 The engine uses the passes as for MtpDrafter (seventy/model/mtp.py): after a verify, a catch-up pass over all its
 rows, then one-row passes; after a prefill, one pass over the prompt rows. The drafts take the argmax of an NVFP4
-copy of the target's LM head shard (SEVENTY_MTP_HEAD=fp16 uses the head itself)."""
+copy of the target's LM head shard (SEVENTY_MTP_HEAD=fp16 uses the head itself).
+
+Qwen replaced the MTP layer of Qwen4-35B-A3B on 2026-12-07 (all its tensors). The drafter recognizes the first layer
+(QWEN4_FIRST_MTP) and gives a notice: with it, the later drafts of a chain are accepted far less often."""
 
 from __future__ import annotations
 
+import dataclasses
+import hashlib
 import os
 
 import torch
 
 from ..checkpoint import Checkpoint
 from ..engine.step import StepInput
+from ..families.qwen import MTP_EXP_ROWS as MTP_ROWS
+from ..families.qwen import mtp_layer_experts
 from ..parallel import SINGLE, Parallel
 from .layers import Linear, Source
 from .mtp import MtpConfig, MtpDrafter, _nvfp4_head
 from .qwen4_exp import STREAMS, ExpLayer, HyperConnection, _grouped_norm_weight, grouped_rms_norm
 
 
-MTP_ROWS = 16384
-"""Most rows of one MTP pass on the GPU (the unit weights of the embedding add, made before any graph capture)."""
+QWEN4_FIRST_MTP = "27ca066f3e11de6300695f95b65ffb86dc227d2f4e2d0b15920e50d5a5dc5366"
+"""sha256 of the FP32 values of mtp.pre_fc_norm_embedding.weight in the first MTP layer of Qwen4-35B-A3B
+(2026-12-03): the same in the BF16, FP8, RadixArk NVFP4 and unsloth GGUF files of that date. Qwen replaced the layer
+on 2026-12-07 (Qwen/Qwen4-35B-A3B revision e45bb95; the FP8, NVFP4 and GGUF repositories the same day)."""
+FIRST_MTP_NOTICE = ("this checkpoint has the first MTP layer of Qwen4-35B-A3B (2026-12-03). Qwen replaced it on "
+                    "2026-12-07: with the new layer, more of the later drafts are accepted. Download the checkpoint "
+                    "again: only the files with the MTP layer changed (docs/MOE.md, \"The MTP layer of 2026-12-07\")")
+
+
+def first_qwen4_mtp(ckpt) -> bool:
+    """Whether the checkpoint holds the first MTP layer of Qwen4-35B-A3B (QWEN4_FIRST_MTP)."""
+    w = ckpt.tensor("mtp.pre_fc_norm_embedding.weight").float().contiguous()
+    return hashlib.sha256(w.numpy().tobytes()).hexdigest() == QWEN4_FIRST_MTP
 
 
 class ExpMtpDrafter(MtpDrafter):
@@ -49,9 +68,17 @@ class ExpMtpDrafter(MtpDrafter):
             self.fc_h = Linear(ckpt, [Source("mtp.fc_hidden")], dtype, device)
             self.pre_e = _grouped_norm_weight(ckpt, "mtp.pre_fc_norm_embedding.weight", device)
             self.pre_h = _grouped_norm_weight(ckpt, "mtp.pre_fc_norm_hidden.weight", device)
-            self.layer = ExpLayer(t, ckpt, t.num_layers, par, dtype, device, False, eos, prefix="mtp.layers.0",
-                                  kind="full_attention")
+            layer_cfg = t
+            if t.is_moe:
+                from . import moe
+
+                own = int(ckpt.tensor("mtp.layers.0.mlp.gate.weight").shape[0])
+                count = mtp_layer_experts(t.num_experts, own, moe.EXPERT_OFFLOAD)
+                layer_cfg = dataclasses.replace(t, num_experts=count) if count != t.num_experts else t
+            self.layer = ExpLayer(layer_cfg, ckpt, t.num_layers, par, dtype, device, False, eos,
+                                  prefix="mtp.layers.0", kind="full_attention")
             self.mixer = HyperConnection(t, ckpt, "mtp.hyper_connection_mixer", dtype, device, combine=False)
+            self.notice = FIRST_MTP_NOTICE if first_qwen4_mtp(ckpt) else None
         attn = self.layer.mixer.attn
         attn.inv_freq, attn.rope_scale = target.inv_freq, target.rope_scale
         self.attn = attn

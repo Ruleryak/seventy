@@ -5,6 +5,7 @@ differ by at most one unit, and grouped heads use HeadSplit."""
 
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass
 
 
@@ -98,8 +99,10 @@ def head_split(heads: int, kv: int, rank: int, size: int) -> HeadSplit:
     return min(layouts, key=cost)(rank)
 
 
+@functools.lru_cache(maxsize=4096)
 def max_head_split(heads: int, kv: int, size: int) -> tuple[int, int]:
-    """(KV heads, computed query heads) of the fullest rank: what sizes the KV cache and the state of every rank."""
+    """(KV heads, computed query heads) of the fullest rank: what sizes the KV cache and the state of every rank.
+    Kept per arguments: the plans of the panel ask for it for each layer of each plan."""
     parts = [head_split(heads, kv, r, size) for r in range(size)]
     return max(p.num_kv for p in parts), max(p.num_heads for p in parts)
 
@@ -126,5 +129,9 @@ def kv_groups(heads: int, kv: int, size: int) -> list[tuple[int, ...]] | None:
     return out
 
 
+GATHER_SUM_BYTES = 1 << 20
+"""parallel.ordered_all_reduce of up to this many bytes gathers every rank's whole tensor (one collective); a larger
+one exchanges shards (all_to_all), adds this rank's shard and gathers the sums, which moves as many bytes as a ring
+all-reduce."""
 VOCAB_ALIGN = 64
 MLP_ALIGN = 64

@@ -21,13 +21,18 @@ under another name."""
 MTP_TOKENS = 4
 """Drafts per step of the MTP drafter when --mtp-tokens is not given (mtp_tokens_default)."""
 MTP_TOKENS_THREE = ("Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM")
-"""Architectures whose MTP drafter drafts 3 tokens per step by default: the fourth draft is accepted too seldom to
-pay for its verify row."""
+"""Architectures whose MTP drafter drafts 3 tokens per step by default. Qwen4-35B-A3B with the MTP layer of 2026-12-07,
+RadixArk NVFP4, 4 streams, the model's sampling settings, 32 prompts of each kind: a fourth draft gave code 0.5 %
+more tokens per second, and prose and other languages 5 to 11 % fewer, on 1 GPU and on 4 GPUs."""
 TEXT_MODEL_TYPES = ("qwen3_5_text", "qwen3_5", "qwen3_5_moe_text", "qwen3_5_moe") + EXP_MODEL_TYPES
 MODELOPT_ALGOS = ("NVFP4", "W4A16_NVFP4", "FP8", "MXFP8")
 """ModelOpt formats seventy reads: NVFP4 weights (the activation part of NVFP4 W4A4 is not used; activations stay
 FP16), FP8 E4M3 weights with one scale per tensor, and MXFP8 (E4M3 weights with a power-of-two scale per 32
 columns; loaded as FP16)."""
+PACKED_INTEGER_TENSORS = ("qweight", "qzeros", "g_idx", "weight_shape", "weight_zero_point")
+"""Last parts of tensor names that only integer weight formats use: GPTQ, AWQ and AutoRound (qweight, qzeros, g_idx,
+also with a prefix, as w13_qweight) and the INT formats of compressed-tensors (pack-quantized: weight_shape,
+weight_zero_point). seventy reads none of them (packed_integer_reason)."""
 LAYER_TYPES = ("linear_attention", "full_attention", "indexed_attention")
 ATTENTION_HEAD_DIM = 256
 GDN_HEAD_DIM = 128
@@ -218,8 +223,9 @@ class VisionConfig:
 
 @dataclass(frozen=True)
 class QuantConfig:
-    """method: bf16, fp16, nvfp4 (compressed-tensors), modelopt (NVFP4 and FP8 weights per module, read from the
-    tensors of each module) or fp8 (Hugging Face fine-grained FP8: E4M3 weights with one scale per block of
+    """method: bf16, fp16, nvfp4 (compressed-tensors NVFP4; also mixed precision of NVFP4 and FP8 per-channel groups,
+    whose loader reads the format of each module from its tensors), modelopt (NVFP4 and FP8 weights per module, read
+    from the tensors of each module) or fp8 (Hugging Face fine-grained FP8: E4M3 weights with one scale per block of
     block x block values, weight_scale_inv, on the modules that are not in ignore)."""
 
     method: str
@@ -246,10 +252,17 @@ class ModelConfig:
         return self.text.family
 
 
+GGUF_DRAFTER_SAFETENSORS = ("mtp.safetensors",)
+"""Safetensors files that a GGUF folder can hold beside its GGUF files: the model's own drafter in a file of its own
+(Inkling 2's DSpark drafter). The engine reads the model from the GGUF files and the drafter from this file."""
+
+
 def is_gguf_folder(path: str | Path) -> bool:
-    """Whether a folder holds GGUF files and no safetensors (a GGUF checkpoint, seventy.gguf)."""
+    """Whether a folder holds GGUF files and no safetensors files other than a drafter file (GGUF_DRAFTER_SAFETENSORS):
+    a GGUF checkpoint (seventy.gguf), with or without its drafter in safetensors beside it."""
     p = Path(path)
-    return p.is_dir() and any(p.glob("*.gguf")) and not any(p.glob("*.safetensors"))
+    return (p.is_dir() and any(p.glob("*.gguf"))
+            and all(f.name in GGUF_DRAFTER_SAFETENSORS for f in p.glob("*.safetensors")))
 
 
 LOOP_ADAPTER_FILES = ("v3.1/ckpt_200.safetensors", "ckpt_final.safetensors", "ckpt_best_alesha_v3.safetensors",
@@ -414,16 +427,17 @@ def generation_sampling(generation: dict | None) -> dict:
 
 def model_sampling(path: str | Path) -> dict:
     """generation_sampling of the generation_config.json in a checkpoint folder; without one, the sampling_defaults
-    of the folder's model family ({} when there are none)."""
-    f = Path(path) / "generation_config.json"
-    if f.is_file():
-        return generation_sampling(json.loads(f.read_text()))
+    of the folder's model family ({} when there are none). A file that cannot be read raises ValueError with the
+    file and the reason (the model card's defaults are not dropped without a message)."""
     from . import families
 
+    f = Path(path) / "generation_config.json"
     try:
+        if f.is_file():
+            return generation_sampling(json.loads(f.read_text()))
         family = families.for_raw(families.folder_config(Path(path)) or {})
-    except (OSError, ValueError):
-        family = None
+    except (OSError, ValueError) as e:
+        raise ValueError(f"the sampling defaults of {path} cannot be read: {e}") from None
     return dict(family.sampling_defaults) if family is not None else {}
 
 
@@ -433,27 +447,43 @@ def load_config(path: str | Path, yarn_factor: float | None = None,
     context with YaRN by this factor over the checkpoint's original length (see parse_config). In a GGUF folder
     (GGUF files and no safetensors) the config.json comes from the Hugging Face model, so its quantization_config
     (of that model's files) does not apply, the GGUF metadata sets the expert counts (gguf.config_overrides), and the
-    vision tower comes from the folder's vision projector file (mmproj-*.gguf; without one, the model has none).
+    vision tower comes from the folder's vision projector file (gguf.vision_file; without one, the model has none). A
+    GGUF model file that the config.json's family does not read (Family.gguf_problem: another architecture, or
+    llama.cpp's inkling2 architecture without a looped core) raises UnsupportedModel, and so do packed integer weights
+    in the safetensors index (folder_packed_integer_reason), whatever the configuration says.
     loop: (loop adapter file or folder, passes) for recurrent depth (loop_spec)."""
     from . import families
 
     path = Path(path)
     raw = families.folder_config(path)
     if raw is None:
-        hint = (" (a GGUF folder also needs the base model's config.json and tokenizer.json)"
-                if is_gguf_folder(path) else "")
+        hint = (" (a GGUF folder also needs the base model's config.json and tokenizer.json: --model "
+                "OWNER/NAME:VARIANT, or Download on the panel's Models page, makes the folder of a GGUF model on the "
+                "Hugging Face Hub with them)" if is_gguf_folder(path) else "")
         raise UnsupportedModel([f"no config.json in {path}{hint}"])
     if is_gguf_folder(path):
-        from .gguf import config_overrides, vision_file
+        from .gguf import config_overrides, model_metadata, vision_file
 
+        family = families.for_raw(raw)
+        try:
+            meta = model_metadata(path)
+            overrides = config_overrides(path)
+        except (OSError, ValueError) as e:
+            raise UnsupportedModel([f"the GGUF model file of {path} cannot be read: {e}"]) from None
+        problem = family.gguf_problem(meta) if family is not None and meta is not None else None
+        if problem is not None:
+            raise UnsupportedModel([problem])
         raw.pop("quantization_config", None)
         if vision_file(path) is None:
             raw["language_model_only"] = True
-        (raw.get("text_config") or raw).update(config_overrides(path))
+        (raw.get("text_config") or raw).update(overrides)
     generation = None
     if (path / "generation_config.json").is_file():
         generation = json.loads((path / "generation_config.json").read_text())
     cfg = parse_config(raw, path=path, generation=generation, yarn_factor=yarn_factor)
+    packed = None if is_gguf_folder(path) else folder_packed_integer_reason(path)
+    if packed is not None:
+        raise UnsupportedModel([packed])
     if loop is not None:
         spec = loop_spec(loop[0], int(loop[1]), cfg.text.layer_types)
         if spec is not None:
@@ -559,6 +589,33 @@ def _require(raw: dict, key: str, reasons: list[str], kind=int):
         reasons.append(f"text config has no {key}")
         return kind()
     return kind(value)
+
+
+class RequiredKeys:
+    """Reads the keys of one configuration section that set shapes, token ids or numbers of the model. A key that
+    is not there (or is null) is recorded instead of taking another model's value; check() then raises ValueError
+    with every missing key. Aliases: the first name that the section holds is used (for example a checkpoint's
+    "intermediate_size" and transformers' "moe_intermediate_size")."""
+
+    def __init__(self, section: dict, where: str):
+        self.section, self.where, self.missing = section, where, []
+
+    def __call__(self, *names: str, kind=int):
+        """The value of the first of names that the section holds, converted by kind; when none is there, the name is
+        recorded and kind of 0 (or of an empty tuple, for kinds that take a sequence) comes back as a stand-in."""
+        for name in names:
+            if self.section.get(name) is not None:
+                return kind(self.section[name])
+        self.missing.append(" or ".join(names))
+        try:
+            return kind(0)
+        except TypeError:
+            return kind(())
+
+    def check(self) -> None:
+        """Raises ValueError naming every missing key."""
+        if self.missing:
+            raise ValueError(f"{self.where} has no {', '.join(self.missing)}")
 
 
 def _parse_text(raw: dict, generation: dict | None, reasons: list[str]) -> TextConfig | None:
@@ -683,29 +740,43 @@ def _parse_text(raw: dict, generation: dict | None, reasons: list[str]) -> TextC
     )
 
 
+NGRAM_SEED = 1234
+"""The seed of the n-gram hash when the text config has no "seed": the default of transformers' Qwen4ExpTextConfig.
+No released Flash-Next or Qwen4 MoE config holds the key."""
+
+
 def _parse_exp(raw: dict, reasons: list[str]) -> ExpConfig:
+    """The ExpConfig of a Qwen4-Exp or Qwen4 MoE text config. Every key that sets a shape, a hash or the attention
+    pattern is required: Flash-Next and Qwen4 MoE use other values (hc_lowrank 320 and 256, n-gram tables of 20 and
+    10 million rows), so a missing key is a refusal that names it, not one model's value."""
+    if raw.get("ple_layer_ids") is None:
+        reasons.append("text config has no ple_layer_ids")
     ple_ids = sorted(set(raw.get("ple_layer_ids") or ()))
     num_layers = int(raw.get("num_hidden_layers") or 0)
-    if raw.get("indexer_kv_heads", 1) != 1:
+    indexer_kv_heads = _require(raw, "indexer_kv_heads", reasons)
+    if raw.get("indexer_kv_heads") is not None and indexer_kv_heads != 1:
         reasons.append("the QSA indexer needs one key head")
-    if raw.get("output_gate_type", "sigmoid") != "sigmoid":
-        reasons.append(f"attention output gate {raw.get('output_gate_type')!r} is not supported (only sigmoid)")
+    gate = raw.get("output_gate_type")
+    if gate is None:
+        reasons.append("text config has no output_gate_type")
+    elif gate != "sigmoid":
+        reasons.append(f"attention output gate {gate!r} is not supported (only sigmoid)")
     return ExpConfig(
-        hc_count=int(raw.get("hc_count", 4)),
-        hc_lowrank=int(raw.get("hc_lowrank", 320)),
+        hc_count=_require(raw, "hc_count", reasons),
+        hc_lowrank=_require(raw, "hc_lowrank", reasons),
         ple_layers=tuple(i for i in range(num_layers) if i + 1 in ple_ids),
-        ple_embed_dim=int(raw.get("ple_embed_dim") or raw.get("hidden_size") or 0),
-        ple_conv_kernel=int(raw.get("ple_conv_kernel_size", 4)),
-        ngram_size=int(raw.get("ngram_size", 3)),
-        heads_per_ngram=int(raw.get("heads_per_ngram", 8)),
-        ngram_vocab_base=int(raw.get("ngram_vocab_size_base", 20_000_000)),
-        ngram_divisor=int(raw.get("make_ngram_vocab_size_divisible_by", 128)),
-        ngram_seed=int(raw.get("seed", 1234)),
-        indexer_heads=int(raw.get("indexer_n_heads") or 0),
-        indexer_kv_heads=int(raw.get("indexer_kv_heads") or 0),
-        indexer_head_dim=int(raw.get("indexer_head_dim") or 0),
-        indexer_budget=int(raw.get("indexer_budget") or 0),
-        indexer_compress=int(raw.get("indexer_compress_ratio") or 0),
+        ple_embed_dim=_require(raw, "ple_embed_dim", reasons),
+        ple_conv_kernel=_require(raw, "ple_conv_kernel_size", reasons),
+        ngram_size=_require(raw, "ngram_size", reasons),
+        heads_per_ngram=_require(raw, "heads_per_ngram", reasons),
+        ngram_vocab_base=_require(raw, "ngram_vocab_size_base", reasons),
+        ngram_divisor=_require(raw, "make_ngram_vocab_size_divisible_by", reasons),
+        ngram_seed=int(raw.get("seed", NGRAM_SEED)),
+        indexer_heads=_require(raw, "indexer_n_heads", reasons),
+        indexer_kv_heads=indexer_kv_heads,
+        indexer_head_dim=_require(raw, "indexer_head_dim", reasons),
+        indexer_budget=_require(raw, "indexer_budget", reasons),
+        indexer_compress=_require(raw, "indexer_compress_ratio", reasons),
         mtp_full_norm=str(raw.get("model_type", "")).startswith("qwen4_moe"),
     )
 
@@ -760,27 +831,29 @@ def _parse_quant(raw: dict | None, dtype: str | None, reasons: list[str]) -> Qua
             reasons.append(f"FP8 activation scheme {raw.get('activation_scheme')!r} is not supported (only dynamic)")
         return QuantConfig(method="fp8", block=int(block[0]) if block else 0,
                            ignore=tuple(raw.get("modules_to_not_convert") or ()))
-    if method != "compressed-tensors" or fmt != "nvfp4-pack-quantized":
-        reasons.append(f"quantization {method}/{fmt} is not supported (only compressed-tensors nvfp4-pack-quantized)")
+    mixed = method == "compressed-tensors" and fmt == "mixed-precision"
+    if method != "compressed-tensors" or fmt not in ("nvfp4-pack-quantized", "mixed-precision"):
+        reasons.append(unsupported_quant_reason(method, fmt))
         return QuantConfig(method="unsupported")
     group_size = 0
     for name, group in (raw.get("config_groups") or {}).items():
         weights = group.get("weights") or {}
-        problems = []
-        if weights.get("num_bits") != 4 or weights.get("type") != "float":
-            problems.append("4-bit float weights")
-        if weights.get("strategy") != "tensor_group" or not weights.get("symmetric", False):
-            problems.append("symmetric tensor_group strategy")
-        if weights.get("scale_dtype") not in (None, "torch.float8_e4m3fn"):
-            problems.append("FP8 E4M3 scales")
-        size = weights.get("group_size")
-        if size != 16:
-            problems.append("group size 16")
+        kind = group.get("format") if mixed else "nvfp4-pack-quantized"
+        if kind == "float-quantized":
+            problems = _fp8_channel_problems(weights)
+        elif kind == "nvfp4-pack-quantized":
+            problems = _nvfp4_problems(weights)
+            group_size = weights.get("group_size") or group_size
+        else:
+            reasons.append(f"quantization group {name} ({kind}) is not supported: in mixed precision seventy reads "
+                           f"groups of NVFP4 (nvfp4-pack-quantized) and of FP8 with one scale per output channel "
+                           f"(float-quantized)")
+            continue
         if problems:
             reasons.append(f"quantization group {name} needs {', '.join(problems)}")
-        group_size = size or group_size
     if not group_size:
-        reasons.append("quantization config has no weight groups")
+        reasons.append("quantization config has no weight groups" if not raw.get("config_groups") else
+                       "quantization config has no NVFP4 weight group")
     ignore = tuple(raw.get("ignore") or ())
     for pattern in ignore:
         if pattern.startswith("re:"):
@@ -789,6 +862,78 @@ def _parse_quant(raw: dict | None, dtype: str | None, reasons: list[str]) -> Qua
             except re.error:
                 reasons.append(f"quantization ignore pattern {pattern!r} is not a valid regular expression")
     return QuantConfig(method="nvfp4", group_size=group_size, ignore=ignore)
+
+
+def _nvfp4_problems(weights: dict) -> list[str]:
+    """What a compressed-tensors NVFP4 weight group (nvfp4-pack-quantized) has other than seventy reads."""
+    problems = []
+    if weights.get("num_bits") != 4 or weights.get("type") != "float":
+        problems.append("4-bit float weights")
+    if weights.get("strategy") != "tensor_group" or not weights.get("symmetric", False):
+        problems.append("symmetric tensor_group strategy")
+    if weights.get("scale_dtype") not in (None, "torch.float8_e4m3fn"):
+        problems.append("FP8 E4M3 scales")
+    if weights.get("group_size") != 16:
+        problems.append("group size 16")
+    return problems
+
+
+def _fp8_channel_problems(weights: dict) -> list[str]:
+    """What a compressed-tensors FP8 weight group (float-quantized) of a mixed-precision checkpoint has other than
+    seventy reads: E4M3 weights with one scale per output channel, which the loader keeps as a ModelOpt FP8 module
+    (Checkpoint.kind "fp8")."""
+    problems = []
+    if weights.get("num_bits") != 8 or weights.get("type") != "float":
+        problems.append("8-bit float weights")
+    if weights.get("strategy") != "channel" or weights.get("group_size") or weights.get("block_structure"):
+        problems.append("one scale per output channel (strategy channel)")
+    if not weights.get("symmetric", False):
+        problems.append("symmetric weights")
+    if weights.get("dynamic", False):
+        problems.append("static weight scales")
+    return problems
+
+
+def unsupported_quant_reason(method, fmt=None) -> str:
+    """The reason to refuse a quantization method (and its format) that seventy does not read, with the formats that
+    it reads."""
+    return (f"quantization {method}{f' ({fmt})' if fmt else ''} is not supported: seventy reads BF16 and FP16 "
+            f"weights, ModelOpt NVFP4, FP8 and MXFP8, compressed-tensors NVFP4 (nvfp4-pack-quantized, or "
+            f"mixed-precision of NVFP4 and FP8 per channel), block-scaled FP8 and GGUF files")
+
+
+def packed_integer_reason(names) -> str | None:
+    """The reason to refuse a checkpoint whose tensor names (of its safetensors index) hold packed integer weights
+    (PACKED_INTEGER_TENSORS), whatever its configuration says; None when they hold none."""
+    for name in names:
+        last = name.rsplit(".", 1)[-1]
+        if last in PACKED_INTEGER_TENSORS or last.endswith(("_qweight", "_qzeros")):
+            return (f"the weights are packed integers (GPTQ, AWQ, AutoRound or compressed-tensors INT; for example "
+                    f"{name}): seventy does not read them; a GGUF file of the same model and size runs")
+    return None
+
+
+def folder_packed_integer_reason(path: str | Path) -> str | None:
+    """packed_integer_reason of the safetensors index of a checkpoint folder (memory.INDEX_FILES); None for a folder
+    without an index. An index that cannot be read is a reason too (with the file and the error)."""
+    from .memory import INDEX_FILES
+
+    index = next((Path(path) / n for n in INDEX_FILES if (Path(path) / n).is_file()), None)
+    if index is None:
+        return None
+    st = index.stat()
+    return _index_packed_integer_reason(str(index), st.st_size, st.st_mtime_ns)
+
+
+@functools.lru_cache(maxsize=256)
+def _index_packed_integer_reason(index: str, size: int, mtime: int) -> str | None:
+    """packed_integer_reason of a safetensors index; read once per version of the file (path, size and time of
+    change)."""
+    try:
+        names = json.loads(Path(index).read_text())["weight_map"]
+        return packed_integer_reason(names)
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        return f"the safetensors index {index} cannot be read ({type(e).__name__}: {e})"
 
 
 def _parse_modelopt(raw: dict, reasons: list[str]) -> QuantConfig:
@@ -834,7 +979,9 @@ def has_mtp(path: str | Path) -> bool:
     mtp.layers.0; NemoChonk: mtp_layers.0). A family that keeps its MTP drafter in files of its own decides first
     (Family.folder_has_mtp). Else from the tensor names of its index file (model.safetensors.index.json or another
     *.safetensors.index.json), else of the headers of its safetensors files. A GGUF folder: whether a GGUF file in
-    it holds llama.cpp's nextn layer (ARCH.nextn_predict_layers)."""
+    it holds llama.cpp's nextn layer (ARCH.nextn_predict_layers), else Family.folder_has_mtp (an Inkling 2 DSpark
+    GGUF file beside the model). A file that cannot be read raises ValueError with the file and the reason (it is
+    not taken as a folder without an MTP layer)."""
     p = Path(path)
     if is_gguf_folder(p):
         from .gguf import folder_files, header
@@ -842,11 +989,15 @@ def has_mtp(path: str | Path) -> bool:
         for f in folder_files(p):
             try:
                 m = header(f).metadata
-                if int(m.get(f"{m.get('general.architecture')}.nextn_predict_layers", 0) or 0) > 0:
-                    return True
-            except (OSError, ValueError):
-                continue
-        return False
+            except (OSError, ValueError) as e:
+                raise ValueError(f"the GGUF file {f} cannot be read: {e}") from None
+            if int(m.get(f"{m.get('general.architecture')}.nextn_predict_layers", 0) or 0) > 0:
+                return True
+        from . import families
+
+        raw = families.folder_config(p) if (p / "config.json").is_file() else None
+        family = families.for_raw(raw) if raw is not None else None
+        return bool(family is not None and family.folder_has_mtp(p))
     from . import families
 
     raw = families.folder_config(p) if p.is_dir() else None
@@ -866,8 +1017,8 @@ def has_mtp(path: str | Path) -> bool:
         for file in [single] if single.is_file() else sorted(p.glob("*.safetensors")):
             with open(file, "rb") as f:
                 names.update(json.loads(f.read(int.from_bytes(f.read(8), "little"))))
-    except (OSError, ValueError, KeyError, TypeError):
-        return False
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise ValueError(f"the tensor names of {p} cannot be read ({type(e).__name__}: {e})") from None
     return names_have_mtp(names)
 
 

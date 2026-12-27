@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "seventy"
-version = "2.0.1"
+version = "2.1.0"
 description = "Inference engine for Qwen, Mistral 5 Nano, Inkling 2 and MiniCPM5 models on NVIDIA V100 (sm_70) GPUs"
 readme = "README.md"
 license = "Apache-2.0"
@@ -25,11 +25,13 @@ dependencies = [
     "opencv-python-headless==5.1.0.95",
     "nvidia-ml-py==13.615.71",
     "pyzmq==27.3.0",
+    "llguidance==1.11.0",
 ]
 
 [project.optional-dependencies]
 test = ["pytest>=8.3"]
-reference = ["transformers==5.24.0", "compressed-tensors==0.20.1", "torchvision==0.25.0"]
+reference = ["transformers==5.25.0", "compressed-tensors==0.20.1", "torchvision==0.25.0",
+             "mistral_common==2.0.0rc1"]
 
 [project.scripts]
 seventy = "seventy.__main__:main"
@@ -39,7 +41,7 @@ wheel.py-api = "py3"
 wheel.packages = ["seventy"]
 cmake.build-type = "Release"
 build-dir = "build/{wheel_tag}"
-sdist.include = ["csrc", "CMakeLists.txt"]
+sdist.include = ["csrc", "cmake", "CMakeLists.txt"]
 
 [[tool.scikit-build.overrides]]
 if.platform-system = "^linux$"
@@ -57,6 +59,7 @@ explicit = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+faulthandler_timeout = 900
 markers = [
     "gpu: needs a CUDA GPU and the kernel library; uses little GPU memory",
     "model: needs the model checkpoint on disk",

@@ -31,11 +31,14 @@
 
 <div id="page-dashboard" class="page" hidden>
   <div id="banner" class="msg info banner" hidden></div>
+  <div id="problems" class="msg bad banner stack tight" role="status" hidden></div>
+  <div id="dash-error" class="msg bad banner" role="status" hidden></div>
   <section id="starting" class="section" hidden>
     <div class="section-head"><h2>Starting the engine</h2></div>
     <div class="section-body"><ol id="stages" class="stages"></ol><pre id="start-log" class="log start-log"></pre>
       <div class="row"><button id="btn-cancel" class="btn danger" type="button">Cancel</button></div></div>
   </section>
+  <div id="fallbacks" class="msg warn banner stack tight" role="status" hidden></div>
   <div class="toolbar" role="group" aria-label="Dashboard options">
     <span class="muted">Range</span>
     <div id="ranges" class="seg small" role="group" aria-label="Range"></div>
@@ -68,20 +71,28 @@
 </div>
 
 <div id="page-settings" class="page" hidden>
-  <div class="stack">
+  <div class="settings-grid">
     <section class="section">
       <div class="section-head"><h2>Settings</h2></div>
       <div class="section-body stack tight">
         <div class="fields">
           <label class="field"><span class="field-label">Instance name</span><input id="s-name" type="text"></label>
-          <label class="field"><span class="field-label">Hugging Face endpoint (empty = huggingface.co or HF_ENDPOINT)</span><input id="s-endpoint" type="text" placeholder="https://huggingface.co"></label>
-          <label class="field check-row"><span class="row"><button id="s-autostart" class="switch" type="button" role="switch" aria-checked="false" aria-label="Start the last good engine when the panel starts"><span class="knob"></span></button>Start the last good engine when the panel starts</span></label>
-          <label class="field check-row"><span class="row"><button id="s-restart" class="switch" type="button" role="switch" aria-checked="false" aria-label="Restart the engine after a crash (3 times in 10 minutes at most)"><span class="knob"></span></button>Restart the engine after a crash (3 times in 10 minutes at most)</span></label>
+          <div class="field"><span class="field-label" id="s-source-label">Download source <button type="button" class="tip" data-tip="source" aria-label="About Download source" aria-expanded="false">?</button></span><div id="s-source"></div>
+            <label class="field" id="s-endpoint-field"><span class="field-label">Mirror address</span><input id="s-endpoint" type="text" spellcheck="false" autocomplete="off" placeholder="http://host:port" disabled></label></div>
+          <div class="field" role="group" aria-labelledby="s-auto-label"><span class="field-label" id="s-auto-label">Automatic starts <button type="button" class="tip" data-tip="autostarts" aria-label="About Automatic starts" aria-expanded="false">?</button></span>
+            <div class="check-rows">
+              <label class="row"><button id="s-autostart" class="switch" type="button" role="switch" aria-checked="false" aria-label="Start when the panel starts"><span class="knob"></span></button>Start when the panel starts</label>
+              <label class="row"><button id="s-restart" class="switch" type="button" role="switch" aria-checked="false" aria-label="Restart after a crash"><span class="knob"></span></button>Restart after a crash</label>
+            </div></div>
+          <div class="field" id="s-headers-field"><span class="field-label" id="s-headers-label">Read model headers on check <button type="button" class="tip" data-tip="checkheaders" aria-label="About Read model headers on check" aria-expanded="false">?</button></span>
+            <div class="check-rows"><label class="row"><button id="s-headers" class="switch" type="button" role="switch" aria-checked="true" aria-labelledby="s-headers-label"><span class="knob"></span></button></label></div></div>
+          <div class="field"><span class="field-label" id="s-refresh-label">Refresh recommended model headers <button type="button" class="tip" data-tip="refreshrec" aria-label="About Refresh recommended model headers" aria-expanded="false">?</button></span>
+            <div class="row"><button id="btn-refresh" class="btn" type="button">Refresh</button><span id="s-refresh" class="small muted" role="status"></span></div></div>
+          <div class="field"><span class="field-label" id="s-gpusize-label">GPU size <button type="button" class="tip" data-tip="gpusize" aria-label="About GPU size" aria-expanded="false">?</button></span><div id="s-gpusize"></div></div>
         </div>
         <div class="row"><button id="btn-save" class="btn primary" type="button">Save</button><span id="s-saved" class="muted" role="status"></span></div>
       </div>
     </section>
-    <section class="section"><div class="section-head"><h2>About</h2></div><div class="section-body"><div id="about" class="field-note"></div></div></section>
     <section class="section"><div class="section-head"><h2>This machine</h2></div><div class="section-body" id="machine"></div></section>
   </div>
 </div>

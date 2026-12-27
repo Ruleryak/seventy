@@ -1,6 +1,8 @@
 """Splits the model's output text into reasoning, content and tool calls, as it streams.
 
-Reasoning: with thinking on, the prompt ends with "<think>\\n", so everything until "</think>" is reasoning.
+Reasoning: with thinking on, the prompt ends with "<think>\\n", so everything until "</think>" is reasoning. A reply
+that itself starts with "<think>" (the templates of MiniCPM5-2B and -1B leave it to the model when the request does
+not set enable_thinking) is reasoning until "</think>" too.
 Tool calls (the format in the model's chat template):
 
     <tool_call>
@@ -22,6 +24,7 @@ import re
 import uuid
 from dataclasses import dataclass, field
 
+THINK_START = "<think>"
 THINK_END = "</think>"
 CALL_START = "<tool_call>"
 CALL_END = "</tool_call>"
@@ -31,9 +34,13 @@ _PARAM = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", re.S)
 
 @dataclass
 class ToolCall:
+    """A tool call of a reply. error: why the call is not valid (arguments that are not JSON, a value that is not of
+    its schema's type), "" when it is; the server sends it to the client with the call."""
+
     name: str
     arguments: str
     id: str = field(default_factory=lambda: f"call_{uuid.uuid4().hex[:24]}")
+    error: str = ""
 
 
 @dataclass
@@ -52,14 +59,24 @@ def _schemas(tools: list[dict] | None) -> dict[str, dict]:
     return out
 
 
-def _convert(value: str, schema: dict | None):
+def convert(value: str, schema: dict | None) -> tuple[object, str]:
+    """(a parameter's text as the type of its schema, "" or why it is not of that type). A string parameter stays
+    text; another is parsed as JSON; a parameter without a known type is JSON when it parses, else text. Text that
+    a typed, non-string parameter cannot parse stays text, and the reason names the type."""
     kind = (schema or {}).get("type")
-    if kind == "string" or (isinstance(kind, list) and "string" in kind and len(kind) == 1):
-        return value
+    kinds = set(kind) if isinstance(kind, list) else {kind} if kind else set()
+    if "string" in kinds and len(kinds) == 1:
+        return value, ""
     try:
-        return json.loads(value)
+        return json.loads(value), ""
     except (json.JSONDecodeError, ValueError):
-        return value
+        if not kinds or "string" in kinds:
+            return value, ""
+        return value, f"{value!r} is not JSON of type {'/'.join(sorted(kinds))}"
+
+
+def _convert(value: str, schema: dict | None):
+    return convert(value, schema)[0]
 
 
 def parse_tool_call(block: str, schemas: dict[str, dict]) -> ToolCall | None:
@@ -68,8 +85,12 @@ def parse_tool_call(block: str, schemas: dict[str, dict]) -> ToolCall | None:
         return None
     name = m.group(1).strip()
     props = schemas.get(name, {})
-    args = {p.strip(): _convert(v, props.get(p.strip())) for p, v in _PARAM.findall(m.group(2))}
-    return ToolCall(name=name, arguments=json.dumps(args, ensure_ascii=False))
+    args, problems = {}, []
+    for p, v in _PARAM.findall(m.group(2)):
+        args[p.strip()], problem = convert(v, props.get(p.strip()))
+        if problem:
+            problems.append(f"parameter {p.strip()}: {problem}")
+    return ToolCall(name=name, arguments=json.dumps(args, ensure_ascii=False), error="; ".join(problems))
 
 
 class OutputParser:
@@ -87,6 +108,8 @@ class OutputParser:
         self.in_call = False
         self.strip_newlines = False
         self.calls: list[ToolCall] = []
+        self.at_start = not reasoning
+        self.reasoning_lead = False
 
     def _hold(self, text: str, marker: str) -> int:
         """Length of the end of `text` that could be the start of `marker` (held back until it is known)."""
@@ -107,7 +130,21 @@ class OutputParser:
         self.buffer += text
         d = Delta()
         while self.buffer:
+            if self.at_start:
+                head = self.buffer.lstrip()
+                if head.startswith(THINK_START):
+                    self.buffer = head[len(THINK_START) :]
+                    self.in_reasoning = self.reasoning_lead = True
+                elif THINK_START.startswith(head) and not final:
+                    break
+                self.at_start = False
+                continue
             if self.in_reasoning:
+                if self.reasoning_lead:
+                    self.buffer = self.buffer.lstrip("\n")
+                    if not self.buffer:
+                        break
+                    self.reasoning_lead = False
                 i = self.buffer.find(THINK_END)
                 if i >= 0:
                     d.reasoning += self.buffer[:i]
