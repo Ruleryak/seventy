@@ -117,6 +117,10 @@ CUDACXX=/usr/local/cuda-12.9/bin/nvcc uv build --wheel
      --out bench/results/2.1.0-27b.json
    ```
 
+   A timed run counts only when the server's prefix-cache counters show that every prompt came from the prefix cache
+   on the GPUs. The sweep runs such a run again one time, then stops with an error. `bench/report.py` refuses a
+   results file with such a run.
+
 2. Make the charts and the README speed block. Do one or more of these:
 
    ```
