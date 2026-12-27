@@ -27,6 +27,7 @@ class OldHostTier:
         self.entries: list[CacheEntry] = []
         self.spills: list[tuple] = []
         self.busy: set[int] = set()
+        self.epoch, self.held, self.released = 0, {}, []
         self.stored = 0
         self.hits = 0
         self.hit_tokens = 0
@@ -72,10 +73,15 @@ class OldHostTier:
         self.entries = []
 
     def take_spills(self) -> list[tuple]:
-        """The spill copies since the last call; the entries fetched meanwhile can be evicted again."""
-        out = self.spills
-        self.spills = []
+        """The spill copies since the last call, with the waits and the end of HostTier.take_spills."""
+        out = [("spill_wait", e, None) for e in self.released if e != self.epoch] + self.spills
+        if self.spills:
+            out.append(("spill_end", self.epoch, None))
+        if self.epoch in self.released:
+            out.append(("spill_wait", self.epoch, None))
+        self.spills, self.released = [], []
         self.busy.clear()
+        self.epoch += 1
         return out
 
 
@@ -191,14 +197,31 @@ class OldPrefixCache:
                       and len(e.tokens) > len(b.tokens) and len(e.blocks) >= len(b.blocks) - 1
                       and e.blocks[len(b.blocks) - 2] == b.blocks[-2] for b in self.entries)
         self.entries.remove(e)
-        if self.host is not None and not e.spare and (e.owner is not None or not covered):
-            self.host.store(e)
-        self.blocks.give(e.blocks)
-        self.slots.give(e.slot)
+        if self.host is not None and not e.spare and (e.owner is not None or not covered) and self.host.store(e):
+            held = self.host.held.setdefault(self.host.epoch, ([], []))
+            held[0].extend(e.blocks)
+            held[1].append(e.slot)
+        else:
+            self.blocks.give(e.blocks)
+            self.slots.give(e.slot)
+        return True
+
+    def release(self) -> bool:
+        """Give back the GPU blocks and slots of the oldest pass's spills (PrefixCache.release)."""
+        if self.host is None or not self.host.held:
+            return False
+        epoch = min(self.host.held)
+        blocks, slots = self.host.held.pop(epoch)
+        self.blocks.give(blocks)
+        for slot in slots:
+            self.slots.give(slot)
+        self.host.released.append(epoch)
         return True
 
     def clear(self) -> None:
         while self.evict():
+            pass
+        while self.release():
             pass
 
 
@@ -499,7 +522,7 @@ def _admit(cache, key: list[int], answer: list[int]) -> int:
         last = i == len(lists) - 1
         if last or cache.find(tokens) is None:
             slot = cache.slots.take()
-            while slot is None and cache.entries and cache.evict():
+            while slot is None and (cache.release() or cache.entries and cache.evict()):
                 slot = cache.slots.take()
             cache.add(tokens, cache.blocks.take(1), slot, snapshot=not last, branch=i == 0 and len(points) == 2)
     if cache.host is not None:

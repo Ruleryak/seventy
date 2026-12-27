@@ -34,6 +34,9 @@ slot filled from the host and computes only the rest. The host tier evicts spare
 recently used. An entry that another GPU entry covers (PrefixCache.covered: it holds the entry's KV blocks up to at
 most SNAPSHOT_MIN tokens before its end) is dropped instead: a host copy is a copy of all of its blocks before the next
 step, and it would save at most SNAPSHOT_MIN tokens of prefill, the same limit under which no branch snapshot is made.
+A spill does not hold back the steps: the copies of a pass run on a side stream (ModelCache.apply, "spill_end"), and
+the GPU blocks and slot of the entry stay held (HostTier.held) until a pass needs them (PrefixCache.release); only
+then does the plan make the step wait for that copy ("spill_wait"), as it does before it fetches from the host.
 
 Eviction takes spare entries first, then the least recently used. An entry is spare when a newer entry extends it (a
 conversation's earlier turn; a snapshot only when a newer snapshot extends it: a final entry never supersedes the
@@ -583,6 +586,13 @@ class HostTier(_IndexedList):
         self.block_size = block_size
         self.spills: list[tuple] = []
         self.busy: set[int] = set()
+        self.epoch = 0
+        """The number of the spills of the current pass (take_spills ends it)."""
+        self.held: dict[int, tuple[list[int], list[int]]] = {}
+        """GPU blocks and slots of entries that moved here, by the pass whose spills copy them: they go back to the
+        GPU allocators only when a pass needs them (PrefixCache.release)."""
+        self.released: list[int] = []
+        """The passes whose held blocks and slots the current pass gave back: the step waits for their copies."""
         self.stored = 0
         self.hits = 0
         self.hit_tokens = 0
@@ -632,11 +642,25 @@ class HostTier(_IndexedList):
             self.slots.give(e.host_slot)
         self.entries = []
 
+    def hold(self, blocks: list[int], slot: int) -> None:
+        """Keep the GPU blocks and slot of an entry that moved here in the current pass until its copy is done."""
+        held = self.held.setdefault(self.epoch, ([], []))
+        held[0].extend(blocks)
+        held[1].append(slot)
+
     def take_spills(self) -> list[tuple]:
-        """The spill copies since the last call; the entries fetched meanwhile can be evicted again."""
-        out = self.spills
-        self.spills = []
+        """The copies that start a plan: a wait for the spills of each earlier pass whose held blocks this pass gave
+        back ("spill_wait"), the spill copies of this pass and their end ("spill_end": the copies so far run on a
+        side stream), and a wait for them when this pass gave their blocks back too. The entries fetched meanwhile
+        can be evicted again."""
+        out = [("spill_wait", e, None) for e in self.released if e != self.epoch] + self.spills
+        if self.spills:
+            out.append(("spill_end", self.epoch, None))
+        if self.epoch in self.released:
+            out.append(("spill_wait", self.epoch, None))
+        self.spills, self.released = [], []
         self.busy.clear()
+        self.epoch += 1
         return out
 
 
@@ -942,14 +966,31 @@ class PrefixCache(_IndexedList):
         if self._index is not None:
             self.index.remove(e)
         self._entries.remove(e)
-        if keep:
-            self.host.store(e)
-        self.blocks.give(e.blocks)
-        self.slots.give(e.slot)
+        if keep and self.host.store(e):
+            self.host.hold(e.blocks, e.slot)
+        else:
+            self.blocks.give(e.blocks)
+            self.slots.give(e.slot)
+        return True
+
+    def release(self) -> bool:
+        """Give the GPU blocks and slots of the oldest pass's spills back to the allocators (HostTier.held); the plan
+        then waits for those copies before the step. False when nothing is held."""
+        host = self.host
+        if host is None or not host.held:
+            return False
+        epoch = min(host.held)
+        blocks, slots = host.held.pop(epoch)
+        self.blocks.give(blocks)
+        for slot in slots:
+            self.slots.give(slot)
+        host.released.append(epoch)
         return True
 
     def clear(self) -> None:
         while self.evict():
+            pass
+        while self.release():
             pass
 
 
@@ -1077,13 +1118,13 @@ class Scheduler:
 
     def _take_blocks(self, n: int) -> list[int] | None:
         got = self.blocks.take(n)
-        while got is None and self.cache.evict():
+        while got is None and (self.cache.release() or self.cache.evict()):
             got = self.blocks.take(n)
         return got
 
     def _take_slot(self) -> int | None:
         slot = self.slots.take()
-        while slot is None and self.cache.evict():
+        while slot is None and (self.cache.release() or self.cache.evict()):
             slot = self.slots.take()
         return slot
 
@@ -1334,7 +1375,7 @@ class Scheduler:
         if not self.cache.room():
             return
         slot = self.slots.take()
-        while slot is None and self.cache.entries and self.cache.evict():
+        while slot is None and (self.cache.release() or self.cache.entries and self.cache.evict()):
             slot = self.slots.take()
         if slot is None:
             return

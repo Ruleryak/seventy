@@ -33,6 +33,9 @@ from ..split import kv_groups
 
 HOST_COPY_BYTES = 64 << 20
 """Most bytes of KV blocks one gather or scatter on the GPU moves for a host copy (the size of its staging tensor)."""
+SPILL_STAGE_BYTES = 8 << 20
+"""The staging buffer of the spills on the side stream (ModelCache._spill): made once, at the first spill, and used
+again for every gather (a buffer of the side stream's own pool, which the other streams cannot use)."""
 
 __all__ = ["IDX_RING", "HOST_COPY_BYTES", "KVGroup", "StateGroup", "ModelCache"]
 
@@ -188,6 +191,9 @@ class ModelCache:
         self.slot_peers: list = []
         self.host_block_data: list[torch.Tensor] = []
         self.host_slot_data: list[torch.Tensor] = []
+        self._side: torch.cuda.Stream | None = None
+        self._spilling: dict[int, torch.cuda.Event] = {}
+        self._stage: torch.Tensor | None = None
         family.bind_cache(self)
 
     def penalties(self, vocab_span: tuple[int, int]):
@@ -293,7 +299,80 @@ class ModelCache:
     def apply(self, copies: list[tuple]) -> None:
         """Make the copies of a plan, in order: ("slot" | "block", src, dst) on the GPU; ("spill", GPU blocks, host
         blocks), ("fetch", host blocks, GPU blocks), ("spill_slot", slot, host slot) and ("fetch_slot", host slot,
-        slot) between the GPU and the host tier."""
+        slot) between the GPU and the host tier. ("spill_end", pass, None) runs the spills before it on a side stream
+        (after the work queued so far) and keeps an event for the pass; ("spill_wait", pass, None) makes the current
+        stream wait for that event (the GPU waits, not the host). A fetch waits for every spill still kept, because a
+        spill can write the host blocks it reads."""
+        spills: list[tuple] = []
+        for kind, src, dst in copies:
+            if kind in ("spill", "spill_slot"):
+                spills.append((kind, src, dst))
+                continue
+            if spills and kind != "spill_end":
+                self._copy(spills)
+                spills = []
+            if kind == "spill_end":
+                self._spill(spills, src)
+                spills = []
+            elif kind == "spill_wait":
+                event = self._spilling.pop(src, None)
+                if event is not None:
+                    torch.cuda.current_stream(self.device).wait_event(event)
+            else:
+                if kind in ("fetch", "fetch_slot"):
+                    for event in self._spilling.values():
+                        torch.cuda.current_stream(self.device).wait_event(event)
+                self._copy([(kind, src, dst)])
+        self._copy(spills)
+
+    def _spill(self, spills: list[tuple], key: int) -> None:
+        """The spill copies of a pass on the side stream (on the current stream without CUDA), with an event. The
+        index tensors are made on the current stream first (a copy from pageable memory on the side stream would
+        wait in the host for the copies queued there); the gathers go through one staging buffer of
+        SPILL_STAGE_BYTES, so the side stream's pool holds no more than that."""
+        if self.device.type != "cuda":
+            self._copy(spills)
+            return
+        main = torch.cuda.current_stream(self.device)
+        if self._side is None:
+            self._side = torch.cuda.Stream(self.device)
+        jobs = []
+        for kind, src, dst in spills:
+            idx = torch.tensor(src, dtype=torch.long, device=self.device) if kind == "spill" else None
+            if idx is not None:
+                idx.record_stream(self._side)
+            jobs.append((kind, src, dst, idx))
+        self._side.wait_stream(main)
+        with torch.cuda.stream(self._side):
+            if self._stage is None:
+                self._stage = torch.empty(SPILL_STAGE_BYTES, dtype=torch.uint8, device=self.device)
+            for kind, src, dst, idx in jobs:
+                if kind == "spill":
+                    self._spill_staged(idx, src, dst)
+                else:
+                    self.spill_slot(src, dst)
+        event = torch.cuda.Event()
+        event.record(self._side)
+        self._spilling[key] = event
+
+    def _spill_staged(self, idx: torch.Tensor, gpu: list[int], host: list[int]) -> None:
+        """spill_blocks through the staging buffer, in parts of at most SPILL_STAGE_BYTES of one tensor."""
+        for (t, d), h in zip(self.block_tensors(), self.host_block_data):
+            shape = tuple(t.select(d, 0).shape)
+            per = max(1, SPILL_STAGE_BYTES // max(1, t.select(d, 0).numel() * t.element_size()))
+            for a in range(0, len(gpu), per):
+                b = min(len(gpu), a + per)
+                part = (b - a,) + shape
+                n = (b - a) * t.select(d, 0).numel() * t.element_size()
+                if d == 0 and n <= SPILL_STAGE_BYTES:
+                    staged = self._stage[:n].view(t.dtype).view(part)
+                    torch.index_select(t, 0, idx[a:b], out=staged)
+                else:
+                    staged = t.index_select(d, idx[a:b]).movedim(d, 0).contiguous()
+                for i, j in self._runs(gpu[a:b], host[a:b]):
+                    h[host[a + i] : host[a + i] + j - i].copy_(staged[i:j], non_blocking=True)
+
+    def _copy(self, copies: list[tuple]) -> None:
         for kind, src, dst in copies:
             if kind == "slot":
                 self.copy_slot(src, dst)

@@ -13,13 +13,38 @@ BS = 16
 
 class TokenCache:
     """KV blocks as lists of the tokens their rows hold, state slots as the tokens they have seen (a step from
-    token 0 starts from an empty state, as the model's does)."""
+    token 0 starts from an empty state, as the model's does). The GPU blocks and slots of the spills before a
+    "spill_end" are in flight until their "spill_wait" (or a fetch, which waits for every spill): a copy or a step
+    that writes one of them before that fails (the side stream may still read it)."""
 
     def __init__(self):
         self.blocks, self.slots, self.host_blocks, self.host_slots = {}, {}, {}, {}
+        self.flight, self.pending = {}, set()
+
+    def write(self, block=None, slot=None):
+        busy = set().union(*self.flight.values()) if self.flight else set()
+        assert block is None or ("b", block) not in busy, f"block {block} written during its spill"
+        assert slot is None or ("s", slot) not in busy, f"slot {slot} written during its spill"
 
     def apply(self, copies):
         for kind, src, dst in copies:
+            if kind == "spill_end":
+                self.flight[src], self.pending = self.pending, set()
+                continue
+            if kind == "spill_wait":
+                self.flight.pop(src, None)
+                continue
+            if kind in ("fetch", "fetch_slot"):
+                self.flight.clear()
+            if kind in ("block", "fetch"):
+                for g in ([dst] if kind == "block" else dst):
+                    self.write(block=g)
+            if kind in ("slot", "fetch_slot"):
+                self.write(slot=dst)
+            if kind == "spill":
+                self.pending.update(("b", g) for g in src)
+            if kind == "spill_slot":
+                self.pending.add(("s", src))
             if kind == "block":
                 self.blocks[dst] = list(self.blocks[src])
             elif kind == "slot":
@@ -41,7 +66,9 @@ class TokenCache:
         for i in range(start):
             assert self.blocks[r.blocks[i // BS]][i % BS] == tokens[i], (r.id, i)
         for i in range(start, start + count):
+            self.write(block=r.blocks[i // BS])
             self.blocks.setdefault(r.blocks[i // BS], [None] * BS)[i % BS] = tokens[i]
+        self.write(slot=r.slot)
         self.slots[r.slot] = tuple(tokens[: start + count])
 
 
@@ -125,6 +152,36 @@ def test_a_full_host_tier_drops_its_oldest_entries():
     assert again.status is Status.FINISHED
 
 
+def test_a_spill_does_not_hold_back_the_step():
+    """An entry that moves to the host tier while no block is short (the cache keeps too many entries) is copied on
+    the side stream ("spill_end") and no step waits for that copy; its GPU blocks and slot stay held. The first pass
+    that needs them gives them back and waits for the copy ("spill_wait") before its step."""
+    s = Scheduler(num_blocks=420, block_size=BS, num_slots=12, max_model_len=8192, prefill_budget=4096,
+                  max_running=2, cache_entries=2, host_blocks=400, host_slots=6)
+    cache = TokenCache()
+    for i in range(3):
+        r = Request(f"p{i}", list(range(10_000 * (i + 1), 10_000 * (i + 1) + 1000)), SamplingParams(max_tokens=1))
+        s.add(r)
+        while r.status is not Status.FINISHED:
+            step(s, cache)
+    assert s.cache.host.spills and s.cache.host.held
+    held = list(s.cache.host.held.values())[0][0]
+    assert not set(held) & set(s.blocks.free)
+    small = Request("small", list(range(90_000, 90_100)), SamplingParams(max_tokens=2))
+    s.add(small)
+    plan = step(s, cache)
+    kinds = [c[0] for c in plan.copies]
+    assert "spill_end" in kinds and "spill_wait" not in kinds, kinds
+    while small.status is not Status.FINISHED:
+        step(s, cache)
+    big = Request("big", list(range(200_000, 200_000 + 16 * 400)), SamplingParams(max_tokens=1))
+    s.add(big)
+    before, waits = set(s.cache.host.held), set()
+    while big.status is not Status.FINISHED:
+        waits |= {c[1] for c in step(s, cache).copies if c[0] == "spill_wait"}
+    assert before and before <= waits
+
+
 def test_host_tier_size_splits_the_memory_over_ranks_slots_and_blocks(monkeypatch):
     from seventy import memory
 
@@ -141,12 +198,8 @@ def test_host_tier_size_splits_the_memory_over_ranks_slots_and_blocks(monkeypatc
     assert memory.host_tier(0.1, True, 1, 1 << 20, 64 << 20, 10**6) == (0, 0)
 
 
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
-@pytest.mark.parametrize("kv_group", [0, 32])
-def test_model_cache_moves_blocks_and_slots_to_the_host_and_back(device, kv_group):
-    """Spilled and fetched blocks and slots come back bit for bit, also with the BF16 group scales of int8g32."""
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("no GPU")
+def _cache(device: str, kv_group: int, num_blocks: int):
+    """A ModelCache of a small hybrid model (3 linear and 1 full attention layers), 3 slots."""
     from seventy.config import parse_config
     from seventy.engine.cache import ModelCache
 
@@ -159,14 +212,25 @@ def test_model_cache_moves_blocks_and_slots_to_the_host_and_back(device, kv_grou
                              "mrope_section": [11, 11, 10], "mrope_interleaved": True},
          "vocab_size": 1000, "dtype": "bfloat16", "tie_word_embeddings": False}
     cfg = parse_config({"architectures": ["Qwen3_5ForCausalLM"], "text_config": t}).text
-    cache = ModelCache(cfg, num_blocks=12, block_size=BS, num_slots=3, dtype=torch.float16, device=device,
+    cache = ModelCache(cfg, num_blocks=num_blocks, block_size=BS, num_slots=3, dtype=torch.float16, device=device,
                        kv_dtype=torch.int8 if device == "cuda" or kv_group else torch.float16, kv_group=kv_group)
+    return cache
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+@pytest.mark.parametrize("kv_group", [0, 32])
+def test_model_cache_moves_blocks_and_slots_to_the_host_and_back(device, kv_group):
+    """Spilled and fetched blocks and slots come back bit for bit, also with the BF16 group scales of int8g32."""
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("no GPU")
+    cache = _cache(device, kv_group, 12)
     g = torch.Generator(device="cpu").manual_seed(3)
     for t, _ in cache.block_tensors() + cache.slot_tensors():
         t.copy_((torch.randn(t.shape, generator=g) * 50).to(t.dtype))
     before = [t.clone() for t, _ in cache.block_tensors() + cache.slot_tensors()]
     cache.allocate_host(6, 2)
-    cache.apply([("spill", [3, 7, 1], [4, 5, 0]), ("spill_slot", 2, 1)])
+    cache.apply([("spill", [3, 7, 1], [4, 5, 0]), ("spill_slot", 2, 1), ("spill_end", 0, None),
+                 ("spill_wait", 0, None)])
     for t, _ in cache.block_tensors() + cache.slot_tensors():
         t.zero_()
     cache.apply([("fetch", [4, 5, 0], [3, 7, 1]), ("fetch_slot", 1, 2)])
@@ -223,3 +287,25 @@ def test_engine_second_turn_from_the_host_matches_the_gpu_hit(model_path):
         assert from_host[0] == on_gpu[0] and from_host[1] == on_gpu[1]
     finally:
         eng.close()
+
+
+@pytest.mark.gpu
+def test_a_spill_runs_beside_the_step_on_the_gpu():
+    """The spills before "spill_end" run on a side stream (512 MiB of blocks): work queued on the current stream after
+    them is done while the copy still runs, and after "spill_wait" the host holds the blocks bit for bit."""
+    if not torch.cuda.is_available():
+        pytest.skip("no GPU")
+    n = 32768
+    cache = _cache("cuda", 0, n)
+    for t, _ in cache.block_tensors():
+        t.random_(-100, 100)
+    cache.allocate_host(n, 1)
+    cache.apply([("spill", list(range(n)), list(range(n))), ("spill_end", 0, None)])
+    done = torch.cuda.Event()
+    done.record(torch.cuda.current_stream())
+    done.synchronize()
+    assert not cache._spilling[0].query()
+    cache.apply([("spill_wait", 0, None)])
+    torch.cuda.synchronize()
+    for (t, d), h in zip(cache.block_tensors(), cache.host_block_data):
+        assert torch.equal(t.movedim(d, 0).cpu(), h)
