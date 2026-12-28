@@ -79,7 +79,7 @@ def test_prefix_cache_reuses_finished_sequence():
     a = Request("a", list(range(40)), SamplingParams(max_tokens=3))
     s.add(a)
     finish_all(s)
-    assert len(s.cache.entries) == 1 and s.cache.entries[0].tokens == tuple(a.tokens[: a.computed])
+    assert len(s.cache.entries) == 1 and s.cache.entries[0].tokens == a.tokens[: a.computed]
     turn2 = a.tokens + [900, 901, 902]
     b = Request("b", turn2, SamplingParams(max_tokens=2))
     s.add(b)
@@ -156,9 +156,9 @@ def test_request_image_rows_rope_and_cache_key():
     assert r.rope(10, 2) == info.delta
     tail = r.rope(9, 2)
     assert tail[0] == [int(info.positions[0, 9]), 10 + info.delta] and tail[0] == tail[1] == tail[2]
-    assert r.key_tokens[:2] == (1, 2) and r.key_tokens[2] < 0 and r.key_tokens[-2:] == (7, 8)
+    assert r.key_tokens[:2] == [1, 2] and r.key_tokens[2] < 0 and r.key_tokens[-2:] == [7, 8]
     plain = Request("p", [1, 2, 3], SamplingParams())
-    assert plain.rope(0, 3) == 0 and plain.image_rows(0, 3) == [] and plain.key_tokens == (1, 2, 3)
+    assert plain.rope(0, 3) == 0 and plain.image_rows(0, 3) == [] and plain.key_tokens == [1, 2, 3]
 
 
 def run_to_end(s, r):
@@ -209,7 +209,7 @@ def test_eviction_keeps_the_newest_turn_of_each_conversation():
     run_step(s, s.schedule())
     assert nxt.computed > 600
     run_to_end(s, nxt)
-    old_x = [e for e in s.cache.entries if e.tokens == tuple(conv["x"])]
+    old_x = [e for e in s.cache.entries if e.tokens == conv["x"]]
     assert not old_x or old_x[0].superseded
     assert any(len(e.tokens) > len(conv["x"]) for e in s.cache.entries)
     free_blocks = len(s.blocks.free)
@@ -354,9 +354,8 @@ def test_a_new_conversation_after_a_shared_system_prompt_leaves_the_others_entri
     nxt = Request("a2", a.prompt + [9, 9, 9], SamplingParams(max_tokens=3))
     s.add(nxt)
     run_to_end(s, nxt)
-    head = tuple(a.prompt)
-    finals = [e for e in s.cache.entries if e.tokens[: len(head)] == head and len(e.tokens) > len(head)
-              and e.tokens[len(head)] != 9]
+    finals = [e for e in s.cache.entries if e.tokens[: len(a.prompt)] == a.prompt and len(e.tokens) > len(a.prompt)
+              and e.tokens[len(a.prompt)] != 9]
     assert finals and all(e.diverged for e in finals)
 
 
@@ -959,19 +958,3 @@ def test_a_key_range_is_the_start_of_the_key():
         r.output = [7, 8, 9]
         for n in (0, 1, 5, 39, 40, 41, 43, 50):
             assert r.key_range(n) == r.key_tokens[:n], (r.id, n)
-
-
-def test_cache_entries_keep_their_tokens_out_of_the_garbage_collector():
-    """A cache entry's tokens (the request's key, Request.key_tokens) are a tuple of ints, which Python's cyclic
-    garbage collector stops tracking after one collection, so a full collection does not walk them again. As lists,
-    the keys of the 12 checkpoints of a 1M-token prompt made each full collection 41 ms longer and the cold prefill of
-    Qwen4-35B-A3B on 4 GPUs 0.84 s longer."""
-    import gc
-
-    s = Scheduler(num_blocks=4000, block_size=16, num_slots=1 + 12 + 6, max_model_len=16384, prefill_budget=256,
-                  max_running=1, cache_entries=12, checkpoint_tokens=1024, checkpoint_slots=6)
-    _ask(s, "a", [1, 2, 3] + list(range(10_000, 16_000)))
-    gc.collect()
-    entries = s.cache.entries
-    assert sum(e.checkpoint for e in entries) == 5 and len(entries) == 7
-    assert all(isinstance(e.tokens, tuple) and not gc.is_tracked(e.tokens) for e in entries)

@@ -159,7 +159,7 @@ def same_greedy_tokens(got, want) -> None:
 
 def entry(eng, tokens: list[int]):
     """The newest GPU entry with these tokens."""
-    return [e for e in eng.scheduler.cache.entries if e.tokens == tuple(tokens)][-1]
+    return [e for e in eng.scheduler.cache.entries if e.tokens == tokens][-1]
 
 
 def state(eng, e, upto: int | None = None) -> dict[str, torch.Tensor]:
@@ -259,7 +259,7 @@ def test_a_resumed_request_equals_a_cold_one_in_the_same_steps(engine, through):
     else:
         run(engine, doc)
     cache = engine.scheduler.cache
-    hidden = [e for e in cache.entries if through == "snapshot" and e.tokens == tuple(doc)]
+    hidden = [e for e in cache.entries if through == "snapshot" and e.tokens == doc]
     cache.entries = [e for e in cache.entries if not any(e is h for h in hidden)]
     before = cache.hit_tokens
     try:
