@@ -1696,7 +1696,7 @@ NANO_PROBE_3 = _probe_data("probe_nano_3gpu.json")
 @pytest.mark.parametrize("repo, probe, settings, engine_tokens, reserve, weights, state", [
     (INKLING, INKLING_PROBE_1, {"gpus": [0]}, 211_936, 3_068_089_856, 23_785_383_936, 3_080_059_541),
     (NANO, NANO_PROBE_3, {"gpus": [0, 1, 2], "draft_model": "mtp"},
-     1_388_112, 2_192_363_008, 21_754_817_024, 326_933_541),
+     1_367_856, 2_192_363_008, 21_754_817_024, 445_818_465),
 ])
 def test_a_first_plan_does_not_promise_more_kv_cache_than_the_engine_had(repo, probe, settings, engine_tokens,
                                                                          reserve, weights, state, tmp_path):
@@ -1704,8 +1704,9 @@ def test_a_first_plan_does_not_promise_more_kv_cache_than_the_engine_had(repo, p
     the plan's range (the most and the least memory outside the weights of measured starts), and with the estimated
     reserve the plan gives no more than the engine; the slack is the probe estimate's error against the start's
     weights and state and two blocks. Starts of seventy 2.1.0 with the default settings (GET /info): Inkling 2 Mini
-    on one GPU without a drafter (with its probe of 2026-12-22), Mistral 5 Nano on 3 GPUs with its MTP layer (start and
-    probe of 2026-12-26). A probe of another seventy version does not count (Probes.get)."""
+    on one GPU without a drafter (with its probe of 2026-12-22), Mistral 5 Nano on 3 GPUs with its MTP layer (probe of
+    2026-12-26, start of 2026-12-28 with the checkpoint slots of long prompts). A probe of another seventy version does
+    not count (Probes.get)."""
     model = str(snapshot(repo))
     probes = planner.Probes(tmp_path)
     probes.path.write_text(json.dumps({planner.Probes.key(model, len(settings["gpus"])): probe}))
@@ -1740,36 +1741,36 @@ FIRST_PLAN_STARTS = [
     ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), (INKLING_DFLASH2, "SEVENTY_TEST_INKLING_DFLASH2"), 1, 0.0,
      91_760, 3_534_309_376, 24_956_321_792, 0, 3_128_309_702),
     ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), (INKLING_DFLASH2, "SEVENTY_TEST_INKLING_DFLASH2"), 2, 0.0,
-     1_629_696, 3_239_644_672, 13_224_565_760, 0, 2_584_948_403),
+     1_603_088, 3_239_644_672, 13_224_565_760, 0, 2_809_726_525),
     ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), (INKLING_DFLASH2, "SEVENTY_TEST_INKLING_DFLASH2"), 3, 0.0,
-     2_735_952, 3_218_673_152, 9_434_575_360, 0, 2_706_610_336),
+     2_682_880, 3_218_673_152, 9_434_575_360, 0, 3_044_936_628),
     ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), (INKLING_DFLASH2, "SEVENTY_TEST_INKLING_DFLASH2"), 4, 0.0,
-     4_778_048, 3_208_469_504, 7_358_681_600, 0, 1_876_322_085),
+     4_683_824, 3_208_469_504, 7_358_681_600, 0, 2_274_329_800),
     ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), None, 1, 0.0, 211_936, 3_068_089_856, 23_785_383_936, 0, 3_080_059_541),
-    ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), None, 2, 0.0, 1_824_928, 2_871_991_296, 12_528_861_696, 0, 2_555_103_628),
-    ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), None, 4, 0.0, 5_161_888, 2_973_948_928, 6_900_594_688, 0, 1_527_588_645),
-    ((NANO, "SEVENTY_TEST_NANO_MODEL"), "mtp", 4, 0.0, 2_375_216, 2_171_389_952, 16_009_279_488, 0, 245_194_917),
-    ((NANO, "SEVENTY_TEST_NANO_MODEL"), "mtp", 3, 0.0, 1_468_880, 2_192_363_008, 21_287_124_992, 0, 326_933_541),
+    ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), None, 2, 0.0, 1_780_240, 2_973_948_928, 12_528_861_696, 0, 2_828_864_731),
+    ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), None, 4, 0.0, 5_063_248, 2_973_948_928, 6_900_594_688, 0, 1_944_203_730),
+    ((NANO, "SEVENTY_TEST_NANO_MODEL"), "mtp", 4, 0.0, 2_360_016, 2_171_389_952, 16_009_279_488, 0, 334_356_705),
+    ((NANO, "SEVENTY_TEST_NANO_MODEL"), "mtp", 3, 0.0, 1_448_624, 2_192_363_008, 21_287_124_992, 0, 445_818_465),
     ((NANO, "SEVENTY_TEST_NANO_MODEL"), "mtp", 2, 0.25, 701_952, 2_196_557_312, 25_582_174_208, 0, 490_389_669),
-    ((NANO, "SEVENTY_TEST_NANO_MODEL"), None, 4, 0.0, 2_862_688, 2_154_621_440, 15_416_444_928, 0, 245_194_917),
+    ((NANO, "SEVENTY_TEST_NANO_MODEL"), None, 4, 0.0, 2_845_600, 2_154_621_440, 15_416_444_928, 0, 334_356_705),
     ((NANO, "SEVENTY_TEST_NANO_MODEL"), "mtp", 1, 0.8, 888_784, 2_257_574_400, 24_319_621_632, 0, 861_896_849),
     ((None, "SEVENTY_TEST_QWEN4_NVFP4"), (None, "SEVENTY_TEST_QWEN4_DFLASH2"), 1, 0.0,
      282_528, 2_338_331_136, 25_938_263_040, 0, 1_301_779_301),
     ((None, "SEVENTY_TEST_QWEN4_NVFP4"), (None, "SEVENTY_TEST_QWEN4_DFLASH2"), 2, 0.0,
-     2_547_056, 2_306_840_576, 13_549_000_704, 0, 1_269_709_749),
+     2_495_488, 2_306_861_056, 13_549_000_704, 0, 1_577_518_173),
     ((None, "SEVENTY_TEST_QWEN4_NVFP4"), (None, "SEVENTY_TEST_QWEN4_DFLASH2"), 4, 0.0,
-     6_580_752, 2_113_804_288, 7_457_156_608, 0, 728_256_309),
+     6_504_704, 2_113_824_768, 7_457_156_608, 0, 993_076_785),
     ((None, "SEVENTY_TEST_QWEN4_GGUF"), "mtp", 1, 0.0, 297_008, 2_587_421_184, 25_385_405_440, 0, 1_122_268_005),
-    ((None, "SEVENTY_TEST_QWEN4_GGUF"), "mtp", 2, 0.0, 2_451_424, 2_252_482_560, 13_001_596_928, 0, 1_095_613_365),
-    ((None, "SEVENTY_TEST_QWEN4_GGUF"), "mtp", 4, 0.0, 6_212_336, 2_099_292_160, 6_863_921_152, 0, 554_159_925),
+    ((None, "SEVENTY_TEST_QWEN4_GGUF"), "mtp", 2, 0.0, 2_406_512, 2_252_515_328, 13_001_596_928, 0, 1_394_417_010),
+    ((None, "SEVENTY_TEST_QWEN4_GGUF"), "mtp", 4, 0.0, 6_157_408, 2_099_324_928, 6_863_921_152, 0, 755_672_625),
     ((QWEN27, "SEVENTY_TEST_QWEN27_NVFP4"), (QWEN27_DFLASH2, "SEVENTY_TEST_QWEN27_DFLASH2"), 1, 0.0,
      103_344, 3_182_807_040, 23_199_041_536, 0, 3_356_758_613),
     ((QWEN27, "SEVENTY_TEST_QWEN27_NVFP4"), (QWEN27_DFLASH2, "SEVENTY_TEST_QWEN27_DFLASH2"), 2, 0.0,
-     958_800, 2_429_630_464, 11_773_122_560, 0, 2_665_661_319),
+     941_008, 2_429_630_464, 11_773_122_560, 0, 2_961_845_910),
     ((QWEN27, "SEVENTY_TEST_QWEN27_NVFP4"), (QWEN27_DFLASH2, "SEVENTY_TEST_QWEN27_DFLASH2"), 3, 0.0,
-     1_183_776, 2_250_779_648, 8_215_057_920, 0, 2_441_822_757),
+     1_161_792, 2_250_779_648, 8_215_057_920, 0, 2_811_795_902),
     ((QWEN27, "SEVENTY_TEST_QWEN27_NVFP4"), (QWEN27_DFLASH2, "SEVENTY_TEST_QWEN27_DFLASH2"), 4, 0.0,
-     2_744_112, 2_140_984_832, 6_058_456_576, 0, 1_629_015_333),
+     2_708_768, 2_140_984_832, 6_058_456_576, 0, 1_925_199_939),
 ]
 """Engine starts with the default settings on V100-SXM2 32 GB (NVML: 32 GiB, 274 MiB of it reserved): (model, drafter,
 GPUs, share of experts in host memory, KV tokens per GPU, the measured reserve, the weights and drafter on the first
@@ -1782,7 +1783,9 @@ settings and drafter, the KV cache in its default format): RadixArk's
 Qwen4-35B-A3B NVFP4 with its DFlash2 drafter and unsloth's UD-Q4_K_XL with the MTP layer in its model file on 1, 2 and
 4 GPUs, and Qwen3.8 27B QUASAR NVFP4 with incoai's DFlash2 drafter on 1 to 4 GPUs (before
 the count of its Gated DeltaNet and MLP layers, qwen.hybrid_layer_peak_bytes, the first plan gave 120,240 KV tokens on
-one GPU for the engine's 103,344: its reserve estimate was 0.82 GiB below the measured reserve).
+one GPU for the engine's 103,344: its reserve estimate was 0.82 GiB below the measured reserve). The rows whose engine
+keeps state slots for the checkpoints of long prompts (memory.checkpoint_slots: a KV cache past one request at the full
+context) are starts of 2026-12-28 with those slots and the same settings; the other rows keep no such slot.
 """
 FIRST_PLAN_MASTERS_STARTS = [
     ((NANO, "SEVENTY_TEST_NANO_MODEL"), "mtp", 1, 0.8, 672_864, 2_257_574_400, 25_582_918_144, 0, 713_293_944),
