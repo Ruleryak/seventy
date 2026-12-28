@@ -480,8 +480,11 @@ The planner and the engine use one memory model. Per GPU:
   its own adapters in. The pinned copies stay (the parts do not change): a move out copies and allocates nothing.
   The KV cache leaves out the budget's spare (`LoraRuntime.spare`: the budget less the adapters on the GPU), and
   `memory.HostMemory.lora` counts the copies in the host-memory rule of the engine and the panel.
-- Families: the engine applies adapters to the Qwen family (`lora.RUNTIME_FAMILIES`), where end-to-end runs match
-  an FP32 reference of the terms. The other families have name maps only.
+- Families: the engine applies adapters to the Qwen and Inkling 2 families (`lora.RUNTIME_FAMILIES`), where
+  end-to-end runs match an FP32 reference of the terms. The other families have name maps only.
+- Inkling 2: steps of up to 64 rows compute q, k and v in one launch over the fused weight
+  (`kernels.dense_gemm_seg`), so `Inkling2Attention.project` adds the terms of each side after that launch through
+  `LORA_HOOK`, as `Linear.__call__` does for one product.
 
 ## Correctness
 
