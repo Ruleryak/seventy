@@ -79,6 +79,12 @@ class EngineConfig:
     vision: bool = True
     max_image_pixels: int | None = None
     vision_precision: str = "fp16"
+    lora_modules: tuple[tuple[str, str], ...] | None = None
+    """LoRA adapters: None turns LoRA off (no LoRA launch anywhere); a tuple of (name, path) turns it on and loads
+    these adapters at the start (an empty tuple: on, without adapters)."""
+    lora_memory_gib: float | None = None
+    """GPU memory for LoRA adapters (None: the start adapters' size); the others wait in pinned host memory, and a
+    request waits while its adapters do not fit beside those of the running requests."""
 
 
 @dataclass
@@ -496,7 +502,9 @@ class Engine:
                                             expert_compute=getattr(config, "expert_compute", None),
                                             expert_disk=config.expert_disk,
                                             memory_limit=config.gpu_memory_limit, ngram_mode=ngram,
-                                            row_invariant=kernels.ROW_INVARIANT))
+                                            row_invariant=kernels.ROW_INVARIANT,
+                                            lora_modules=config.lora_modules,
+                                            lora_budget=self._lora_budget(config)))
                 p.start()
                 child.close()
                 self.workers.append(p)
@@ -541,6 +549,13 @@ class Engine:
                                  "change them.")
         torch.cuda.synchronize()
         drafter_bytes = torch.cuda.memory_allocated(self.device) - weights
+        self.lora = None
+        if config.lora_modules is not None:
+            from .. import lora_runtime
+
+            _stage("adapters", f"loading {len(config.lora_modules)} LoRA adapter(s)")
+            self.lora = lora_runtime.start(self.model, str(path), list(config.lora_modules),
+                                           self.model_config.text.hidden_size, self.device, self._lora_budget(config))
         upload.release()
         for conn, proc in zip(peers, self.workers):
             _expect(conn, "loaded", proc)
@@ -641,7 +656,8 @@ class Engine:
             self.cache.allocate_host(*host)
         for conn, proc in zip(self._peers, self.workers):
             _expect(conn, "ok", proc)
-        self.runner = ModelRunner(self.model, self.cache, self.device, self._peers, self.drafter)
+        self.runner = ModelRunner(self.model, self.cache, self.device, self._peers, self.drafter,
+                                  getattr(self, "lora", None))
         self._mtp_ready: dict[int, bool] = {}
         slots = start_streams(config.max_num_seqs)
         need = -(-config.max_model_len // config.block_size)
@@ -665,6 +681,8 @@ class Engine:
                                    cache_entries=entries, host_blocks=host[0], host_slots=host[1],
                                    single_prefill=kernels.ROW_INVARIANT, exact_reuse=kernels.ROW_INVARIANT,
                                    max_step_rows=ROW_INVARIANT_ROWS if kernels.ROW_INVARIANT or graphs else 0)
+        if getattr(self, "lora", None) is not None:
+            self.scheduler.admit = self._lora_admit
         self.eos = tuple(self.model_config.text.eos_token_ids)
         self._ids = itertools.count()
         self.requests: dict[str, Request] = {}
@@ -953,6 +971,11 @@ class Engine:
                 raise ValueError("image positions do not match the prompt")
         else:
             images = None
+        if params.lora:
+            params.lora = self._lora_mix(params.lora)
+            params.lora_key = self.lora.key(params.lora) if params.lora else ""
+            if params.lora and not self.lora.fits([params.lora]):
+                raise ValueError("the adapters of this request do not fit the LoRA GPU memory together")
         grammar = self._grammar(params.constraint) if params.constraint is not None else None
         gen = torch.Generator()
         gen.manual_seed(params.seed if params.seed is not None else torch.randint(0, 2**62, ()).item())
@@ -961,6 +984,33 @@ class Engine:
         self.scheduler.add(r)
         self.requests[rid] = r
         return rid
+
+    @staticmethod
+    def _lora_budget(config: EngineConfig) -> int | None:
+        """GPU bytes for LoRA adapters per rank (None: the start adapters' size)."""
+        return None if config.lora_memory_gib is None else int(config.lora_memory_gib * 2**30)
+
+    def _lora_admit(self, running: list, request) -> bool:
+        """Scheduler.admit: the request's adapters fit beside those of the running requests."""
+        if not request.params.lora:
+            return True
+        return self.lora.fits([r.params.lora for r in running] + [request.params.lora])
+
+    def _lora_mix(self, stack) -> tuple:
+        """A request's adapter stack as a mix: ((name, weight), ...) in stack order without the zero weights.
+        ValueError for adapters that are not loaded, a name given twice, or more than lora_mix.LORA_STACK."""
+        from ..lora_mix import LORA_STACK
+
+        names = [n for n, _ in stack]
+        loaded = sorted(self.lora.adapters) if self.lora is not None else []
+        unknown = [n for n in names if n not in loaded]
+        if unknown:
+            raise ValueError(f"LoRA adapter {unknown[0]!r} is not loaded; loaded: {', '.join(loaded) or 'none'}")
+        if len(set(names)) < len(names):
+            raise ValueError("a LoRA stack names an adapter twice")
+        if len(names) > LORA_STACK:
+            raise ValueError(f"a LoRA stack holds at most {LORA_STACK} adapters")
+        return tuple((n, float(w)) for n, w in stack if float(w) != 0.0)
 
     def _grammar(self, constraint: constrain.Constraint) -> constrain.Constrained:
         """The matcher of a request's grammar, compiled on a worker thread (seventy.engine.constrain.Grammars; the
@@ -1313,7 +1363,8 @@ class Engine:
                    "table": r.blocks, "table_key": (r.id, r.blocks_epoch),
                    "temp": p.temperature, "top_k": p.top_k if p.temperature > 0 else 1, "top_p": p.top_p,
                    "min_p": p.min_p, "q": r.draft_q, "cand": r.draft_cand, "stop": stop, "limit": limit,
-                   "logprobs": p.logprobs is not None, "bias": p.logit_bias, "ban": ban, "ban_rows": early}
+                   "logprobs": p.logprobs is not None, "bias": p.logit_bias, "ban": ban, "ban_rows": early,
+                   "lora": p.lora}
             if penalties.has_penalty(p):
                 row.update(zip(penalties.PEN_FIELDS, penalties.values(p)))
                 if r.pen_slot != r.slot or r.pen_len != len(r.output):

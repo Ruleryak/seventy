@@ -602,3 +602,59 @@ def test_linear_parts_follow_tiled_columns_and_find_linears():
     layer.mixer = mixer
     holder.layers = [layer, {"mlp": b}]
     assert lora_mix.find_linears(holder) == [a, b]
+
+
+def _runtime(budget, sizes):
+    """A LoraRuntime without a GPU (slot and memory bookkeeping only): adapters of the given byte sizes, on the GPU."""
+    from seventy import lora_runtime
+
+    rt = object.__new__(lora_runtime.LoraRuntime)
+    rt.budget = budget
+    rt.adapters = {n: lora_runtime.Resident(n, n, {}, size) for n, size in sizes.items()}
+    rt.slot_mix = [None] * lora_runtime.SLOTS
+    rt.slot_of, rt.slot_cols, rt.slot_age, rt.clock = {}, [0] * lora_runtime.SLOTS, [0] * lora_runtime.SLOTS, 0
+    return rt
+
+
+def test_slots_follow_mixes_and_evictions_follow_the_budget():
+    """A mix keeps its slot across steps and rows without adapters get -1; a new mix takes a free slot and is written
+    once; when the step's adapters do not fit the budget, idle adapters leave, least recently used first, never one
+    of the step; a step beyond the budget or beyond SLOTS mixes is refused, and fits() tells the scheduler."""
+    a, b, c = (("a", 1.0),), (("b", 1.0), ("a", 0.5)), (("c", 1.0),)
+    rt = _runtime(30, {"a": 10, "b": 10, "c": 15})
+    rt.adapters["c"].on_gpu = False
+    slots, ops = rt.slots_for([a, (), b, a])
+    assert slots[1] == -1 and slots[0] == slots[3] != slots[2] and ops == [("write", slots[0], a),
+                                                                            ("write", slots[2], b)]
+    assert rt.slots_for([b, a]) == ([slots[2], slots[0]], [])
+    rt.slots_for([a])
+    slots2, ops2 = rt.slots_for([c, a])
+    assert ops2[0] == ("evict", "b") and ops2[1] == ("write", slots2[0], c) and slots2[1] == slots[0]
+    assert rt.fits([a, c]) and not rt.fits([a, b, c])
+    with pytest.raises(ValueError, match="budget"):
+        rt.slots_for([a, b, c])
+    many = [((f"x{i}", 1.0),) for i in range(65)]
+    rt2 = _runtime(None, {f"x{i}": 1 for i in range(65)})
+    assert not rt2.fits(many) and rt2.fits(many[:64])
+    with pytest.raises(ValueError, match="at most 64"):
+        rt2.slots_for(many)
+
+
+def test_requests_whose_adapters_do_not_fit_wait_in_place():
+    """With an admission rule (the engine's LoRA budget), a waiting request that may not start stays first in the
+    queue while the request behind it starts; it starts once the running request ends."""
+    from seventy.engine.sampling import SamplingParams
+    from seventy.engine.scheduler import Request, Scheduler
+
+    s = Scheduler(num_blocks=64, block_size=16, num_slots=4, max_model_len=4096, prefill_budget=1000)
+    s.admit = lambda running, r: not (r.params.lora and any(x.params.lora for x in running))
+    first = Request("a", list(range(20)), SamplingParams(max_tokens=2, lora=(("x", 1.0),)))
+    blocked = Request("b", list(range(20)), SamplingParams(max_tokens=2, lora=(("y", 1.0),)))
+    plain = Request("c", list(range(20)), SamplingParams(max_tokens=2))
+    for r in (first, blocked, plain):
+        s.add(r)
+    plan = s.schedule()
+    assert [w.request.id for w in plan.prefill] == ["a", "c"] and [r.id for r in s.waiting] == ["b"]
+    s.running.remove(first)
+    plan = s.schedule()
+    assert "b" in [w.request.id for w in plan.prefill]

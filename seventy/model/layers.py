@@ -30,6 +30,16 @@ cuBLAS."""
 ACTIVE_LORA: dict = {}
 """The low-rank terms of the layer visit that runs now (a looped model, seventy/model/loop.py): id(Linear) ->
 LoraGroup. Linear.__call__ adds them to its output."""
+
+
+class LoraHook:
+    """The multi-adapter LoRA runtime of the step that runs now (seventy.lora_runtime.LoraRuntime), or None: then
+    Linear.__call__ adds no LoRA term and launches nothing (the plain CUDA graphs)."""
+
+    runtime = None
+
+
+LORA_HOOK = LoraHook()
 GGUF_INT8 = os.environ.get("SEVENTY_GGUF_INT8", "0") == "1"
 """With SEVENTY_GGUF_INT8=1 (engine option --gguf-int8), dense GGUF products of up to 8 rows of x take the int8 configs
 of kernels.GGUF_INT8_DENSE_TABLE where they measured faster (the plan of one slot, kernels.gguf_row_plan); the other
@@ -454,11 +464,15 @@ class Linear:
 
     def __call__(self, x: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
         """x W^T, written to out when given (a contiguous [rows, out_features] tensor), plus the low-rank terms that
-        ACTIVE_LORA holds for this layer."""
+        ACTIVE_LORA holds for this layer and the adapters' terms of the step's rows (LORA_HOOK)."""
+        runtime = LORA_HOOK.runtime
+        site = runtime.begin(self, x) if runtime is not None else None
         y = self._product(x, out)
         group = ACTIVE_LORA.get(id(self)) if ACTIVE_LORA else None
         if group is not None:
             group.apply(x, y)
+        if site is not None:
+            runtime.finish(site, y)
         return y
 
     def _gguf_rows(self) -> int:

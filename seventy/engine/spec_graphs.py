@@ -78,12 +78,14 @@ blocks, other sequences).
 
 from __future__ import annotations
 
+import contextlib
 import os
 import time
 
 import numpy as np
 import torch
 
+from ..lora_mix import step_entries
 from ..model.mtp import STEP_ROWS_KERNEL
 from .cache import ModelCache
 from .noise import draft_noise
@@ -219,11 +221,17 @@ def expected_tokens(conf: np.ndarray, rows: int) -> float:
 
 class SpecGraphs:
     def __init__(self, model, drafter, cache: ModelCache, device: torch.device, max_blocks_per_seq: int,
-                 buckets: tuple[int, ...], plain_buckets: tuple[int, ...] = (), narrow: bool = True):
+                 buckets: tuple[int, ...], plain_buckets: tuple[int, ...] = (), narrow: bool = True, lora=None):
         """buckets: the batch sizes of the speculative graphs; plain_buckets: larger batch sizes that get only a
         PLAIN graph when plain steps are on (their steps would else verify their drafts outside the graphs); narrow:
-        capture the second set on tensor parallel ranks (_sets)."""
+        capture the second set on tensor parallel ranks (_sets); lora (seventy.lora_runtime.LoraRuntime): every graph
+        also gets a LoRA variant, which a step with adapter rows replays (the target's verify rows take their
+        sequence's adapters; the drafter runs without adapters)."""
         self.model, self.drafter, self.cache, self.device = model, drafter, cache, device
+        self.lora = lora
+        self.lora_graphs: dict[tuple[int, int], tuple] = {}
+        self.lora_wide: dict[tuple[int, int], tuple] = {}
+        self.lora_lp: dict[tuple[int, int], tuple] = {}
         self.penalties = cache.penalties(model.vocab_span)
         self.width = max_blocks_per_seq
         self.block = drafter.cfg.block
@@ -296,7 +304,8 @@ class SpecGraphs:
             ("logprobs", (b,), torch.int32, 0),
             ("bias_tok", (b, BIAS_SLOTS), torch.long, -1), ("bias_val", (b, BIAS_SLOTS), torch.float32, 0.0),
             ("ban", (b, BAN_SLOTS), torch.long, -1), ("ban_rows", (b,), torch.int32, 0),
-        ]
+        ] + ([("lora_entries", (b, 4), torch.int32, 0), ("lora_rows", (b * v,), torch.int32, 0)]
+             if getattr(self, "lora", None) is not None else [])
 
     def _inputs(self, key: tuple[int, int]) -> dict[str, torch.Tensor]:
         b = key[0]
@@ -441,38 +450,50 @@ class SpecGraphs:
         from .constrain import MaskBoard
 
         self.board = MaskBoard(self.mask_rows(), self.words, getattr(self.model, "par", None))
+        if self.lora is not None:
+            self.lora.reserve_rows(max(b * step_rows(option) for b, option in self.keys()))
         for key in sorted(self.keys(), reverse=True):
             x = self._inputs(key)
-            for wide in self._sets():
-                side.wait_stream(torch.cuda.current_stream(self.device))
-                with torch.cuda.stream(side):
-                    for _ in range(2):
-                        self._body(key, x, wide)
-                torch.cuda.current_stream(self.device).wait_stream(side)
-                graph = torch.cuda.CUDAGraph()
-                before = _outside(self.device)
-                with torch.cuda.graph(graph, pool=pool):
-                    out = self._body(key, x, wide)
-                self._count("wide" if wide else "narrow", _outside(self.device) - before)
-                (self.wide_graphs if wide else self.graphs)[key] = (graph, x, out)
-                if wide:
+            b, v = key[0], step_rows(key[1])
+            variants = [(False, self.graphs, self.wide_graphs, self.lp_graphs)]
+            if self.lora is not None:
+                variants.append((True, self.lora_graphs, self.lora_wide, self.lora_lp))
+            for lora_on, narrow_set, wide_set, lp_set in variants:
+                tables = self.lora.graph_step(x["lora_entries"], x["lora_rows"], b, b * v) if lora_on else None
+                for wide in self._sets():
                     side.wait_stream(torch.cuda.current_stream(self.device))
-                    with torch.cuda.stream(side):
+                    with torch.cuda.stream(side), self._lora(tables):
                         for _ in range(2):
-                            self._lp_body(out)
+                            self._body(key, x, wide)
                     torch.cuda.current_stream(self.device).wait_stream(side)
                     graph = torch.cuda.CUDAGraph()
                     before = _outside(self.device)
-                    with torch.cuda.graph(graph, pool=pool):
-                        lp = self._lp_body(out)
-                    self._count("lp", _outside(self.device) - before)
-                    self.lp_graphs[key] = (graph, lp)
-            if key not in self.graphs:
-                self.graphs[key] = self.wide_graphs[key]
+                    with torch.cuda.graph(graph, pool=pool), self._lora(tables):
+                        out = self._body(key, x, wide)
+                    self._count("wide" if wide else "narrow", _outside(self.device) - before)
+                    (wide_set if wide else narrow_set)[key] = (graph, x, out)
+                    if wide:
+                        side.wait_stream(torch.cuda.current_stream(self.device))
+                        with torch.cuda.stream(side):
+                            for _ in range(2):
+                                self._lp_body(out)
+                        torch.cuda.current_stream(self.device).wait_stream(side)
+                        graph = torch.cuda.CUDAGraph()
+                        before = _outside(self.device)
+                        with torch.cuda.graph(graph, pool=pool):
+                            lp = self._lp_body(out)
+                        self._count("lp", _outside(self.device) - before)
+                        lp_set[key] = (graph, lp)
+                if key not in narrow_set:
+                    narrow_set[key] = wide_set[key]
         torch.cuda.synchronize(self.device)
         torch.cuda.empty_cache()
         if any(len(opts) > 1 for opts in self.options.values()):
             self._time_graphs()
+
+    def _lora(self, tables):
+        """The LoRA context of a capture (seventy.lora_runtime; tables None: none)."""
+        return self.lora.run(tables) if tables is not None else contextlib.nullcontext()
 
     def _sets(self) -> tuple[bool, ...]:
         """The graphs that capture makes for each (bucket, option), by their wide flag: without and with the
@@ -669,6 +690,11 @@ class SpecGraphs:
                 views["ban"][i, : len(r["ban"])] = r["ban"]
                 views["ban_rows"][i] = min(r["ban_rows"], v)
         views["mask_step"][0] = mask_step
+        if getattr(self, "lora", None) is not None and any(r.get("lora_slot", -1) >= 0 for r in rows):
+            row_slots = [r.get("lora_slot", -1) for r in rows for _ in range(v)] + [-1] * ((b - len(rows)) * v)
+            entries, lora_rows = step_entries(row_slots, b)
+            views["lora_entries"][:] = entries
+            views["lora_rows"][:] = lora_rows[: b * v]
         rebuilds = [(r["slot"], *r["rebuild"]) for r in rows if r.get("rebuild") is not None]
         return (b, option), len(rows), flat.tobytes(), self._table_updates(rows), rebuilds
 
@@ -728,8 +754,9 @@ class SpecGraphs:
             self.tables_sent[key] = sent
         graph.replay()
         result = {k: v[:n] for k, v in out.items() if k != "hidden"}
-        if key in self.lp_graphs and bool(views["logprobs"][:n].any()):
-            lp_graph, lp = self.lp_graphs[key]
+        lp_set = self.lora_lp if self._lora_step(views) else self.lp_graphs
+        if key in lp_set and bool(views["logprobs"][:n].any()):
+            lp_graph, lp = lp_set[key]
             lp_graph.replay()
             v = step_rows(key[1])
             result.update({k: t.view(b, v, *t.shape[1:])[:n] for k, t in lp.items()})
@@ -746,9 +773,18 @@ class SpecGraphs:
         """(graph, inputs, outputs) that a step of key replays: the whole-vocabulary graph when one of its n rows
         samples from the whole vocabulary (wide_temp > 0 in the packed views) or asks for logprobs, else the graph
         without that work. Every rank reads the same packed bytes, so all ranks replay the same graph."""
-        if key in self.wide_graphs and bool((views["wide_temp"][:n] > 0).any() or views["logprobs"][:n].any()):
-            return self.wide_graphs[key]
-        return self.graphs[key]
+        lora = self._lora_step(views)
+        narrow_set, wide_set = (self.lora_graphs, self.lora_wide) if lora else (self.graphs, self.wide_graphs)
+        if key in wide_set and bool((views["wide_temp"][:n] > 0).any() or views["logprobs"][:n].any()):
+            return wide_set[key]
+        return narrow_set[key]
+
+    def _lora_step(self, views: dict) -> bool:
+        """Whether the packed step (host views) has adapter rows: then the LoRA variants run."""
+        if getattr(self, "lora", None) is None:
+            return False
+        e = views["lora_entries"]
+        return bool((e[:, 2] > e[:, 1]).any())
 
     def to_host(self, out: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """The outputs of a step in pinned host memory: one asynchronous copy for each and one wait for all (not one

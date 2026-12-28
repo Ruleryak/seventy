@@ -951,7 +951,12 @@ class Scheduler:
         decode step holds at most this many rows of drafts; sequences that would go beyond it verify no drafts in
         that step (a plain row; with keyed sampling the drafts change only how many
         tokens a step gives). The CUDA graphs of speculative steps stay within it by their buckets; this covers the
-        host verify steps."""
+        host verify steps.
+
+        admit (set by the engine with LoRA adapters): admit(running, request) tells whether request may start beside
+        the running requests (its adapters fit the GPU budget and the mix slots); a waiting request that may not start
+        stays in its place and the requests behind it may start."""
+        self.admit = None
         self.blocks = BlockAllocator(num_blocks)
         self.single_prefill = single_prefill
         self.exact_reuse = exact_reuse
@@ -1156,10 +1161,14 @@ class Scheduler:
             if self.single_prefill and plan.prefill:
                 break
             budget = self._plan_prefill(plan, r, budget)
+        skipped: list[Request] = []
         while self.waiting and budget > 0 and len(self.running) < self.max_running:
             if self.single_prefill and plan.prefill:
                 break
             r = self.waiting[0]
+            if self.admit is not None and not self.admit(self.running, r):
+                skipped.append(self.waiting.popleft())
+                continue
             key = (r.key_tokens if r.computed == 0 and self.cache.max_entries and r.params.prompt_logprobs is None
                    and r.params.cache_prompt else None)
             accept = (lambda e, r=r: self.exact_entry(e, r)) if self.exact_reuse else None
@@ -1194,6 +1203,7 @@ class Scheduler:
             if self.exact_reuse and r.computed == r.length - 1:
                 continue
             budget = self._plan_prefill(plan, r, budget)
+        self.waiting.extendleft(reversed(skipped))
         if self.running and plan.empty():
             self._unblock(plan, budget)
         if self.cache.host is not None:

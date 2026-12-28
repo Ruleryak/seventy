@@ -12,6 +12,7 @@ import os
 import numpy as np
 import torch
 
+from ..lora_mix import step_entries
 from .cache import ModelCache
 from .penalties import CLOSE_MAX, NEUTRAL, NO_FORCE
 from .step import StepInput
@@ -83,12 +84,16 @@ class PackedInputs:
     """The inputs that change at every step (token ids, positions, context lengths, KV slots) of a bucket of b rows
     in one device buffer, which the graph's step reads through typed views, filled from one of two pinned host
     buffers by one asynchronous copy. An event per host buffer keeps it from changing while its last copy can still
-    run."""
+    run. With lora, the buffer also holds the step table of the LoRA kernels (b entries of int32 (slot, first, end, 0),
+    16-byte aligned: the kernels read an entry as one int4) and its row list (b int32; seventy.lora_mix.step_entries).
+    """
 
-    def __init__(self, b: int, device: torch.device):
+    def __init__(self, b: int, device: torch.device, lora: bool = False):
         self.b = b
-        self.device_buffer = torch.zeros(40 * b, dtype=torch.uint8, device=device)
-        self.host = [torch.zeros(40 * b, dtype=torch.uint8).pin_memory() for _ in range(2)]
+        self.lora_at = -(-40 * b // 16) * 16
+        size = self.lora_at + 20 * b if lora else 40 * b
+        self.device_buffer = torch.zeros(size, dtype=torch.uint8, device=device)
+        self.host = [torch.zeros(size, dtype=torch.uint8).pin_memory() for _ in range(2)]
         self.events = [torch.cuda.Event() for _ in range(2)]
         self.turn = 0
 
@@ -98,10 +103,24 @@ class PackedInputs:
         b = self.b
         if buffer.is_cuda:
             return (buffer[: 8 * b].view(torch.int64), buffer[8 * b : 32 * b].view(torch.int64).view(3, b),
-                    buffer[32 * b : 36 * b].view(torch.int32), buffer[36 * b :].view(torch.int32))
+                    buffer[32 * b : 36 * b].view(torch.int32), buffer[36 * b : 40 * b].view(torch.int32))
         raw = buffer.numpy()
         return (raw[: 8 * b].view(np.int64), raw[8 * b : 32 * b].view(np.int64).reshape(3, b),
-                raw[32 * b : 36 * b].view(np.int32), raw[36 * b :].view(np.int32))
+                raw[32 * b : 36 * b].view(np.int32), raw[36 * b : 40 * b].view(np.int32))
+
+    def lora_views(self, buffer: torch.Tensor) -> tuple:
+        """(LoRA step table int32 [b, 4], row list int32 [b]) of a buffer of a LoRA bucket (device tensors or host
+        numpy arrays)."""
+        b, at = self.b, self.lora_at
+        if buffer.is_cuda:
+            return (buffer[at : at + 16 * b].view(torch.int32).view(b, 4),
+                    buffer[at + 16 * b : at + 20 * b].view(torch.int32))
+        raw = buffer.numpy()
+        return raw[at : at + 16 * b].view(np.int32).reshape(b, 4), raw[at + 16 * b : at + 20 * b].view(np.int32)
+
+    def lora_host(self) -> tuple:
+        """The LoRA views of the host buffer of the current turn (after next_host)."""
+        return self.lora_views(self.host[self.turn])
 
     def next_host(self) -> tuple:
         """The numpy views of the next host buffer, once its last copy has run."""
@@ -116,9 +135,15 @@ class PackedInputs:
 
 
 class DecodeGraphs:
+    """The decode graphs of every bucket. With lora (seventy.lora_runtime.LoraRuntime), a second set of the same
+    buckets holds the LoRA launches of every hooked Linear; a step with adapter rows replays it, a step without them
+    replays the plain set, which holds no LoRA launch."""
+
     def __init__(self, model, cache: ModelCache, device: torch.device, max_blocks_per_seq: int,
-                 buckets: tuple[int, ...] = BUCKETS):
+                 buckets: tuple[int, ...] = BUCKETS, lora=None):
         self.model = model
+        self.lora = lora
+        self.lora_graphs: dict[int, tuple[torch.cuda.CUDAGraph, torch.Tensor]] = {}
         self.cache = cache
         self.device = device
         self.width = max_blocks_per_seq
@@ -137,7 +162,7 @@ class DecodeGraphs:
     def _static_step(self, b: int) -> StepInput:
         dev = self.device
         scratch = self.cache.scratch_block
-        packed = self.packed[b] = PackedInputs(b, dev)
+        packed = self.packed[b] = PackedInputs(b, dev, lora=self.lora is not None)
         token_ids, positions, context_lens, kv_slots = packed.views(packed.device_buffer)
         context_lens.zero_()
         kv_slots.fill_(scratch * self.cache.block_size)
@@ -181,6 +206,17 @@ class DecodeGraphs:
             with torch.cuda.graph(graph, pool=pool):
                 logits = self._body(static, pen, ones, leaving, force)
             self.graphs[b] = (graph, static, logits)
+            if self.lora is not None:
+                entries, rows = self.packed[b].lora_views(self.packed[b].device_buffer)
+                tables = self.lora.graph_step(entries, rows, b)
+                side.wait_stream(torch.cuda.current_stream(self.device))
+                with torch.cuda.stream(side), self.lora.run(tables):
+                    self._body(static, pen, ones, leaving, force)
+                torch.cuda.current_stream(self.device).wait_stream(side)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, pool=pool), self.lora.run(tables):
+                    logits = self._body(static, pen, ones, leaving, force)
+                self.lora_graphs[b] = (graph, logits)
         torch.cuda.synchronize(self.device)
         torch.cuda.empty_cache()
 
@@ -269,12 +305,14 @@ class DecodeGraphs:
                 inputs.send(i, values)
         inputs.end()
 
-    def run(self, payload: list[tuple], updates: list, rebuilds: list = ()) -> torch.Tensor:
+    def run(self, payload: list[tuple], updates: list, rebuilds: list = (), lora_slots: list[int] | None = None
+            ) -> torch.Tensor:
         """payload: (token id, context_len, state_slot, rope delta, presence, frequency, repetition, leaving token,
         force_off, closing tokens, think_end) per sequence (all after the rope delta may be left out: none); updates:
         table_updates of the sequences' block tables (every rank keeps per-slot tables); rebuilds: (slot, prompt or
         None, output) to set penalty counts before the step (the output in the window without its newest token, which
-        the step adds). Returns the logits of the real rows."""
+        the step adds); lora_slots: the LoRA mix slot of each sequence (-1: none), or None. Returns the logits of the
+        real rows."""
         n = len(payload)
         b = self.bucket(n)
         graph, st, logits = self.graphs[b]
@@ -292,6 +330,11 @@ class DecodeGraphs:
             kv[i] = t[c // bs] * bs + c % bs
         if n < b:
             ids[n:], pos[:, n:], ctx[n:], kv[n:] = 0, 0, 0, scratch * bs
+        use_lora = lora_slots is not None and any(s >= 0 for s in lora_slots)
+        if use_lora:
+            entries, rows = packed.lora_host()
+            e, r = step_entries(list(lora_slots) + [-1] * (b - n), b)
+            entries[...], rows[...] = e, r[:b]
         packed.send()
         slot_ids = tuple(p[2] for p in payload)
         width = max(self.slot_len[s] for s in slot_ids)
@@ -301,5 +344,7 @@ class DecodeGraphs:
             self.sent_keys[b] = keys
             changed = [None if sent is None else old != new for old, new in zip(sent or keys, keys)]
             self._send_config(b, st, payload, width, *changed)
+        if use_lora:
+            graph, logits = self.lora_graphs[b]
         graph.replay()
         return logits[:n]
