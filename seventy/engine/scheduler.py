@@ -1464,13 +1464,17 @@ class Scheduler:
 
     def _next_checkpoint(self, r: Request, after: int) -> int | None:
         """The first multiple of checkpoint_tokens after the token position `after` that is more than SNAPSHOT_MIN
-        tokens before r's grid point (else before its prompt snapshot); None when there is none (or no checkpoints).
-        So no two snapshots of a prompt are SNAPSHOT_MIN tokens apart or closer: the shorter one would cover the other
-        (PrefixCache.covered), which then leaves the GPU without a host copy."""
+        tokens before r's grid point (else before its prompt snapshot), or the end of the image that holds it; None
+        when there is none (or no checkpoints). So no two snapshots of a prompt are SNAPSHOT_MIN tokens apart or
+        closer (the shorter one would cover the other, PrefixCache.covered, which then leaves the GPU without a host
+        copy), and no checkpoint ends a prefill step inside an image (it would keep no entry: _ends_in_image)."""
         every = self.checkpoint_tokens
         if not every:
             return None
         point = (after // every + 1) * every
+        span = self._held_image(r, point)
+        if span is not None:
+            point = span[0] + span[1]
         end = len(r.prompt) - 1 if r.grid_point is None else r.grid_point
         return point if point + SNAPSHOT_MIN < end else None
 

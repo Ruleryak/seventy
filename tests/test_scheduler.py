@@ -878,3 +878,16 @@ def test_checkpoints_in_the_exact_mode_are_grid_points_that_a_fork_reuses():
     computed, starts = _ask(s, "b", part)
     assert computed == len(part) - 1 - 3072 and starts[0] == 3072
     assert all(x % 256 == 0 for x in starts)
+
+
+def test_a_checkpoint_inside_an_image_moves_to_the_end_of_the_image():
+    """A multiple of checkpoint_tokens inside an image would end a prefill step inside it, where no entry is kept
+    (_ends_in_image): the checkpoint goes to the end of the image instead."""
+    s = Scheduler(num_blocks=2000, block_size=16, num_slots=1 + 8, max_model_len=8192, prefill_budget=256,
+                  max_running=1, cache_entries=8, checkpoint_tokens=512)
+    r = _image_request("i", 100, [(-5, 300), (-6, 900)], 1500, SamplingParams(max_tokens=2))
+    s.add(r)
+    run_to_end(s, r)
+    image_end = r.images.spans[1][0] + r.images.spans[1][1]
+    points = sorted(len(e.tokens) for e in s.cache.entries if e.checkpoint)
+    assert r.images.spans[1][0] < 512 < image_end == 1220 and points == [1220, 2048]
