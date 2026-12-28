@@ -1907,6 +1907,49 @@ def lora_gather(parts: torch.Tensor, part0: int, parts_stride: int, heads: torch
         _stream(u)))
 
 
+def lora_moe_shrink(parts: torch.Tensor, part0: int, parts_stride: int, heads: torch.Tensor, head0: int,
+                    heads_stride: int, steps: torch.Tensor, n_steps: int, rows: torch.Tensor, ids: torch.Tensor,
+                    top_k: int, e0: int, e1: int, prow: torch.Tensor | None, x: torch.Tensor, x_pairs: bool,
+                    u: torch.Tensor, blocks: int = 0) -> None:
+    """u[out row, u_col + j] = x[row] A_e[j]^T for the pairs of each step entry's token rows on an expert site
+    (seventy_lora_moe_shrink; tables as lora_shrink, rows the token row list of the step table): pair p = t top_k + j
+    of token t, expert ids[p] (int32, global; experts outside [e0, e1) skipped), out row prow[p] (int32, -1: none) or
+    p; x rows are tokens, or the out rows when x_pairs (FP16, width and row stride divisible by 4). blocks: at most
+    this many blocks (0: the blocks that fit at once)."""
+    _tables(parts, heads, steps, n_steps)
+    for t, name in ((rows, "rows"), (ids, "ids")) + (((prow, "prow"),) if prow is not None else ()):
+        _int32(t, name)
+    _u(u, "lora_moe_shrink")
+    if x.dtype != torch.float16 or not x.is_cuda or x.dim() != 2 or x.stride(1) != 1 or x.shape[1] % 4 or \
+            x.stride(0) % 4:
+        raise ValueError("lora_moe_shrink: x must be FP16 CUDA rows with a width and row stride divisible by 4")
+    check("lora_moe_shrink", lib().seventy_lora_moe_shrink(
+        parts.data_ptr() + 40 * part0, parts_stride, heads.data_ptr() + 8 * head0, heads_stride, steps.data_ptr(),
+        n_steps, rows.data_ptr(), ids.data_ptr(), top_k, e0, e1, None if prow is None else prow.data_ptr(),
+        x.data_ptr(), x.stride(0), int(x_pairs), x.shape[1], u.data_ptr(), u.stride(0), blocks, _stream(u)))
+
+
+def lora_moe_expand(parts: torch.Tensor, part0: int, parts_stride: int, heads: torch.Tensor, head0: int,
+                    heads_stride: int, steps: torch.Tensor, n_steps: int, rows: torch.Tensor, ids: torch.Tensor,
+                    top_k: int, e0: int, e1: int, prow: torch.Tensor | None, u: torch.Tensor, y: torch.Tensor,
+                    pair_weight: torch.Tensor | None = None, blocks: int = 0) -> None:
+    """The routed-expert terms of lora_moe_shrink's pairs into y (seventy_lora_moe_expand): FP16 y [out rows, n]:
+    y = round(y + d); FP32 y: y + pair_weight[p] d (FP32 [pairs], or 1). blocks as lora_moe_shrink."""
+    _tables(parts, heads, steps, n_steps)
+    for t, name in ((rows, "rows"), (ids, "ids")) + (((prow, "prow"),) if prow is not None else ()):
+        _int32(t, name)
+    _u(u, "lora_moe_expand")
+    if y.dtype not in (torch.float16, torch.float32) or not y.is_cuda or y.dim() != 2 or y.stride(1) != 1:
+        raise ValueError("lora_moe_expand: y must be FP16 or FP32 CUDA rows")
+    if pair_weight is not None and (pair_weight.dtype != torch.float32 or not pair_weight.is_cuda):
+        raise ValueError("lora_moe_expand: pair_weight must be an FP32 CUDA vector")
+    check("lora_moe_expand", lib().seventy_lora_moe_expand(
+        parts.data_ptr() + 40 * part0, parts_stride, heads.data_ptr() + 8 * head0, heads_stride, steps.data_ptr(),
+        n_steps, rows.data_ptr(), ids.data_ptr(), top_k, e0, e1, None if prow is None else prow.data_ptr(),
+        u.data_ptr(), u.stride(0), y.data_ptr(), y.stride(0), int(y.dtype == torch.float32),
+        None if pair_weight is None else pair_weight.data_ptr(), y.shape[1], blocks, _stream(u)))
+
+
 def silu_mul(gate_up: torch.Tensor) -> torch.Tensor:
     """silu(gate) * up of FP16 [rows, 2 * inter] = [gate | up] -> FP16 [rows, inter]."""
     _expect(gate_up, "gate_up", torch.float16)

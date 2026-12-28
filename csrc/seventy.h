@@ -942,6 +942,28 @@ SEVENTY_API int seventy_lora_gather(const void *parts, int64_t parts_stride, con
                                     int vocab, void *u, int64_t u_ld, int blocks, cudaStream_t stream);
 
 /*
+ * The terms of adapters on routed experts (csrc/lora.cu), on the step table of the step's token rows (rows: the token
+ * row of each position). Entry s, position i and pick j < top_k give the pair p = t top_k + j of token t, its expert
+ * ids[p] (pairs whose expert is outside [e0, e1) are skipped) and its output row prow[p] (p when prow is NULL; prow -1
+ * skips the pair). The parts of an expert site hold every local expert: expert e uses a + (e - e0) rank k and
+ * b + (e - e0) n ld. seventy_lora_moe_shrink: u[out row, u_col + j] = sum_k x[row, k] a_e[j, k] (FP32; row = t, or
+ * the output row when x_pairs), the chunks of 1024 in the order of seventy_lora_shrink. seventy_lora_moe_expand: for
+ * the parts of the pair's mix that hold column c, in table order, d = fma(scale, dot, d) from 0 with dot = fma(u_j,
+ * b_e[c, j], dot) over j < rank in order (FP32); FP16 y: y = round(y + d); FP32 y: y + pair_weight[p] d (1 when
+ * pair_weight is NULL). cols: the width of y.
+ */
+SEVENTY_API int seventy_lora_moe_shrink(const void *parts, int64_t parts_stride, const void *heads,
+                                        int64_t heads_stride, const void *steps, int n_steps, const int *rows,
+                                        const int *ids, int top_k, int e0, int e1, const int *prow, const void *x,
+                                        int64_t x_ld, int x_pairs, int k, void *u, int64_t u_ld, int blocks,
+                                        cudaStream_t stream);
+SEVENTY_API int seventy_lora_moe_expand(const void *parts, int64_t parts_stride, const void *heads,
+                                        int64_t heads_stride, const void *steps, int n_steps, const int *rows,
+                                        const int *ids, int top_k, int e0, int e1, const int *prow, const void *u,
+                                        int64_t u_ld, void *y, int64_t y_ld, int y_fp32, const float *pair_weight,
+                                        int cols, int blocks, cudaStream_t stream);
+
+/*
  * The LoRA shrink in an NVFP4 GEMM's own launch (seventy_nvfp4_gemm_lora; csrc/lora.cuh, csrc/nvfp4_gemm.cu), for steps
  * of up to 64 rows: the first shrink_blocks blocks (front blocks) run the split shrink of seventy_lora_shrink (the same
  * tables: parts, heads, steps, src, dst; x FP16 [.., x_ld] the LoRA input of k values, u, ws [ceil(k / 1024)][ws_rows]

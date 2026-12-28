@@ -156,6 +156,8 @@
 "seventy_lora_add_lanes": "void *, int64_t, const void *, int64_t, const void * const *, const int *, const int *, const int *, const int *, int, int, cudaStream_t",
 "seventy_lora_expand": "const void *, int64_t, const void *, int64_t, const void *, int, const int *, const void *, int64_t, void *, int64_t, int, const float *, int, int, int, cudaStream_t",
 "seventy_lora_gather": "const void *, int64_t, const void *, int64_t, const void *, int, const int *, const int *, const int *, int, void *, int64_t, int, cudaStream_t",
+"seventy_lora_moe_expand": "const void *, int64_t, const void *, int64_t, const void *, int, const int *, const int *, int, int, int, const int *, const void *, int64_t, void *, int64_t, int, const float *, int, int, cudaStream_t",
+"seventy_lora_moe_shrink": "const void *, int64_t, const void *, int64_t, const void *, int, const int *, const int *, int, int, int, const int *, const void *, int64_t, int, int, void *, int64_t, int, cudaStream_t",
 "seventy_lora_shrink": "const void *, int64_t, const void *, int64_t, const void *, int, const int *, const int *, const void *, int64_t, int, void *, int64_t, void *, int64_t, int *, int, cudaStream_t",
 "seventy_lora_slices": "const int *, int",
 "seventy_moe_finish": "void *, const float *, const int32_t *, const int32_t *, int, int, int, int, const void *, const float *, int64_t, int, cudaStream_t",

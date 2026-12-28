@@ -237,6 +237,166 @@ __global__ void __launch_bounds__(kExpandWarps * 32)
   }
 }
 
+/*
+ * Routed-expert terms (seventy_lora_moe_shrink / seventy_lora_moe_expand). The step table is the one of the step's
+ * token rows (rows: token row of each position); entry s, position i and pick j < top_k give the pair p = t top_k + j
+ * of token t = rows[first_s + i], its expert ids[p] (pairs of experts outside [e0, e1) are skipped) and its output row
+ * prow[p] (or p when prow is NULL). The parts of an expert site hold every local expert: expert e uses a + (e - e0)
+ * rank k and b + (e - e0) n ld.
+ */
+struct MoeJob {
+  const SeventyLoraPart *parts;
+  int64_t parts_stride;
+  const int2 *heads;
+  int64_t heads_stride;
+  const int4 *steps;
+  const int *rows;
+  const int *ids;
+  const int *prow;
+  const half *x;
+  int64_t x_ld;
+  float *u;
+  int64_t u_ld;
+  void *y;
+  int64_t y_ld;
+  const float *pair_weight;
+  int n_steps, top_k, e0, e1, k, x_pairs, y_fp32, cols;
+};
+
+/* The pair of (entry s, pick r of the entry): -1 when its expert is not local; else its expert's local index, with
+   the token row t and the output row. */
+__device__ __forceinline__ int moe_pair(const MoeJob &job, const Work &w, int s, int pick, int &t, int &p, int &out) {
+  t = job.rows[w.first[s] + pick / job.top_k];
+  p = t * job.top_k + pick % job.top_k;
+  const int e = job.ids[p];
+  out = job.prow != nullptr ? job.prow[p] : p;
+  return e >= job.e0 && e < job.e1 && out >= 0 ? e - job.e0 : -1;
+}
+
+/*
+ * shrink: an item is (entry, pick, rank group over the entry's parts); a block of kShrinkWarps warps adds the chunks
+ * of k in chunk order (the order of shrink_items for one row) and writes u[out row, u_col + j].
+ */
+__global__ void __launch_bounds__(kShrinkWarps * 32) lora_moe_shrink_kernel(MoeJob job) {
+  __shared__ ShrinkShared<1> sh;
+  __shared__ int xrow;
+  Work &w = sh.w;
+  const int top_k = job.top_k;
+  load_work(w, job.steps, job.n_steps, job.heads, job.heads_stride,
+            [top_k](int rows, int2 h) { return rows * top_k * h.y; });
+  const int total = w.start[kMaxSteps];
+  const int chunks = (job.k + kChunk - 1) / kChunk;
+  const int warp = static_cast<int>(threadIdx.x) >> 5, lane = static_cast<int>(threadIdx.x) & 31;
+  const int i = (lane & 3) + ((lane >> 4) << 2);
+  const bool writer = ((lane >> 2) & 3) == 0;
+  const int e = static_cast<int>(threadIdx.x);
+  for (int item = static_cast<int>(blockIdx.x); item < total; item += static_cast<int>(gridDim.x)) {
+    const int s = entry_of(w, item);
+    const int r = item - w.start[s];
+    const int groups = w.head[s].y;
+    int t, p, out;
+    const int el = moe_pair(job, w, s, r / groups, t, p, out);
+    if (el < 0) continue;
+    int g = r % groups;
+    const SeventyLoraPart *pp = job.parts + static_cast<int64_t>(w.index[s]) * job.parts_stride;
+    int q = 0;
+    for (; q < w.head[s].x; ++q) {
+      const int pg = (pp[q].rank + 7) / 8;
+      if (g < pg) break;
+      g -= pg;
+    }
+    if (q >= w.head[s].x) continue;
+    const SeventyLoraPart pt = pp[q];
+    if (pt.rank <= 0 || pt.rank > kMaxRank || pt.a == nullptr) continue;
+    const half *a = static_cast<const half *>(pt.a) + static_cast<int64_t>(el) * pt.rank * job.k;
+    const int j0 = 8 * g;
+    __syncthreads();
+    if (e == 0) xrow = job.x_pairs ? out : t;
+    __syncthreads();
+    float running = 0.0f;
+    for (int c = 0; c < chunks; ++c) {
+      float sum[8];
+      sub_sum(sum, job.x, job.x_ld, job.k, a, pt.rank, j0, c * kShrinkWarps + warp, &xrow, 0, 1);
+      if (writer) {
+#pragma unroll
+        for (int jj = 0; jj < 8; ++jj) sh.part[warp][acc_row(i, jj) * 8 + acc_col(i, jj)] = sum[jj];
+      }
+      __syncthreads();
+      if (e < 8) running += ((sh.part[0][e] + sh.part[1][e]) + sh.part[2][e]) + sh.part[3][e];
+      __syncthreads();
+    }
+    if (e < 8 && j0 + e < pt.rank) job.u[static_cast<int64_t>(out) * job.u_ld + pt.u_col + j0 + e] = running;
+  }
+}
+
+/*
+ * expand: an item is (entry, pick, 32 columns); a warp takes an item, lane l column 32 c + l. For the parts of the
+ * entry's mix that hold the column, in table order: d = fma(scale, dot, d) from 0 with dot = fma(u_j, b_j, dot) over
+ * j < rank in order from 0 (FP32), u of the pair's row from shared memory. FP16 y: y = round(y + d); FP32 y:
+ * y + pair_weight[p] d (weight 1 when pair_weight is NULL).
+ */
+constexpr int kMoeWarps = 4;
+
+__global__ void __launch_bounds__(kMoeWarps * 32) lora_moe_expand_kernel(MoeJob job) {
+  __shared__ Work w;
+  __shared__ float us[kMoeWarps][kMaxRank];
+  const int top_k = job.top_k;
+  load_work(w, job.steps, job.n_steps, job.heads, job.heads_stride,
+            [top_k](int rows, int2) { return rows * top_k; });
+  const int tiles = (job.cols + 31) / 32;
+  const int total = w.start[kMaxSteps] * tiles;
+  const int warp = static_cast<int>(threadIdx.x) >> 5, lane = static_cast<int>(threadIdx.x) & 31;
+  const int grid = static_cast<int>(gridDim.x) * kMoeWarps;
+  for (int item = static_cast<int>(blockIdx.x) * kMoeWarps + warp; item < total; item += grid) {
+    const int unit = item / tiles, col = (item % tiles) * 32 + lane;
+    const int s = entry_of(w, unit);
+    int t, p, out;
+    const int el = moe_pair(job, w, s, unit - w.start[s], t, p, out);
+    if (el < 0) continue;
+    const SeventyLoraPart *pp = job.parts + static_cast<int64_t>(w.index[s]) * job.parts_stride;
+    float d = 0.0f;
+    bool any = false;
+    for (int q = 0; q < w.head[s].x; ++q) {
+      const SeventyLoraPart pt = pp[q];
+      const int c = col - pt.y_col;
+      const bool live = pt.b != nullptr && pt.rank > 0 && pt.rank <= kMaxRank && col < job.cols && c >= 0 &&
+                        c < pt.n;
+      if (!__any_sync(0xffffffffu, live)) continue;
+      const int ld = (pt.rank + 3) & ~3;
+      __syncwarp();
+      for (int j = lane; j < pt.rank; j += 32)
+        us[warp][j] = job.u[static_cast<int64_t>(out) * job.u_ld + pt.u_col + j];
+      __syncwarp();
+      const half *b = static_cast<const half *>(pt.b) + (static_cast<int64_t>(el) * pt.n + (live ? c : 0)) * ld;
+      float dot = 0.0f;
+      for (int j4 = 0; j4 < ld / 4; ++j4) {
+        uint2 bv = make_uint2(0u, 0u);
+        if (live) bv = __ldg(reinterpret_cast<const uint2 *>(b) + j4);
+        const float2 b01 = __half22float2(*reinterpret_cast<const half2 *>(&bv.x));
+        const float2 b23 = __half22float2(*reinterpret_cast<const half2 *>(&bv.y));
+        const float bj[4] = {b01.x, b01.y, b23.x, b23.y};
+#pragma unroll
+        for (int x = 0; x < 4; ++x)
+          if (4 * j4 + x < pt.rank) dot = __fmaf_rn(us[warp][4 * j4 + x], bj[x], dot);
+      }
+      if (live) {
+        d = __fmaf_rn(pt.scale, dot, d);
+        any = true;
+      }
+    }
+    if (any) {
+      const int64_t at = static_cast<int64_t>(out) * job.y_ld + col;
+      if (job.y_fp32) {
+        float *y = static_cast<float *>(job.y) + at;
+        *y = *y + (job.pair_weight != nullptr ? job.pair_weight[p] : 1.0f) * d;
+      } else {
+        half *y = static_cast<half *>(job.y) + at;
+        *y = __float2half_rn(__half2float(*y) + d);
+      }
+    }
+  }
+}
+
 }  // namespace
 }  // namespace seventy
 
@@ -331,5 +491,78 @@ SEVENTY_API int seventy_lora_gather(const void *parts, int64_t parts_stride, con
   lora_gather_kernel<<<lora_grid(lora_gather_kernel, 256, blocks), 256, 0, stream>>>(
       static_cast<const SeventyLoraPart *>(parts), parts_stride, static_cast<const int2 *>(heads), heads_stride,
       static_cast<const int4 *>(steps), n_steps, tokens, src, dst, vocab, static_cast<float *>(u), u_ld);
+  return launch_status();
+}
+
+namespace {
+
+/* The MoeJob of the routed-expert launches, or false when an argument is out of range. */
+bool moe_job(seventy::MoeJob &job, const void *parts, int64_t parts_stride, const void *heads, int64_t heads_stride,
+             const void *steps, int n_steps, const int *rows, const int *ids, int top_k, int e0, int e1,
+             const int *prow) {
+  using namespace seventy;
+  if (parts == nullptr || heads == nullptr || steps == nullptr || rows == nullptr || ids == nullptr ||
+      n_steps < 0 || n_steps > lora_dev::kMaxSteps || top_k < 1 || e0 < 0 || e1 <= e0)
+    return false;
+  job.parts = static_cast<const SeventyLoraPart *>(parts);
+  job.parts_stride = parts_stride;
+  job.heads = static_cast<const int2 *>(heads);
+  job.heads_stride = heads_stride;
+  job.steps = static_cast<const int4 *>(steps);
+  job.rows = rows;
+  job.ids = ids;
+  job.prow = prow;
+  job.n_steps = n_steps;
+  job.top_k = top_k;
+  job.e0 = e0;
+  job.e1 = e1;
+  return true;
+}
+
+}  // namespace
+
+SEVENTY_API int seventy_lora_moe_shrink(const void *parts, int64_t parts_stride, const void *heads,
+                                        int64_t heads_stride, const void *steps, int n_steps, const int *rows,
+                                        const int *ids, int top_k, int e0, int e1, const int *prow, const void *x,
+                                        int64_t x_ld, int x_pairs, int k, void *u, int64_t u_ld, int blocks,
+                                        cudaStream_t stream) {
+  using namespace seventy;
+  MoeJob job{};
+  if (!moe_job(job, parts, parts_stride, heads, heads_stride, steps, n_steps, rows, ids, top_k, e0, e1, prow) ||
+      x == nullptr || u == nullptr || k < 4 || k % 4 || x_ld < k || x_ld % 4 || u_ld < 1 || blocks < 0 ||
+      blocks > 65535)
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  if (n_steps == 0) return SEVENTY_OK;
+  job.x = static_cast<const half *>(x);
+  job.x_ld = x_ld;
+  job.x_pairs = x_pairs != 0;
+  job.k = k;
+  job.u = static_cast<float *>(u);
+  job.u_ld = u_ld;
+  lora_moe_shrink_kernel<<<lora_grid(lora_moe_shrink_kernel, kShrinkWarps * 32, blocks), kShrinkWarps * 32, 0,
+                           stream>>>(job);
+  return launch_status();
+}
+
+SEVENTY_API int seventy_lora_moe_expand(const void *parts, int64_t parts_stride, const void *heads,
+                                        int64_t heads_stride, const void *steps, int n_steps, const int *rows,
+                                        const int *ids, int top_k, int e0, int e1, const int *prow, const void *u,
+                                        int64_t u_ld, void *y, int64_t y_ld, int y_fp32, const float *pair_weight,
+                                        int cols, int blocks, cudaStream_t stream) {
+  using namespace seventy;
+  MoeJob job{};
+  if (!moe_job(job, parts, parts_stride, heads, heads_stride, steps, n_steps, rows, ids, top_k, e0, e1, prow) ||
+      u == nullptr || y == nullptr || u_ld < 1 || y_ld < 1 || cols < 0 || blocks < 0 || blocks > 65535)
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  if (n_steps == 0 || cols == 0) return SEVENTY_OK;
+  job.u = static_cast<float *>(const_cast<void *>(u));
+  job.u_ld = u_ld;
+  job.y = y;
+  job.y_ld = y_ld;
+  job.y_fp32 = y_fp32 != 0;
+  job.pair_weight = pair_weight;
+  job.cols = cols;
+  lora_moe_expand_kernel<<<lora_grid(lora_moe_expand_kernel, kMoeWarps * 32, blocks), kMoeWarps * 32, 0, stream>>>(
+      job);
   return launch_status();
 }

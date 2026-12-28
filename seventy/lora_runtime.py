@@ -17,7 +17,7 @@ import numpy as np
 import torch
 
 from . import lora as lora_io
-from .lora_mix import LORA_U_COLS, SlotLayout, find_linears, linear_parts, stack_key, step_entries
+from .lora_mix import LORA_U_COLS, LinearPart, SlotLayout, find_linears, linear_parts, stack_key, step_entries
 from .model import layers
 from .ops import kernels
 
@@ -32,6 +32,69 @@ GEMM_SHRINK_BLOCKS = 160
 8 warps of a decode GEMM block): the 160 blocks that a V100 holds at once of that kernel. A GEMM of one full wave (160
 column tiles) starts the tiles that the front blocks displace when they finish, so more front blocks, each with
 fewer items, cost less there."""
+
+
+class ExpertSite:
+    """The routed experts of a MoE layer (seventy.model.moe.MoE) in one product, as a site of the slot tables: gate_up
+    (each adapter's gate part, then its up part, on the two halves of h) or down. module: the experts' name without
+    the text prefix (lora.Term.module of their terms)."""
+
+    def __init__(self, moe, proj: str, module: str):
+        self.moe, self.proj, self.module = moe, proj, module
+        self.row_map = [(module, "gate"), (module, "up")] if proj == "gate_up" else [(module, "down")]
+        self.cols = None
+
+
+def find_moes(root) -> list:
+    """Every MoE layer (seventy.model.moe.MoE) reachable from a model object, once each, in the order of the walk."""
+    from .model.moe import MoE
+
+    found, seen, stack = [], set(), [root]
+    while stack:
+        obj = stack.pop()
+        if id(obj) in seen or isinstance(obj, (torch.Tensor, str, bytes, int, float, bool)) or obj is None:
+            continue
+        seen.add(id(obj))
+        if isinstance(obj, MoE):
+            found.append(obj)
+            continue
+        if isinstance(obj, dict):
+            stack.extend(reversed(list(obj.values())))
+        elif isinstance(obj, (list, tuple)):
+            stack.extend(reversed(obj))
+        elif hasattr(obj, "__dict__") and type(obj).__module__.startswith("seventy."):
+            stack.extend(reversed(list(vars(obj).values())))
+    return found
+
+
+def expert_parts(site: ExpertSite, terms: dict, device) -> list[LinearPart]:
+    """The parts of one adapter on an expert site: A FP16 [local experts, rank, in] and B rows FP16 [local experts, n,
+    rank padded to 4] of the experts e0 .. e1 - 1 of the layer. terms maps (module, part) to the adapter's "experts"
+    Terms. AdapterRefused when the layer computes its experts outside the GPU products that take the terms."""
+    from .model.moe import MoE
+
+    moe = site.moe
+    out = []
+    for _, part in site.row_map:
+        term = terms.get((site.module, part))
+        if term is None:
+            continue
+        if type(moe) is not MoE or moe.gate_up.gemm is None or moe.down.gemm is None or moe.cpu is not None or \
+                moe.gguf is not None:
+            raise lora_io.AdapterRefused(f"{site.module}: adapters on routed experts run with the NVFP4 experts on the "
+                                         "GPU of the Qwen MoE layers, and this layer computes its experts another way")
+        inter = moe.gate_up.n // 2
+        k, n, y_col = {"gate": (moe.gate_up.gemm.k, inter, 0), "up": (moe.gate_up.gemm.k, inter, inter),
+                       "down": (moe.down.gemm.k, moe.down.n, 0)}[part]
+        if tuple(term.a.shape[1:]) != (term.rank, k) or tuple(term.b.shape[1:]) != (n, term.rank) or \
+                term.a.shape[0] < moe.e1:
+            raise lora_io.AdapterRefused(f"{site.module}.{part}: expert terms of shape {tuple(term.a.shape)} and "
+                                         f"{tuple(term.b.shape)} do not fit experts of {k} inputs and {n} outputs")
+        a = term.a[moe.e0:moe.e1].to(device=device, dtype=torch.float16).contiguous()
+        b = torch.stack([kernels.lora_b_rows(term.b[e].to(device=device, dtype=torch.float16))
+                         for e in range(moe.e0, moe.e1)])
+        out.append(LinearPart(a, b, term.rank, y_col, n, term.scale))
+    return out
 
 
 @dataclass
@@ -75,7 +138,11 @@ class LoraRuntime:
         self.prefix = prefix
         linears = [lin for lin in find_linears(model)
                    if lin.row_map and all(m.startswith(f"{prefix}layers.") for m, *_ in lin.row_map)]
-        self.layout = SlotLayout(linears)
+        experts = [ExpertSite(m, proj, f"{m.prefix[len(prefix):]}.experts") for m in find_moes(model)
+                   if m.prefix.startswith(f"{prefix}layers.") for proj in ("gate_up", "down")]
+        self.layout = SlotLayout(linears + experts)
+        self.expert_sites = {(id(s.linear.moe), s.linear.proj): s for s in self.layout.sites
+                             if isinstance(s.linear, ExpertSite)}
         n = len(self.layout.sites)
         self.parts = torch.zeros(SLOTS * self.layout.stride * kernels.LORA_PART_DTYPE.itemsize, dtype=torch.uint8,
                                  device=self.device)
@@ -104,20 +171,25 @@ class LoraRuntime:
         reaches no hooked Linear (an adapter never runs in part)."""
         if adapter.name in self.adapters:
             raise lora_io.AdapterRefused(f"an adapter named {adapter.name} is loaded already")
-        terms = {t.module: t for t in adapter.terms}
-        bad = [t for t in adapter.terms if t.kind != "linear"]
+        terms = {t.module: t for t in adapter.terms if t.kind == "linear"}
+        expert_terms = {(t.module, t.part): t for t in adapter.terms if t.kind == "experts"}
+        bad = [t for t in adapter.terms if t.kind not in ("linear", "experts")]
         if bad:
             raise lora_io.AdapterRefused(f"{bad[0].module}: {bad[0].kind} terms do not run in this model yet")
         res = Resident(adapter.name, adapter.sha256)
         reached = set()
         for site in self.layout.sites:
-            parts = linear_parts(site.linear, terms, self.prefix, self.device)
+            if isinstance(site.linear, ExpertSite):
+                parts = expert_parts(site.linear, expert_terms, self.device)
+                reached.update(key for key in site.linear.row_map if key in expert_terms)
+            else:
+                parts = linear_parts(site.linear, terms, self.prefix, self.device)
+                reached.update(m[len(self.prefix):] for m, *_ in site.linear.row_map
+                               if m[len(self.prefix):] in terms)
             if parts:
                 res.parts[site.index] = parts
                 res.nbytes += sum(p.a.numel() * 2 + p.b_rows.numel() * 2 for p in parts)
-                reached.update(m[len(self.prefix):] for m, *_ in site.linear.row_map
-                               if m[len(self.prefix):] in terms)
-        missing = sorted(set(terms) - reached)
+        missing = sorted(str(key) for key in set(terms) | set(expert_terms) if key not in reached)
         if missing:
             raise lora_io.AdapterRefused(f"{missing[0]}: no projection of this model takes this adapter term")
         self.adapters[adapter.name] = res
@@ -327,6 +399,30 @@ class LoraRuntime:
                                  len(self.layout.sites), st.entries, st.n, st.rows, x, st.u, self.ws, self.tickets,
                                  blocks)
         return kernels.nvfp4_gemm_lora(xg, linear.gemm, lora, out), site
+
+    def moe_terms(self, moe, proj: str, x: torch.Tensor, y: torch.Tensor, ids: torch.Tensor,
+                  prow: torch.Tensor | None = None, pair_weight: torch.Tensor | None = None) -> None:
+        """Add the step's terms of adapters on the routed experts of moe to y (its gate_up product h, FP16, before
+        the activation; or its down product, FP32, with the pair weights): pair p = t top_k + j of token row t picks
+        expert ids[p]; its row of y is prow[p] (prompt plans) or p. x: the product's input (token rows for gate_up, the
+        rows of y for down). Nothing when no adapter of the step has such terms."""
+        site = self.expert_sites.get((id(moe), proj))
+        st = self.step
+        if site is None or st is None or not x.is_cuda or not self.site_groups.get(site.index):
+            return
+        if x.shape[0] != (st.total if proj == "gate_up" else y.shape[0]):
+            raise RuntimeError(f"routed-expert LoRA terms of {site.linear.module} took {x.shape[0]} rows")
+        ids = ids.reshape(-1)
+        ids = ids if ids.dtype == torch.int32 else ids.int()
+        prow = None if prow is None else (prow if prow.dtype == torch.int32 else prow.int())
+        u = torch.empty(y.shape[0], st.u.shape[1], dtype=torch.float32, device=self.device)
+        picks = st.total * moe.top_k
+        groups = max(self.site_groups.get(site.index, 1), 1)
+        args = (self.parts, site.offset, self.layout.stride, self.heads, site.index, len(self.layout.sites),
+                st.entries, st.n, st.rows, ids, moe.top_k, moe.e0, moe.e1, prow)
+        kernels.lora_moe_shrink(*args, x if x.stride(-1) == 1 and x.stride(0) % 4 == 0 else x.contiguous(),
+                                proj == "down", u, min(picks * groups, 65535))
+        kernels.lora_moe_expand(*args, u, y, pair_weight, min(-(-picks * -(-y.shape[1] // 32) // 4), 65535))
 
     def finish(self, site, y: torch.Tensor) -> None:
         """Add the LoRA terms that begin started to the base product y (after the shrink)."""

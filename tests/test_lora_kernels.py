@@ -380,3 +380,95 @@ def test_gemm_with_lora_shrink(m, k, wide, row_invariant, monkeypatch):
         for t in range(m):
             (alone, _), _ = gemm_lora(w, x[t:t + 1].contiguous(), tabs, [row_slot[t]], 40)
             assert torch.equal(alone[0], got[t]), t
+
+
+def moe_case(tokens: int, k: int, n: int, seed: int):
+    """Routed experts 4 .. 11 of 16 local, top 4 picks per token, two mixes: slot 0 one adapter (gate and up parts of
+    rank 16 on the two halves of n), slot 1 a stack of two adapters (ranks 8 and 5, the second only on the up half);
+    tokens cycle through slots 0, none, 1. Returns the tables, the FP64 terms per (slot, part) and the inputs."""
+    torch.manual_seed(seed)
+    e0, e1, experts, top_k = 4, 12, 16, 4
+    half_n = n // 2
+    specs = {0: [(16, 0, half_n, 0.5), (16, half_n, half_n, 0.75)], 1: [(8, 0, n, 2.0), (5, half_n, half_n, 0.25)]}
+    keep, slots, terms = [], {}, {}
+    for s, ps in specs.items():
+        u_col = 0
+        for j, (r, y_col, cols, scale) in enumerate(ps):
+            a = torch.stack([half(r, k, seed=seed + 100 * s + 10 * j + e, scale=0.05) for e in range(e1 - e0)])
+            b = torch.stack([half(cols, r, seed=seed + 100 * s + 10 * j + 50 + e, scale=0.05) for e in range(e1 - e0)])
+            b_rows = torch.stack([kernels.lora_b_rows(b[e]) for e in range(e1 - e0)])
+            keep += [a, b_rows]
+            slots.setdefault(s, []).append((a, b_rows, scale, r, u_col, y_col, cols))
+            terms.setdefault(s, []).append((a, b, scale, y_col, cols))
+            u_col += r
+    ids = torch.randint(0, experts, (tokens * top_k,), generator=torch.Generator().manual_seed(seed)).int().to(DEV)
+    row_slot = [(0, -1, 1)[t % 3] for t in range(tokens)]
+    return tables(slots), terms, ids, row_slot, keep, (e0, e1, top_k)
+
+
+def moe_terms(x, terms, ids, row_slot, e0, e1, top_k, n, x_rows):
+    """FP64 terms d [pairs, n] and the sum of absolute products per value; x_rows(t, p): the x row of pair p."""
+    pairs = len(row_slot) * top_k
+    d = torch.zeros(pairs, n, dtype=torch.float64, device=DEV)
+    size = torch.zeros(pairs, n, dtype=torch.float64, device=DEV)
+    for t, s in enumerate(row_slot):
+        for j in range(top_k):
+            p = t * top_k + j
+            e = int(ids[p])
+            if s < 0 or not e0 <= e < e1:
+                continue
+            xr = x[x_rows(t, p)].double()
+            for a, b, scale, y_col, cols in terms.get(s, []):
+                u = xr @ a[e - e0].double().T
+                d[p, y_col:y_col + cols] += scale * (u @ b[e - e0].double().T)
+                size[p, y_col:y_col + cols] += abs(scale) * ((xr.abs() @ a[e - e0].double().abs().T)
+                                                             @ b[e - e0].double().abs().T)
+    return d, size
+
+
+@pytest.mark.parametrize("tokens", [1, 8, 23])
+def test_moe_terms_match_fp64_and_are_row_invariant(tokens):
+    """Routed-expert terms: gate/up into FP16 h rows of pairs (decode rows) and down into FP32 y with pair weights on
+    a permuted row map (prompt rows): the FP64 terms within the FP32 bound ((k + 64) 2^-24 of the absolute products)
+    and the FP16 rounding of the result; pairs of other experts and rows without an adapter keep their values; each
+    token alone gets the bits it gets in the batch."""
+    k, n = 512, 128
+    (parts, heads), terms, ids, row_slot, _keep, (e0, e1, top_k) = moe_case(tokens, k, n, seed=tokens)
+    entries, rows, n_entries = step(row_slot)
+    pairs = tokens * top_k
+    x = half(tokens, k, seed=7)
+    h0 = half(pairs, n, seed=8)
+
+    def gate_up(x_, ids_, h_init, entries_, rows_, n_):
+        u = torch.full((x_.shape[0] * top_k, U_LD), math.nan, device=DEV)
+        h = h_init.clone()
+        kernels.lora_moe_shrink(parts, 0, 8, heads, 0, 1, entries_, n_, rows_, ids_, top_k, e0, e1, None, x_, False, u)
+        kernels.lora_moe_expand(parts, 0, 8, heads, 0, 1, entries_, n_, rows_, ids_, top_k, e0, e1, None, u, h)
+        return h
+
+    h = gate_up(x, ids, h0, entries, rows, n_entries)
+    d, size = moe_terms(x, terms, ids, row_slot, e0, e1, top_k, n, lambda t, p: t)
+    covered = size > 0
+    assert torch.equal(h[~covered], h0[~covered])
+    want = h0.double() + d
+    bound = 2.0 ** -11 * want.abs() + (k + 64) * 2 ** -24 * size + 2 ** -24
+    assert bool(((h.double() - want).abs() <= bound)[covered].all())
+    for t in range(tokens):
+        span = slice(t * top_k, (t + 1) * top_k)
+        alone = gate_up(x[t:t + 1].contiguous(), ids[span].contiguous(), h0[span], *step([row_slot[t]]))
+        assert torch.equal(alone, h[span]), t
+    prow = torch.randperm(pairs, generator=torch.Generator().manual_seed(3)).int().to(DEV)
+    a = half(pairs, k, seed=9)
+    y0 = torch.randn(pairs, n, device=DEV)
+    w = torch.rand(pairs, device=DEV)
+    u = torch.full((pairs, U_LD), math.nan, device=DEV)
+    y = y0.clone()
+    kernels.lora_moe_shrink(parts, 0, 8, heads, 0, 1, entries, n_entries, rows, ids, top_k, e0, e1, prow, a, True, u)
+    kernels.lora_moe_expand(parts, 0, 8, heads, 0, 1, entries, n_entries, rows, ids, top_k, e0, e1, prow, u, y, w)
+    d, size = moe_terms(a, terms, ids, row_slot, e0, e1, top_k, n, lambda t, p: int(prow[p]))
+    order = prow.long()
+    want = y0[order].double() + w.double()[:, None] * d
+    got = y[order].double()
+    bound = (k + 64) * 2 ** -24 * w.double()[:, None] * size + 2 ** -23 * want.abs()
+    assert bool(((got - want).abs() <= bound).all())
+    assert torch.equal(y[order][size == 0], y0[order][size == 0])
