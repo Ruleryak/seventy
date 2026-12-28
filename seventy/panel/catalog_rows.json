@@ -27,7 +27,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "tight",
-"tokens": 33120
+"tokens": 32880
 },
 {
 "drafter": "incoai/Qwen3.8-27B-DFlash2",
@@ -419,7 +419,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 3040080
+"tokens": 3039088
 }
 ],
 "inkling-2-mini-nvfp4": [
@@ -488,7 +488,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1139408
+"tokens": 1138912
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -534,7 +534,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 3301632
+"tokens": 3300640
 }
 ],
 "inkling-2-mini-q4": [
@@ -603,7 +603,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1139248
+"tokens": 1138752
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -649,7 +649,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 3301472
+"tokens": 3300480
 }
 ],
 "inkling-2-mini-q4km": [
@@ -718,7 +718,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1129616
+"tokens": 1129120
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -764,7 +764,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 3291824
+"tokens": 3290832
 }
 ],
 "minicpm5-15b": [
@@ -803,7 +803,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "tight",
-"tokens": 415744
+"tokens": 415472
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -819,7 +819,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 763968
+"tokens": 763408
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -894,7 +894,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1070016
+"tokens": 1069728
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -910,7 +910,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1281440
+"tokens": 1281152
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -926,7 +926,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1414752
+"tokens": 1414176
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -1001,7 +1001,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 619728
+"tokens": 619440
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -1017,7 +1017,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 978320
+"tokens": 978032
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -1033,7 +1033,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1187408
+"tokens": 1186832
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -1213,7 +1213,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1084864
+"tokens": 1084672
 },
 {
 "drafter": "openbmb/MiniCPM5-2B-DSpark",
@@ -1229,7 +1229,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1114336
+"tokens": 1114144
 },
 {
 "drafter": "openbmb/MiniCPM5-2B-DSpark",
@@ -1245,7 +1245,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1139328
+"tokens": 1138944
 },
 {
 "drafter": "openbmb/MiniCPM5-2B-DSpark",
@@ -1864,7 +1864,7 @@
 "offload": 0.2,
 "source": "catalog",
 "state": "ram",
-"tokens": 103536
+"tokens": 102848
 },
 {
 "drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",
@@ -1974,7 +1974,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 926960
+"tokens": 926704
 },
 {
 "drafter": "incoai/Qwen3.8-27B-DFlash2",
@@ -2329,7 +2329,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 4667408
+"tokens": 4666912
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -2375,7 +2375,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 11074960
+"tokens": 11073968
 }
 ],
 "inkling-2-mini-nvfp4": [
@@ -2442,7 +2442,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 4928960
+"tokens": 4928464
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -2488,7 +2488,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 11336512
+"tokens": 11335520
 }
 ],
 "inkling-2-mini-q4": [
@@ -2555,7 +2555,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 4928800
+"tokens": 4928304
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -2601,7 +2601,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 11336352
+"tokens": 11335360
 }
 ],
 "inkling-2-mini-q4km": [
@@ -2668,7 +2668,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 4919152
+"tokens": 4918656
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -2714,7 +2714,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 11326704
+"tokens": 11325712
 }
 ],
 "minicpm5-15b": [
@@ -2749,7 +2749,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2051616
+"tokens": 2051328
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -2765,7 +2765,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2719056
+"tokens": 2718768
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -2781,7 +2781,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 3080368
+"tokens": 3079808
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -2855,7 +2855,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 3389312
+"tokens": 3389024
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -2871,7 +2871,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 3600736
+"tokens": 3600448
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -2887,7 +2887,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 3734048
+"tokens": 3733472
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -2961,7 +2961,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2934608
+"tokens": 2934336
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -2977,7 +2977,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 3297616
+"tokens": 3297328
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -2993,7 +2993,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 3506704
+"tokens": 3506128
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -3173,7 +3173,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2631072
+"tokens": 2630880
 },
 {
 "drafter": "openbmb/MiniCPM5-2B-DSpark",
@@ -3189,7 +3189,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2660528
+"tokens": 2660336
 },
 {
 "drafter": "openbmb/MiniCPM5-2B-DSpark",
@@ -3205,7 +3205,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2685520
+"tokens": 2685136
 },
 {
 "drafter": "openbmb/MiniCPM5-2B-DSpark",
@@ -3818,7 +3818,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2488656
+"tokens": 2487968
 },
 {
 "drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",

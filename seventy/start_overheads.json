@@ -1,5 +1,5 @@
 {
- "about": "Memory outside the weights, the drafter, the KV cache and the activation reserve on the tightest GPU of engine starts (CUDA context, libraries, NCCL buffers, allocator blocks and kept buffers), less the family's workspace (Family.workspace_bytes) and less memory that other programs held: the least and the most of the starts of each family, GPU count and drafter class (none, mtp, draft: a DFlash2 or DSpark checkpoint), and the value of each start (overheads, bytes). Starts of the seventy 2.1.0 code on V100s (2026-12-24 to 2026-12-26) with their settings (default settings, shares of experts in host memory, 2 to 8 streams, CPU expert computation).",
+ "about": "Memory outside the weights, the drafter, the KV cache and the activation reserve on the tightest GPU of engine starts (CUDA context, libraries, NCCL buffers, allocator blocks and kept buffers), less the family's workspace (Family.workspace_bytes) and less memory that other programs held: the least and the most of the starts of each family, GPU count and drafter class (none, mtp, draft: a DFlash2 or DSpark checkpoint), and the value of each start (overheads, bytes). Starts of the seventy 2.1.0 code on V100s (2026-12-24 to 2026-12-26) and of the code after seventy 2.1.1 (2026-12-28) with their settings (default settings, shares of experts in host memory, 2 to 8 streams, CPU expert computation, Nano's 16-bit weights in FP8).",
  "entries": [
   {
    "family": "inkling2",
@@ -137,24 +137,30 @@
    "drafter": "draft",
    "least": 1253516288,
    "most": 1370904064,
-   "starts": 5,
+   "starts": 8,
    "overheads": [
     1253516288,
     1253516288,
+    1255613440,
     1288682496,
     1301210624,
+    1309599232,
+    1370904064,
     1370904064
    ],
    "builds": [
     "ggml-org/Inkling-2-Mini-GGUF",
+    "ggml-org/Inkling-2-Mini-GGUF Inkling-2-Mini-NVFP4.gguf",
     "thinkingmachines/Inkling-2-Mini",
-    "unsloth/Inkling-2-Mini-GGUF"
+    "unsloth/Inkling-2-Mini-GGUF",
+    "unsloth/Inkling-2-Mini-GGUF Inkling-2-Mini-UD-Q4_K_XL.gguf"
    ],
    "gpu": [
     "V100-SXM2-32GB"
    ],
    "code": [
-    "2.1.0"
+    "2.1.0",
+    "2.1.1+"
    ]
   },
   {
@@ -163,10 +169,11 @@
    "drafter": "none",
    "least": 699317760,
    "most": 728137728,
-   "starts": 3,
+   "starts": 4,
    "overheads": [
     699317760,
     699317760,
+    701414912,
     728137728
    ],
    "builds": [
@@ -177,7 +184,8 @@
     "V100-SXM2-32GB"
    ],
    "code": [
-    "2.1.0"
+    "2.1.0",
+    "2.1.1+"
    ]
   },
   {
@@ -186,20 +194,24 @@
    "drafter": "draft",
    "least": 1373490688,
    "most": 1400471552,
-   "starts": 2,
+   "starts": 4,
    "overheads": [
     1373490688,
+    1375587840,
+    1400471552,
     1400471552
    ],
    "builds": [
     "thinkingmachines/Inkling-2-Mini",
-    "unsloth/Inkling-2-Mini-GGUF"
+    "unsloth/Inkling-2-Mini-GGUF",
+    "unsloth/Inkling-2-Mini-GGUF Inkling-2-Mini-UD-Q4_K_XL.gguf"
    ],
    "gpu": [
     "V100-SXM2-32GB"
    ],
    "code": [
-    "2.1.0"
+    "2.1.0",
+    "2.1.1+"
    ]
   },
   {
@@ -227,22 +239,26 @@
    "gpus": 4,
    "drafter": "draft",
    "least": 1444507136,
-   "most": 1479081984,
-   "starts": 3,
+   "most": 1481179136,
+   "starts": 5,
    "overheads": [
     1444507136,
     1446604288,
-    1479081984
+    1446604288,
+    1479081984,
+    1481179136
    ],
    "builds": [
     "thinkingmachines/Inkling-2-Mini",
-    "unsloth/Inkling-2-Mini-GGUF"
+    "unsloth/Inkling-2-Mini-GGUF",
+    "unsloth/Inkling-2-Mini-GGUF Inkling-2-Mini-UD-Q4_K_XL.gguf"
    ],
    "gpu": [
     "V100-SXM2-32GB"
    ],
    "code": [
-    "2.1.0"
+    "2.1.0",
+    "2.1.1+"
    ]
   },
   {
@@ -251,8 +267,9 @@
    "drafter": "none",
    "least": 866600960,
    "most": 866600960,
-   "starts": 2,
+   "starts": 3,
    "overheads": [
+    866600960,
     866600960,
     866600960
    ],
@@ -263,7 +280,8 @@
     "V100-SXM2-32GB"
    ],
    "code": [
-    "2.1.0"
+    "2.1.0",
+    "2.1.1+"
    ]
   },
   {
@@ -272,10 +290,11 @@
    "drafter": "draft",
    "least": 977866240,
    "most": 1202621952,
-   "starts": 6,
+   "starts": 7,
    "overheads": [
     977866240,
     1053396480,
+    1054326272,
     1056423424,
     1056423424,
     1202621952,
@@ -284,13 +303,15 @@
    "builds": [
     "Xylolabs/MiniCPM5-2B-GGUF",
     "openbmb/MiniCPM5-2B",
-    "openbmb/MiniCPM5-2B-GGUF"
+    "openbmb/MiniCPM5-2B-GGUF",
+    "openbmb/MiniCPM5-2B-GGUF MiniCPM5-2B-Q8_0.gguf"
    ],
    "gpu": [
     "V100-SXM2-32GB"
    ],
    "code": [
-    "2.1.0"
+    "2.1.0",
+    "2.1.1+"
    ]
   },
   {
@@ -299,7 +320,7 @@
    "drafter": "none",
    "least": 458907136,
    "most": 606066176,
-   "starts": 11,
+   "starts": 12,
    "overheads": [
     458907136,
     458907136,
@@ -309,6 +330,7 @@
     532018688,
     532018688,
     532018688,
+    534115840,
     536605696,
     606066176,
     606066176
@@ -318,13 +340,15 @@
     "Xylolabs/MiniCPM5-1B-GGUF",
     "openbmb/MiniCPM5-1B",
     "openbmb/MiniCPM5-1B-GGUF",
-    "openbmb/MiniCPM5-1B-GGUF MiniCPM5-1B-Q4_K_M.gguf"
+    "openbmb/MiniCPM5-1B-GGUF MiniCPM5-1B-Q4_K_M.gguf",
+    "openbmb/MiniCPM5-1B-GGUF MiniCPM5-1B-Q8_0.gguf"
    ],
    "gpu": [
     "V100-SXM2-32GB"
    ],
    "code": [
-    "2.1.0"
+    "2.1.0",
+    "2.1.1+"
    ]
   },
   {
@@ -333,15 +357,17 @@
    "drafter": "draft",
    "least": 982769152,
    "most": 1321012224,
-   "starts": 9,
+   "starts": 11,
    "overheads": [
     982769152,
     1039993856,
     1045384192,
+    1048382464,
     1058106368,
     1086155776,
     1091037184,
     1106482688,
+    1123118080,
     1123118080,
     1321012224
    ],
@@ -351,13 +377,16 @@
     "bartowski/MiniCPM5-15B-A2.5B-GGUF",
     "maternion/MiniCPM5-15B-A2.5B-GGUF",
     "openbmb/MiniCPM5-15B-A2.5B",
-    "openbmb/MiniCPM5-15B-A2.5B-GGUF"
+    "openbmb/MiniCPM5-15B-A2.5B-GGUF",
+    "openbmb/MiniCPM5-15B-A2.5B-GGUF MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
+    "openbmb/MiniCPM5-15B-A2.5B-GGUF MiniCPM5-15B-A2.5B-Q8_0.gguf"
    ],
    "gpu": [
     "V100-SXM2-32GB"
    ],
    "code": [
-    "2.1.0"
+    "2.1.0",
+    "2.1.1+"
    ]
   },
   {
@@ -389,12 +418,13 @@
    "gpus": 2,
    "drafter": "draft",
    "least": 1603583488,
-   "most": 1605680640,
-   "starts": 3,
+   "most": 1607777792,
+   "starts": 4,
    "overheads": [
     1603583488,
     1605680640,
-    1605680640
+    1605680640,
+    1607777792
    ],
    "builds": [
     "openbmb/MiniCPM5-15B-A2.5B",
@@ -404,7 +434,8 @@
     "V100-SXM2-32GB"
    ],
    "code": [
-    "2.1.0"
+    "2.1.0",
+    "2.1.1+"
    ]
   },
   {
@@ -433,10 +464,11 @@
    "gpus": 3,
    "drafter": "draft",
    "least": 1781102080,
-   "most": 1781102080,
-   "starts": 1,
+   "most": 1783199232,
+   "starts": 2,
    "overheads": [
-    1781102080
+    1781102080,
+    1783199232
    ],
    "builds": [
     "openbmb/MiniCPM5-15B-A2.5B"
@@ -445,7 +477,8 @@
     "V100-SXM2-32GB"
    ],
    "code": [
-    "2.1.0"
+    "2.1.0",
+    "2.1.1+"
    ]
   },
   {
@@ -473,10 +506,11 @@
    "gpus": 4,
    "drafter": "draft",
    "least": 1677497856,
-   "most": 1677497856,
-   "starts": 1,
+   "most": 1681692160,
+   "starts": 2,
    "overheads": [
-    1677497856
+    1677497856,
+    1681692160
    ],
    "builds": [
     "openbmb/MiniCPM5-15B-A2.5B"
@@ -485,7 +519,8 @@
     "V100-SXM2-32GB"
    ],
    "code": [
-    "2.1.0"
+    "2.1.0",
+    "2.1.1+"
    ]
   },
   {
@@ -570,23 +605,30 @@
    "drafter": "mtp",
    "least": 1296488448,
    "most": 1455856640,
-   "starts": 4,
+   "starts": 7,
    "overheads": [
     1296488448,
     1297115648,
+    1297115648,
+    1309071359,
     1346246656,
+    1455856640,
     1455856640
    ],
    "builds": [
     "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+    "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
     "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-    "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
+    "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+    "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
+    "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf"
    ],
    "gpu": [
     "V100-SXM2-32GB"
    ],
    "code": [
-    "2.1.0"
+    "2.1.0",
+    "2.1.1+"
    ]
   },
   {
@@ -615,15 +657,18 @@
    "drafter": "mtp",
    "least": 1272030720,
    "most": 1535310336,
-   "starts": 16,
+   "starts": 21,
    "overheads": [
     1272030720,
     1272506880,
     1296839167,
+    1327364096,
     1329461248,
     1333445632,
+    1333628416,
     1348308480,
     1348308480,
+    1354417152,
     1354417152,
     1354417152,
     1372281856,
@@ -632,6 +677,8 @@
     1401381376,
     1426242560,
     1436014080,
+    1436014080,
+    1533213184,
     1535310336
    ],
    "builds": [
@@ -640,15 +687,19 @@
     "detectivevoke/Mistral-5-Nano-Concise-GGUF",
     "foobarbif/Mistral-5-Nano-NemoChonk-95B-A7B-B70-GGUF",
     "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+    "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
     "grokked-it/Mistral-5-Nano-95B-A7B-Preview-GGUF",
     "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-    "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
+    "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+    "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
+    "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf"
    ],
    "gpu": [
     "V100-SXM2-32GB"
    ],
    "code": [
-    "2.1.0"
+    "2.1.0",
+    "2.1.1+"
    ]
   },
   {
@@ -678,25 +729,34 @@
    "drafter": "mtp",
    "least": 1375961088,
    "most": 1530566656,
-   "starts": 6,
+   "starts": 11,
    "overheads": [
     1375961088,
+    1378058240,
+    1389592576,
+    1409007616,
     1409007616,
     1437097472,
     1439467520,
     1511540224,
+    1513637376,
+    1526372352,
     1530566656
    ],
    "builds": [
     "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+    "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
     "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-    "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
+    "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+    "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
+    "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf"
    ],
    "gpu": [
     "V100-SXM2-32GB"
    ],
    "code": [
-    "2.1.0"
+    "2.1.0",
+    "2.1.1+"
    ]
   },
   {
@@ -705,8 +765,9 @@
    "drafter": "none",
    "least": 1005154304,
    "most": 1005154304,
-   "starts": 1,
+   "starts": 2,
    "overheads": [
+    1005154304,
     1005154304
    ],
    "builds": [
@@ -716,7 +777,8 @@
     "V100-SXM2-32GB"
    ],
    "code": [
-    "2.1.0"
+    "2.1.0",
+    "2.1.1+"
    ]
   },
   {
@@ -850,15 +912,17 @@
    "gpus": 2,
    "drafter": "draft",
    "least": 1249536000,
-   "most": 1432397824,
-   "starts": 6,
+   "most": 1436592128,
+   "starts": 8,
    "overheads": [
     1249536000,
     1249536000,
+    1249536000,
     1430300672,
     1430300672,
     1430300672,
-    1432397824
+    1432397824,
+    1436592128
    ],
    "builds": [
     "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4",
@@ -868,7 +932,8 @@
     "V100-SXM2-32GB"
    ],
    "code": [
-    "2.1.0"
+    "2.1.0",
+    "2.1.1+"
    ]
   },
   {
@@ -877,12 +942,13 @@
    "drafter": "mtp",
    "least": 1262100480,
    "most": 1596690944,
-   "starts": 7,
+   "starts": 8,
    "overheads": [
     1262100480,
     1297467392,
     1298227200,
     1298227200,
+    1300324352,
     1308712960,
     1594593792,
     1596690944
@@ -898,7 +964,8 @@
     "V100-SXM2-32GB"
    ],
    "code": [
-    "2.1.0"
+    "2.1.0",
+    "2.1.1+"
    ]
   },
   {
@@ -907,11 +974,12 @@
    "drafter": "draft",
    "least": 1447877632,
    "most": 1466837504,
-   "starts": 4,
+   "starts": 5,
    "overheads": [
     1447877632,
     1452071936,
     1458448896,
+    1462643200,
     1466837504
    ],
    "builds": [
@@ -922,7 +990,8 @@
     "V100-SXM2-32GB"
    ],
    "code": [
-    "2.1.0"
+    "2.1.0",
+    "2.1.1+"
    ]
   },
   {
@@ -963,13 +1032,15 @@
    "family": "qwen",
    "gpus": 4,
    "drafter": "draft",
-   "least": 1413040640,
+   "least": 1410943488,
    "most": 1587204608,
-   "starts": 7,
+   "starts": 9,
    "overheads": [
+    1410943488,
     1413040640,
     1413040640,
     1413040640,
+    1574621696,
     1583010304,
     1583010304,
     1585107456,
@@ -983,7 +1054,8 @@
     "V100-SXM2-32GB"
    ],
    "code": [
-    "2.1.0"
+    "2.1.0",
+    "2.1.1+"
    ]
   },
   {
@@ -992,7 +1064,7 @@
    "drafter": "mtp",
    "least": 1248689152,
    "most": 1773019648,
-   "starts": 17,
+   "starts": 18,
    "overheads": [
     1248689152,
     1248689152,
@@ -1000,6 +1072,7 @@
     1466046976,
     1519837184,
     1519837184,
+    1521934336,
     1528225792,
     1593792000,
     1593792000,
@@ -1027,7 +1100,8 @@
     "V100-SXM2-32GB"
    ],
    "code": [
-    "2.1.0"
+    "2.1.0",
+    "2.1.1+"
    ]
   },
   {
