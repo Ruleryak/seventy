@@ -45,7 +45,7 @@ from ..parallel import MLP_ALIGN, Parallel, all_reduce_sum
 from ..split import balanced
 from ..upload import to_device
 from . import moe
-from .layers import _to_dtype, side_stream
+from .layers import LORA_HOOK, LoraSite, Source, _to_dtype, side_stream
 
 SMALL_TOKENS = 64
 _SUMS_BUFFERS: dict[int, torch.Tensor] = {}
@@ -152,6 +152,21 @@ class DenseFP16:
         if row_scale is not None:
             y = y * row_scale[:, None]
         return y if out_fp32 else y.half()
+
+
+def act_with_terms(runtime, site, pre: torch.Tensor, plain: torch.Tensor | None, clamp: float) -> torch.Tensor:
+    """The clamped squared ReLU (FP16) of a product with the LoRA terms that runtime.begin started on site, added
+    before the activation; pre: the FP32 product. plain None: the product's own activation is scale_act_f16 of pre
+    (FP16 weights), so the terms go into pre and the rows without terms keep their bits. plain: the activated FP16
+    output of a fused epilogue (FP8 block weights), whose activation rounds otherwise; the rows that the terms change
+    take scale_act_f16 of their sum, the others keep plain's bits."""
+    if plain is None:
+        runtime.finish(site, pre)
+        return latent_moe.scale_act_f16(pre, None, act=1, clamp=clamp)
+    summed = pre.clone()
+    runtime.finish(site, summed)
+    return torch.where((summed != pre).any(dim=1, keepdim=True),
+                       latent_moe.scale_act_f16(summed, None, act=1, clamp=clamp), plain)
 
 
 class BlockLinear:
@@ -355,6 +370,9 @@ class LatentMoE(moe.MoE):
         self.route_counter = torch.zeros(1, dtype=torch.int32, device=device)
         down = ckpt.tensor(f"{p}.routed_expert_down_proj.weight")
         up = ckpt.tensor(f"{p}.routed_expert_up_proj.weight")[:, self.c0 : self.c1]
+        self.lora_down = LoraSite(ckpt, [Source(f"{p}.routed_expert_down_proj", ((0, down.shape[0]),))])
+        self.lora_up = LoraSite(ckpt, [Source(f"{p}.routed_expert_up_proj", ((0, up.shape[0]),))],
+                                cols=(self.c0, self.c1)) if self.c1 > self.c0 else LoraSite()
         self.norm = to_device(ckpt.tensor(f"{p}.routed_expert_norm.weight").float(), device)
         cuda = self.device.type == "cuda"
         if cuda:
@@ -364,6 +382,9 @@ class LatentMoE(moe.MoE):
             self.down_proj_w, self.up_proj_w = down.float(), up.float()
         s0, s1 = par.span(spec.shared_hidden, MLP_ALIGN)
         self.shared_cols = s1 - s0
+        self.lora_w1 = LoraSite(ckpt, [Source(f"{p}.shared_experts.w1", ((s0, s1),))]) if s1 > s0 else LoraSite()
+        self.lora_w2 = LoraSite(ckpt, [Source(f"{p}.shared_experts.w2", ((0, spec.hidden),))], cols=(s0, s1)) \
+            if s1 > s0 else LoraSite()
         fp8 = FP8_SHARED if fp8_shared is None else fp8_shared
         if cuda and s1 == s0:
             self.shared_w1 = self.shared_w2 = None
@@ -812,8 +833,9 @@ class LatentMoE(moe.MoE):
         return ids.int(), w
 
     def latent(self, r: torch.Tensor) -> torch.Tensor:
-        """The latent input l = routed_expert_down_proj r, FP16 [T, latent]."""
-        return self.down_proj(r)
+        """The latent input l = routed_expert_down_proj r, FP16 [T, latent], plus the LoRA terms of the step's adapters
+        (lora_down)."""
+        return self.lora_down.add_terms(r, self.down_proj(r))
 
     def logits_and_latent(self, r: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """(logits(r), latent(r)): one launch for both (kernels.dense_gemm_group, the same bits) when both weights take
@@ -825,7 +847,7 @@ class LatentMoE(moe.MoE):
                 and kernels.dense_wk_splits(t, packed) is not None):
             logits, lat = kernels.dense_gemm_group([(r, self.gates, True, self.gate_rows[:t]),
                                                     (r, packed, False, None)])
-            return logits, lat
+            return logits, self.lora_down.add_terms(r, lat)
         return self.logits(r), self.latent(r)
 
     def _expert_pairs(self, r: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
@@ -1073,8 +1095,10 @@ class LatentMoE(moe.MoE):
         """Start the routed part on side stream 4 of the device, so that it runs beside the mixer (it reads only the
         block input r): on one GPU the normed latent z (routed_normed), on several this rank's FP32 sums
         (routed_sums; the caller all-reduces them, for example with the mixer's all-reduce, then calls normalize).
-        The returned tensor is ready after end(). Works in CUDA graph capture. The CPU runs it at once."""
-        if not r.is_cuda:
+        The returned tensor is ready after end(). Works in CUDA graph capture. The CPU runs it at once, and so does
+        a step whose adapters have terms on the latent input (the LoRA workspaces serve one stream at a time)."""
+        if not r.is_cuda or self.lora_down.takes_terms():
+            self._pending = None
             return self.routed_normed(r) if self.par.size == 1 else self.routed_sums(r)
         cur = torch.cuda.current_stream(r.device)
         side = side_stream(r.device, 4)
@@ -1085,8 +1109,10 @@ class LatentMoE(moe.MoE):
         return out
 
     def end(self, out: torch.Tensor) -> torch.Tensor:
-        """Make the current stream wait for the routed part that begin started; returns its tensor."""
-        if out.is_cuda:
+        """Make the current stream wait for the routed part that begin started on the side stream; returns its
+        tensor (a routed part that ran on the current stream needs no wait: in a CUDA graph capture a wait on the idle
+        side stream is an error)."""
+        if out.is_cuda and self._pending is out:
             cur = torch.cuda.current_stream(out.device)
             cur.wait_stream(side_stream(out.device, 4))
             if not torch.cuda.is_current_stream_capturing():
@@ -1095,25 +1121,41 @@ class LatentMoE(moe.MoE):
         return out
 
     def shared(self, f: torch.Tensor) -> torch.Tensor:
-        """This rank's part of the shared expert, FP16 [T, H]: w2 act(w1 f)."""
+        """This rank's part of the shared expert, FP16 [T, H]: w2 act(w1 f), with the LoRA terms of the step's
+        adapters on w1 (before the activation) and on w2."""
         if self.shared_w1 is None:
             return f.new_zeros(f.shape[0], self.spec.hidden)
-        h = self.shared_w1(f, act=1, clamp=self.spec.clamp)
-        return self.shared_w2(h)
+        h = self.shared_first(f)
+        return self.lora_w2.add_terms(h, self.shared_w2(h))
+
+    def shared_first(self, f: torch.Tensor) -> torch.Tensor:
+        """act(w1 f) of the shared expert, FP16 [T, shared columns], with the LoRA terms of the step's adapters on w1
+        (act_with_terms)."""
+        clamp = self.spec.clamp
+        runtime = LORA_HOOK.runtime
+        site = runtime.begin(self.lora_w1, f) if runtime is not None and self.lora_w1.row_map else None
+        if site is None:
+            return self.shared_w1(f, act=1, clamp=clamp)
+        fused = (self.shared_w1(f, act=1, clamp=clamp) if isinstance(self.shared_w1.weight, latent_moe.Fp8BlockWeight)
+                 else None)
+        return act_with_terms(runtime, site, self.shared_w1(f, out_fp32=True), fused, clamp)
 
     def up(self, z: torch.Tensor) -> torch.Tensor:
-        """This rank's part of routed_expert_up_proj z, FP16 [T, H] (the latent columns [c0, c1))."""
+        """This rank's part of routed_expert_up_proj z, FP16 [T, H] (the latent columns [c0, c1)), plus the LoRA terms
+        of the step's adapters (lora_up)."""
         if self.up_proj is None:
             return z.new_zeros(z.shape[0], self.spec.hidden)
         part = z if (self.c0, self.c1) == (0, self.spec.latent) else z[:, self.c0 : self.c1]
-        return self.up_proj(part)
+        return self.lora_up.add_terms(part, self.up_proj(part))
 
     def finish(self, z: torch.Tensor, f: torch.Tensor) -> torch.Tensor:
         """This rank's partial output FP16 [T, H] from the normed latent z and the shared input f: up(z) + shared(f),
         with the shared expert on a side stream in steps of up to 64 tokens. Only its first
         projection runs there; its second one adds up(z) in its own launch (fp8_block_gemm addend, the same bits as
-        the FP16 sum)."""
-        if not (f.is_cuda and f.shape[0] <= SMALL_TOKENS):
+        the FP16 sum). A step whose adapters have terms on these products runs them on the current stream (the LoRA
+        workspaces serve one stream at a time)."""
+        if not (f.is_cuda and f.shape[0] <= SMALL_TOKENS) or any(
+                site.takes_terms() for site in (self.lora_up, self.lora_w1, self.lora_w2)):
             return self.up(z) + self.shared(f)
         cur = torch.cuda.current_stream(f.device)
         side = side_stream(f.device, 3)

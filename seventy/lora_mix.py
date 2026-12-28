@@ -82,9 +82,10 @@ def linear_parts(linear, terms: dict, prefix: str, device, shared: dict | None =
 
 
 def find_linears(root) -> list:
-    """Every Linear (seventy.model.layers.Linear) reachable from a model object through its attributes, lists, tuples
-    and dicts, once each, in the order of the walk."""
-    from .model.layers import Linear
+    """Every Linear (seventy.model.layers.Linear) and every LoraSite with rows (layers.LoraSite: a product that does
+    not run through Linear) reachable from a model object through its attributes, lists, tuples and dicts, once each,
+    in the order of the walk."""
+    from .model.layers import Linear, LoraSite
 
     found, seen, stack = [], set(), [root]
     while stack:
@@ -92,7 +93,7 @@ def find_linears(root) -> list:
         if id(obj) in seen or isinstance(obj, (torch.Tensor, str, bytes, int, float, bool)) or obj is None:
             continue
         seen.add(id(obj))
-        if isinstance(obj, Linear):
+        if isinstance(obj, Linear) or (isinstance(obj, LoraSite) and obj.row_map):
             found.append(obj)
             continue
         if isinstance(obj, dict):

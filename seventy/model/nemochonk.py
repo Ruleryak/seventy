@@ -42,7 +42,7 @@ from ..engine.step import StepInput
 from ..parallel import MLP_ALIGN, SINGLE, VOCAB_ALIGN, Parallel
 from ..split import balanced
 from ..upload import to_device
-from .layers import Linear, Source, _to_dtype
+from .layers import LORA_HOOK, Linear, LoraSite, Source, _to_dtype, source_rows
 from .qwen3_5 import FINAL, Qwen35TextModel, gguf_head, load_embedding
 
 DSA_KERNELS = os.environ.get("SEVENTY_NANO_DSA", "1") != "0"
@@ -115,19 +115,23 @@ def layer_norm(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, eps: f
     return F.layer_norm(x.float(), (x.shape[-1],), weight, bias, eps).to(x.dtype)
 
 
-class Projection:
+class Projection(LoraSite):
     """A linear layer from checkpoint sources. On a GPU in FP16: the FP8 block-32 GEMM (seventy.model.latent_moe.
     BlockLinear) when every source is an MXFP8 module, else an FP16 weight for the dense GEMM kernel up to 64 rows
     and cuBLAS above (latent_moe.DenseFP16). GGUF Q8_0 weights keep their blocks on the same block kernel
     (latent_moe.gguf_q8_weight). Elsewhere (and for other GGUF types) a Linear. act: the clamped squared
     ReLU on the output (fused into the FP8 block GEMM; on FP16 weights the FP32 product goes through the same
-    FP32 activation and one rounding to FP16, latent_moe.scale_act_f16, with no other temporaries)."""
+    FP32 activation and one rounding to FP16, latent_moe.scale_act_f16, with no other temporaries). As a LoraSite
+    (row_map, cols) it adds the LoRA terms of the step's adapters (LORA_HOOK) before the activation; in the Linear
+    form the Linear adds them (the Projection then has no rows)."""
 
     def __init__(self, ckpt: Checkpoint, sources: list[Source], dtype, device, cols: tuple[int, int] | None = None,
                  keep_dense: bool = False, clamp: float = 0.0):
         self.block = None
         self.dense = None
         self.clamp = clamp
+        self.cols = cols
+        self.row_map, self.module_rows = source_rows(ckpt, sources)
         refused = ""
         cuda = torch.device(device).type == "cuda" and dtype == torch.float16 and not keep_dense
         masters = any(getattr(ckpt, "has_masters", lambda m: False)(s.module) for s in sources)
@@ -174,9 +178,34 @@ class Projection:
                 return
         self.linear = Linear(ckpt, sources, dtype, device, cols=cols, keep_dense=keep_dense)
         self.out_features = self.linear.out_features
+        self.row_map, self.module_rows = [], {}
 
     def __call__(self, x: torch.Tensor, act: bool = False, out: torch.Tensor | None = None) -> torch.Tensor:
-        """act(x W^T) in the activation dtype; out: a tensor to write the result into (the result is returned)."""
+        """act(x W^T + the LoRA terms of the step's adapters) in the activation dtype; out: a tensor to write the
+        result into (the result is returned)."""
+        runtime = LORA_HOOK.runtime
+        site = runtime.begin(self, x) if runtime is not None and self.row_map else None
+        if site is None:
+            return self._plain(x, act, out)
+        if not act:
+            y = self._plain(x, False, out)
+            runtime.finish(site, y)
+            return y
+        from .latent_moe import act_with_terms
+
+        x = x.contiguous()
+        if self.block is not None:
+            y = act_with_terms(runtime, site, self.block(x, out_fp32=True), self.block(x, act=1, clamp=self.clamp),
+                               self.clamp)
+        else:
+            y = act_with_terms(runtime, site, self.dense(x, out_fp32=True), None, self.clamp)
+        if out is not None:
+            out.copy_(y)
+            return out
+        return y
+
+    def _plain(self, x: torch.Tensor, act: bool, out: torch.Tensor | None) -> torch.Tensor:
+        """act(x W^T) without LoRA terms (__call__)."""
         if self.block is not None:
             y = self.block(x.contiguous(), act=int(act), clamp=self.clamp)
         elif self.dense is not None and out is not None and not act:
@@ -414,7 +443,8 @@ class DSAMixer:
 
     def projections(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """(qkv(x), index_q(layer_norm(x))): both FP8 block products in one launch (latent_moe.fp8_block_gemm_group,
-        the same bits) for up to 32 rows on the GPU, else two."""
+        the same bits) for up to 32 rows on the GPU, then the LoRA terms of the step's adapters on each (LORA_HOOK, as
+        Projection.__call__ adds them); else two Projection calls."""
         normed = layer_norm(x, *self.q_norm, self.index_eps)
         a, b = self.qkv.block, self.index_q.block
         if x.is_cuda and a is not None and b is not None:
@@ -425,6 +455,12 @@ class DSAMixer:
                     and fp8_block_group_warps(x.shape[0], weights) is not None):
                 qkv, index_q = fp8_block_gemm_group([(x.contiguous(), a.weight, False, 0, 0.0),
                                                      (normed.contiguous(), b.weight, False, 0, 0.0)])
+                runtime = LORA_HOOK.runtime
+                if runtime is not None:
+                    for proj, inp, y in ((self.qkv, x, qkv), (self.index_q, normed, index_q)):
+                        site = runtime.begin(proj, inp) if proj.row_map else None
+                        if site is not None:
+                            runtime.finish(site, y)
                 return qkv, index_q
         return self.qkv(x), self.index_q(normed)
 

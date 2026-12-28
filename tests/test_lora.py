@@ -706,6 +706,39 @@ def test_linear_parts_follow_tiled_columns_and_find_linears():
     assert lora_mix.find_linears(holder) == [a, b]
 
 
+def test_lora_sites_outside_linear_are_found_and_take_terms():
+    """A product that does not run through Linear (layers.LoraSite: Mistral 5 Nano's projections and latent MoE) has
+    Linear's row_map, module_rows and cols; find_linears takes it, and walks into one without rows (a Projection in
+    its Linear form) to the Linear inside. The runtime launches nothing on a site that no loaded adapter has terms on,
+    and refuses routed-expert terms that no expert site takes with the reason."""
+    from seventy import lora_mix, lora_runtime
+    from seventy.model.layers import Linear, LoraSite, Source
+
+    ckpt = SimpleNamespace(out_rows={"layers.0.attention.wq": 8, "layers.0.attention.wk": 4}.__getitem__)
+    site = LoraSite(ckpt, [Source("layers.0.attention.wq", ((2, 6),)), Source("layers.0.attention.wk")], cols=(0, 16))
+    assert site.row_map == [("layers.0.attention.wq", 2, 6, 0), ("layers.0.attention.wk", 0, 4, 4)]
+    assert site.module_rows == {"layers.0.attention.wq": 8, "layers.0.attention.wk": 4} and site.cols == (0, 16)
+    t = lora.Term("layers.0.attention.wk", "linear", "", rnd(2, 32), rnd(4, 2, seed=1), 1.0)
+    (part,) = lora_mix.linear_parts(site, {t.module: t}, "", "cpu")
+    assert (part.y_col, part.n) == (4, 4) and torch.equal(part.a.float(), t.a[:, :16].half().float())
+    inner, empty = object.__new__(Linear), LoraSite()
+    empty.linear = inner
+    node = type("Node", (), {"__module__": "seventy.model.test"})
+    holder = node()
+    holder.layers = [{"mixer": site}, empty]
+    assert lora_mix.find_linears(holder) == [site, inner]
+    rt = object.__new__(lora_runtime.LoraRuntime)
+    rt.layout, rt.site_groups, rt.step, rt.prefix, rt.adapters = lora_mix.SlotLayout([site]), {}, None, "", {}
+    rt.expert_sites, rt.device = {}, torch.device("cpu")
+    assert not rt.takes(site) and not rt.takes(empty)
+    rt.site_groups[0] = 1
+    assert rt.takes(site)
+    expert = lora.Term("layers.0.experts", "experts", "w1", rnd(4, 2, 16), rnd(4, 8, 2, seed=2), 1.0)
+    adapter = lora.Adapter("zh", Path("zh"), "peft", "", [expert], "0")
+    with pytest.raises(lora.AdapterRefused, match="layers.0.experts.w1: adapters on routed experts"):
+        rt.add(adapter)
+
+
 def _runtime(budget, sizes):
     """A LoraRuntime without a GPU (slot and memory bookkeeping only): adapters of the given byte sizes, on the GPU."""
     from seventy import lora_runtime

@@ -195,6 +195,10 @@ class LoraRuntime:
                 for p in parts:
                     res.nbytes += p.b_rows.numel() * 2 + (p.a.numel() * 2 if id(p.a) not in counted else 0)
                     counted.add(id(p.a))
+        experts = sorted(f"{m}.{part}" for m, part in expert_terms if (m, part) not in reached)
+        if experts:
+            raise lora_io.AdapterRefused(f"{experts[0]}: adapters on routed experts run with the NVFP4 experts on the "
+                                         "GPU of the Qwen MoE layers, and this model has none")
         missing = sorted(str(key) for key in set(terms) | set(expert_terms) if key not in reached)
         if missing:
             raise lora_io.AdapterRefused(f"{missing[0]}: no projection of this model takes this adapter term")
@@ -397,12 +401,18 @@ class LoraRuntime:
             self.u = torch.zeros(rows, LORA_U_COLS, dtype=torch.float32, device=self.device)
             self.ws = torch.zeros(self.chunks, rows, LORA_U_COLS, dtype=torch.float32, device=self.device)
 
+    def takes(self, linear) -> bool:
+        """Whether a loaded adapter has terms on linear (a hooked Linear or LoraSite)."""
+        site = self.layout.by_id.get(id(linear))
+        return site is not None and self.site_groups.get(site.index, 0) > 0
+
     def begin(self, linear, x: torch.Tensor):
         """Start the LoRA terms of linear for the step: the shrink, before the base product (the expand in finish
-        adds to it). Returns what finish takes, or None when linear takes no LoRA term."""
+        adds to it). Returns what finish takes, or None when linear takes no LoRA term (also when no loaded adapter has
+        terms on it: then nothing launches)."""
         site = self.layout.by_id.get(id(linear))
         st = self.step
-        if site is None or st is None or not x.is_cuda:
+        if site is None or st is None or not x.is_cuda or not self.site_groups.get(site.index):
             return None
         if x.shape[0] != st.total:
             raise RuntimeError(f"a LoRA projection ({linear.row_map[0][0]}) took {x.shape[0]} rows of a step of "
@@ -428,7 +438,7 @@ class LoraRuntime:
         the shrink before the product. finish adds the terms in both cases."""
         site = self.layout.by_id.get(id(linear))
         st = self.step
-        if site is None or st is None or not st.split or not x.is_cuda:
+        if site is None or st is None or not st.split or not x.is_cuda or not self.site_groups.get(site.index):
             return None
         if linear.gguf is not None or linear.gemm is None or not kernels.nvfp4_lora_fits(linear.gemm, x.shape[0]):
             return None
