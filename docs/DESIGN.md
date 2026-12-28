@@ -400,6 +400,9 @@ The planner and the engine use one memory model. Per GPU:
   hyper-connection streams by rows (`_forward_sp`, `splits`: the step's rows and the settings decide) and
   reduce-scatters with NCCL (`parallel.reduce_scatter_sum`); its streams differ from the replicated path's by sum
   order. The DFlash2 drafter reads layers 19, 23, 27, 31 and 35.
+  The block selection (`qsa_select_kernel`) is an exact top-k of the FP32 block scores in one pass over each
+  row: a lower bound from 4096 sampled scores keeps the candidates in shared memory; histogram passes take over
+  when the bound misses or many scores are equal.
 - GGUF `qwen4exp`: the loader undoes llama.cpp's converter; the n-gram table stays in its blocks in host memory. An
   F8_E4M3 table (GGML type 43) keeps its FP8 bytes; its one F32 scale multiplies the gathered rows. NVFP4 routed
   experts become NVFP4 stacks (as stored, the factor per expert as alpha); their input scales are not read.

@@ -163,14 +163,302 @@ __device__ __forceinline__ uint32_t order_key(float v) {
   return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
-__global__ void __launch_bounds__(1024) qsa_select_kernel(int *sel, int width, const float *scores, int ld,
-                                                         const int *query_start, const int *context_lens,
-                                                         int num_seqs, int c, int top, int row0) {
-  __shared__ int hist[256];
-  __shared__ uint32_t prefix_s;
-  __shared__ int need_s;
-  __shared__ int warp_gt[32], warp_eq[32];
-  const int lt = blockIdx.x, t = row0 + lt, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+/*
+ * qsa_select_kernel: one block of kSelThreads threads per query row. Past the budget, the row's `top` best blocks come
+ * from an exact selection over the scores as ordered 32-bit keys (order_key): thr is the key of the top-th best block,
+ * the better blocks (key > thr) take the slots 0 .. total_gt - 1 in ascending block order and the first top - total_gt
+ * blocks with key == thr take the next slots in ascending block order (ties: the lower block).
+ * Usual path (4 * top <= kSelCand): a lower bound lo comes from kSelSamples keys at even steps over the row (the key of
+ * rank about 3 * top * kSelSamples / nb); one pass over the row keeps the keys >= lo and their blocks in ascending
+ * block order in shared memory (all keys when nb <= kSelCand). When at least top and at most kSelCand keys pass, they
+ * hold every selected block: thr comes from a radix select of 4 x 8 bits in shared memory and the slots from the
+ * kept order. Else (the bound missed, or many equal keys): a histogram pass of the high 12 bits, the low 20 bits from
+ * the keys of the chosen bin (in shared memory, or 2 more row passes of 10 bits when the bin holds more than kSelCand
+ * keys), then a pass that writes the slots. Row passes read aligned float4 vectors with loads in flight ahead of use,
+ * and a warp adds to a histogram bin once (__match_any_sync), so that the time follows the memory bandwidth and not
+ * the place of the scores in memory.
+ */
+constexpr int kSelThreads = 1024;
+constexpr int kSelWarps = kSelThreads / 32;
+constexpr int kSelHigh = 4096;
+constexpr int kSelLow = 1024;
+constexpr int kSelCand = 4096;
+constexpr int kSelSamples = 4096;
+constexpr int kSelUnroll = 4;
+
+__device__ __forceinline__ void sel_count(int *hist, uint32_t bin, bool on) {
+  const unsigned active = __ballot_sync(0xffffffffu, on);
+  if (!on) return;
+  const unsigned peers = __match_any_sync(active, bin);
+  if ((threadIdx.x & 31) == __ffs(peers) - 1) atomicAdd(&hist[bin], __popc(peers));
+}
+
+/*
+ * sel_excl: the exclusive prefix sum of x over the threads of the block (thread order) and the block total (*total),
+ * with one barrier. ws: 2 x kSelWarps ints; buf: 0 or 1, the other one than at the call before.
+ */
+__device__ __forceinline__ int sel_excl(int x, int *ws, int buf, int *total) {
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  int incl = x;
+#pragma unroll
+  for (int o = 1; o < 32; o <<= 1) {
+    const int y = __shfl_up_sync(0xffffffffu, incl, o);
+    if (lane >= o) incl += y;
+  }
+  if (lane == 31) ws[buf * kSelWarps + warp] = incl;
+  __syncthreads();
+  int w = ws[buf * kSelWarps + lane];
+#pragma unroll
+  for (int o = 1; o < 32; o <<= 1) {
+    const int y = __shfl_up_sync(0xffffffffu, w, o);
+    if (lane >= o) w += y;
+  }
+  const int before = __shfl_sync(0xffffffffu, w, (warp + 31) & 31);
+  *total = __shfl_sync(0xffffffffu, w, 31);
+  return (warp ? before : 0) + incl - x;
+}
+
+/*
+ * sel_digit: the highest bin d of hist[0 .. bins) for which the count of bin d and of all higher bins reaches need
+ * (1 <= need <= the count of all bins): into *digit, and the count of the higher bins into *above. Ends with a
+ * barrier.
+ */
+__device__ void sel_digit(const int *hist, int bins, int need, int *ws, int *digit, int *above) {
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int per = (bins + kSelThreads - 1) / kSelThreads;
+  int own = 0;
+  for (int i = 0; i < per; ++i)
+    if (tid * per + i < bins) own += hist[tid * per + i];
+  int suf = own;
+#pragma unroll
+  for (int o = 1; o < 32; o <<= 1) {
+    const int x = __shfl_down_sync(0xffffffffu, suf, o);
+    if (lane + o < 32) suf += x;
+  }
+  if (lane == 0) ws[warp] = suf;
+  __syncthreads();
+  for (int w = warp + 1; w < kSelWarps; ++w) suf += ws[w];
+  const int after = suf - own;
+  if (suf >= need && after < need) {
+    int acc = after, d = min(bins - 1, tid * per + per - 1);
+    for (; d > tid * per; --d) {
+      if (acc + hist[d] >= need) break;
+      acc += hist[d];
+    }
+    *digit = d;
+    *above = acc;
+  }
+  __syncthreads();
+}
+
+/*
+ * sel_smem: the need-th largest (1 <= need <= n) of the n keys in shared memory, by 4 histograms of 8 bits in hist
+ * (256 ints): into *thr, and the count of the keys above it into *above.
+ */
+__device__ void sel_smem(const uint32_t *keys, int n, int need, int *hist, int *ws, int *digit_s, int *above_s,
+                         uint32_t *thr, int *above) {
+  uint32_t prefix = 0, mask = 0;
+  int acc = 0;
+  for (int shift = 24; shift >= 0; shift -= 8) {
+    for (int i = threadIdx.x; i < 256; i += kSelThreads) hist[i] = 0;
+    __syncthreads();
+    for (int i0 = 0; i0 < n; i0 += kSelThreads) {
+      const int i = i0 + threadIdx.x;
+      const uint32_t k = i < n ? keys[i] : 0u;
+      sel_count(hist, (k >> shift) & 255u, i < n && (k & mask) == prefix);
+    }
+    __syncthreads();
+    sel_digit(hist, 256, need, ws, digit_s, above_s);
+    prefix |= static_cast<uint32_t>(*digit_s) << shift;
+    acc += *above_s;
+    need -= *above_s;
+    mask |= 0xffu << shift;
+  }
+  *thr = prefix;
+  *above = acc;
+}
+
+/*
+ * sel_hist_row: adds to hist[(key >> shift) & (bins - 1)] the keys of the row's values 0 .. nb - 1 with
+ * (key & fmask) == fval. The row's value j is component (j + mis) % 4 of vector (j + mis) / 4 of v (nvec vectors).
+ */
+__device__ void sel_hist_row(int *hist, int bins, const float4 *v, int mis, int nb, int nvec, uint32_t fmask,
+                             uint32_t fval, int shift) {
+  const int tid = threadIdx.x;
+  for (int g0 = 0; g0 < nvec; g0 += kSelThreads * kSelUnroll) {
+    float4 x[kSelUnroll];
+#pragma unroll
+    for (int u = 0; u < kSelUnroll; ++u) {
+      const int g = g0 + u * kSelThreads + tid;
+      x[u] = g < nvec ? __ldcg(v + g) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+#pragma unroll
+    for (int u = 0; u < kSelUnroll; ++u) {
+      const int j = 4 * (g0 + u * kSelThreads + tid) - mis;
+      const float f[4] = {x[u].x, x[u].y, x[u].z, x[u].w};
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const uint32_t k = order_key(f[i]);
+        sel_count(hist, (k >> shift) & (bins - 1), j + i >= 0 && j + i < nb && (k & fmask) == fval);
+      }
+    }
+  }
+}
+
+/* sel_collect: the keys of the row's values with key >> 20 == high, into cand (in any order; *count: the next free). */
+__device__ void sel_collect(uint32_t *cand, int *count, const float4 *v, int mis, int nb, int nvec, uint32_t high) {
+  const int tid = threadIdx.x, lane = tid & 31;
+  for (int g0 = 0; g0 < nvec; g0 += kSelThreads * kSelUnroll) {
+    float4 x[kSelUnroll];
+#pragma unroll
+    for (int u = 0; u < kSelUnroll; ++u) {
+      const int g = g0 + u * kSelThreads + tid;
+      x[u] = g < nvec ? __ldcg(v + g) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+#pragma unroll
+    for (int u = 0; u < kSelUnroll; ++u) {
+      const int j = 4 * (g0 + u * kSelThreads + tid) - mis;
+      const float f[4] = {x[u].x, x[u].y, x[u].z, x[u].w};
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const uint32_t k = order_key(f[i]);
+        const bool on = j + i >= 0 && j + i < nb && (k >> 20) == high;
+        const unsigned m = __ballot_sync(0xffffffffu, on);
+        if (m) {
+          int base = 0;
+          if (lane == 0) base = atomicAdd(count, __popc(m));
+          base = __shfl_sync(0xffffffffu, base, 0);
+          if (on) cand[base + __popc(m & ((1u << lane) - 1u))] = k;
+        }
+      }
+    }
+  }
+}
+
+/*
+ * sel_gather: one pass over the row that keeps the keys >= lo and their blocks in ascending block order (the first
+ * kSelCand of them in ck and cj). Returns the count of all such keys. Ends with a barrier.
+ */
+__device__ int sel_gather(uint32_t *ck, int *cj, const float4 *v, int mis, int nb, int nvec, uint32_t lo, int *ws) {
+  const int tid = threadIdx.x;
+  const float4 zero = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  float4 a = tid < nvec ? __ldcg(v + tid) : zero;
+  float4 b = kSelThreads + tid < nvec ? __ldcg(v + kSelThreads + tid) : zero;
+  int base = 0, buf = 0;
+  for (int g0 = 0; g0 < nvec; g0 += kSelThreads) {
+    const float4 x = a;
+    a = b;
+    const int gn = g0 + 2 * kSelThreads + tid;
+    b = gn < nvec ? __ldcg(v + gn) : zero;
+    const int j = 4 * (g0 + tid) - mis;
+    const float f[4] = {x.x, x.y, x.z, x.w};
+    uint32_t k[4];
+    int m = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      k[i] = order_key(f[i]);
+      m |= (j + i >= 0 && j + i < nb && k[i] >= lo) << i;
+    }
+    int total;
+    int p = base + sel_excl(__popc(m), ws, buf, &total);
+    buf ^= 1;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      if ((m >> i) & 1) {
+        if (p < kSelCand) {
+          ck[p] = k[i];
+          cj[p] = j + i;
+        }
+        ++p;
+      }
+    }
+    base += total;
+  }
+  __syncthreads();
+  return base;
+}
+
+/*
+ * sel_emit: the slots from the n kept keys (ascending block order): keys > thr (total_gt of them) at slots
+ * 0 .. total_gt - 1, then the first take_eq keys == thr. Slot s holds the positions s * c .. s * c + c - 1 of its
+ * block.
+ */
+__device__ void sel_emit(int *row, int c, const uint32_t *ck, const int *cj, int n, uint32_t thr, int total_gt,
+                         int take_eq, int *ws) {
+  int base_gt = 0, base_eq = 0, buf = 0;
+  for (int i0 = 0; i0 < n; i0 += kSelThreads) {
+    const int i = i0 + threadIdx.x;
+    const uint32_t k = i < n ? ck[i] : 0u;
+    const bool gt = i < n && k > thr, eq = i < n && k == thr;
+    int total;
+    const int ex = sel_excl(static_cast<int>(gt) | (static_cast<int>(eq) << 16), ws, buf, &total);
+    buf ^= 1;
+    int slot = -1;
+    if (gt) {
+      slot = base_gt + (ex & 0xffff);
+    } else if (eq) {
+      const int pe = base_eq + (ex >> 16);
+      if (pe < take_eq) slot = total_gt + pe;
+    }
+    if (slot >= 0)
+      for (int e = 0; e < c; ++e) row[slot * c + e] = cj[i] * c + e;
+    base_gt += total & 0xffff;
+    base_eq += total >> 16;
+  }
+}
+
+/* sel_write: sel_emit from a pass over the row (all nb values). */
+__device__ void sel_write(int *row, int c, const float4 *v, int mis, int nb, int nvec, uint32_t thr, int total_gt,
+                          int take_eq, int *ws) {
+  const int tid = threadIdx.x;
+  const float4 zero = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  int base_gt = 0, base_eq = 0, buf = 0;
+  float4 next = tid < nvec ? __ldcg(v + tid) : zero;
+  for (int g0 = 0; g0 < nvec; g0 += kSelThreads) {
+    const float4 x = next;
+    const int gn = g0 + kSelThreads + tid;
+    next = gn < nvec ? __ldcg(v + gn) : zero;
+    const int j = 4 * (g0 + tid) - mis;
+    const float f[4] = {x.x, x.y, x.z, x.w};
+    int gt_mask = 0, eq_mask = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const uint32_t k = order_key(f[i]);
+      const bool valid = j + i >= 0 && j + i < nb;
+      gt_mask |= (valid && k > thr) << i;
+      eq_mask |= (valid && k == thr) << i;
+    }
+    int tile;
+    const int before = sel_excl(__popc(gt_mask) | (__popc(eq_mask) << 16), ws, buf, &tile);
+    buf ^= 1;
+    int pg = base_gt + (before & 0xffff), pe = base_eq + (before >> 16);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      int slot = -1;
+      if ((gt_mask >> i) & 1) {
+        slot = pg++;
+      } else if ((eq_mask >> i) & 1) {
+        if (pe < take_eq) slot = total_gt + pe;
+        ++pe;
+      }
+      if (slot >= 0)
+        for (int e = 0; e < c; ++e) row[slot * c + e] = (j + i) * c + e;
+    }
+    base_gt += tile & 0xffff;
+    base_eq += tile >> 16;
+    if (base_gt >= total_gt && base_eq >= take_eq) break;
+  }
+}
+
+__global__ void __launch_bounds__(kSelThreads) qsa_select_kernel(int *sel, int width, const float *scores, int ld,
+                                                                const int *query_start, const int *context_lens,
+                                                                int num_seqs, int c, int top, int row0) {
+  __shared__ uint32_t sa[kSelCand];
+  __shared__ uint32_t sb[kSelCand];
+  __shared__ int hist[kSelLow];
+  __shared__ int ws[2 * kSelWarps];
+  __shared__ int digit_s, above_s, count_s;
+  const int lt = blockIdx.x, t = row0 + lt, tid = threadIdx.x;
   const int b = seq_of(query_start, num_seqs, t);
   const int visible = context_lens[b] + (t - query_start[b]) + 1;
   const int nb = visible / c;
@@ -180,74 +468,63 @@ __global__ void __launch_bounds__(1024) qsa_select_kernel(int *sel, int width, c
     return;
   }
   const float *sc = scores + static_cast<int64_t>(lt) * ld;
-  uint32_t prefix = 0;
-  int need = top;
-  for (int shift = 24; shift >= 0; shift -= 8) {
-    for (int i = tid; i < 256; i += blockDim.x) hist[i] = 0;
-    __syncthreads();
-    const uint32_t mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
-    for (int j = tid; j < nb; j += blockDim.x) {
-      const uint32_t k = order_key(sc[j]);
-      if ((k & mask) == (prefix & mask)) atomicAdd(&hist[(k >> shift) & 0xff], 1);
+  const int mis = static_cast<int>((reinterpret_cast<uintptr_t>(sc) >> 2) & 3);
+  const float4 *v = reinterpret_cast<const float4 *>(sc - mis);
+  const int nvec = (mis + nb + 3) / 4;
+  uint32_t thr;
+  int above;
+  bool done = false;
+  if (4 * top <= kSelCand) {
+    uint32_t lo = 0;
+    if (nb > kSelCand) {
+      for (int i = tid; i < kSelSamples; i += kSelThreads)
+        sa[i] = order_key(sc[static_cast<int64_t>(i) * nb / kSelSamples]);
+      __syncthreads();
+      const int64_t want = (3LL * kSelSamples * top + nb - 1) / nb;
+      const int rank = want < kSelSamples ? static_cast<int>(want) : kSelSamples;
+      sel_smem(sa, kSelSamples, rank, hist, ws, &digit_s, &above_s, &lo, &above);
     }
+    const int kept = sel_gather(sa, reinterpret_cast<int *>(sb), v, mis, nb, nvec, lo, ws);
+    if (kept >= top && kept <= kSelCand) {
+      sel_smem(sa, kept, top, hist, ws, &digit_s, &above_s, &thr, &above);
+      sel_emit(row, c, sa, reinterpret_cast<const int *>(sb), kept, thr, above, top - above, ws);
+      done = true;
+    }
+  }
+  if (!done) {
+    int *high_hist = reinterpret_cast<int *>(sa);
+    for (int i = tid; i < kSelHigh; i += kSelThreads) high_hist[i] = 0;
+    if (tid == 0) count_s = 0;
     __syncthreads();
-    if (tid == 0) {
-      int acc = 0, digit = 255;
-      for (; digit > 0; --digit) {
-        if (acc + hist[digit] >= need) break;
-        acc += hist[digit];
+    sel_hist_row(high_hist, kSelHigh, v, mis, nb, nvec, 0u, 0u, 20);
+    __syncthreads();
+    sel_digit(high_hist, kSelHigh, top, ws, &digit_s, &above_s);
+    const uint32_t high = digit_s;
+    const int in_bin = high_hist[high];
+    above = above_s;
+    const int need = top - above_s;
+    if (in_bin <= kSelCand) {
+      sel_collect(sb, &count_s, v, mis, nb, nvec, high);
+      __syncthreads();
+      int low_above;
+      sel_smem(sb, in_bin, need, hist, ws, &digit_s, &above_s, &thr, &low_above);
+      above += low_above;
+    } else {
+      uint32_t prefix = high << 20;
+      int rest = need;
+      for (int shift = 10; shift >= 0; shift -= 10) {
+        for (int i = tid; i < kSelLow; i += kSelThreads) hist[i] = 0;
+        __syncthreads();
+        sel_hist_row(hist, kSelLow, v, mis, nb, nvec, 0xffffffffu << (shift + 10), prefix, shift);
+        __syncthreads();
+        sel_digit(hist, kSelLow, rest, ws, &digit_s, &above_s);
+        prefix |= static_cast<uint32_t>(digit_s) << shift;
+        above += above_s;
+        rest -= above_s;
       }
-      prefix_s = prefix | (static_cast<uint32_t>(digit) << shift);
-      need_s = need - acc;
+      thr = prefix;
     }
-    __syncthreads();
-    prefix = prefix_s;
-    need = need_s;
-    __syncthreads();
-  }
-  const uint32_t thr = prefix;
-  const int per = (nb + blockDim.x - 1) / blockDim.x;
-  const int j0 = tid * per, j1 = min(nb, j0 + per);
-  int gt = 0, eq = 0;
-  for (int j = j0; j < j1; ++j) {
-    const uint32_t k = order_key(sc[j]);
-    gt += k > thr;
-    eq += k == thr;
-  }
-  int sg = gt, se = eq;
-#pragma unroll
-  for (int o = 1; o < 32; o <<= 1) {
-    const int a = __shfl_up_sync(0xffffffffu, sg, o), e = __shfl_up_sync(0xffffffffu, se, o);
-    if (lane >= o) {
-      sg += a;
-      se += e;
-    }
-  }
-  if (lane == 31) {
-    warp_gt[warp] = sg;
-    warp_eq[warp] = se;
-  }
-  __syncthreads();
-  int wg = 0, we = 0;
-  for (int w = 0; w < warp; ++w) {
-    wg += warp_gt[w];
-    we += warp_eq[w];
-  }
-  int total_gt = 0;
-  for (int w = 0; w < (blockDim.x + 31) / 32; ++w) total_gt += warp_gt[w];
-  int pos_gt = wg + sg - gt, pos_eq = we + se - eq;
-  const int take_eq = top - total_gt;
-  for (int j = j0; j < j1; ++j) {
-    const uint32_t k = order_key(sc[j]);
-    int slot = -1;
-    if (k > thr) {
-      slot = pos_gt++;
-    } else if (k == thr) {
-      if (pos_eq < take_eq) slot = total_gt + pos_eq;
-      ++pos_eq;
-    }
-    if (slot >= 0)
-      for (int i = 0; i < c; ++i) row[slot * c + i] = j * c + i;
+    sel_write(row, c, v, mis, nb, nvec, thr, above, top - above, ws);
   }
   for (int i = tid; i < c - 1; i += blockDim.x) {
     const int pos = nb * c + i;

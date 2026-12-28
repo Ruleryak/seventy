@@ -194,6 +194,76 @@ def test_prefill_selection_matches_the_kernel_scores(ctx, new):
         assert set(got[i].tolist()) == set(want[i].tolist()), i
 
 
+def _score_rows(kind: str, rows: int, nb: int, ld: int, g: torch.Generator) -> torch.Tensor:
+    """FP32 score rows [rows, ld] of a kind (the values past nb are NaN): random, mostly zeros (fewer positive
+    blocks than the budget), steps of 1/4 (many equal values at the threshold), all equal, or with +-0, +-inf and
+    NaN."""
+    s = torch.full((rows, ld), float("nan"))
+    if kind == "normal":
+        v = torch.randn(rows, nb, generator=g)
+    elif kind == "zeros":
+        v = torch.zeros(rows, nb)
+        for r in range(rows):
+            idx = torch.randperm(nb, generator=g)[: 100 + 7 * r]
+            v[r, idx] = torch.rand(len(idx), generator=g)
+    elif kind == "steps":
+        v = torch.round(torch.randn(rows, nb, generator=g) * 4) / 4
+    elif kind == "equal":
+        v = torch.full((rows, nb), 0.75)
+    else:
+        v = torch.randn(rows, nb, generator=g)
+        pick = torch.randint(0, 6, (rows, nb), generator=g)
+        for i, x in enumerate([0.0, -0.0, float("inf"), float("-inf"), float("nan")]):
+            v[pick == i] = x
+    s[:, :nb] = v
+    return s
+
+
+def _exact_selection(row: torch.Tensor, nb: int, visible: int, c: int, top: int) -> list[int]:
+    """The positions of one query row (qsa_select): past the budget, the blocks with an ordered key above the
+    top-th best in ascending block order, then the first blocks with that key (ties: the lower block), then the
+    unfinished last block. The ordered key of a float puts negative values below positive ones and NaN on top."""
+    width = top * c + c - 1
+    if nb <= top:
+        return [i if i < visible else -1 for i in range(width)]
+    u = row[:nb].view(torch.int32).long() & 0xFFFFFFFF
+    key = torch.where(u >= 1 << 31, ~u & 0xFFFFFFFF, u | 1 << 31)
+    thr = torch.sort(key, descending=True).values[top - 1]
+    gt = (key > thr).nonzero().flatten().tolist()
+    eq = (key == thr).nonzero().flatten().tolist()
+    blocks = gt + eq[: top - len(gt)]
+    tail = [p if p < visible else -1 for p in range(nb * c, nb * c + c - 1)]
+    return [b * c + i for b in blocks for i in range(c)] + tail
+
+
+@pytest.mark.parametrize("kind", ["normal", "zeros", "steps", "equal", "special"])
+@pytest.mark.parametrize("nb,ld,rows,top,c", [(262_144, 262_144, 3, 512, 4), (70_003, 70_007, 5, 512, 4),
+                                              (3000, 3001, 7, 512, 4), (30_011, 30_016, 4, 2047, 4),
+                                              (9000, 9003, 4, 8, 8)])
+def test_selection_from_scores_keeps_the_exact_order(kind, nb, ld, rows, top, c):
+    """seventy_qsa_select_scores writes the exact selection of each row in its order (better blocks in ascending
+    block order, then the equal blocks that fit), for every path of the kernel: the sampled bound, all blocks
+    kept, and the histogram passes (fewer positive blocks than the budget, many equal values, a budget too large
+    for the kept keys). Rows start at unaligned addresses and have different visible lengths."""
+    from seventy.ops._lib import check, lib
+
+    g = torch.Generator().manual_seed(nb + top + len(kind))
+    scores = _score_rows(kind, rows, nb, ld, g)
+    width = top * c + c - 1
+    ctx = nb * c - rows
+    sel = torch.full((rows, width), -9, dtype=torch.int32, device="cuda")
+    qs = torch.tensor([0, rows], dtype=torch.int32, device="cuda")
+    cl = torch.tensor([ctx], dtype=torch.int32, device="cuda")
+    dev_scores = scores.cuda()
+    check("qsa_select_scores", lib().seventy_qsa_select_scores(sel.data_ptr(), width, dev_scores.data_ptr(), ld,
+                                                               qs.data_ptr(), cl.data_ptr(), 1, 0, rows, c, top,
+                                                               torch.cuda.current_stream().cuda_stream))
+    got = sel.cpu()
+    for i in range(rows):
+        visible = ctx + i + 1
+        assert got[i].tolist() == _exact_selection(scores[i], visible // c, visible, c, top), i
+
+
 def test_pool_after_rejected_drafts_uses_the_real_keys():
     """Decode and verify steps of one sequence: a verify block whose rejected drafts complete an indexer block
     pools it from their keys, and the block is pooled again from the real keys when its real last token comes
