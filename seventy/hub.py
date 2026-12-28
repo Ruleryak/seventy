@@ -288,6 +288,38 @@ def resolve_loop_adapter(name: str) -> str:
         raise ModelNotFound(str(e)) from e
 
 
+LORA_FILES = ("adapter_config.json", "adapter_model.safetensors")
+"""The files of a PEFT LoRA adapter (seventy.lora.CONFIG and WEIGHTS)."""
+
+
+def resolve_lora(name: str) -> str:
+    """The LoRA adapter for name (seventy.lora.adapter_file): a file or folder as it is; of a model ID, its snapshot
+    folder in the Hugging Face cache when that holds adapter_config.json and adapter_model.safetensors, else these two
+    files downloaded and nothing else (an adapter repository can also hold large merged models)."""
+    path = Path(name).expanduser()
+    if path.exists():
+        return str(path)
+    if not is_model_id(name):
+        raise ModelNotFound(f"the LoRA adapter {name!r} is not a file or folder, and it is not a model ID")
+    from huggingface_hub import hf_hub_download, try_to_load_from_cache
+
+    found = [try_to_load_from_cache(name, f) for f in LORA_FILES]
+    if all(isinstance(f, str) for f in found):
+        return str(Path(found[0]).parent)
+    try:
+        hf_hub_download(name, LORA_FILES[0])
+        return str(Path(hf_hub_download(name, LORA_FILES[1])).parent)
+    except Exception as e:
+        raise ModelNotFound(f"cannot get the LoRA adapter {name} from the Hugging Face Hub "
+                            f"({' and '.join(LORA_FILES)}): {type(e).__name__}: {e}") from e
+
+
+def adapter_name(name: str, path: str) -> str:
+    """The name of a LoRA adapter given without NAME= (--lora-modules): the stem of a file, else served_name (the
+    repository name of a model ID or of a Hugging Face cache folder, else the folder name)."""
+    return Path(path).stem if Path(path).is_file() else served_name(name, path)
+
+
 def served_name(name: str, folder: str) -> str:
     """The model name that the API shows: the name part of a model ID, else the folder name.
 

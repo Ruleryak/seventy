@@ -40,7 +40,7 @@ def _one_of(*values) -> Callable[[object], bool]:
 TAKEN_BOTH = {
     "model", "stream", "stream_options", "max_tokens", "max_completion_tokens", "n", "temperature", "top_p", "top_k", "min_p",
     "presence_penalty", "frequency_penalty", "repetition_penalty", "seed", "stop", "stop_token_ids", "ignore_eos",
-    "min_tokens", "logit_bias", "logprobs", "prompt_logprobs", "penalty_window", "user",
+    "min_tokens", "logit_bias", "logprobs", "prompt_logprobs", "penalty_window", "user", "lora",
     "session_id", "request_id", "include_stop_str_in_output", "skip_special_tokens", "return_token_ids",
     "return_tokens", "return_tokens_as_token_ids", "truncate_prompt_tokens", "truncation_side", "add_special_tokens",
     "stream_interval", "sse_ping_interval", "t_max_predict_ms", "n_indent", "allowed_token_ids", "bad_words",
@@ -90,7 +90,6 @@ REFUSED: dict[str, tuple[Callable[[object], bool], str]] = {
     "n_discard": (_off, "seventy never shifts the context (llama.cpp's --context-shift)"),
     "n_cache_reuse": (_off, "the prefix cache of seventy reuses whole prefixes only (no KV shifting)"),
     "id_slot": (_one_of(-1), "seventy has no slots that a request can select"),
-    "lora": (_off, "seventy has no LoRA adapters"),
     "backend_sampling": (_off, "seventy selects the sampling device itself"),
     "response_fields": (_off, "the responses of seventy have the OpenAI form"),
     "return_progress": (_off, "the responses of seventy have the OpenAI form (no prompt progress)"),

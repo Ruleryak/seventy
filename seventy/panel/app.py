@@ -971,6 +971,13 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
 
     @app.post("/api/downloads")
     async def download(body: dict):
+        if body.get("lora"):
+            endpoint, hf_token = hub_access(body)
+            try:
+                return downloads.start(str(body.get("repo", "")), body.get("revision") or None, endpoint, hf_token,
+                                       lora=True).to_dict()
+            except ValueError as e:
+                raise HTTPException(422, str(e))
         if body.get("adapter"):
             repo = str(body.get("repo", ""))
             if repo not in {r["repo"] for r in models.RECOMMENDED_ADAPTERS}:

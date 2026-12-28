@@ -132,6 +132,49 @@ def _vision_precision_problem(args: argparse.Namespace, cfg, model) -> str | Non
     return None
 
 
+def _lora_modules(items: list[str] | None, model: str, served: str) -> tuple[tuple | None, str | None]:
+    """--lora-modules as ((name, path), ...) with each adapter checked against the model from its header
+    (seventy.lora.plan), or (None, the problem); (None, None) without the option (LoRA off)."""
+    if not items:
+        return None, None
+    import json
+    from pathlib import Path
+
+    from . import families, lora
+    from .hub import ModelNotFound, adapter_name, resolve_lora
+
+    raw = families.folder_config(Path(model)) or {}
+    family = families.for_raw(raw)
+    if lora.runtime_problem(family):
+        return None, lora.runtime_problem(family)
+    out: list[tuple[str, str]] = []
+    for item in items:
+        name, spec = None, item
+        if item.lstrip().startswith("{"):
+            try:
+                given = json.loads(item)
+                name, spec = str(given["name"]), str(given["path"])
+            except (ValueError, KeyError, TypeError):
+                return None, f"{item}: a JSON item needs a name and a path"
+        elif "=" in item:
+            name, spec = item.split("=", 1)
+        try:
+            path = resolve_lora(spec)
+        except ModelNotFound as e:
+            return None, str(e)
+        name = name or adapter_name(spec, path)
+        if not name or name in {n for n, _ in out}:
+            return None, f"{item}: each adapter needs a name of its own"
+        if name == served:
+            return None, f"{item}: the adapter name {name} is the served model's name"
+        try:
+            lora.plan(path, family, raw)
+        except lora.AdapterRefused as e:
+            return None, f"adapter {name}: {e}"
+        out.append((name, path))
+    return tuple(out), None
+
+
 def _mtp_experts_problem(args: argparse.Namespace, cfg, model, draft_model: str | None) -> str | None:
     """Why --mtp-experts q2_0 cannot apply to this model (resolved path model, drafter draft_model; the end of a
     sentence), or None (also for model, the default). moe.MoE requantizes the routed experts of the MTP layer of a
@@ -331,6 +374,11 @@ def cmd_engine(args: argparse.Namespace) -> int:
         print(f"seventy cannot split the model over {tp} GPUs:\n" + "\n".join(f"  - {p}" for p in problems),
               file=sys.stderr)
         return 1
+    served = args.served_model_name or served_name(args.model, model)
+    lora_modules, problem = _lora_modules(args.lora_modules, model, served)
+    if problem:
+        print(f"seventy: --lora-modules {problem}", file=sys.stderr)
+        return 1
     sampling = {k: getattr(args, k) for k in SAMPLING_KEYS + ENGINE_SAMPLING_KEYS if getattr(args, k) is not None}
     if args.generation_config not in ("auto", "vllm") and not (Path(args.generation_config)
                                                               / "generation_config.json").is_file():
@@ -348,10 +396,10 @@ def cmd_engine(args: argparse.Namespace) -> int:
         expert_offload=args.expert_offload, expert_profile=args.expert_profile, expert_compute=args.expert_compute,
         expert_disk=args.expert_disk, vision=not args.no_vision, vision_precision=args.vision_precision,
         max_image_pixels=args.max_image_pixels,
-        loop_adapter=loop_adapter, loop_passes=passes,
+        loop_adapter=loop_adapter, loop_passes=passes, lora_modules=lora_modules,
     )
     server = ServerConfig(
-        engine=engine, served_model_name=args.served_model_name or served_name(args.model, model),
+        engine=engine, served_model_name=served,
         api_key=args.api_key or os.environ.get("SEVENTY_API_KEY") or None,
         default_chat_template_kwargs=json.loads(args.default_chat_template_kwargs or "{}"),
         max_tokens_default=args.max_tokens_default, max_image_pixels=args.max_image_pixels,
@@ -559,6 +607,11 @@ def build_parser() -> argparse.ArgumentParser:
     eng.add_argument("--mxfp8-rows", action="store_true",
                      help="MXFP8 weights (Flash-Next): FP8 with one scale per row instead of a scale per 32 values, "
                           "which rounds the smallest values; by default the products are exact")
+    eng.add_argument("--lora-modules", nargs="+", default=None, metavar="NAME=PATH",
+                     help="LoRA adapters to load: NAME=PATH, PATH (the name is the folder, file or repository name) "
+                          "or JSON {\"name\": ..., \"path\": ...}; PATH is a PEFT folder, a GGUF LoRA file or a "
+                          "model ID (its adapter_config.json and adapter_model.safetensors). A request picks an "
+                          "adapter by its name in the model field, or a stack in the lora field")
     eng.add_argument("--repeatable", action="store_true",
                      help="the same reply to a seeded or greedy request whatever runs beside it (slower; off by "
                           "default)")

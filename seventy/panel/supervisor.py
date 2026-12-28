@@ -99,6 +99,7 @@ class Settings:
     reasoning_effort: str | None = None
     loop_adapter: str | None = None
     loop_passes: int = 1
+    lora_modules: list[str] = field(default_factory=list)
 
     @staticmethod
     def from_dict(raw: dict, strict: bool = False, extra: tuple[str, ...] = ()) -> "Settings":
@@ -166,6 +167,10 @@ class Settings:
             cmd += ["--yarn-factor", f"{self.yarn_factor:g}"]
         if self.loop_adapter and self.loop_passes > 1:
             cmd += ["--loop-adapter", self.loop_adapter, "--loop-passes", str(self.loop_passes)]
+        if self.lora_modules:
+            from ..hub import adapter_name
+
+            cmd += ["--lora-modules", *(f"{adapter_name(p, p)}={p}" for p in self.lora_modules)]
         if self.activation_reserve is not None:
             cmd += ["--activation-reserve", f"{self.activation_reserve:g}"]
         if self.cache_entries:

@@ -45,7 +45,7 @@ def panel_options() -> set[str]:
         expert_compute="cpu", expert_cache="on", expert_disk=0.5, expert_prefetch=2, yarn_factor=2.0,
         activation_reserve=1.0, cache_entries=4, host_cache_gib=8.0, max_tokens_default=100, temperature=0.7,
         top_p=0.9, top_k=20, min_p=0.05, presence_penalty=1.5, frequency_penalty=0.5, repetition_penalty=1.1,
-        penalty_window=256, thinking_budget=1024, loop_adapter="/a", loop_passes=2)
+        penalty_window=256, thinking_budget=1024, loop_adapter="/a", loop_passes=2, lora_modules=["/l"])
     others = [Settings(model="/m", gpus=[0], draft_model="/d", prefix_cache=False, vision=False)]
     return {part for s in [every, *others] for part in s.command() if part.startswith("--")}
 

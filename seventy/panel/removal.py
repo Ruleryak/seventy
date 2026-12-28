@@ -30,8 +30,8 @@ import os
 import shutil
 from pathlib import Path
 
-from .models import (GGUF_SOURCE, folder_links, folder_refusal, gguf_source, hub_cache, is_checkpoint, own_weights,
-                     part_of, repo_links)
+from .models import (GGUF_SOURCE, entry_folder, folder_links, folder_refusal, gguf_source, hub_cache, is_checkpoint,
+                     own_weights, part_of, repo_links)
 
 
 def _size(path: Path) -> int:
@@ -147,7 +147,7 @@ def plan(path: str, panel_models: Path, added: list[str], users: list[tuple[str,
     "folder"): why delete is not offered, or None; blocked: why nothing may be removed now, or None. downloading:
     the repositories that downloads use now (a GGUF download's base model repository too): a removal that changes
     one of them is blocked."""
-    p = Path(path)
+    p = entry_folder(path)
     out = {"path": str(p), "kind": None, "actions": [], "bytes": 0, "delete": [], "keep": [], "unlist": None,
            "blocked": None, "delete_blocked": None, "repo": None, "revisions": []}
     added = [d for d in added if not folder_refusal(d)]
@@ -344,7 +344,7 @@ def execute(path: str, action: str, panel_models: Path, added: list[str], users:
         raise PermissionError(out["blocked"])
     if action not in out["actions"]:
         raise ValueError(f"this folder offers {' or '.join(out['actions']) or 'no removal'}, not {action}")
-    p = Path(path)
+    p = entry_folder(path)
     if action == "unlist":
         folder = out["unlist"]["folder"]
         out["model_dirs"] = [d for d in added if d != folder]

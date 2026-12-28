@@ -215,6 +215,19 @@ class LoraRuntime:
         return len(live) <= SLOTS and (self.budget is None or
                                        sum(self.adapters[n].nbytes for n in names) <= self.budget)
 
+    def profile_stack(self) -> tuple:
+        """The adapter stack of the start's profile run (Engine._measure_reserve), so that the measured activation
+        peak holds the LoRA workspaces of a step: the adapters in GPU memory with the most bytes, up to LORA_STACK of
+        them whose bytes fit the budget together, each at weight 1."""
+        from .lora_mix import LORA_STACK
+
+        out, used = [], 0
+        for name, res in sorted(self.adapters.items(), key=lambda kv: -kv[1].nbytes):
+            if res.on_gpu and len(out) < LORA_STACK and (self.budget is None or used + res.nbytes <= self.budget):
+                out.append((name, 1.0))
+                used += res.nbytes
+        return tuple(out)
+
     def key(self, mix: tuple) -> str:
         """The prefix-cache key of a mix (lora_mix.stack_key of the adapters' digests)."""
         return stack_key([(self.adapters[n].sha256, w) for n, w in mix])

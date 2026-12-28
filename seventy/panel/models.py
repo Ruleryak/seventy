@@ -173,6 +173,98 @@ it names."""
 DEFAULT_DRAFTER_ORDER = ("DFlash2", "DSpark", "MTP")
 
 
+def is_lora_folder(p: Path) -> bool:
+    """Whether p is a PEFT LoRA adapter folder (adapter_config.json and adapter_model.safetensors) without a model."""
+    from ..hub import LORA_FILES
+
+    return all((p / f).is_file() for f in LORA_FILES) and not (p / "config.json").is_file()
+
+
+def lora_info(p: Path, name: str) -> ModelInfo:
+    """The check of a PEFT LoRA adapter folder (kind "lora"), from its configuration and tensor header: details name
+    (the name that requests use: hub.adapter_name), base (the model of its card), rank and targets (the models that it
+    fits: scan); ok when its configuration and header can be read."""
+    from ..hub import LORA_FILES, adapter_name
+
+    size = sum((p / f).stat().st_size for f in LORA_FILES)
+    try:
+        conf = json.loads((p / LORA_FILES[0]).read_text())
+        with open(p / LORA_FILES[1], "rb") as f:
+            n = struct.unpack("<Q", f.read(8))[0]
+            if n > 1 << 27:
+                raise ValueError("the safetensors header is too large")
+            json.loads(f.read(n))
+    except (OSError, ValueError, struct.error) as e:
+        return ModelInfo(str(p), name, "lora", False, size, [f"the adapter cannot be read: {e}"])
+    return ModelInfo(str(p), name, "lora", True, size, details={
+        "name": adapter_name(str(p), str(p)), "base": conf.get("base_model_name_or_path"), "rank": conf.get("r"),
+        "targets": None})
+
+
+def lora_ggufs(p: Path) -> list[Path]:
+    """The GGUF LoRA adapter files in folder p (general.type "adapter" in the header; gguf.header reads each file's
+    header once per version), in name order. Files of a split model (NAME-00001-of-00003.gguf) are no adapters."""
+    from .. import gguf
+
+    out = []
+    for f in sorted(p.glob("*.gguf")) if p.is_dir() else ():
+        if re.search(r"-\d{5}-of-\d{5}\.gguf$", f.name) or gguf.is_projector_name(f):
+            continue
+        try:
+            if gguf.header(f).metadata.get("general.type") == "adapter":
+                out.append(f)
+        except FILE_ERRORS:
+            continue
+    return out
+
+
+def lora_gguf_info(f: Path) -> ModelInfo:
+    """The check of a GGUF LoRA adapter file (kind "lora", path: the file), as lora_info: details name (the name that
+    requests use: hub.adapter_name, the file's stem), base (the base model of its header), rank (None: the file has no
+    such key) and targets (scan)."""
+    from .. import gguf
+    from ..hub import adapter_name
+
+    size = f.stat().st_size
+    try:
+        meta = gguf.header(f).metadata
+    except FILE_ERRORS as e:
+        return ModelInfo(str(f), _name(f.parent), "lora", False, size, [f"the adapter cannot be read: {e}"])
+    return ModelInfo(str(f), _name(f.parent), "lora", True, size, details={
+        "name": adapter_name(str(f), str(f)), "file": f.name, "rank": None, "targets": None,
+        "base": meta.get("general.base_model.0.repo_url") or meta.get("general.base_model.0.name")})
+
+
+def entry_folder(path: str | Path) -> Path:
+    """The folder of a Models page entry: the entry itself, or for a GGUF LoRA file (lora_gguf_info) the folder that
+    holds it (removal and updates work on folders)."""
+    p = Path(path)
+    return p.parent if p.suffix == ".gguf" and p.is_file() else p
+
+
+def lora_misfit(cfg, model: str, adapter: str) -> str | None:
+    """Why the LoRA adapter folder adapter does not fit the model folder model (cfg: its ModelConfig), else None: the
+    start's header check (seventy.lora.plan), every pair has the model's hidden size on one side, and its layers
+    are layers of the model. The start checks the shapes of every projection too."""
+    from .. import lora
+
+    if lora.runtime_problem(families.of(cfg)):
+        return lora.runtime_problem(families.of(cfg))
+    try:
+        plan = lora.plan(adapter, families.of(cfg), families.folder_config(Path(model)) or {})
+    except (lora.AdapterRefused, OSError, ValueError, KeyError) as e:
+        return str(e)
+    hidden, layers = cfg.text.hidden_size, cfg.text.num_layers
+    for item in plan.items:
+        if hidden not in (*item.pair.a_shape, *item.pair.b_shape):
+            return f"the adapter is for a model of another size ({item.pair.a}: {list(item.pair.a_shape)})"
+        for place in item.places:
+            found = re.search(r"(?:^|\.)layers\.(\d+)\.", place.module)
+            if found and not place.module.startswith("mtp.") and int(found.group(1)) >= layers:
+                return f"the adapter changes layer {found.group(1)}, and the model has {layers} layers"
+    return None
+
+
 def drafter_details(raw: dict, method: str, name: str, base: str | None) -> dict:
     """The details of a drafter checkpoint (DFlash2 or DSpark) from its config.json: the method, its block (the
     drafts of a step: block_size - 1 for DFlash2, whose block starts with the last accepted token; block_size for
@@ -308,6 +400,8 @@ def _check_folder(p: Path, gpu_bytes: int = 0, gpu_count: int = 0):
     except (OSError, ValueError) as e:
         return ModelInfo(str(p), name, "unknown", False, 0, [f"config.json cannot be read: {e}"]), None
     if raw is None:
+        if is_lora_folder(p):
+            return lora_info(p, name), None
         return ModelInfo(str(p), name, "unknown", False, 0, ["the folder has no config.json"]), None
     family = families.for_raw(raw)
     tokenizer = (family.tokenizer_file(p) if family is not None else tokenizer_path(p)).is_file()
@@ -443,12 +537,13 @@ def incomplete_files(p: Path) -> list[str]:
 
 def cache_snapshot(repo: Path) -> Path | None:
     """The snapshot folder of a cache repository (models--OWNER--NAME) that the Models page lists and that `seventy
-    update-model OWNER/NAME` checks: the newest checkpoint folder (is_checkpoint) that lacks no file
-    (incomplete_files), else the newest checkpoint folder (its check then names the missing files); None when no
-    snapshot is a checkpoint. A folder that an interrupted download left does not hide an older whole one."""
+    update-model OWNER/NAME` checks: the newest checkpoint folder (is_checkpoint, or a LoRA adapter folder:
+    is_lora_folder) that lacks no file (incomplete_files), else the newest checkpoint folder (its check then names the
+    missing files); None when no snapshot is a checkpoint. A folder that an interrupted download left does not hide an
+    older whole one."""
     snaps = (repo / "snapshots").glob("*")
     found = sorted((s for s in snaps if s.is_dir()), key=lambda s: s.stat().st_mtime, reverse=True)
-    checkpoints = [s for s in found if is_checkpoint(s)]
+    checkpoints = [s for s in found if is_checkpoint(s) or is_lora_folder(s)]
     return next((s for s in checkpoints if not incomplete_files(s)), checkpoints[0] if checkpoints else None)
 
 
@@ -586,6 +681,39 @@ def check_expert_profile(path: str, model: str) -> dict:
     return out(True, "a new file: the engine makes it with the counts of the run when it stops")
 
 
+def is_lora_files(files) -> bool:
+    """Whether a repository's file list is that of a PEFT LoRA adapter: adapter_config.json and
+    adapter_model.safetensors (hub.LORA_FILES) at its top, and no config.json (a model)."""
+    from ..hub import LORA_FILES
+
+    return all(f in files for f in LORA_FILES) and "config.json" not in files
+
+
+def check_lora_remote(repo: str, info, files: dict, revision: str | None, endpoint: str | None, token: str | None,
+                      tell) -> ModelInfo:
+    """The check of a PEFT LoRA adapter repository (kind "lora"), from its adapter_config.json only: the adapter
+    settings that seventy refuses (lora.read_settings), size (the two files that Download fetches), details name (the
+    name that requests use), base (base_model_name_or_path), rank and revision. Which installed models it fits shows
+    after the download (scan)."""
+    from huggingface_hub import HfFileSystem
+
+    from .. import lora
+    from ..hub import LORA_FILES
+
+    tell("Reading the adapter configuration", 0, 0)
+    base = f"{repo}@{revision}" if revision else repo
+    conf = json.loads(HfFileSystem(endpoint=endpoint or None, token=token or None).read_text(
+        f"{base}/{LORA_FILES[0]}"))
+    size = sum(files[f] for f in LORA_FILES)
+    details = {"name": repo.split("/")[-1], "base": conf.get("base_model_name_or_path"), "rank": conf.get("r"),
+               "revision": getattr(info, "sha", None)}
+    try:
+        lora.read_settings(conf)
+    except lora.AdapterRefused as e:
+        return ModelInfo(repo, repo, "lora", False, size, [str(e)], details)
+    return ModelInfo(repo, repo, "lora", True, size, details=details)
+
+
 def check_remote(repo: str, revision: str | None = None, endpoint: str | None = None,
                  token: str | None = None, gpu_bytes: int = 0, gpu_count: int = 0, progress=None,
                  only: str | None = None, drafters=(), inv=None, use_catalog: bool = True) -> ModelInfo:
@@ -615,6 +743,8 @@ def check_remote(repo: str, revision: str | None = None, endpoint: str | None = 
     info = HfApi(endpoint=endpoint or None, token=token or None).model_info(repo, revision=revision,
                                                                              files_metadata=True)
     files = {s.rfilename: s.size or 0 for s in info.siblings or []}
+    if is_lora_files(files):
+        return check_lora_remote(repo, info, files, revision, endpoint, token, tell)
     size = sum(v for k, v in files.items() if k.endswith(".safetensors"))
     mixed = is_mixed_files(files)
     if is_gguf_files(files) or (mixed and only is not None):
@@ -2052,25 +2182,31 @@ def is_checkpoint(p: Path) -> bool:
 
 def scan(extra_dirs: list[str] = (), gpu_bytes: int = 0, gpu_count: int = 0) -> list[ModelInfo]:
     """Every checkpoint folder in the Hugging Face cache and in extra_dirs (and their subfolders, one level), checked
-    with this machine's smallest GPU and GPU count (check). A cache repository that is a part of model folders
+    with this machine's smallest GPU and GPU count (check), and every GGUF LoRA adapter file (lora_ggufs) of the newest
+    snapshot of each cache repository and of those folders (lora_gguf_info). A cache repository that is a part of model folders
     (part_of: a GGUF build's base model files) is not a model of the scan: the parts of each model folder are in its
     ModelInfo.parts. Each drafter's details["targets"] lists the targets of the scan that it fits
     (memory.drafter_problems, the rule of the engine)."""
     folders: list[Path] = []
+    adapters: list[Path] = []
     cache = hub_cache()
     links = folder_links(extra_dirs)
     if cache.is_dir():
         for repo in sorted(cache.glob("models--*")):
+            snaps = sorted((s for s in (repo / "snapshots").glob("*") if s.is_dir()), key=lambda s: s.stat().st_mtime)
+            adapters += lora_ggufs(snaps[-1]) if snaps else []
             if part_of(repo, links):
                 continue
             snap = cache_snapshot(repo)
             folders += [snap] if snap is not None else []
     for d in extra_dirs:
         base = Path(d).expanduser()
-        if is_checkpoint(base):
+        if is_checkpoint(base) or is_lora_folder(base):
             folders.append(base)
         elif base.is_dir():
-            folders += [c for c in sorted(base.iterdir()) if c.is_dir() and is_checkpoint(c)]
+            subs = [c for c in sorted(base.iterdir()) if c.is_dir()]
+            folders += [c for c in subs if is_checkpoint(c) or is_lora_folder(c)]
+            adapters += lora_ggufs(base) + [f for c in subs for f in lora_ggufs(c)]
     seen, out, configs = set(), [], {}
     for f in folders:
         key = str(f.resolve())
@@ -2080,12 +2216,18 @@ def scan(extra_dirs: list[str] = (), gpu_bytes: int = 0, gpu_count: int = 0) -> 
             out.append(info)
             if cfg is not None and info.ok:
                 configs[info.path] = cfg
+    for f in adapters:
+        if str(f.resolve()) not in seen:
+            seen.add(str(f.resolve()))
+            out.append(lora_gguf_info(f))
     parts = _folder_parts(cache, links) if links else {}
     for m in out:
         m.parts = parts.get(str(Path(m.path).resolve()), [])
     for d in out:
         if d.kind == "drafter" and d.ok:
             d.details["targets"] = [path for path, cfg in configs.items() if not drafter_problems(cfg, d.path)]
+        elif d.kind == "lora" and d.ok:
+            d.details["targets"] = [path for path, cfg in configs.items() if not lora_misfit(cfg, path, d.path)]
     for m in out:
         if m.kind == "target" and m.details:
             m.details["default_drafter"] = default_drafter(m, out)
@@ -2415,10 +2557,11 @@ class Downloads:
         now (the panel's engine that starts with it), or None (updates.fetch's blocked)."""
 
     def start(self, repo: str, revision: str | None = None, endpoint: str | None = None,
-              token: str | None = None, gguf: dict | None = None, adapter: bool = False) -> Download:
+              token: str | None = None, gguf: dict | None = None, adapter: bool = False,
+              lora: bool = False) -> Download:
         """Start (or queue) a download. The same download (repository and GGUF variant) while it is queued or runs
         is the one returned; adapter: a loop adapter repository; only its adapter file and the JSON file beside it
-        (config.loop_adapter_choice)."""
+        (config.loop_adapter_choice); lora: a LoRA adapter repository; only its PEFT pair (hub.LORA_FILES)."""
         repo = repo.strip()
         if repo.count("/") != 1 or any(c.isspace() for c in repo):
             raise ValueError("a repository id looks like owner/name")
@@ -2434,7 +2577,7 @@ class Downloads:
             self.items[d.id] = d
             self.ended[d.id] = threading.Event()
         target = self._run_gguf if gguf else self._run
-        args = (d, token, adapter) if not gguf else (d, token)
+        args = (d, token, adapter, lora) if not gguf else (d, token)
         threading.Thread(target=self._in_turn, args=(d, target, args), daemon=True, name=f"download-{repo}").start()
         return d
 
@@ -2528,12 +2671,14 @@ class Downloads:
         except Exception as e:
             d.state, d.error = "failed", f"{type(e).__name__}: {e}"
 
-    def _run(self, d: Download, token: str | None, adapter: bool = False) -> None:
+    def _run(self, d: Download, token: str | None, adapter: bool = False, lora: bool = False) -> None:
         """A repository download into the Hugging Face cache: every file, except the GGUF files of a mixed
-        repository (is_mixed_files: its safetensors model); adapter: the loop adapter file and its JSON file."""
+        repository (is_mixed_files: its safetensors model); adapter: the loop adapter file and its JSON file; lora:
+        the PEFT pair of a LoRA adapter (an adapter repository can also hold large merged models)."""
         from huggingface_hub import HfApi, snapshot_download
 
         from ..config import loop_adapter_choice
+        from ..hub import LORA_FILES
 
         d.state = "running"
         try:
@@ -2546,6 +2691,10 @@ class Downloads:
                 if files is None:
                     raise ValueError(f"{d.repo} has no loop adapter file with its JSON file")
                 files = list(files)
+            if lora:
+                if not is_lora_files(names):
+                    raise ValueError(f"{d.repo} has no LoRA adapter ({' and '.join(LORA_FILES)} without config.json)")
+                files = list(LORA_FILES)
             d.total = sum(s.size or 0 for s in info.siblings or [] if files is None or s.rfilename in files)
             stop = threading.Event()
             watcher = threading.Thread(target=self._watch, args=(d, stop), daemon=True)

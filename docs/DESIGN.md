@@ -456,6 +456,27 @@ The planner and the engine use one memory model. Per GPU:
 - GGUF (`seventy/gguf_minicpm5.py`): `minicpm5_moe` and `llama` files.
 - API: `seventy/api/minicpm5_chat.py`: thinking when the prompt ends with `<think>\n`; XML tool calls.
 
+## LoRA adapters
+
+- Reader (`seventy/lora.py`): a PEFT folder or a GGUF LoRA file becomes Terms (FP32 A and B) in the layout of the
+  base checkpoint: its module names (`Family.lora_names`) and its row orders (the converters' GGUF orders undone).
+  `plan` reads the headers only: the start, the panel and the planner check and size an adapter with it. A key with
+  no target refuses the whole adapter.
+- Runtime (`seventy/lora_runtime.py`, `seventy/lora_mix.py`): each adapter's parts in GPU memory (FP16 A, FP16 B rows
+  with the rank rounded up to 4); 64 slots of mixes (a request's stack with its scales); the step tables (each
+  entry's slot and rows) are inputs of the CUDA graphs. A request whose adapters do not fit beside the running ones
+  waits. At load the B rows of each term must equal the module's rows (`Linear.module_rows`).
+- Products: `Linear.__call__` takes the input before any rotation. The shrink makes u = x A (FP32), the expand adds
+  c u B to y. In NVFP4 GEMM launches the shrink runs in front blocks of the same launch (the same bits as its own
+  launch); decode-size steps expand with `seventy_lora_expand_rows`. Routed experts: `seventy_lora_moe_shrink` and
+  `seventy_lora_moe_expand` on the plan's pairs (gate_up before the activation, down with the pair weights).
+- A row's terms do not depend on the other rows of the step, so a request gets the same bits beside other adapters.
+- Memory: the planner adds each adapter's bytes from its header and `memory.LORA_TABLE_BYTES` (22 MiB of tables).
+  The start's profile run applies the largest stack of loaded adapters (`LoraRuntime.profile_stack`), so the
+  measured activation reserve holds the LoRA workspaces.
+- Families: the engine applies adapters to the Qwen family (`lora.RUNTIME_FAMILIES`), where end-to-end runs match
+  an FP32 reference of the terms. The other families have name maps only.
+
 ## Correctness
 
 - Kernel tests compare each kernel with a PyTorch reference on small shapes.

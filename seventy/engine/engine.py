@@ -556,6 +556,8 @@ class Engine:
             _stage("adapters", f"loading {len(config.lora_modules)} LoRA adapter(s)")
             self.lora = lora_runtime.start(self.model, str(path), list(config.lora_modules),
                                            self.model_config.text.hidden_size, self.device, self._lora_budget(config))
+            _stage("adapters", f"{', '.join(self.lora.adapters)}: {self.lora.gpu_bytes() / 2**20:.1f} MiB and "
+                               f"{self.lora.nbytes() / 2**20:.1f} MiB of tables on the first GPU")
         upload.release()
         for conn, proc in zip(peers, self.workers):
             _expect(conn, "loaded", proc)
@@ -829,7 +831,8 @@ class Engine:
         rows with logits for every token, the drafter), twice: once with one token repeated (a mixture of experts
         routes every row to the same experts, so the GPUs that hold them take all of the step's expert work) and once
         with the tokens of profile_tokens (the rows spread over the experts: every expert active, with its padding),
-        the larger peak counts, plus the block tables of a step at the longest context (memory.table_bytes: the
+        with LoRA the largest adapter stack (LoraRuntime.profile_stack: the step's LoRA workspaces), the larger peak
+        counts, plus the block tables of a step at the longest context (memory.table_bytes: the
         profile's prompts are short); and the vision tower on the largest image the server takes (_vision_peak). The
         CUDA graphs of the configured buckets are captured once to measure them, less the memory that the profile made
         and keeps after it (kept: buffers that the model makes once and keeps, such as Mistral 5 Nano's
@@ -856,12 +859,13 @@ class Engine:
             graphs = self._build(blocks, max(2, len(sizes)), 0, config.cuda_graphs)
             vision, embeddings, rows = self._vision_peak() if self.vision else (0, 0, 1)
             peaks = []
+            stack = self.lora.profile_stack() if getattr(self, "lora", None) is not None else ()
             for spread in (False, True):
                 self._peak_reset()
                 for i, n in enumerate(sizes):
                     self.add_request(profile_tokens(n, i, self.model_config.text.vocab_size, spread),
                                      SamplingParams(max_tokens=2, temperature=0.0, ignore_eos=True,
-                                                    prompt_logprobs=None if i else 1))
+                                                    prompt_logprobs=None if i else 1, lora=stack))
                 while self.has_work():
                     self.step()
                 peaks.append(self._peak())

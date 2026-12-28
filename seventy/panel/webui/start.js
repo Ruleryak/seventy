@@ -65,6 +65,7 @@ Object.assign(TIPS, {
   prefix: ["Prefix cache", "Keeps recent prompts, so that the next turn of a conversation starts sooner."],
   model: ["Model", "The model to serve, from the models on this machine."],
   draft: ["Drafter", "A drafter guesses tokens ahead, so that each step can make several tokens."],
+  lora: ["LoRA adapters", "Small add-on files that change how the model answers. A request uses one when it names it as its model."],
   gpus: ["GPUs", "The GPUs that the model runs on: more GPUs give more memory and faster replies."],
   host: ["Listen on", "Who can reach the API: this machine only, or every machine on the network."],
   port: ["API port", "The port of the API."],
@@ -237,6 +238,8 @@ const SAMPLING_ROWS = [
 ];
 const targets = () => (START.models || []).filter((m) => m.kind === "target");
 const drafters = () => (START.models || []).filter((m) => m.kind === "drafter");
+/* The installed LoRA adapters that fit the model at path (their details.targets: the scan's fit check). */
+const modelAdapters = (path) => (START.models || []).filter((m) => m.kind === "lora" && m.ok && ((m.details || {}).targets || []).includes(path));
 function curModel() { return (START.models || []).find((m) => m.path === S().model); }
 function details() { const m = curModel(); return (m && m.details) || {}; }
 function modelSampling() { return details().sampling || {}; }
@@ -293,6 +296,7 @@ function modelDefaults(m) {
     activation_reserve: null, cache_entries: 0, host_cache_gib: null, max_tokens_default: null,
     temperature: null, top_p: null, top_k: null, min_p: null, presence_penalty: null, frequency_penalty: null, repetition_penalty: null,
     penalty_window: null, thinking_budget: null, chat_template_kwargs: null, reasoning_effort: null, loop_adapter: null, loop_passes: 1,
+    lora_modules: [],
   };
 }
 /* The settings that stay when the model changes (access, and what the user set for the engine as a whole). */
@@ -445,6 +449,16 @@ const FIELDS = [
     const label = (v, t) => (names.get(t) > 1 && v !== "mtp" ? `${t} (${modelName(v).split("/").pop()})` : t);
     opts.push(["", "None"]);
     const ctl = pillsEl(opts.map(([v, t]) => [v, label(v, t)]), s.draft_model || "", (v) => set("draft_model", v || null), "Drafter", { "data-key": "draft_model" });
+    return [ctl];
+  } },
+  { id: "lora_modules", g: "model", label: "LoRA adapters", tip: "lora", wide: true, render(s, d, set) {
+    const fit = modelAdapters(s.model), on = s.lora_modules || [];
+    if (!fit.length) return [pillsEl([["", "None"]], "", () => {}, "LoRA adapters", { "data-key": "lora_modules" }), "No adapters for this model on this machine.", { na: true }];
+    const ctl = el("div", { class: "pills", role: "group", "aria-labelledby": "lbl-lora_modules", "data-key": "lora_modules" }, ...fit.map((a) => {
+      const picked = on.includes(a.path), name = a.details.name;
+      return el("button", { type: "button", class: "pill" + (picked ? " on" : ""), "aria-pressed": String(picked), "data-value": name, "data-label": name, title: a.name,
+        onclick: () => set("lora_modules", picked ? on.filter((p) => p !== a.path) : [...on, a.path]) }, name);
+    }));
     return [ctl];
   } },
   { id: "mtp_tokens", g: "model", label: "Draft tokens per step", tip: "mtp", render(s, d, set) {
@@ -806,6 +820,7 @@ function body() {
   if (out.nano_fp8 && nanoFp8Block(out, d)) out.nano_fp8 = false;
   if (out.mxfp8_rows && mxfp8Block(out, d)) out.mxfp8_rows = false;
   if (out.repeatable && repeatableBlock(out, d)) out.repeatable = false;
+  out.lora_modules = (out.lora_modules || []).filter((p) => modelAdapters(out.model).some((a) => a.path === p));
   if (mtpTokensBlock(out, d)) out.mtp_tokens = null;
   if (mtpExpertsBlock(out, d)) out.mtp_experts = "model";
   if (visionPrecisionBlock(out, d)) out.vision_precision = "fp16";
@@ -1259,6 +1274,7 @@ function valueText(id, s) {
     case "reasoning_effort": return thinkingMode() === "effort" ? v || `${(d.efforts || {}).default || "default"} (default)` : null;
     case "thinking_budget": return v ? fmt.int(v) : "no limit";
     case "expert_offload": return v > 0 ? `${Math.round(v * 100)} %` : "none";
+    case "lora_modules": return (v || []).length ? v.map((p) => { const a = (START.models || []).find((m) => m.path === p); return a ? a.details.name : p.split("/").pop(); }).join(", ") : "none";
     default: return v === null || v === undefined ? "default" : String(v);
   }
 }

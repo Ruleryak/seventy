@@ -1115,6 +1115,49 @@ def _loop_visit_bytes(cfg: ModelConfig) -> int:
     return visits * (t.conv_dim * t.conv_kernel + 2 * t.gdn_v_heads + t.gdn_v_dim) * 4 if t.linear_layers else 0
 
 
+LORA_TABLE_BYTES = 22 * 2**20
+"""GPU bytes of the LoRA runtime beside its adapters on each GPU (its slot tables and workspaces,
+lora_runtime.LoraRuntime.nbytes): 21.2 MiB measured on Qwen3.8-27B NVFP4 (256 hooked projections) and 17.7 MiB on
+Qwen4-35B-A3B NVFP4 (492), on one GPU."""
+
+
+def lora_problems(model: str | Path, adapters: list[str]) -> list[str]:
+    """Why the start would refuse the LoRA adapters at the paths adapters (--lora-modules) for the model folder model,
+    from their headers as the start checks them (seventy.lora.plan): one line per adapter that cannot run."""
+    from . import families, lora
+
+    raw = families.folder_config(Path(model)) or {}
+    problem = lora.runtime_problem(families.for_raw(raw))
+    if problem:
+        return [problem]
+    out = []
+    for path in adapters:
+        try:
+            lora.plan(path, families.for_raw(raw), raw)
+        except (lora.AdapterRefused, OSError, ValueError, KeyError) as e:
+            out.append(f"the adapter {Path(path).name} cannot run with this model: {e}")
+    return out
+
+
+def lora_adapter_bytes(model: str | Path, adapters: list[str]) -> int:
+    """GPU bytes that the LoRA adapters at the paths adapters (--lora-modules) take on each GPU, from their headers
+    (seventy.lora.plan, Plan.gpu_bytes) counted whole on every GPU, as loop_adapter_bytes counts (with tensor parallel
+    a GPU holds a part of some of them), and LORA_TABLE_BYTES; 0 without adapters. Adapters that cannot run count 0
+    (lora_problems names them)."""
+    if not adapters:
+        return 0
+    from . import families, lora
+
+    raw = families.folder_config(Path(model)) or {}
+    total = LORA_TABLE_BYTES
+    for path in adapters:
+        try:
+            total += lora.plan(path, families.for_raw(raw), raw).gpu_bytes()
+        except (lora.AdapterRefused, OSError, ValueError, KeyError):
+            pass
+    return total
+
+
 def loop_adapter_bytes(cfg: ModelConfig) -> int:
     """GPU bytes that a model's loop adapter (config.LoopSpec) adds on each rank, as model/loop.py loads it from any of
     its forms (config.LOOP_ADAPTER_FILES): the adapter (_loopus_bytes for a LoopUS adapter, _peft_loop_bytes for a

@@ -178,6 +178,8 @@ def profile_key(s: Settings, gpu_bytes: int) -> str:
         key.append("mxfp8 rows")
     if s.repeatable:
         key.append("repeatable")
+    if s.lora_modules:
+        key += ["lora", sorted(str(Path(p).resolve()) for p in s.lora_modules)]
     return json.dumps(key)
 
 
@@ -541,6 +543,8 @@ def _plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes:
                       "off")
     if s.repeatable:
         errors.extend(repeatable_problems(s, cfg))
+    if s.lora_modules:
+        errors.extend(memory.lora_problems(s.model, s.lora_modules))
     max_len = s.max_model_len or t.max_context
     if max_len > t.max_context:
         errors.append(f"the model allows at most {t.max_context} tokens of context")
@@ -606,7 +610,7 @@ def _plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes:
         if vision_fp32(s) and cfg.vision is not None:
             fam = families.of(cfg)
             weights += memory.vision_fp32_growth(s.model, fam.vision_prefixes, tp, fam.vision_whole) // tp
-        weights += memory.loop_adapter_bytes(cfg)
+        weights += memory.loop_adapter_bytes(cfg) + memory.lora_adapter_bytes(s.model, s.lora_modules)
         if s.nano_fp8:
             weights += memory.nano_fp8_change(s.model) // tp
         guess = overhead_guess(cfg, tp, s.draft_model, max_len)

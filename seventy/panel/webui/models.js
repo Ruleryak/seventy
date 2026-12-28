@@ -117,6 +117,14 @@ function aboutTarget(d) {
   if (d.mtp === true) parts.push(d.mtp_file ? `its own ${(d.mtp_name || "MTP drafter file").replace(/ \(.*\)$/, "")}` : "MTP layer");
   return sentence(parts.join(", "));
 }
+/* A Hub check's LoRA adapter repository: its base model and rank, from its adapter_config.json. */
+function aboutRemoteAdapter(d) {
+  return sentence(`LoRA adapter${d.base ? ` for ${d.base}` : ""}${d.rank ? `, rank ${d.rank}` : ""}`);
+}
+function aboutAdapter(d, list) {
+  const names = (d.targets || []).map((p) => modelName((list.find((m) => m.path === p) || { name: p }).name));
+  return sentence(`LoRA adapter, ${names.length ? `fits ${names.join(", ")}` : "fits no model on this machine"}`);
+}
 function aboutDrafter(d, list) {
   const names = (d.targets || []).map((p) => modelName((list.find((m) => m.path === p) || { name: p }).name));
   const what = `${drafterLabel(d)}, ${d.drafts ? `${d.drafts} drafts per step` : `block of ${d.block_size}`}`;
@@ -262,10 +270,10 @@ function familyOf(m, list) {
   const entry = catalog.entries.find((e) => (e.path && e.path === m.path) || e.repo === m.name || (e.variant && folder.endsWith(`${e.repo.split("/")[1]}-${e.variant}`)));
   if (entry) return tabName(entry.tab);
   if (m.kind === "target") return (m.details && m.details.family_name) || "Other";
-  if (m.kind !== "drafter") return "Other";
+  if (m.kind !== "drafter" && m.kind !== "lora") return "Other";
   const t = (m.details && m.details.targets) || [];
   const first = list.find((x) => t.includes(x.path));
-  return first ? familyOf(first, list) : "Drafters";
+  return first ? familyOf(first, list) : m.kind === "lora" ? "Adapters" : "Drafters";
 }
 function installedRows() {
   const list = MODELS.list;
@@ -374,7 +382,12 @@ function installedRow(m, list) {
   const repo = m.name.includes("/") ? m.name : null;
   const rows = [];
   const saved = savedUse(m.path) ? el("span", { class: "badge acc", title: "The saved start settings use it." }, "In the saved start settings") : "";
-  if (m.kind === "drafter") {
+  if (m.kind === "lora") {
+    rows.push(itemRow({ sub: true, name: d.name || short, tags: [el("span", { class: "badge acc" }, "Adapter"), m.ok ? el("span", { class: "badge ok" }, "Ready") : el("span", { class: "badge bad" }, "Cannot serve"), saved],
+      repo: m.name, about: m.ok ? aboutAdapter(d, list) : sentence(m.reasons.join(". ")),
+      size: fmt.gb(m.size), span: "with its model", bad: !m.ok, extra: partLines(m),
+      action: el("div", { class: "acts" }, el("span", { class: "row" }, removeButton(m)), updateControl(m)) }));
+  } else if (m.kind === "drafter") {
     rows.push(itemRow({ sub: true, name: drafterLabel(d), tags: [m.ok ? el("span", { class: "badge ok" }, "Ready") : el("span", { class: "badge bad" }, "Cannot serve"), saved],
       repo: m.name, about: m.ok ? aboutDrafter(d, list) : sentence(m.reasons.join(". ")),
       size: fmt.gb(m.size), span: "with its model", bad: !m.ok, extra: partLines(m),
@@ -392,7 +405,7 @@ function installedRow(m, list) {
 function savedUse(path) {
   const s = state && (state.last_settings || state.last_good);
   const live = state && ["starting", "ready", "stopping"].includes(state.status.state) ? state.status.settings : null;
-  return [s, live].some((x) => x && (x.model === path || x.draft_model === path));
+  return [s, live].some((x) => x && (x.model === path || x.draft_model === path || (x.lora_modules || []).includes(path)));
 }
 async function openRemove(path) {
   if (MODELS.confirm === path) { MODELS.confirm = null; renderModels(); return; }
@@ -581,16 +594,16 @@ function checkRows(c) {
     return rows;
   }
   const key = c.name;
-  const facts = c.kind === "drafter" ? aboutDrafter(d, MODELS.list) : c.kind === "target" && d.architecture ? aboutTarget(d) : "";
+  const facts = c.kind === "drafter" ? aboutDrafter(d, MODELS.list) : c.kind === "lora" ? aboutRemoteAdapter(d) : c.kind === "target" && d.architecture ? aboutTarget(d) : "";
   const action = installed ? el("span", { class: "badge ok" }, "On this machine")
-    : c.ok ? downloadAction(key, { repo: c.name }, c.size, { repo: c.name })
+    : c.ok ? downloadAction(key, { repo: c.name }, c.size, c.kind === "lora" ? { repo: c.name, lora: true } : { repo: c.name })
       : el("button", { class: "btn small quiet", type: "button", title: "Downloads the repository although it fails the checks", onclick: (e) => startDownload(key, { repo: c.name, force: true }, e.currentTarget) }, "Download anyway");
   rows.push(itemRow({ name: c.name.split("/").pop(), repo: c.name, bad: !c.ok,
     about: (c.ok ? facts : sentence(c.reasons.join(". "))) + (MODELS.errors[key] ? ` ${MODELS.errors[key]}` : ""),
     size: c.size ? fmt.gb(c.size) : "", rows: c.kind === "target" && c.ok && d.rows && !off ? d.rows : undefined,
     host: c.kind === "target" && c.ok && !off ? (d.rows ? d.host || null : "unknown") : undefined,
     fitNote: off && c.kind === "target" ? fitOffLink() : undefined,
-    span: c.kind === "drafter" ? "with its model" : !c.ok ? "cannot start" : d.rows ? undefined : "not known before a check", action }));
+    span: c.kind === "drafter" || c.kind === "lora" ? "with its model" : !c.ok ? "cannot start" : d.rows ? undefined : "not known before a check", action }));
   if (d.gguf && (d.gguf.variants || []).length) {
     rows.push(itemRow({ sub: true, name: "Also GGUF files", about: sentence(ggufWhat(d.gguf)), extra: tablePills(c.name, d.gguf), span: "",
       fitNote: off && !(c.kind === "target") ? fitOffLink() : undefined }));
