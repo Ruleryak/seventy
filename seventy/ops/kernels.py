@@ -864,11 +864,11 @@ def defer_host_work(work) -> None:
 
 
 def run_host_work() -> None:
-    """Do the kept host work now. The prefill attention (flash_attention) calls this right after its launch: the
-    attention of a long context keeps the GPU busy while the host works, so work that would else come between two
-    steps (where the host waits for the GPU when a model synchronizes inside its forward pass, as the MoE prefill
-    does once per layer) leaves the GPU no idle time. The engine calls it after the forward pass too, for models
-    without attention layers."""
+    """Do the kept host work now. The prefill attention (flash_attention, and qsa_attention after the selection of
+    Qwen4-35B-A3B) calls this right after its launch: the attention of a long context (or its selection) keeps the
+    GPU busy while the host works, so work that would else come between two steps (where the host waits for the GPU
+    when a model synchronizes inside its forward pass, as the MoE prefill does once per layer) leaves the GPU no
+    idle time. The engine calls it after the forward pass too, for models without attention layers."""
     while _host_work:
         _host_work.pop(0)()
 
@@ -3178,6 +3178,7 @@ def qsa_attention(q: torch.Tensor, qkv: torch.Tensor, k_cache, v_cache, k_scale,
         ks, vs, _ = _kv_args(k_cache, v_cache, k_scale, v_scale) if int8 else (None, None, 0)
         code = lib().seventy_qsa_attention(*head, ks, vs, *common)
     check("qsa_attention", code)
+    run_host_work()
     if merge is not None:
         return merge(ws, qkv, rows, hq, splits)
     out = torch.empty(rows, hq * d, dtype=torch.float16, device=q.device)
