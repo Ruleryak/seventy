@@ -365,7 +365,6 @@ class MiniCPM5Family(Family):
         and attn_gate hold the query and gate rows of each head of q_proj (joined again per head); in llama GGUF
         files the rows of attn_q and attn_k are in llama.cpp's rotary order (put back)."""
         import numpy as np
-        import torch
 
         from .. import gguf_minicpm5
         from ..lora import NameMap, table_places
@@ -389,6 +388,8 @@ class MiniCPM5Family(Family):
             return i // d * d + 2 * (i % (d // 2)) + (i % d) // (d // 2)
 
         def join(module, parts):
+            import torch
+
             if not module.endswith("self_attn.q_proj") or len(parts) != 2:
                 return None
             both = torch.cat(parts, dim=-2)

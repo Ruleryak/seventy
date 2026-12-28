@@ -414,6 +414,50 @@ def test_read_files(tmp_path):
         lora.read(peft, type("NoLora", (families.Family,), {"name": "none", "title": ""})(), LLAMA)
 
 
+def _runtime_bytes(adapter: lora.Adapter) -> int:
+    """The GPU bytes that LoraRuntime.add counts for adapter on one GPU whose Linears hold each module of its linear
+    Terms whole."""
+    from seventy import lora_runtime
+
+    rt = object.__new__(lora_runtime.LoraRuntime)
+    sites = [SimpleNamespace(index=i, linear=SimpleNamespace(row_map=[(t.module, 0, t.b.shape[0], 0)],
+                                                             module_rows={t.module: t.b.shape[0]}))
+             for i, t in enumerate(adapter.terms)]
+    rt.layout = SimpleNamespace(sites=sites)
+    rt.prefix, rt.device, rt.adapters, rt.site_groups = "", torch.device("cpu"), {}, {}
+    return rt.add(adapter).nbytes
+
+
+def test_planner_bytes_follow_the_runtime_layout(tmp_path):
+    """lora.gpu_bytes (the planner) gives the bytes that the runtime places for every layout of a module: one pair,
+    two pairs of one module with one A (a converted adapter: one A in GPU memory) or with two A (block-diagonal B),
+    and a merged pair that the reader splits (the zero ranks of each part dropped)."""
+    meta = {"general.type": "adapter", "adapter.type": "lora", "adapter.lora.alpha": 4.0}
+    d, heads, r = 4, 4, 4
+    q_a, g_a, k_a, k_b = rnd(r, 16), rnd(r, 16, seed=1), rnd(r, 16, seed=2), rnd(2 * d, r)
+    q_b, g_b = rnd(heads * d, r, seed=3), rnd(heads * d, r, seed=4)
+    for a_gate in (q_a, g_a):
+        f = tmp_path / f"cpm5-{len(list(tmp_path.iterdir()))}.gguf"
+        write_gguf(f, meta | {"general.architecture": "minicpm5_moe"},
+                   {"blk.2.attn_q.weight.lora_a": q_a.numpy(), "blk.2.attn_q.weight.lora_b": q_b.numpy(),
+                    "blk.2.attn_gate.weight.lora_a": a_gate.numpy(), "blk.2.attn_gate.weight.lora_b": g_b.numpy(),
+                    "blk.2.attn_k.weight.lora_a": k_a.numpy(), "blk.2.attn_k.weight.lora_b": k_b.numpy()})
+        family = families.named("minicpm5")
+        assert lora.gpu_bytes(f, family, MINICPM5) == _runtime_bytes(lora.read(f, family, MINICPM5)), a_gate is q_a
+    kh, vh, kd, vd = 2, 6, 4, 3
+    qkv, v = 2 * kh * kd + vh * vd, vh * vd
+    b = torch.zeros(qkv + v, 4)
+    b[:qkv, :2], b[qkv:, 2:] = rnd(qkv, 2), rnd(v, 2)
+    f = tmp_path / "qwen.gguf"
+    write_gguf(f, meta | {"general.architecture": "qwen4exp"},
+               {"blk.1.attn_qkv_gate.weight.lora_a": torch.cat([q_a[:2], g_a[:2]]).numpy(),
+                "blk.1.attn_qkv_gate.weight.lora_b": b.numpy(),
+                "blk.1.ssm_beta_alpha.weight.lora_a": k_a[:2].numpy(),
+                "blk.1.ssm_beta_alpha.weight.lora_b": rnd(2 * vh, 2).numpy()})
+    family = families.named("qwen")
+    assert lora.gpu_bytes(f, family, QWEN) == _runtime_bytes(lora.read(f, family, QWEN))
+
+
 def test_reference_forward_and_shapes():
     w = rnd(24, 16)
     t1 = lora.Term("layers.0.self_attn.q_proj", "linear", "", rnd(4, 16), rnd(24, 4), 2.0)
@@ -716,3 +760,14 @@ def test_requests_whose_adapters_do_not_fit_wait_in_place():
     s.running.remove(first)
     plan = s.schedule()
     assert "b" in [w.request.id for w in plan.prefill]
+
+
+def test_planner_reads_safetensors_values_as_the_reader_does(tmp_path):
+    """The planner's tensor reads without torch (lora._np_fetch) give the values that the reader takes from
+    safetensors for F32, F16 and BF16 tensors."""
+    x = rnd(3, 5)
+    f = tmp_path / lora.WEIGHTS
+    save_file({"f32": x, "f16": x.half(), "bf16": x.bfloat16()}, str(f))
+    fetch = lora._np_fetch(f, lora.Plan("peft", []), None)
+    for key, t in (("f32", x), ("f16", x.half()), ("bf16", x.bfloat16())):
+        assert np.array_equal(fetch(key), t.float().numpy()), key

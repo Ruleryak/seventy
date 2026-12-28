@@ -1139,23 +1139,28 @@ def lora_problems(model: str | Path, adapters: list[str]) -> list[str]:
     return out
 
 
-def lora_adapter_bytes(model: str | Path, adapters: list[str]) -> int:
-    """GPU bytes that the LoRA adapters at the paths adapters (--lora-modules) take on each GPU, from their headers
-    (seventy.lora.plan, Plan.gpu_bytes) counted whole on every GPU, as loop_adapter_bytes counts (with tensor parallel
-    a GPU holds a part of some of them), and LORA_TABLE_BYTES; 0 without adapters. Adapters that cannot run count 0
-    (lora_problems names them)."""
-    if not adapters:
-        return 0
+def lora_sizes(model: str | Path, adapters: list[str]) -> list[int]:
+    """GPU bytes of each LoRA adapter at the paths adapters (--lora-modules) on a GPU that holds all of it, as the
+    start places it (seventy.lora.gpu_bytes); 0 for an adapter that cannot run (lora_problems names it)."""
     from . import families, lora
 
     raw = families.folder_config(Path(model)) or {}
-    total = LORA_TABLE_BYTES
+    out = []
     for path in adapters:
         try:
-            total += lora.plan(path, families.for_raw(raw), raw).gpu_bytes()
+            out.append(lora.gpu_bytes(path, families.for_raw(raw), raw))
         except (lora.AdapterRefused, OSError, ValueError, KeyError):
-            pass
-    return total
+            out.append(0)
+    return out
+
+
+def lora_adapter_bytes(model: str | Path, adapters: list[str]) -> int:
+    """GPU bytes that the LoRA adapters at the paths adapters (--lora-modules) take on each GPU (lora_sizes), counted
+    whole on every GPU, as loop_adapter_bytes counts (with tensor parallel a GPU holds a part of some of them), and
+    LORA_TABLE_BYTES; 0 without adapters."""
+    if not adapters:
+        return 0
+    return LORA_TABLE_BYTES + sum(lora_sizes(model, adapters))
 
 
 def loop_adapter_bytes(cfg: ModelConfig) -> int:

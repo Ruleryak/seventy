@@ -293,11 +293,14 @@ class Plan:
         """Bytes of the adapter's A and B as FP16."""
         return sum(2 * (math.prod(i.pair.a_shape) + math.prod(i.pair.b_shape)) for i in self.items)
 
-    def gpu_bytes(self) -> int:
-        """Bytes of the adapter in GPU memory on one GPU (all of it): A in FP16, and B in FP16 with each rank rounded up
-        to a multiple of 4 (ops.kernels.lora_b_rows)."""
-        return sum(2 * (math.prod(i.pair.a_shape) + math.prod(i.pair.b_shape) // max(i.rank, 1) * (-(-i.rank // 4) * 4))
-                   for i in self.items)
+    def groups(self) -> dict[tuple[str, str], list[tuple[Planned, Place]]]:
+        """The pieces of each module (and expert projection) as load() puts them together: (module, part) to
+        [(item, place)]."""
+        out: dict[tuple[str, str], list[tuple[Planned, Place]]] = {}
+        for item in self.items:
+            for place in item.places:
+                out.setdefault((place.module, place.part), []).append((item, place))
+        return out
 
     def max_rank(self) -> int:
         """The highest rank of the adapter's pairs."""
@@ -528,7 +531,7 @@ def _term(module: str, part: str, entries: list, names: NameMap) -> Term:
         return Term(module, "experts", part, a, b, scale, keys)
     if len(entries) == 1:
         place, a, b, scale, _ = entries[0]
-        a, b = _drop_zero_ranks(a, b) if place.rows is not None else (a, b)
+        a, b = _drop_zero_ranks(a, b) if place.rows is not None and place.kind != "experts" else (a, b)
         return Term(module, place.kind, part, a.contiguous(), b.contiguous(), scale, keys)
     entries = sorted(entries, key=lambda e: e[0].slot)
     if len(entries) != first.slots:
@@ -636,6 +639,94 @@ def read(path: str | Path, family, raw: dict, name: str | None = None) -> Adapte
         terms = load(plan, lambda key: g.tensors[key].dequantize().reshape(shapes[key]), names)
     label = name or (Path(path).stem if Path(path).is_file() else Path(path).name)
     return Adapter(label, Path(path), fmt, plan.base, terms, _sha256(file))
+
+
+def _ld(rank: int) -> int:
+    """The length of a B row in GPU memory: the rank rounded up to a multiple of 4 (ops.kernels.lora_b_rows)."""
+    return -(-rank // 4) * 4
+
+
+def _by_values(entries: list[tuple[Planned, Place]]) -> bool:
+    """Whether the layout of the Term of a module's pieces depends on the tensor values (_term): pairs that make one
+    module up (one A or one A each) and the parts of a pair that the reader splits (their zero ranks)."""
+    place = entries[0][1]
+    return place.kind != "experts" and (len(entries) > 1 or place.rows is not None)
+
+
+def _header_gpu_bytes(entries: list[tuple[Planned, Place]], experts: int) -> int:
+    """GPU bytes of the Term of a module's pieces whose layout follows the header: per-expert modules stacked at
+    their highest rank, or one pair with the B rows of its place."""
+    item, place = entries[0]
+    if place.expert is not None:
+        r = max(i.rank for i, _ in entries)
+        return 2 * experts * (r * item.pair.a_shape[-1] + item.pair.b_shape[-2] * _ld(r))
+    b = math.prod(item.pair.b_shape)
+    if place.rows is not None:
+        b = b // item.pair.b_shape[-2] * (place.rows[1] - place.rows[0])
+    return 2 * (math.prod(item.pair.a_shape) + b // max(item.rank, 1) * _ld(item.rank))
+
+
+def _value_gpu_bytes(entries: list[tuple[Planned, Place]], fetch) -> int:
+    """GPU bytes of the Term of a module's pieces whose layout depends on the tensor values, from those values with
+    the rules of _term: pairs with one A (A once) or with one A each (their ranks one after the other, B
+    block-diagonal); the part of a split pair without the ranks whose B rows are all zero (_drop_zero_ranks)."""
+    item, place = entries[0]
+    n_in = item.pair.a_shape[-1]
+    if len(entries) == 1:
+        b = fetch(item.pair.b)[place.rows[0]:place.rows[1]]
+        keep = (b != 0).any(axis=0)
+        r = int(keep.sum()) if keep.any() and not keep.all() else b.shape[-1]
+        return 2 * (r * n_in + b.shape[0] * _ld(r))
+    a = [fetch(i.pair.a) for i, _ in entries]
+    r = a[0].shape[0] if all(x.shape == a[0].shape and np.array_equal(x, a[0]) for x in a[1:]) else \
+        sum(x.shape[0] for x in a)
+    rows = sum(p.rows[1] - p.rows[0] if p.rows is not None else i.pair.b_shape[-2] for i, p in entries)
+    return 2 * (r * n_in + rows * _ld(r))
+
+
+def _np_fetch(file: Path, plan: Plan, g):
+    """fetch(key) for _value_gpu_bytes: a tensor of the adapter file as FP32 numpy values in PyTorch shape (g: the
+    open GGUFFile, else a safetensors file of F32, F16 or BF16 tensors)."""
+    shapes = {i.pair.a: i.pair.a_shape for i in plan.items} | {i.pair.b: i.pair.b_shape for i in plan.items}
+    if g is not None:
+        return lambda key: g.tensors[key].dequantize().reshape(shapes[key])
+    header = safetensors_header(file)
+    with open(file, "rb") as f:
+        start = 8 + struct.unpack("<Q", f.read(8))[0]
+
+    def fetch(key: str) -> np.ndarray:
+        m = header[key]
+        (a, z) = m["data_offsets"]
+        raw = np.fromfile(file, np.uint8, z - a, offset=start + a)
+        if m["dtype"] == "BF16":
+            return ((raw.view("<u2").astype(np.uint32) << 16).view(np.float32)).reshape(m["shape"])
+        return raw.view("<f4" if m["dtype"] == "F32" else "<f2").astype(np.float32).reshape(m["shape"])
+    return fetch
+
+
+_GPU_BYTES: dict[tuple, int] = {}
+
+
+def gpu_bytes(path: str | Path, family, raw: dict) -> int:
+    """GPU bytes of the adapter at path for a model of family on a GPU that holds all of it, as lora_runtime places
+    it: A in FP16 and B in FP16 rows of the rank rounded up to 4, per Term. From the header, and from the tensors for
+    the modules whose layout depends on their values (_by_values). The result is kept while the adapter's files keep
+    their size and time."""
+    fmt, file = adapter_file(path)
+    files = (file, file.parent / CONFIG) if fmt == "peft" else (file,)
+    key = (tuple((str(f.resolve()), f.stat().st_size, f.stat().st_mtime_ns) for f in files), family.name,
+           json.dumps(raw, sort_keys=True, default=str))
+    if key not in _GPU_BYTES:
+        _, file, plan, g, names = _opened(path, family, raw)
+        groups = list(plan.groups().values())
+        total = sum(_header_gpu_bytes(e, names.experts) for e in groups if not _by_values(e))
+        if any(_by_values(e) for e in groups):
+            fetch = _np_fetch(file, plan, g)
+            total += sum(_value_gpu_bytes(e, fetch) for e in groups if _by_values(e))
+        if len(_GPU_BYTES) >= 64:
+            _GPU_BYTES.clear()
+        _GPU_BYTES[key] = total
+    return _GPU_BYTES[key]
 
 
 def merged_weight(weight: torch.Tensor, terms: list[Term], weights: list[float] | None = None) -> torch.Tensor:
