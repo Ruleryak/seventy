@@ -471,9 +471,15 @@ The planner and the engine use one memory model. Per GPU:
   launch); decode-size steps expand with `seventy_lora_expand_rows`. Routed experts: `seventy_lora_moe_shrink` and
   `seventy_lora_moe_expand` on the plan's pairs (gate_up before the activation, down with the pair weights).
 - A row's terms do not depend on the other rows of the step, so a request gets the same bits beside other adapters.
-- Memory: the planner adds each adapter's bytes from its header and `memory.LORA_TABLE_BYTES` (22 MiB of tables).
-  The start's profile run applies the largest stack of loaded adapters (`LoraRuntime.profile_stack`), so the
+- Memory: the planner counts each adapter as the start places it (`lora.gpu_bytes`: the header gives most terms;
+  joined and split parts take the tensor values, read with numpy) and `memory.LORA_TABLE_BYTES` (22 MiB of tables).
+  The start's profile run applies the largest stack of adapters on the GPU (`LoraRuntime.profile_stack`), so the
   measured activation reserve holds the LoRA workspaces.
+- `--lora-memory`: the adapters go to pinned host memory first, then the largest to the GPU while they fit (so the
+  profile run gets the largest stack that fits). Each step moves idle adapters out, least recently used first, and
+  its own adapters in. The pinned copies stay (the parts do not change): a move out copies and allocates nothing.
+  The KV cache leaves out the budget's spare (`LoraRuntime.spare`: the budget less the adapters on the GPU), and
+  `memory.HostMemory.lora` counts the copies in the host-memory rule of the engine and the panel.
 - Families: the engine applies adapters to the Qwen family (`lora.RUNTIME_FAMILIES`), where end-to-end runs match
   an FP32 reference of the terms. The other families have name maps only.
 

@@ -9,6 +9,7 @@ from safetensors.torch import save_file
 from fields_app import EOS, ids, make_app
 from seventy import __main__ as cli
 from seventy.api.server import lora_request
+from test_expert_disk_plan import minicpm5_q4km  # noqa: F401
 from test_lora import QWEN, rnd
 
 ADAPTERS = ["tone", "law"]
@@ -245,3 +246,105 @@ def test_models_page_checks_and_downloads_an_adapter_repository(tmp_path, monkey
     with TestClient(panel.create_app("127.0.0.1", tmp_path / "home"), base_url=LOCAL) as client:
         assert client.post("/api/downloads", json={"repo": "org/tone", "lora": True}).status_code == 200
     assert started[0][0][0] == "org/tone" and started[0][1] == {"lora": True}
+
+
+def test_adapter_memory_from_the_command_line_and_the_panel(tmp_path, monkeypatch, capsys):
+    """--lora-memory (Adapter memory in the panel): the engine takes it in GiB and refuses it without adapters or at
+    0; the panel passes the exact value, the plan keeps the chosen size for the adapters (at most all of them) in
+    its numbers and in its profile key, gives the sizes for the page, and refuses a size below the largest adapter;
+    the runtime keeps the budget's spare out of the KV cache."""
+    from seventy import memory
+    from seventy.panel import planner
+    from seventy.panel.supervisor import Settings
+    from test_lora import _runtime
+
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "config.json").write_text(json.dumps(QWEN))
+    a, b = adapter_folder(tmp_path / "tone"), adapter_folder(tmp_path / "law")
+    one = 2 * (4 * 16 + 24 * 4)
+    got = []
+    monkeypatch.setattr(cli, "cmd_engine", lambda args: got.append(args) or 0)
+    assert cli.main(["engine", "--model", str(model), "--lora-modules", str(a), "--lora-memory", "0.25"]) == 0
+    assert got[0].lora_memory == 0.25
+    monkeypatch.undo()
+    for extra in ([], ["--lora-modules", str(a)]):
+        args = cli.build_parser().parse_args(["engine", "--model", str(model), *extra,
+                                              "--lora-memory", "0" if extra else "1"])
+        assert cli.cmd_engine(args) == 1 and "--lora-memory needs" in capsys.readouterr().err
+    s = Settings(model=str(model), gpus=[0], lora_modules=[str(a), str(b)], lora_memory=one * 1.5 / 2**30)
+    cmd = s.command()
+    assert float(cmd[cmd.index("--lora-memory") + 1]) == s.lora_memory
+    assert "--lora-memory" not in Settings(model=str(model), gpus=[0], lora_memory=0.5).command()
+    assert memory.lora_adapter_bytes(str(model), [str(a), str(b)], int(one * 1.5)) == memory.LORA_TABLE_BYTES + \
+        int(one * 1.5)
+    assert memory.lora_adapter_bytes(str(model), [str(a), str(b)], 1 << 30) == memory.LORA_TABLE_BYTES + 2 * one
+    assert planner.lora_plan(s) == {"all": 2 * one, "largest": one, "kept": int(one * 1.5)}
+    auto = Settings(model=str(model), gpus=[0], lora_modules=[str(a), str(b)])
+    assert planner.lora_plan(auto)["kept"] == 2 * one and planner.profile_key(auto, 1) != planner.profile_key(s, 1)
+    assert planner.lora_memory_problems(s) == [] and planner.lora_memory_problems(auto) == []
+    small = Settings(model=str(model), gpus=[0], lora_modules=[str(a)], lora_memory=(one - 1) / 2**30)
+    assert "more than the Adapter memory" in planner.lora_memory_problems(small)[0]
+    rt = _runtime(150, {"a": 100, "b": 100})
+    rt.adapters["b"].on_gpu = False
+    assert rt.spare() == 50
+    rt.budget = 400
+    assert rt.spare() == 100
+    assert memory.lora_host_bytes(str(model), [str(a), str(b)], int(one * 1.5), 2) == 2 * 2 * one
+    assert memory.lora_host_bytes(str(model), [str(a), str(b)], None, 2) == 0
+    assert memory.HostMemory(1, 2, 4, 8).total == 15 and memory.HostMemory(1, 2, 4).total == 7
+
+
+def test_adapter_memory_field_takes_sizes_only_from_a_plan_of_the_picked_adapters():
+    """The Start page's Adapter memory field shows sizes (the automatic size, the slider's range) only from a plan
+    made for the adapters picked now, in any order; a plan of other adapters (the answer to an earlier change) or no
+    plan gives none, so the field waits for the plan instead of setting a size from other adapters; the field is
+    drawn again when a plan brings other sizes, not when only the size kept changes (a slider drag)."""
+    import re
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    from seventy.panel import planner
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("no node to run the page's rule")
+    js = (Path(planner.__file__).parent / "webui" / "start.js").read_text()
+    rule = "".join(re.search(rf"function {f}\(.*?\n\}}\n|function {f}\(.*?\}}\n", js, re.S).group(0)
+                   for f in ("loraPlanOf", "loraPlanKey"))
+    lora = {"all": 300, "largest": 200, "kept": 300}
+    cases = [(["/a", "/b"], {"lora": lora}, {"lora_modules": ["/b", "/a"]}),
+             (["/a", "/b"], {"lora": lora}, {"lora_modules": ["/a"]}),
+             (["/a"], None, None),
+             (["/a"], {"errors": ["x"]}, {"lora_modules": ["/a"]})]
+    calls = "".join(f"out.push(loraPlanOf({json.dumps(p)}, {json.dumps(plan)}, "
+                    f"{json.dumps(json.dumps(body)) if body else 'null'}));\n" for p, plan, body in cases)
+    keys = (f"out.push(loraPlanKey({json.dumps(lora)}) === loraPlanKey({json.dumps({**lora, 'kept': 250})}), "
+            "loraPlanKey(null));\n")
+    got = json.loads(subprocess.run([node, "-e", rule + "const out = [];\n" + calls + keys
+                                     + "console.log(JSON.stringify(out));\n"],
+                                    capture_output=True, text=True, check=True).stdout)
+    assert got == [lora, None, None, None, True, ""]
+
+
+def test_the_start_counts_the_adapter_copies_in_host_memory(minicpm5_q4km, monkeypatch):
+    """With --lora-memory every adapter keeps a pinned copy in host memory: the start's host-memory check counts them
+    (memory.lora_host_bytes, whole for each GPU) and refuses a start whose copies do not fit the free host memory,
+    with the option's name; without --lora-memory it counts none."""
+    from types import SimpleNamespace
+
+    import torch
+
+    from seventy import memory
+    from seventy.engine import engine
+
+    folder, cfg = minicpm5_q4km
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda index: SimpleNamespace(total_memory=32 << 30))
+    monkeypatch.setattr(memory, "available_host_memory", lambda: 1 << 30)
+    monkeypatch.setattr(memory, "lora_sizes", lambda model, adapters: [3 << 29 for _ in adapters])
+    start = SimpleNamespace(model=str(folder), draft_model=None, expert_offload=0.0, vision=True,
+                            lora_modules=(("x", "/path/to/adapter"),), lora_memory_gib=2.0)
+    with pytest.raises(RuntimeError, match="--lora-memory keeps a copy of every LoRA adapter in host memory, 1.5 GiB"):
+        engine._check_weights_fit(start, [0], cfg)
+    engine._check_weights_fit(SimpleNamespace(**{**vars(start), "lora_memory_gib": None}), [0], cfg)

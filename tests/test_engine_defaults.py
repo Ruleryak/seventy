@@ -30,11 +30,11 @@ FROM_ARGS = {
     "max_image_pixels": lambda a: a.max_image_pixels,
     "vision_precision": lambda a: a.vision_precision,
     "lora_modules": lambda a: a.lora_modules,
+    "lora_memory_gib": lambda a: a.lora_memory,
 }
 """EngineConfig fields that cmd_engine takes from one option each, and how."""
 
-FROM_ELSEWHERE = {"model", "device", "max_model_len", "block_size", "tensor_parallel", "loop_passes",
-                  "lora_memory_gib"}
+FROM_ELSEWHERE = {"model", "device", "max_model_len", "block_size", "tensor_parallel", "loop_passes"}
 """Fields that cmd_engine derives from the model or the GPUs (or that have no option)."""
 
 

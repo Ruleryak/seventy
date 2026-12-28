@@ -100,6 +100,7 @@ class Settings:
     loop_adapter: str | None = None
     loop_passes: int = 1
     lora_modules: list[str] = field(default_factory=list)
+    lora_memory: float | None = None
 
     @staticmethod
     def from_dict(raw: dict, strict: bool = False, extra: tuple[str, ...] = ()) -> "Settings":
@@ -171,6 +172,8 @@ class Settings:
             from ..hub import adapter_name
 
             cmd += ["--lora-modules", *(f"{adapter_name(p, p)}={p}" for p in self.lora_modules)]
+            if self.lora_memory is not None:
+                cmd += ["--lora-memory", repr(float(self.lora_memory))]
         if self.activation_reserve is not None:
             cmd += ["--activation-reserve", f"{self.activation_reserve:g}"]
         if self.cache_entries:

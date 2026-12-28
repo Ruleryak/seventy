@@ -1154,13 +1154,22 @@ def lora_sizes(model: str | Path, adapters: list[str]) -> list[int]:
     return out
 
 
-def lora_adapter_bytes(model: str | Path, adapters: list[str]) -> int:
+def lora_adapter_bytes(model: str | Path, adapters: list[str], budget: int | None = None) -> int:
     """GPU bytes that the LoRA adapters at the paths adapters (--lora-modules) take on each GPU (lora_sizes), counted
     whole on every GPU, as loop_adapter_bytes counts (with tensor parallel a GPU holds a part of some of them), and
-    LORA_TABLE_BYTES; 0 without adapters."""
+    LORA_TABLE_BYTES; 0 without adapters. budget (--lora-memory in bytes): the GPU bytes that the start keeps for
+    the adapters, at most all of them (the others wait in host memory)."""
     if not adapters:
         return 0
-    return LORA_TABLE_BYTES + sum(lora_sizes(model, adapters))
+    total = sum(lora_sizes(model, adapters))
+    return LORA_TABLE_BYTES + (total if budget is None else min(budget, total))
+
+
+def lora_host_bytes(model: str | Path, adapters: list[str], budget: int | None, tp: int = 1) -> int:
+    """Pinned host bytes of the LoRA adapters at the paths adapters: with a budget (--lora-memory) every adapter keeps
+    a pinned copy on each GPU's process (lora_runtime.LoraRuntime: the start places them from there, and moves take
+    them again), counted whole for each of the tp GPUs as lora_adapter_bytes counts; 0 without a budget."""
+    return sum(lora_sizes(model, adapters)) * tp if adapters and budget is not None else 0
 
 
 def loop_adapter_bytes(cfg: ModelConfig) -> int:
@@ -1324,6 +1333,8 @@ class HostMemory(NamedTuple):
     """A GGUF model's embedding table (gguf_host_embedding_bytes)."""
     logits: int
     """Rank 0's buffer of the logits of every row (host_logits_bytes)."""
+    lora: int = 0
+    """The pinned copies of the LoRA adapters with --lora-memory (lora_host_bytes)."""
 
     @property
     def buffers(self) -> int:
@@ -1333,18 +1344,18 @@ class HostMemory(NamedTuple):
     @property
     def total(self) -> int:
         """All of it."""
-        return self.experts + self.embedding + self.logits
+        return self.experts + self.embedding + self.logits + self.lora
 
 
 def host_memory(path: str | Path | None, cfg: ModelConfig, experts: int, max_num_seqs: int = 8, drafts: int = 0,
-                embedding: int | None = None) -> HostMemory:
+                embedding: int | None = None, lora: int = 0) -> HostMemory:
     """The page-locked host memory of a start of the model in path with experts bytes of routed experts in host
     memory, max_num_seqs streams and drafts drafts per stream and step (draft_tokens): the one rule of the engine's
     host-memory check and of the panel's host-memory figures. embedding: the bytes of gguf_host_embedding_bytes when
-    the files are not there (the catalog fact host_embed)."""
+    the files are not there (the catalog fact host_embed). lora: lora_host_bytes."""
     if embedding is None:
         embedding = gguf_host_embedding_bytes(path) if path is not None else 0
-    return HostMemory(experts, embedding, host_logits_bytes(cfg, max_num_seqs, drafts))
+    return HostMemory(experts, embedding, host_logits_bytes(cfg, max_num_seqs, drafts), lora)
 
 
 def fp8_head_growth_of(meta: dict[str, tuple[str, tuple[int, ...], int]]) -> int:

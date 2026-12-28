@@ -100,7 +100,9 @@ def expert_parts(site: ExpertSite, terms: dict, device) -> list[LinearPart]:
 @dataclass
 class Resident:
     """A loaded adapter: its name, content digest, parts by site index (lora_mix.LinearPart lists), GPU bytes,
-    whether its parts are in GPU memory (else in pinned host memory) and the step clock of its last use."""
+    whether its parts are in GPU memory (else in pinned host memory), the step clock of its last use, and host: (part,
+    A, B rows) in pinned host memory for every part once the adapter was in host memory (the parts never change, so
+    a later move to host memory takes these copies again and copies nothing)."""
 
     name: str
     sha256: str
@@ -108,6 +110,7 @@ class Resident:
     nbytes: int = 0
     on_gpu: bool = True
     used: int = 0
+    host: list = field(default_factory=list)
 
 
 @dataclass
@@ -166,9 +169,9 @@ class LoraRuntime:
         """GPU bytes of the tables and workspaces (without the adapters)."""
         return sum(t.numel() * t.element_size() for t in (self.parts, self.heads, self.u, self.ws, self.tickets))
 
-    def add(self, adapter: lora_io.Adapter) -> Resident:
-        """Place adapter's parts on this rank's Linears (FP16 A and B rows in GPU memory). AdapterRefused when a term
-        reaches no hooked Linear (an adapter never runs in part)."""
+    def add(self, adapter: lora_io.Adapter, host: bool = False) -> Resident:
+        """Place adapter's parts on this rank's Linears (FP16 A and B rows in GPU memory; host: in pinned host memory,
+        for _to_gpu). AdapterRefused when a term reaches no hooked Linear (an adapter never runs in part)."""
         if adapter.name in self.adapters:
             raise lora_io.AdapterRefused(f"an adapter named {adapter.name} is loaded already")
         terms = {t.module: t for t in adapter.terms if t.kind == "linear"}
@@ -178,12 +181,13 @@ class LoraRuntime:
             raise lora_io.AdapterRefused(f"{bad[0].module}: {bad[0].kind} terms do not run in this model yet")
         res = Resident(adapter.name, adapter.sha256)
         reached, shared, counted = set(), {}, set()
+        device = torch.device("cpu") if host else self.device
         for site in self.layout.sites:
             if isinstance(site.linear, ExpertSite):
-                parts = expert_parts(site.linear, expert_terms, self.device)
+                parts = expert_parts(site.linear, expert_terms, device)
                 reached.update(key for key in site.linear.row_map if key in expert_terms)
             else:
-                parts = linear_parts(site.linear, terms, self.prefix, self.device, shared)
+                parts = linear_parts(site.linear, terms, self.prefix, device, shared)
                 reached.update(m[len(self.prefix):] for m, *_ in site.linear.row_map
                                if m[len(self.prefix):] in terms)
             if parts:
@@ -194,6 +198,11 @@ class LoraRuntime:
         missing = sorted(str(key) for key in set(terms) | set(expert_terms) if key not in reached)
         if missing:
             raise lora_io.AdapterRefused(f"{missing[0]}: no projection of this model takes this adapter term")
+        if host:
+            self._pin(res)
+            for part, a, b_rows in res.host:
+                part.a, part.b_rows = a, b_rows
+            res.on_gpu = False
         self.adapters[adapter.name] = res
         for i, parts in res.parts.items():
             self.site_groups[i] = max(self.site_groups.get(i, 0), sum((p.rank + 7) // 8 for p in parts))
@@ -207,6 +216,12 @@ class LoraRuntime:
     def gpu_bytes(self) -> int:
         """Bytes of the adapters whose parts are in GPU memory."""
         return sum(a.nbytes for a in self.adapters.values() if a.on_gpu)
+
+    def spare(self) -> int:
+        """GPU bytes that the budget keeps free beside the adapters in GPU memory, for the adapters that come in from
+        host memory (the engine leaves them out of the KV cache): the budget, at most the bytes of all adapters, less
+        the bytes in GPU memory."""
+        return max(0, min(self.budget, sum(a.nbytes for a in self.adapters.values())) - self.gpu_bytes())
 
     def fits(self, mixes) -> bool:
         """Whether mixes can run in one step: at most SLOTS mixes, and their adapters fit the GPU budget together."""
@@ -292,34 +307,42 @@ class LoraRuntime:
             else:
                 self.write(op[1], op[2])
 
-    def _to_host(self, name: str) -> None:
-        """Move an adapter's parts to pinned host memory and drop the slots that hold it (an A that parts share moves
+    @staticmethod
+    def _pin(res: Resident) -> None:
+        """Fill res.host with pinned host copies of res's parts, unless it has them (an A that parts share is copied
         once and stays shared)."""
+        if res.host:
+            return
+        pinned: dict[int, tuple] = {}
+        for parts in res.parts.values():
+            for p in parts:
+                if id(p.a) not in pinned:
+                    pinned[id(p.a)] = (p.a, p.a.cpu().pin_memory())
+                res.host.append((p, pinned[id(p.a)][1], p.b_rows.cpu().pin_memory()))
+
+    def _to_host(self, name: str) -> None:
+        """Move an adapter's parts to host memory, onto its pinned copies (Resident.host, made once), and drop the
+        slots that hold it."""
         a = self.adapters[name]
         if not a.on_gpu:
             return
-        moved: dict[int, tuple] = {}
-        for parts in a.parts.values():
-            for p in parts:
-                if id(p.a) not in moved:
-                    moved[id(p.a)] = (p.a, p.a.cpu().pin_memory())
-                p.a = moved[id(p.a)][1]
-                p.b_rows = p.b_rows.cpu().pin_memory()
+        self._pin(a)
+        for part, a_host, b_host in a.host:
+            part.a, part.b_rows = a_host, b_host
         a.on_gpu = False
         self._drop_slots(name)
 
     def _to_gpu(self, name: str) -> None:
-        """Copy an adapter's parts back to GPU memory (its slots were dropped when it left)."""
+        """Copy an adapter's parts from their pinned copies to GPU memory (its slots were dropped when it left); the
+        pinned copies stay for the next move to host memory."""
         a = self.adapters[name]
         if a.on_gpu:
             return
-        moved: dict[int, tuple] = {}
-        for parts in a.parts.values():
-            for p in parts:
-                if id(p.a) not in moved:
-                    moved[id(p.a)] = (p.a, p.a.to(self.device, non_blocking=True))
-                p.a = moved[id(p.a)][1]
-                p.b_rows = p.b_rows.to(self.device, non_blocking=True)
+        moved: dict[int, torch.Tensor] = {}
+        for part, a_host, b_host in a.host:
+            if id(a_host) not in moved:
+                moved[id(a_host)] = a_host.to(self.device, non_blocking=True)
+            part.a, part.b_rows = moved[id(a_host)], b_host.to(self.device, non_blocking=True)
         a.on_gpu = True
 
     def _drop_slots(self, name: str) -> None:
@@ -500,8 +523,10 @@ def text_prefix(model) -> str:
 def start(model, model_path: str, modules: list[tuple[str, str]], hidden: int, device,
           budget: int | None = None) -> LoraRuntime:
     """The LoRA runtime of a rank's model with the adapters modules [(name, path)] read and placed (every rank reads
-    the files itself). budget: GPU bytes for adapters (None: the start adapters' bytes; the others wait in pinned host
-    memory). AdapterRefused names the adapter and the reason."""
+    the files itself). budget: GPU bytes for adapters (None: room for all of them, as they take it after the load);
+    with a budget the adapters go to pinned host memory first and then to the GPU, the largest first, while they
+    fit (the start's profile run, profile_stack, then measures the largest stack that fits), and the others wait in
+    host memory. AdapterRefused names the adapter and the reason, also an adapter larger than the budget."""
     from pathlib import Path
 
     from . import families
@@ -514,11 +539,16 @@ def start(model, model_path: str, modules: list[tuple[str, str]], hidden: int, d
     runtime = LoraRuntime(model, text_prefix(model), hidden, device)
     for name, path in modules:
         try:
-            runtime.add(lora_io.read(path, family, raw, name=name))
+            res = runtime.add(lora_io.read(path, family, raw, name=name), host=budget is not None)
         except lora_io.AdapterRefused as e:
             raise lora_io.AdapterRefused(f"adapter {name}: {e}") from e
-        if budget is not None and runtime.gpu_bytes() > budget:
-            runtime._to_host(name)
+        if budget is not None and res.nbytes > budget:
+            raise lora_io.AdapterRefused(f"adapter {name} needs {res.nbytes / 2**20:.1f} MiB of GPU memory; the "
+                                         f"adapter memory (--lora-memory) is {budget / 2**20:.1f} MiB")
+    if budget is not None:
+        for res in sorted(runtime.adapters.values(), key=lambda a: -a.nbytes):
+            if runtime.gpu_bytes() + res.nbytes <= budget:
+                runtime._to_gpu(res.name)
     runtime.budget = runtime.gpu_bytes() if budget is None else budget
     torch.cuda.synchronize(runtime.device)
     return runtime

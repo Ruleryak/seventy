@@ -180,7 +180,40 @@ def profile_key(s: Settings, gpu_bytes: int) -> str:
         key.append("repeatable")
     if s.lora_modules:
         key += ["lora", sorted(str(Path(p).resolve()) for p in s.lora_modules)]
+        if s.lora_memory is not None:
+            key += ["lora memory", s.lora_memory]
     return json.dumps(key)
+
+
+def lora_budget(s: Settings) -> int | None:
+    """The GPU bytes of Adapter memory (--lora-memory), or None: room for every adapter."""
+    return int(s.lora_memory * 2**30) if s.lora_modules and s.lora_memory is not None else None
+
+
+def lora_plan(s: Settings) -> dict | None:
+    """The adapter memory of s for the Start page, in bytes on each GPU: all (every adapter, the automatic value),
+    largest (the smallest size that runs every adapter) and kept (what the start keeps); None without adapters. The
+    plan gives it also with errors (an Adapter memory below the largest adapter), so that the page can offer the
+    sizes that fix them."""
+    if not s.lora_modules:
+        return None
+    sizes = memory.lora_sizes(s.model, s.lora_modules)
+    budget = lora_budget(s)
+    return {"all": sum(sizes), "largest": max(sizes), "kept": sum(sizes) if budget is None else min(budget, sum(sizes))}
+
+
+def lora_memory_problems(s: Settings) -> list[str]:
+    """Why Adapter memory set by hand cannot run the adapters of s (an adapter larger than it never runs)."""
+    budget = lora_budget(s)
+    if budget is None:
+        return []
+    if budget <= 0:
+        return ["Adapter memory is a size above 0 MiB"]
+    sizes = memory.lora_sizes(s.model, s.lora_modules)
+    if max(sizes) > budget:
+        return [f"an adapter needs {max(sizes) / 2**20:.1f} MiB of GPU memory, more than the Adapter memory of "
+                f"{budget / 2**20:.1f} MiB; give it at least that much"]
+    return []
 
 
 WEIGHT_OPTIONS = (("dense_q8", "dense q8", "SEVENTY_DENSE_Q8"), ("nano_fp8", "nano fp8", "SEVENTY_NANO_FP8"),
@@ -544,7 +577,11 @@ def _plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes:
     if s.repeatable:
         errors.extend(repeatable_problems(s, cfg))
     if s.lora_modules:
-        errors.extend(memory.lora_problems(s.model, s.lora_modules))
+        problems = memory.lora_problems(s.model, s.lora_modules)
+        errors.extend(problems)
+        if not problems:
+            errors.extend(lora_memory_problems(s))
+            out["lora"] = lora_plan(s)
     max_len = s.max_model_len or t.max_context
     if max_len > t.max_context:
         errors.append(f"the model allows at most {t.max_context} tokens of context")
@@ -610,7 +647,8 @@ def _plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes:
         if vision_fp32(s) and cfg.vision is not None:
             fam = families.of(cfg)
             weights += memory.vision_fp32_growth(s.model, fam.vision_prefixes, tp, fam.vision_whole) // tp
-        weights += memory.loop_adapter_bytes(cfg) + memory.lora_adapter_bytes(s.model, s.lora_modules)
+        weights += memory.loop_adapter_bytes(cfg) + memory.lora_adapter_bytes(s.model, s.lora_modules,
+                                                                              lora_budget(s))
         if s.nano_fp8:
             weights += memory.nano_fp8_change(s.model) // tp
         guess = overhead_guess(cfg, tp, s.draft_model, max_len)
@@ -664,7 +702,8 @@ def _plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes:
         host_experts, staging, disk_experts = memory.expert_disk_split(s.model, cfg, tp, offload, disk, pool,
                                                                        host=host_experts)
     pinned = memory.host_memory(s.model, cfg, host_experts, s.max_num_seqs,
-                                memory.draft_tokens(cfg, s.draft_model, s.mtp_tokens))
+                                memory.draft_tokens(cfg, s.draft_model, s.mtp_tokens),
+                                lora=memory.lora_host_bytes(s.model, s.lora_modules, lora_budget(s), tp))
     hand = int(s.host_cache_gib * 2**30) if s.prefix_cache and s.host_cache_gib else 0
     mode = (memory.ngram_mode(s.ngram_table, whole, inv.ram_available or None, pinned.total + hand)
             if whole else None)

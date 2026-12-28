@@ -99,6 +99,7 @@ Tested on four Tesla V100-PCIE-16GB GPUs (no NVLink):
 | `--thinking-budget` | `0` (off) | A chat reply's thinking ends at N tokens. |
 | `--loop-adapter`, `--loop-passes` | none | [Loop adapters](#loop-adapters). |
 | `--lora-modules` | none | [LoRA adapters](#lora-adapters). |
+| `--lora-memory` | room for every adapter | GPU memory for the adapters on each GPU, in GiB. [LoRA adapters](#lora-adapters). |
 | `--repeatable` | off | Repeatable mode: a seeded or greedy reply does not change with the batch, the step kind, CUDA graphs or the prefix cache. Slower. The engine refuses models that the mode does not cover. |
 
 - The KV cache holds the context of all running requests. The engine prints its size at start (`cache N KV tokens
@@ -219,6 +220,10 @@ none run in the same steps.
   with their scales. A missing `scale` is 0. `"lora": []` runs the base model.
 - `GET /v1/models` lists the adapters (`parent`: the served model, `root`: the path). `GET /lora-adapters` lists
   their ids, names and paths.
+- `--lora-memory GIB` keeps GIB of GPU memory for the adapters on each GPU (default: room for every adapter). The
+  KV cache gets the rest. The adapters that do not fit wait in host memory and move to the GPU when a request uses
+  them. A request whose adapters do not fit together gets HTTP 400. In the panel: **Adapter memory** in
+  **Advanced** (**Set by hand**, then the size in MiB).
 - In the panel: on **Models**, **Check** the adapter's repository (`ORG/ADAPTER`) and click **Download** (only the
   two PEFT files), then choose the adapter in **LoRA adapters** in **Advanced**. **Models** lists each adapter with
   the models that it fits: PEFT folders and GGUF LoRA files in the Hugging Face cache and in added folders. A GGUF
@@ -230,6 +235,8 @@ Limits:
   the GPU.
 - HTTP 400: an unknown adapter id or name, an adapter in both `model` and `lora`, more than 8 adapters, and
   `POST /lora-adapters` (seventy has no global scales). Adapters load only at start.
+- With `--lora-memory`, every adapter keeps a copy in host memory, and the size must hold the largest adapter. A
+  move between host and GPU memory delays the steps of that moment.
 - The start refuses, with the reason: DoRA and other PEFT types than LoRA, `modules_to_save`, pickle files
   (`adapter_model.bin`), ranks above 256, terms on the router, the embedding or the output head, and an adapter for
   another model.

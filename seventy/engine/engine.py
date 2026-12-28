@@ -319,8 +319,9 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> str | N
     (memory.expert_host_share; in the layers that the CPU computes, memory.cpu_expert_layers, those of their GPU
     expert pool, which keeps a second copy of the row factors of NVFP4 experts on the GPU: memory.pool_factor_bytes),
     and each GPU keeps two banks of its host experts for prefill (moe.PrefillStage). The host-memory
-    check counts these experts, a GGUF embedding table and the logits buffer in page-locked memory (memory.host_memory,
-    the rule of the panel's figure), and the n-gram tables when they are preloaded. When the copies of the GPU expert
+    check counts these experts, a GGUF embedding table, the logits buffer and the copies of the LoRA adapters with
+    --lora-memory in page-locked memory (memory.host_memory, the rule of the panel's figure), and the n-gram tables
+    when they are preloaded. When the copies of the GPU expert
     pool's experts make the host memory short (the available memory less memory.CPU_POOL_SPARE) and the start fits
     without them, the pool turns off (memory.cpu_pool_off) with a note, and the weights are those without the pool. An
     MTP drafter in a separate GGUF file (Family.gguf_mtp_bytes) counts as a drafter.
@@ -350,6 +351,9 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> str | N
     setting = os.environ.get("SEVENTY_NGRAM_TABLE")
     gib = getattr(config, "host_cache_gib", None)
     hand = int(gib * 2**30) if gib and getattr(config, "prefix_cache", True) else 0
+    lora_gib = getattr(config, "lora_memory_gib", None)
+    lora = memory.lora_host_bytes(config.model, [p for _, p in getattr(config, "lora_modules", None) or ()],
+                                  None if lora_gib is None else int(lora_gib * 2**30), len(devices))
 
     def table_mode(pinned: memory.HostMemory, free: int | None) -> tuple[str | None, int]:
         """The n-gram table mode with the page-locked memory pinned, and the table bytes that it keeps in host
@@ -363,7 +367,7 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> str | N
         drafts = memory.draft_tokens(cfg, config.draft_model, getattr(config, "mtp_tokens", None))
     if offload > 0:
         ram, _, in_files = memory.expert_disk_split(config.model, cfg, len(devices), offload, disk, host=host)
-        pinned = memory.host_memory(config.model, cfg, ram, streams, drafts)
+        pinned = memory.host_memory(config.model, cfg, ram, streams, drafts, lora=lora)
         free = memory.available_host_memory()
         mode, kept = table_mode(pinned, free)
         if (pool_layers and free is not None
@@ -372,7 +376,7 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> str | N
                                                           cpu_layers=layers.cpu)
             ram_alone, _, files_alone = memory.expert_disk_split(config.model, cfg, len(devices), offload, disk,
                                                                  host=host_alone)
-            pinned_alone = memory.host_memory(config.model, cfg, ram_alone, streams, drafts)
+            pinned_alone = memory.host_memory(config.model, cfg, ram_alone, streams, drafts, lora=lora)
             mode_alone, kept_alone = table_mode(pinned_alone, free)
             if pinned_alone.total + kept_alone <= free:
                 fallbacks.report(f"the GPU expert cache is off: with the copies of its experts, host memory needs "
@@ -386,12 +390,19 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> str | N
         if free is not None and pinned.total + kept > free:
             files = f", {in_files / 2**30:.1f} GiB stay in the model files" if disk else ""
             tables = f"the model's n-gram tables take {kept / 2**30:.1f} GiB, " if kept else ""
+            adapters = f", the LoRA adapters' copies {lora / 2**30:.1f} GiB" if lora else ""
             raise RuntimeError(f"--expert-offload {offload} keeps about {ram / 2**30:.1f} GiB of "
                                f"experts in host memory{files} (and {tables}its embedding table and logits buffer "
-                               f"{pinned.buffers / 2**30:.1f} GiB), but {free / 2**30:.1f} GiB is available; use a "
-                               f"smaller share{' or a larger --expert-disk' if disk < 1 else ''}")
+                               f"{pinned.buffers / 2**30:.1f} GiB{adapters}), but {free / 2**30:.1f} GiB is "
+                               f"available; use a smaller share{' or a larger --expert-disk' if disk < 1 else ''}")
     elif table:
-        mode, _ = table_mode(memory.host_memory(config.model, cfg, 0, streams, drafts), memory.available_host_memory())
+        mode, _ = table_mode(memory.host_memory(config.model, cfg, 0, streams, drafts, lora=lora),
+                             memory.available_host_memory())
+    if lora and offload == 0:
+        free = memory.available_host_memory()
+        if free is not None and lora > free:
+            raise RuntimeError(f"--lora-memory keeps a copy of every LoRA adapter in host memory, "
+                               f"{lora / 2**30:.1f} GiB, but {free / 2**30:.1f} GiB is available; leave it out")
     drafter = bool(config.draft_model and config.draft_model != "mtp")
     own = 0
     if drafter:
@@ -569,7 +580,8 @@ class Engine:
         else:
             reserve, measured = int(config.activation_reserve_gib * 2**30), {}
         distributed.hold_cap(self.device, self._cap)
-        budgets = [distributed.memory_budget(self.device, config.gpu_memory_utilization, reserve,
+        spare = self.lora.spare() if self.lora is not None else 0
+        budgets = [distributed.memory_budget(self.device, config.gpu_memory_utilization, reserve + spare,
                                              config.gpu_memory_limit)]
         for conn, proc in zip(peers, self.workers):
             conn.send(("budget", reserve))

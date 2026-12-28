@@ -260,6 +260,9 @@ def cmd_engine(args: argparse.Namespace) -> int:
     if args.gpu_memory is not None and args.gpu_memory <= 0:
         print("seventy: --gpu-memory is a memory size in GiB above 0", file=sys.stderr)
         return 1
+    if args.lora_memory is not None and (not args.lora_modules or args.lora_memory <= 0):
+        print("seventy: --lora-memory needs --lora-modules and a size in GiB above 0", file=sys.stderr)
+        return 1
     if args.dense_q8:
         os.environ["SEVENTY_DENSE_Q8"] = "1"
     if args.nano_fp8:
@@ -396,7 +399,7 @@ def cmd_engine(args: argparse.Namespace) -> int:
         expert_offload=args.expert_offload, expert_profile=args.expert_profile, expert_compute=args.expert_compute,
         expert_disk=args.expert_disk, vision=not args.no_vision, vision_precision=args.vision_precision,
         max_image_pixels=args.max_image_pixels,
-        loop_adapter=loop_adapter, loop_passes=passes, lora_modules=lora_modules,
+        loop_adapter=loop_adapter, loop_passes=passes, lora_modules=lora_modules, lora_memory_gib=args.lora_memory,
     )
     server = ServerConfig(
         engine=engine, served_model_name=served,
@@ -612,6 +615,10 @@ def build_parser() -> argparse.ArgumentParser:
                           "or JSON {\"name\": ..., \"path\": ...}; PATH is a PEFT folder, a GGUF LoRA file or a "
                           "model ID (its adapter_config.json and adapter_model.safetensors). A request picks an "
                           "adapter by its name in the model field, or a stack in the lora field")
+    eng.add_argument("--lora-memory", type=float, default=None, metavar="GIB",
+                     help="GPU memory for the LoRA adapters on each GPU, in GiB (default: room for every adapter of "
+                          "--lora-modules); the adapters that do not fit wait in host memory and move to the GPU "
+                          "when a request uses them")
     eng.add_argument("--repeatable", action="store_true",
                      help="the same reply to a seeded or greedy request whatever runs beside it (slower; off by "
                           "default)")

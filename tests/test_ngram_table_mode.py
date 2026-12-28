@@ -53,7 +53,7 @@ def _engine_check(monkeypatch, free: int, offload: float, setting: str | None = 
                         pool_layers=frozenset(): (8 * GIB, FN_EXPERTS if share else 0))
     monkeypatch.setattr(memory, "can_offload", lambda cfg, path: True)
     monkeypatch.setattr(memory, "host_table_bytes", lambda path: table)
-    monkeypatch.setattr(memory, "host_memory", lambda path, cfg, experts, streams=8, drafts=0:
+    monkeypatch.setattr(memory, "host_memory", lambda path, cfg, experts, streams=8, drafts=0, lora=0:
                         memory.HostMemory(experts, 0, FN_BUFFERS))
     monkeypatch.setattr(memory, "available_host_memory", lambda: free)
     monkeypatch.setattr(distributed, "memory_cap", lambda i, utilization, limit: 32 * GIB)

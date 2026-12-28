@@ -140,7 +140,8 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
     get without SEVENTY_ROW_INVARIANT); every rank takes it, so the ranks run the same kernels and collectives (a
     rank without it skipped the start's all-to-all of load_shard, and rank 0 waited for it forever). None: the
     worker's own setting (SEVENTY_ROW_INVARIANT). lora_modules: the LoRA adapters of the engine (EngineConfig), which
-    every rank reads and places itself (seventy.lora_runtime.start) within lora_budget GPU bytes."""
+    every rank reads and places itself (seventy.lora_runtime.start) within lora_budget GPU bytes (its KV budget leaves
+    out the budget's spare, LoraRuntime.spare)."""
     faulthandler.register(signal.SIGUSR1, all_threads=True)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     _watch_parent()
@@ -187,7 +188,8 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
             if msg[0] == "budget":
                 if device.type == "cuda":
                     distributed.hold_cap(device, cap)
-                conn.send(("budget", distributed.memory_budget(device, utilization, msg[1], memory_limit)
+                spare = lora.spare() if lora is not None else 0
+                conn.send(("budget", distributed.memory_budget(device, utilization, msg[1] + spare, memory_limit)
                            if device.type == "cuda" else (1 << 40, 1 << 40)))
                 continue
             if msg[0] == "cap":

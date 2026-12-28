@@ -348,7 +348,7 @@ def test_host_check_counts_the_logits_buffer_and_the_gguf_embedding_table(tmp_pa
         assert memory.gguf_host_embedding_bytes(folder) == host, arch
         tensors = [("token_embd.weight", (64, 32), "Q8_0"), ("output.weight", (64, 32), "Q8_0")]
         assert memory.gguf_gpu_bytes(tensors, memory.gguf_tables_on_gpu(arch))[1] == host, arch
-        assert memory.host_memory(folder, cfg, 1 << 30) == (1 << 30, host, 519 * row)
+        assert memory.host_memory(folder, cfg, 1 << 30) == (1 << 30, host, 519 * row, 0)
     assert memory.gguf_host_embedding_bytes(tmp_path / "DFlash2") == 0
     pinned = memory.host_memory(tmp_path / "qwen35", cfg, 4 << 30, 8, 3)
     assert pinned.total == (4 << 30) + pinned.buffers and pinned.buffers == 68 * 32 + 519 * row
