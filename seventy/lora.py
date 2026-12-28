@@ -54,9 +54,9 @@ SAFE_INITS = ("gaussian", "eva", "orthogonal", "mica", "lora_ga")
 (PiSSA, OLoRA, CorDA, LoftQ) change the base weights."""
 
 
-RUNTIME_FAMILIES = ("qwen", "inkling2")
+RUNTIME_FAMILIES = ("qwen", "inkling2", "nemochonk")
 """The model families whose engine applies every term of an adapter, as end-to-end checks against an FP32 reference
-show (Qwen3.8-27B, Qwen4-35B-A3B and Inkling 2 Mini). The reader has the names of the other families too
+show (Qwen3.8-27B, Qwen4-35B-A3B, Inkling 2 Mini and Mistral 5 Nano). The reader has the names of the other families too
 (Family.lora_names), but their models have projections outside the products that take the terms."""
 
 
