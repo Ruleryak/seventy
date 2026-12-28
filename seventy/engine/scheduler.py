@@ -1028,18 +1028,24 @@ class PrefixCache(_IndexedList):
         return e.owner is None and any(b is not e and n - len(b.tokens) <= SNAPSHOT_MIN and shares_blocks(e, b)
                                        for b in self._entries)
 
-    def evict(self, checkpoint: bool | None = None) -> bool:
-        """Free the GPU blocks and slot of one entry (spare first, then checkpoints, then the least recently used;
-        with checkpoint True only a checkpoint); an entry that is not spare moves to the host tier if there is one,
-        unless another GPU entry covers it (covered). Checkpoints so take only room that no other entry needs."""
+    def evict(self, checkpoint: bool | None = None, blocks: bool = False) -> bool:
+        """Free the GPU blocks and slot of one entry: spare first, then checkpoints, then the least recently used
+        (checkpoint True: only a checkpoint); for KV blocks (blocks) spare first, then the least recently used, since
+        a checkpoint frees no blocks while a longer entry of its prompt holds them (PrefixCache.touch makes them more
+        recent than it). An entry that is not spare moves to the host tier if there is one, unless another GPU entry
+        covers it (covered) or it is a checkpoint whose blocks a longer GPU entry holds (its host copy would copy
+        blocks that stay on the GPU; when that entry leaves first, the checkpoint shares its host blocks). Checkpoints
+        so take only room that no other entry needs."""
         if not self._entries:
             return False
         candidates = [x for x in self._entries if x is not self.pinned and id(x) not in self.fresh
                       and (checkpoint is None or x.checkpoint == checkpoint)]
         if not candidates:
             return False
-        e = min(candidates, key=lambda x: (not x.spare, not x.checkpoint, x.used))
-        keep = self.host is not None and not e.spare and not self.covered(e)
+        e = min(candidates, key=(lambda x: (not x.spare, x.used)) if blocks else
+                (lambda x: (not x.spare, not x.checkpoint, x.used)))
+        keep = (self.host is not None and not e.spare and not self.covered(e)
+                and not (e.checkpoint and any(b is not e and shares_blocks(b, e) for b in self._entries)))
         if self._index is not None:
             self.index.remove(e)
         self._entries.remove(e)
@@ -1200,7 +1206,7 @@ class Scheduler:
 
     def _take_blocks(self, n: int) -> list[int] | None:
         got = self.blocks.take(n)
-        while got is None and (self.cache.release() or self.cache.evict()):
+        while got is None and (self.cache.release() or self.cache.evict(blocks=True)):
             got = self.blocks.take(n)
         return got
 

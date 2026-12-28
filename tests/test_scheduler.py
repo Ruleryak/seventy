@@ -539,10 +539,10 @@ def _bounded_evict(monkeypatch, calls: int = 1000) -> None:
 
     real, count = PrefixCache.evict, [0]
 
-    def evict(self, checkpoint=None):
+    def evict(self, checkpoint=None, blocks=False):
         count[0] += 1
         assert count[0] <= calls, "evict() called again and again: a loop that does not end"
-        return real(self, checkpoint)
+        return real(self, checkpoint, blocks)
 
     monkeypatch.setattr(PrefixCache, "evict", evict)
 

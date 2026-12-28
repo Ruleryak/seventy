@@ -340,7 +340,8 @@ def test_a_spill_on_the_side_stream_takes_no_gpu_memory_past_its_staging_buffer(
 def test_a_document_on_the_host_keeps_one_copy_and_its_checkpoints_serve_another_question():
     """The checkpoints and the other entries of a long prompt move to the host tier with about one host copy of its
     KV blocks: each entry shares the host blocks of the whole blocks that it has in common with a host entry
-    (HostTier.shared) and copies the rest. Another question after the same document then fetches that copy and the
+    (HostTier.shared) and copies the rest; a checkpoint that leaves while a longer entry of its prompt holds its
+    blocks on the GPU leaves without a copy. Another question after the same document then fetches that copy and the
     slot of the last checkpoint, computes at most the prefill budget, SNAPSHOT_MIN and its own tokens, and every row
     that it reads holds its token."""
     from seventy.engine.scheduler import SNAPSHOT_MIN
@@ -354,7 +355,7 @@ def test_a_document_on_the_host_keeps_one_copy_and_its_checkpoints_serve_another
     run(s, cache, [Request("o", [3, 4] + list(range(20_000, 25_000)), SamplingParams(max_tokens=3))])
     host = s.cache.host
     mine = [e for e in host.entries if e.tokens[:2] == [1, 2]]
-    assert len(mine) >= 5 and max(len(e.tokens) for e in mine) >= len(one)
+    assert any(e.checkpoint for e in mine) and max(len(e.tokens) for e in mine) >= len(one)
     used = {b for e in mine for b in e.host_blocks}
     assert len(used) <= -(-(len(one) + 3) // BS) + len(mine)
     two = [1, 2] + doc + list(range(700, 747))
