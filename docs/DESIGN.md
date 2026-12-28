@@ -480,11 +480,24 @@ The planner and the engine use one memory model. Per GPU:
   its own adapters in. The pinned copies stay (the parts do not change): a move out copies and allocates nothing.
   The KV cache leaves out the budget's spare (`LoraRuntime.spare`: the budget less the adapters on the GPU), and
   `memory.HostMemory.lora` counts the copies in the host-memory rule of the engine and the panel.
-- Families: the engine applies adapters to the Qwen and Inkling 2 families (`lora.RUNTIME_FAMILIES`), where
-  end-to-end runs match an FP32 reference of the terms. The other families have name maps only.
+- Families: the engine applies adapters to the Qwen, Inkling 2 and Mistral 5 Nano families
+  (`lora.RUNTIME_FAMILIES`), where end-to-end runs match an FP32 reference of the terms. The other families have name
+  maps only, and the start refuses their adapters.
+- MiniCPM5 and the Llama family (MiniCPM5-2B, MiniCPM5-1B) stay out. Their kernels match the FP32 reference of each
+  term, but with the INT8 KV cache the log-probabilities move from the reference by 0.080 on MiniCPM5-15B (limit
+  0.05), and by 0.045 on MiniCPM5-1B, whose adapter moves them by only 0.152 (the check asks for 10 times that).
+  Differences of one unit in the last place change the INT8 rounding of keys and values: with an FP16 KV cache the
+  same runs move by 0.007 and 0.0008. MiniCPM5-2B passes (0.027; adapter 0.725), but its family is the one of
+  MiniCPM5-1B.
 - Inkling 2: steps of up to 64 rows compute q, k and v in one launch over the fused weight
   (`kernels.dense_gemm_seg`), so `Inkling2Attention.project` adds the terms of each side after that launch through
   `LORA_HOOK`, as `Linear.__call__` does for one product.
+- Mistral 5 Nano: `nemochonk.Projection` and the latent MoE's products (latent down and up projections, shared
+  expert) are `layers.LoraSite`s: products outside `Linear` with its row map. The terms go in before the clamped
+  squared ReLU (FP32); rows without terms keep the bits of the fused FP8 epilogue. The fused FP8 launch of q, k, v
+  and the indexer query adds the terms of each product after it. A step whose adapters have terms on the latent MoE
+  runs its side-stream parts on the current stream, because the LoRA workspaces serve one stream. Routed experts take
+  no terms.
 
 ## Correctness
 

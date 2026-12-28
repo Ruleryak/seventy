@@ -56,8 +56,9 @@ SAFE_INITS = ("gaussian", "eva", "orthogonal", "mica", "lora_ga")
 
 RUNTIME_FAMILIES = ("qwen", "inkling2", "nemochonk")
 """The model families whose engine applies every term of an adapter, as end-to-end checks against an FP32 reference
-show (Qwen3.8-27B, Qwen4-35B-A3B, Inkling 2 Mini and Mistral 5 Nano). The reader has the names of the other families too
-(Family.lora_names), but their models have projections outside the products that take the terms."""
+show (Qwen3.8-27B, Qwen4-35B-A3B, Inkling 2 Mini and Mistral 5 Nano). The reader has the names of the MiniCPM5 and
+Llama families too (Family.lora_names), but with their INT8 KV cache their models move from that reference by more
+than the checks allow (docs/DESIGN.md, LoRA adapters)."""
 
 
 def runtime_problem(family) -> str | None:
@@ -65,7 +66,7 @@ def runtime_problem(family) -> str | None:
     family), else None."""
     if family is not None and family.name in RUNTIME_FAMILIES:
         return None
-    return f"LoRA adapters do not run with {family.display_name if family else 'these'} models yet."
+    return f"LoRA adapters do not run with {family.display_name if family else 'these'} models."
 
 
 class AdapterRefused(ValueError):
@@ -607,7 +608,7 @@ def _opened(path: str | Path, family, raw: dict):
     """(format, tensor file, Plan, the open GGUFFile or None, NameMap) of the adapter at path for a model of family."""
     names = family.lora_names(raw)
     if names is None:
-        raise AdapterRefused(f"LoRA adapters do not run with {family.display_name} models yet.")
+        raise AdapterRefused(f"LoRA adapters do not run with {family.display_name} models.")
     fmt, file = adapter_file(path)
     if fmt == "peft":
         config = json.loads((file.parent / CONFIG).read_text())
