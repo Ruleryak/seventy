@@ -324,15 +324,17 @@ The planner and the engine use one memory model. Per GPU:
   `memory.activation_estimate` gives it from shared terms and the family's model of its largest layer.
 - Prefix-cache entries (`memory.prefix_entries`): 3 states per stream, fewer when memory is tight, never so many
   that one request at the full context does not fit (`memory.entry_floor`).
-- Checkpoints (`Scheduler` `checkpoint_tokens`, `memory.checkpoint_tokens`): the prefill of a long prompt keeps its
-  state every N tokens (N: the smallest multiple of the prefill budget whose KV bytes are 8 times a state slot, and
-  at least the context over half the entries) and at the start of its last prefill step. The checkpoints have state
-  slots of their own (`memory.checkpoint_slots`): as many as a prompt of the full context keeps, at most half the
-  entries, and only from memory past one request at the full context (Qwen4-35B-A3B on 4 GPUs: 12 slots, 1.2 % of
-  the KV cache). A checkpoint replaces only another checkpoint, so a cache full of other entries still gives a new
-  document its checkpoints. Another question after a cached document computes at most the prefill budget and 512
-  tokens of it again, a prompt that leaves it earlier at most N. The host tier keeps one copy of the blocks that its
-  entries have in common (`HostTier.shared`).
+- Checkpoints (`Scheduler` `checkpoint_tokens`, `checkpoint_tail`; `memory.checkpoint_slots`): the prefill of a long
+  prompt keeps its state every N tokens and at the start of its last prefill step. The checkpoints have state slots of
+  their own: as many as a prompt of the full context keeps at the spacing T (the smallest multiple of the prefill
+  budget whose KV bytes are 8 times a state slot, `memory.checkpoint_tokens`), at most half the entries, only from
+  memory past one request at the full context, and at most 2 % of the KV cache's memory (at least one slot when one
+  fits). N is the context over the slots (at least T); the last checkpoint needs a prompt of T tokens. Qwen4-35B-A3B
+  on 4 GPUs: 12 slots every 90,112 tokens, 1.2 % of the KV cache; Inkling 2 Mini: 7 every 155,648, 2 %. A checkpoint
+  replaces only another checkpoint, so a cache full of other entries still gives a new document its checkpoints.
+  Another question after a cached document computes at most the prefill budget and 512 tokens of it again, a prompt
+  that leaves it earlier at most N. The host tier keeps one copy of the blocks that its entries have in common
+  (`HostTier.shared`).
 - Host tier: `--host-cache-gib` of page-locked memory; each rank keeps its share in its GPU layout.
 - KV pressure (`Scheduler`): a step with no work while requests run (every prompt inside its chunk, the KV cache full
   of partial prompts) preempts the newest request; a request stops with `length` before it outgrows the whole KV

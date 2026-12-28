@@ -341,7 +341,12 @@ CHECKPOINT_SHARE = 8
 
 CHECKPOINT_ENTRY_SHARE = 2
 """The checkpoints of one prompt at the full context take at most 1 / CHECKPOINT_ENTRY_SHARE as many state slots as
-the prefix-cache entries (checkpoint_tokens, checkpoint_slots)."""
+the prefix-cache entries (checkpoint_slots)."""
+
+CHECKPOINT_KV_SHARE = 0.02
+"""The state slots of the checkpoints take at most this share of the memory that the KV cache has without them (at
+least one slot when one fits past a request at the full context: checkpoint_slots). Without the cap, Inkling 2 Mini on
+2 GPUs kept 7 slots of 112 MB, 5.8 % of its KV cache."""
 
 SNAPSHOT_MIN = 512
 """The fewest tokens that a snapshot of a prompt saves against another snapshot or entry of it (scheduler.SNAPSHOT_MIN:
@@ -349,16 +354,19 @@ no branch snapshot nearer than this to the end of a common start, no two checkpo
 copy of an entry that another GPU entry covers this near)."""
 
 
-def checkpoint_points(prompt_len: int, every: int, prefill_budget: int, exact: bool = False) -> list[int]:
+def checkpoint_points(prompt_len: int, every: int, prefill_budget: int, exact: bool = False,
+                      tail_min: int = 0) -> list[int]:
     """The positions where the prefill of a prompt of prompt_len tokens from token 0 (no cache match, no images, no
     branch point) keeps checkpoints, as scheduler.Scheduler places them with checkpoint_tokens every (a multiple of
-    prefill_budget): the tail, the last multiple of prefill_budget that is more than SNAPSHOT_MIN tokens before the
-    prompt snapshot (prompt_len - 1), when it is at least every; then each multiple of every that is more than
-    SNAPSHOT_MIN tokens before the tail (without a tail: before the prompt snapshot). With exact (exact_reuse) the
-    grid point (the last multiple of prefill_budget before the prompt snapshot) is a branch entry, not a checkpoint,
-    and the multiples of every end more than SNAPSHOT_MIN tokens before it. A longer prompt has at least as many."""
+    prefill_budget) and checkpoint_tail tail_min (0: every): the tail, the last multiple of prefill_budget that is more
+    than SNAPSHOT_MIN tokens before the prompt snapshot (prompt_len - 1), when it is at least tail_min; then each
+    multiple of every that is more than SNAPSHOT_MIN tokens before the tail (without a tail: before the prompt
+    snapshot). With exact (exact_reuse) the grid point (the last multiple of prefill_budget before the prompt
+    snapshot) is a branch entry, not a checkpoint, and the multiples of every end more than SNAPSHOT_MIN tokens before
+    it. A longer prompt has at least as many."""
     if not every or prompt_len < SNAPSHOT_MIN:
         return []
+    tail_min = tail_min or every
 
     def grid(point: int) -> int | None:
         g = point // prefill_budget * prefill_budget
@@ -371,7 +379,7 @@ def checkpoint_points(prompt_len: int, every: int, prefill_budget: int, exact: b
             end = prompt_len - 1
     else:
         tail = grid(prompt_len - 2 - SNAPSHOT_MIN)
-        if tail is not None and tail < every:
+        if tail is not None and tail < tail_min:
             tail = None
         end = prompt_len - 1 if tail is None else tail
     points = list(range(every, end - SNAPSHOT_MIN, every))
@@ -379,37 +387,46 @@ def checkpoint_points(prompt_len: int, every: int, prefill_budget: int, exact: b
 
 
 def checkpoint_slots(budget: int, streams: int, entries: int, per_slot: int, per_block: int, max_model_len: int,
-                     block_size: int, prefill_budget: int, exact: bool = False) -> tuple[int, int]:
-    """(checkpoint_tokens, checkpoint slots) of one GPU whose KV budget is budget bytes with streams state slots and
-    entries prefix-cache entries: the checkpoints of long prompts have state slots of their own, as many as one prompt
-    of the full context keeps (checkpoint_points of max_model_len - 1 tokens, the longest prompt), at most entries /
-    CHECKPOINT_ENTRY_SHARE, and only from the memory that the KV cache of one request at max_model_len leaves:
-    so they never make the longest request wait, and a full prefix cache still gives a new long prompt its
-    checkpoints (in the room of the entries, a cache full of other entries left a new 1M-token document none). Qwen4-
-    35B-A3B NVFP4 with DFlash2 on 4 GPUs: 12 slots of 22.1 MB, 1.2 % of the KV cache. (0, 0) without entries."""
+                     block_size: int, prefill_budget: int, exact: bool = False) -> tuple[int, int, int]:
+    """(checkpoint spacing, checkpoint slots, smallest tail checkpoint) of one GPU whose KV budget is budget bytes with
+    streams state slots and entries prefix-cache entries. The checkpoints of long prompts have state slots of their
+    own: as many as the longest prompt (max_model_len - 1 tokens) keeps at the spacing of checkpoint_tokens (a slot
+    for at least CHECKPOINT_SHARE times its bytes of KV cache), at most entries / CHECKPOINT_ENTRY_SHARE, only from
+    the memory that the KV cache of one request at max_model_len leaves, and at most CHECKPOINT_KV_SHARE of the KV
+    cache's memory (at least one when one fits): so they never make the longest request wait, take little of the KV
+    cache, and a full prefix cache still gives a new long prompt its checkpoints (in the room of the entries, a cache
+    full of other entries left a new 1M-token document none). The spacing is then the context over the slots (a
+    multiple of prefill_budget, at least checkpoint_tokens): a request that leaves a cached prompt computes at most
+    that much of it again. The tail checkpoint (another question after the same document) needs a prompt of
+    checkpoint_tokens only. Qwen4-35B-A3B NVFP4 with DFlash2 on 4 GPUs (1,048,576 tokens): 12 slots of 22.1 MB, 1.2 %
+    of the KV cache, every 90,112 tokens; Inkling 2 Mini on 4 GPUs: 7 slots of 56.9 MB every 155,648 tokens instead of
+    10 every 114,688. (0, 0, 0) without entries or without a slot."""
     if not entries or per_slot <= 0:
-        return 0, 0
-    every = checkpoint_tokens(per_slot, per_block, block_size, prefill_budget, max_model_len, entries)
+        return 0, 0, 0
+    tail = checkpoint_tokens(per_slot, per_block, block_size, prefill_budget)
     need = -(-max_model_len // block_size)
-    fit = (budget - (streams + entries + 1) * per_slot - need * per_block) // per_slot
-    want = len(checkpoint_points(max_model_len - 1, every, prefill_budget, exact))
-    count = max(0, min(entries // CHECKPOINT_ENTRY_SHARE, want, fit))
-    return (every, count) if count else (0, 0)
+    free = budget - (streams + entries + 1) * per_slot
+    fit = (free - need * per_block) // per_slot
+    kv = min(free // per_block, need * (streams + entries)) * per_block
+    want = len(checkpoint_points(max_model_len - 1, tail, prefill_budget, exact, tail))
+    count = min(entries // CHECKPOINT_ENTRY_SHARE, want, fit)
+    if count <= 0:
+        return 0, 0, 0
+    count = max(1, min(count, int(CHECKPOINT_KV_SHARE * kv) // per_slot))
+    every = max(tail, -(-max_model_len // (count * prefill_budget)) * prefill_budget)
+    count = len(checkpoint_points(max_model_len - 1, every, prefill_budget, exact, tail))
+    return (every, count, tail) if count else (0, 0, 0)
 
 
-def checkpoint_tokens(per_slot: int, per_block: int, block_size: int, prefill_budget: int, max_model_len: int = 0,
-                      entries: int = 0) -> int:
-    """The tokens between two checkpoints of a long prompt (the prefix cache keeps its state there, so that a request
-    that goes on differently computes at most these tokens of the common start again): the smallest multiple of
+def checkpoint_tokens(per_slot: int, per_block: int, block_size: int, prefill_budget: int) -> int:
+    """The fewest tokens that a checkpoint of a long prompt saves (the prefix cache keeps the state there, so that a
+    request that goes on differently computes at most the tokens after it again): the smallest multiple of
     prefill_budget whose KV cache bytes (per_block per block_size tokens) are at least CHECKPOINT_SHARE times the bytes
-    of one state slot (per_slot), and with which a prompt of max_model_len tokens keeps at most entries /
-    CHECKPOINT_ENTRY_SHARE checkpoints. Qwen4-35B-A3B NVFP4 with DFlash2 on 4 GPUs (22.1 MB per slot, 3,372 KV bytes per
-    token, 24 entries, 1,048,576 tokens): 90,112 tokens at the prefill budget of 8,192 (57,344 by the bytes alone).
-    MiniCPM5-15B-A2.5B with DSpark (512K tokens): 49,152 instead of 16,384, which kept 12 checkpoints of a 200K prompt,
-    so that two such prompts filled the 24 entries and pushed out the first one's checkpoints."""
+    of one state slot (per_slot). Qwen4-35B-A3B NVFP4 with DFlash2 on 4 GPUs (22.1 MB per slot, 3,372 KV bytes per
+    token): 57,344 tokens at the prefill budget of 8,192. checkpoint_slots spaces the checkpoints wider when the slots
+    are fewer than a prompt of the full context needs (MiniCPM5-15B-A2.5B with DSpark: 16,384 tokens here, the
+    checkpoints 49,152 apart)."""
     tokens = math.ceil(CHECKPOINT_SHARE * per_slot * block_size / max(1, per_block))
-    if max_model_len and entries:
-        tokens = max(tokens, math.ceil(max_model_len / max(1, entries // CHECKPOINT_ENTRY_SHARE)))
     return max(1, math.ceil(tokens / prefill_budget)) * prefill_budget
 
 

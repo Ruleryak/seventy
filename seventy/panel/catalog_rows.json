@@ -59,7 +59,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 681472
+"tokens": 705200
 },
 {
 "drafter": "incoai/Qwen3.8-27B-DFlash2",
@@ -271,7 +271,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 518720
+"tokens": 539024
 },
 {
 "drafter": "MTP",
@@ -419,7 +419,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2957424
+"tokens": 3040080
 }
 ],
 "inkling-2-mini-nvfp4": [
@@ -488,7 +488,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1085568
+"tokens": 1139408
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -534,7 +534,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 3218976
+"tokens": 3301632
 }
 ],
 "inkling-2-mini-q4": [
@@ -603,7 +603,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1085408
+"tokens": 1139248
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -649,7 +649,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 3218816
+"tokens": 3301472
 }
 ],
 "inkling-2-mini-q4km": [
@@ -718,7 +718,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1075760
+"tokens": 1129616
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -764,7 +764,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 3209184
+"tokens": 3291824
 }
 ],
 "minicpm5-15b": [
@@ -819,7 +819,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 761072
+"tokens": 763968
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -1001,7 +1001,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 615328
+"tokens": 619728
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -1788,7 +1788,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1460256
+"tokens": 1487424
 },
 {
 "drafter": "MTP",
@@ -1897,7 +1897,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1405568
+"tokens": 1457920
 },
 {
 "drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",
@@ -1974,7 +1974,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 909168
+"tokens": 926960
 },
 {
 "drafter": "incoai/Qwen3.8-27B-DFlash2",
@@ -1990,7 +1990,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1150608
+"tokens": 1159504
 },
 {
 "drafter": "incoai/Qwen3.8-27B-DFlash2",
@@ -2190,7 +2190,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1291920
+"tokens": 1299344
 },
 {
 "drafter": "MTP",
@@ -2297,7 +2297,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1517104
+"tokens": 1583616
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -2313,7 +2313,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2595744
+"tokens": 2675840
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -2329,7 +2329,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 4627024
+"tokens": 4667408
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -2410,7 +2410,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1738736
+"tokens": 1818560
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -2426,7 +2426,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2813104
+"tokens": 2893200
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -2442,7 +2442,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 4888576
+"tokens": 4928960
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -2523,7 +2523,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1738592
+"tokens": 1818400
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -2539,7 +2539,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2812960
+"tokens": 2893056
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -2555,7 +2555,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 4888416
+"tokens": 4928800
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -2636,7 +2636,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1728944
+"tokens": 1808768
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -2652,7 +2652,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2804176
+"tokens": 2884272
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -2668,7 +2668,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 4878784
+"tokens": 4919152
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -3711,7 +3711,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2342944
+"tokens": 2357808
 },
 {
 "drafter": "MTP",
@@ -3818,7 +3818,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2463392
+"tokens": 2488656
 },
 {
 "drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",

@@ -40,8 +40,6 @@ def test_checkpoint_tokens_come_from_the_bytes_of_a_state_slot_and_of_the_kv_cac
     assert memory.checkpoint_tokens(56_858_252, 4_224 * 16, 16, 8192) == 114_688
     assert memory.checkpoint_tokens(1000, 3_372 * 16, 16, 8192) == 8192
     assert memory.checkpoint_tokens(22_068_373, 3_372 * 16, 16, 4096) == 53_248
-    assert memory.checkpoint_tokens(22_068_373, 3_372 * 16, 16, 8192, 1_048_576, 24) == 90_112
-    assert memory.checkpoint_tokens(10_690_000, 7_392 * 16, 16, 8192, 524_288, 24) == 49_152
 
 
 def test_checkpoint_slots_take_only_memory_past_one_request_at_the_full_context():
@@ -54,19 +52,48 @@ def test_checkpoint_slots_take_only_memory_past_one_request_at_the_full_context(
     per_slot, per_block, ctx = 22_068_373, 3_372 * 16, 1_048_576
     budget = 6_583_232 * 3_372 + 33 * per_slot
     args = (per_slot, per_block, ctx, 16, True, 0, True)
-    assert memory.checkpoint_slots(budget, 8, 24, per_slot, per_block, ctx, 16, 8192) == (90_112, 12)
+    assert memory.checkpoint_slots(budget, 8, 24, per_slot, per_block, ctx, 16, 8192) == (90_112, 12, 57_344)
     plain, entries = memory.kv_blocks(budget, 8, *args)
     blocks, same = memory.kv_blocks(budget, 8, *args, prefill_budget=8192)
     assert same == entries == 24 and blocks == (budget - (8 + 24 + 12 + 1) * per_slot) // per_block
     assert blocks * 16 == 6_504_688 and plain * 16 == 6_583_232
     edge = (8 + 24 + 1) * per_slot + ctx // 16 * per_block
-    assert memory.checkpoint_slots(edge + 5 * per_slot, 8, 24, per_slot, per_block, ctx, 16, 8192) == (90_112, 5)
-    assert memory.checkpoint_slots(edge + per_slot - 1, 8, 24, per_slot, per_block, ctx, 16, 8192) == (0, 0)
+    assert memory.checkpoint_slots(edge + 5 * per_slot, 8, 24, per_slot, per_block, ctx, 16, 8192) == (
+        352_256, 3, 57_344)
+    assert memory.checkpoint_slots(edge + per_slot - 1, 8, 24, per_slot, per_block, ctx, 16, 8192) == (0, 0, 0)
     assert memory.kv_blocks(edge + 3 * per_slot, 8, *args, prefill_budget=8192)[0] * 16 >= ctx
     assert memory.checkpoint_slots(budget, 8, 4, per_slot, per_block, ctx, 16, 8192)[1] == 2
-    assert memory.checkpoint_slots(budget, 8, 0, per_slot, per_block, ctx, 16, 8192) == (0, 0)
-    assert memory.checkpoint_slots(budget, 8, 24, per_slot, per_block, 65_536, 16, 8192) == (57_344, 1)
-    assert memory.checkpoint_slots(budget, 8, 24, per_slot, per_block, 32_768, 16, 8192) == (0, 0)
+    assert memory.checkpoint_slots(budget, 8, 0, per_slot, per_block, ctx, 16, 8192) == (0, 0, 0)
+    assert memory.checkpoint_slots(budget, 8, 24, per_slot, per_block, 65_536, 16, 8192) == (65_536, 1, 57_344)
+    assert memory.checkpoint_slots(budget, 8, 24, per_slot, per_block, 32_768, 16, 8192) == (0, 0, 0)
+    assert memory.checkpoint_slots(10_690_000 * 33 + 3_098_880 * 7_392, 8, 24, 10_690_000, 7_392 * 16, 524_288, 16,
+                                   8192)[:2] == (49_152, 11)
     for b in range(edge - 3 * per_block, edge + 3 * per_slot, per_block // 3):
         full = memory.kv_blocks(b, 8, *args)[0] * 16 >= ctx
         assert (memory.kv_blocks(b, 8, *args, prefill_budget=8192)[0] * 16 >= ctx) == full
+
+
+def test_checkpoint_slots_take_at_most_two_percent_of_the_kv_cache():
+    """The checkpoint slots take at most CHECKPOINT_KV_SHARE (2 %) of the memory that the KV cache has without them,
+    at least one slot when one fits past a request at the full context, and the checkpoints are then spaced by the
+    context over the slots (a request that leaves a cached prompt computes at most that much of it again); the tail
+    checkpoint still needs a prompt of checkpoint_tokens only. Inkling 2 Mini with DFlash2 on 4 GPUs (56.9 MB per
+    slot, the budget of its 2.1.0 start's 4,778,048 KV tokens): 7 slots every 155,648 tokens instead of 10 every
+    114,688; its KV cache keeps 98 % (4,683,808 tokens). Qwen4-35B-A3B on 4 GPUs (1.2 %) keeps its 12 slots."""
+    from seventy import memory
+
+    ctx, per_slot, per_block = 1_048_576, 56_858_245, 4_224 * 16
+    budget = 4_778_048 * 4_224 + 33 * per_slot
+    args = (per_slot, per_block, ctx, 16, True, 0, True)
+    every, count, tail = memory.checkpoint_slots(budget, 8, 24, per_slot, per_block, ctx, 16, 8192)
+    assert (every, count, tail) == (155_648, 7, 114_688)
+    points = memory.checkpoint_points(ctx - 1, every, 8192, False, tail)
+    assert points == [155_648 * k for k in range(1, 7)] + [1_040_384]
+    plain = memory.kv_blocks(budget, 8, *args)[0]
+    capped = memory.kv_blocks(budget, 8, *args, prefill_budget=8192)[0]
+    assert capped * 16 == 4_683_808 and (plain - capped) * per_block <= memory.CHECKPOINT_KV_SHARE * plain * per_block
+    big = int(0.03 * ctx // 16 * per_block)
+    edge = 33 * big + ctx // 16 * per_block
+    assert memory.checkpoint_slots(edge + 2 * big, 8, 24, big, per_block, ctx, 16, 8192)[:2] == (ctx, 1)
+    one = memory.checkpoint_slots(edge + 2 * big, 8, 24, big, per_block, ctx, 16, 8192)[2]
+    assert memory.checkpoint_points(ctx - 1, ctx, 8192, False, one) == [1_040_384]

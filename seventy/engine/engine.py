@@ -576,9 +576,9 @@ class Engine:
                                                config.max_model_len, config.block_size, config.prefix_cache,
                                                config.cache_entries, has_host, config.prefill_budget,
                                                kernels.ROW_INVARIANT)
-        self._checkpoint, checkpoints = memory.checkpoint_slots(budget_min, config.max_num_seqs, entries, per_slot,
-                                                                per_block, config.max_model_len, config.block_size,
-                                                                config.prefill_budget, kernels.ROW_INVARIANT)
+        self._checkpoint, checkpoints, self._checkpoint_tail = memory.checkpoint_slots(
+            budget_min, config.max_num_seqs, entries, per_slot, per_block, config.max_model_len, config.block_size,
+            config.prefill_budget, kernels.ROW_INVARIANT)
         if auto:
             whole = (num_blocks * config.block_size >= config.max_model_len
                      and config.max_num_seqs >= memory.AUTO_FULL_STREAMS)
@@ -673,7 +673,8 @@ class Engine:
                                    single_prefill=kernels.ROW_INVARIANT, exact_reuse=kernels.ROW_INVARIANT,
                                    max_step_rows=ROW_INVARIANT_ROWS if kernels.ROW_INVARIANT or graphs else 0,
                                    checkpoint_tokens=getattr(self, "_checkpoint", 0) if entries else 0,
-                                   checkpoint_slots=checkpoints)
+                                   checkpoint_slots=checkpoints,
+                                   checkpoint_tail=getattr(self, "_checkpoint_tail", 0))
         self.eos = tuple(self.model_config.text.eos_token_ids)
         self._ids = itertools.count()
         self.requests: dict[str, Request] = {}

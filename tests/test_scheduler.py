@@ -887,17 +887,36 @@ def test_a_full_prefix_cache_still_gives_a_new_document_its_checkpoints():
 
 def test_the_memory_model_counts_the_checkpoints_that_the_scheduler_keeps():
     """memory.checkpoint_points (which sizes the checkpoint slots, memory.checkpoint_slots) gives the positions of
-    the checkpoints that a cold prompt keeps, in both modes, for prompts below, at and above the first tail."""
+    the checkpoints that a cold prompt keeps, in both modes, for prompts below, at and above the first tail, with
+    the tail threshold at the spacing and below it."""
     from seventy import memory
 
     for exact in (False, True):
-        for n in (600, 1500, 1800, 2100, 3001, 4610, 5000):
-            s = Scheduler(num_blocks=6000, block_size=16, num_slots=1 + 12 + 12, max_model_len=16384,
-                          prefill_budget=256, max_running=1, cache_entries=12, single_prefill=exact,
-                          exact_reuse=exact, checkpoint_tokens=1024, checkpoint_slots=12)
-            _ask(s, "p", [1, 2] + list(range(10_000, 10_000 + n - 2)))
-            kept = sorted(len(e.tokens) for e in s.cache.entries if e.checkpoint)
-            assert kept == memory.checkpoint_points(n, 1024, 256, exact), (exact, n, kept)
+        for every, tail in ((1024, 0), (2048, 1024)):
+            for n in (600, 1500, 1800, 2100, 3001, 4610, 5000):
+                s = Scheduler(num_blocks=6000, block_size=16, num_slots=1 + 12 + 12, max_model_len=16384,
+                              prefill_budget=256, max_running=1, cache_entries=12, single_prefill=exact,
+                              exact_reuse=exact, checkpoint_tokens=every, checkpoint_slots=12, checkpoint_tail=tail)
+                _ask(s, "p", [1, 2] + list(range(10_000, 10_000 + n - 2)))
+                kept = sorted(len(e.tokens) for e in s.cache.entries if e.checkpoint)
+                assert kept == memory.checkpoint_points(n, every, 256, exact, tail), (exact, every, n, kept)
+
+
+def test_one_checkpoint_slot_keeps_the_tail_for_another_question():
+    """With one checkpoint slot (the 2 % cap of memory.checkpoint_slots on a small KV cache) the spacing is the whole
+    context, so a prompt keeps only its tail checkpoint, which needs a prompt of checkpoint_tail tokens: another
+    question after the cached document computes at most the prefill budget, SNAPSHOT_MIN and its own tokens, and the
+    next document's tail takes the slot."""
+    from seventy.engine.scheduler import SNAPSHOT_MIN
+
+    s = Scheduler(num_blocks=6000, block_size=16, num_slots=1 + 4 + 1, max_model_len=16384, prefill_budget=256,
+                  max_running=1, cache_entries=4, checkpoint_tokens=16384, checkpoint_slots=1, checkpoint_tail=1024)
+    doc = list(range(10_000, 15_000))
+    _ask(s, "a", [1, 2] + doc + list(range(500, 540)))
+    assert [len(e.tokens) for e in s.cache.entries if e.checkpoint] == [4352]
+    assert _ask(s, "b", [1, 2] + doc + list(range(700, 747)))[0] <= 256 + SNAPSHOT_MIN + 47
+    _ask(s, "c", [3, 4] + list(range(20_000, 23_000)))
+    assert [(e.tokens[0], len(e.tokens)) for e in s.cache.entries if e.checkpoint] == [(3, 2304)]
 
 
 def test_checkpoints_in_the_exact_mode_are_grid_points_that_a_fork_reuses():

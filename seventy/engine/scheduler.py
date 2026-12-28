@@ -27,12 +27,13 @@ end makes it spare): it serves every way that goes on from it, and it leaves the
 use of an entry that holds its KV blocks counts as its use too (PrefixCache.touch), so that it leaves after those
 entries.
 
-Checkpoints (checkpoint_tokens N, a multiple of the prefill budget; the engine sets it from the bytes of a state
-slot and of the KV cache, Engine checkpoint): a branch snapshot is made only when a second request diverges from an
-entry, so that request computes the whole common start again (a second, different question about a cached 1M-token
-document computed 1M tokens). So the prefill of a prompt also stops at each multiple of N (more than SNAPSHOT_MIN
-tokens before its prompt snapshot) and at its last multiple of the prefill budget that is at least N (outside
-exact_reuse, where that grid point exists already), and keeps the state there as a branch entry. A request that
+Checkpoints (checkpoint_tokens N, a multiple of the prefill budget, and checkpoint_tail T <= N; the engine sets them
+from the bytes of a state slot, of the KV cache and the checkpoint slots: memory.checkpoint_slots): a branch snapshot
+is made only when a second request diverges from an entry, so that request computes the whole common start again (a
+second, different question about a cached 1M-token document computed 1M tokens). So the prefill of a prompt also
+stops at each multiple of N (more than SNAPSHOT_MIN tokens before its prompt snapshot) and at its last multiple of the
+prefill budget when that is at least T (outside exact_reuse, where that grid point exists already), and keeps the
+state there as a branch entry. A request that
 goes on differently from a cached prompt then computes at most N tokens of the common start, and at most the
 prefill budget plus SNAPSHOT_MIN tokens when it goes on differently in the prompt's last tokens (another question
 after the same document). A cold prefill from token 0 already ends its steps at multiples of the prefill budget,
@@ -1132,7 +1133,7 @@ class Scheduler:
                  prefill_budget: int = 4096, max_running: int | None = None, cache_entries: int = 0,
                  host_blocks: int = 0, host_slots: int = 0, single_prefill: bool = False,
                  exact_reuse: bool = False, max_step_rows: int = 0, checkpoint_tokens: int = 0,
-                 checkpoint_slots: int = 0):
+                 checkpoint_slots: int = 0, checkpoint_tail: int = 0):
         """single_prefill: a prefill step takes the prompt chunk of one request only (the row-invariant mode,
         kernels.ROW_INVARIANT): the bits of a prompt's prefill then do not depend on the other requests.
 
@@ -1153,13 +1154,14 @@ class Scheduler:
 
         checkpoint_tokens (a multiple of prefill_budget; 0: none) with checkpoint_slots state slots of their own (of
         num_slots, besides those of the running requests and the cache_entries; 0: no checkpoints): the prefill of a
-        prompt keeps a checkpoint at each multiple of it and at its last multiple of prefill_budget (see the module
-        docstring, Checkpoints)."""
+        prompt keeps a checkpoint at each multiple of it and at its last multiple of prefill_budget when that is at
+        least checkpoint_tail (0: checkpoint_tokens; see the module docstring, Checkpoints)."""
         self.blocks = BlockAllocator(num_blocks)
         self.single_prefill = single_prefill
         self.exact_reuse = exact_reuse
         self.max_step_rows = max_step_rows
         self.checkpoint_tokens = checkpoint_tokens if checkpoint_slots and cache_entries else 0
+        self.checkpoint_tail = checkpoint_tail or self.checkpoint_tokens
         self.slots = SlotAllocator(num_slots)
         self.block_size = block_size
         self.max_model_len = max_model_len
@@ -1440,7 +1442,7 @@ class Scheduler:
                     r.grid_point = None
             elif self.checkpoint_tokens:
                 tail = self._on_grid(r, len(r.prompt) - 2 - SNAPSHOT_MIN)
-                if tail is not None and tail >= self.checkpoint_tokens and tail != r.branch:
+                if tail is not None and tail >= self.checkpoint_tail and tail != r.branch:
                     r.grid_point = tail
             r.checkpoint = self._next_checkpoint(r, r.computed)
         if self.exact_reuse and r.computed == r.length - 1:
