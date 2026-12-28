@@ -849,6 +849,49 @@ def test_a_second_question_on_a_cached_document_computes_only_the_tokens_after_a
     assert points[:5] == [1024, 2048, 3072, 4096, 5376] and len(points) <= 8
 
 
+def test_the_snapshot_keys_of_a_prefill_step_are_host_work_of_the_step_before_and_change_no_entry():
+    """The step whose prompt chunk ends at a snapshot point (a checkpoint, the prompt snapshot) carries the key of
+    that snapshot as host work (Plan.host_work), which the engine does while the GPU computes the step: the next pass
+    then takes the key that was made, not a new copy of up to 1M tokens between two steps (6.6 ms at 1M tokens, GPU
+    idle time on models that wait for the GPU inside their forward pass). Without the host work, the pass makes the
+    key itself: both ways keep the same entries."""
+    from seventy.engine import scheduler as sched
+
+    def make() -> Scheduler:
+        return Scheduler(num_blocks=4000, block_size=16, num_slots=2 + 6 + 4, max_model_len=16384,
+                         prefill_budget=256, max_running=2, cache_entries=6, checkpoint_tokens=1024,
+                         checkpoint_slots=4)
+
+    prompt = [1, 2, 3] + list(range(10_000, 15_000))
+    runs = {}
+    for work in (True, False):
+        s = make()
+        r = Request("a", list(prompt), SamplingParams(max_tokens=2))
+        s.add(r)
+        made, built = [], []
+        key_range = sched.Request.key_range
+        while r.status is not Status.FINISHED:
+            sched.Request.key_range = lambda self, end, f=key_range: built.append(end) or f(self, end)
+            try:
+                plan = s.schedule()
+            finally:
+                sched.Request.key_range = key_range
+            if work:
+                for w in plan.host_work:
+                    w()
+                if r.prepared_key is not None:
+                    made.append(r.prepared_key[1])
+            run_step(s, plan)
+        entries = sorted((list(e.tokens), list(e.blocks), e.checkpoint) for e in s.cache.entries)
+        runs[work] = entries
+        if work:
+            assert made and built == []
+            kept = [e.tokens for e in s.cache.entries if any(e.tokens is m for m in made)]
+            assert len(kept) == len([e for e in s.cache.entries if e.snapshot])
+    assert runs[True] == runs[False]
+    assert sum(1 for _, _, ck in runs[True] if ck) == 4
+
+
 def test_checkpoints_and_the_other_entries_keep_slots_of_their_own():
     """The checkpoints of long prompts have state slots of their own (checkpoint_slots): a checkpoint takes the place
     of another checkpoint only (the least recently used; a prompt's last checkpoints stay longest), another entry the

@@ -371,5 +371,7 @@ def attend(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v_cache: t
                                 step.max_query_len, scale, k_scale, v_scale, gated)
         return decode(q, qkv, k_cache, v_cache, step.block_tables, step.query_start_t, step.context_lens_t,
                       step.max_query_len, step.max_blocks, scale, k_scale, v_scale, gated)
-    return prefill(q, qkv, k_cache, v_cache, step.block_tables, step.query_start, step.query_start_t,
-                   step.context_lens_t, scale, k_scale, v_scale, gated)
+    out = prefill(q, qkv, k_cache, v_cache, step.block_tables, step.query_start, step.query_start_t,
+                  step.context_lens_t, scale, k_scale, v_scale, gated)
+    kernels.run_host_work()
+    return out

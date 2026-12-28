@@ -1142,9 +1142,11 @@ class Engine:
         if plan.prefill:
             self.stats["prompt_tokens"] += sum(w.count for w in plan.prefill)
             self._encode_images(plan.prefill)
+            kernels.defer_host_work(plan.host_work)
             logits = self.runner.run(plan.prefill, capture=self.drafter is not None)
             if self.drafter is not None:
                 self._prefill_context(plan.prefill)
+            kernels.run_host_work()
             self._sample(plan.prefill, logits, outputs)
             for w in plan.prefill:
                 self._release_images(w.request)

@@ -236,6 +236,7 @@ def attention(q: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, k_s
         _stream(q),
     )
     check("inkling_attention", code)
+    kernels.run_host_work()
     return out
 
 

@@ -83,6 +83,7 @@ next step instead of after a long cold prefill (minutes at 1M tokens); the long 
 from __future__ import annotations
 
 import enum
+import functools
 import itertools
 from collections import deque
 from dataclasses import dataclass, field
@@ -151,6 +152,8 @@ class Request:
     """Whether the last prompt chunk that the scheduler gave this sequence ends inside one of its images: the engine
     then keeps that image's embeddings until a later chunk passes it (Scheduler._image_cut). False again when the
     sequence is preempted (the engine gives its images back)."""
+    prepared_key: tuple[int, list[int]] | None = None
+    """(end, key_range(end)) made ahead of the snapshot at end (prepare_key, Plan.host_work), or None."""
 
     def __setattr__(self, name, value):
         """A new blocks list (not an append to the current one) bumps blocks_epoch, so that the spec graphs know
@@ -204,6 +207,18 @@ class Request:
         if salt and key:
             key[0] = salt_tag(salt, key[0])
         return key
+
+    def prepare_key(self, end: int) -> None:
+        """Make key_range(end) now and keep it for the snapshot at end (snapshot_key)."""
+        self.prepared_key = (end, self.key_range(end))
+
+    def snapshot_key(self, end: int) -> list[int]:
+        """key_range(end): the key that prepare_key made for end, else a new one. The key does not change between the
+        two calls (the tokens before end are fixed), so the result is the same either way."""
+        made, self.prepared_key = self.prepared_key, None
+        if made is not None and made[0] == end:
+            return made[1]
+        return self.key_range(end)
 
     @property
     def rope_delta(self) -> int:
@@ -1136,6 +1151,12 @@ class Plan:
     preempted: list[Request] = field(default_factory=list)
     """The requests that this pass preempted: the engine gives back their image embeddings (they start again from
     their prompt or a cache entry and encode the images that they need again)."""
+    host_work: list = field(default_factory=list)
+    """Host work that the engine may do while the GPU computes the step (kernels.defer_host_work): the prefix-cache
+    keys of the snapshots that the next pass takes at the ends of this step's prompt chunks (Request.prepare_key).
+    The next pass makes the keys that are not ready itself, so its decisions do not depend on this work. The prefill
+    steps of Qwen4-35B-A3B wait for the GPU at each MoE layer, so the host work between two steps leaves the GPU
+    idle: a key of 1M tokens took 6.6 ms."""
 
     def empty(self) -> bool:
         return not self.decode and not self.prefill and not self.replay
@@ -1444,7 +1465,7 @@ class Scheduler:
         self.waiting.remove(r)
         r.status = Status.RUNNING
         self.running.append(r)
-        r.branch, r.grid_point, r.checkpoint = None, None, None
+        r.branch, r.grid_point, r.checkpoint, r.prepared_key = None, None, None, None
         if self.exact_reuse and r.params.prompt_logprobs is not None:
             r.cacheable = False
         if key is not None and r.cacheable and len(r.prompt) >= SNAPSHOT_MIN:
@@ -1553,8 +1574,9 @@ class Scheduler:
         if not branch:
             r.snapshot_done = True
         if self._ends_in_image(r):
+            r.prepared_key = None
             return
-        key = r.key_range(r.computed)
+        key = r.snapshot_key(r.computed)
         same = self.cache.find(key)
         if same is not None:
             self.cache.touch(same)
@@ -1567,10 +1589,10 @@ class Scheduler:
             slot = self.slots.take()
         if slot is None:
             return
-        keep = -(-n // self.block_size)
-        self.blocks.share(r.blocks[:keep])
+        blocks = r.blocks[: -(-n // self.block_size)]
+        self.blocks.share(blocks)
         plan.copies.append(("slot", r.slot, slot))
-        self.cache.add(key, list(r.blocks[:keep]), slot, snapshot=True, branch=branch, checkpoint=ck)
+        self.cache.add(key, blocks, slot, snapshot=True, branch=branch, checkpoint=ck)
         made = self.cache.find(key)
         if made is not None:
             self.cache.fresh.add(id(made))
@@ -1595,6 +1617,8 @@ class Scheduler:
         last = r.computed + count == r.length
         want = "all" if r.params.prompt_logprobs is not None else ("last" if last else "none")
         plan.prefill.append(Work(r, r.computed, count, want))
+        if point is not None and r.computed + count == point:
+            plan.host_work.append(functools.partial(r.prepare_key, point))
         return budget - count
 
     @staticmethod
