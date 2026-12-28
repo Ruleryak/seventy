@@ -574,9 +574,11 @@ class Engine:
                                                     config.cache_entries, has_host)
         num_blocks, entries = memory.kv_blocks(budget_min, config.max_num_seqs, per_slot, per_block,
                                                config.max_model_len, config.block_size, config.prefix_cache,
-                                               config.cache_entries, has_host)
-        self._checkpoint = memory.checkpoint_tokens(per_slot, per_block, config.block_size, config.prefill_budget,
-                                                    config.max_model_len, entries)
+                                               config.cache_entries, has_host, config.prefill_budget,
+                                               kernels.ROW_INVARIANT)
+        self._checkpoint, checkpoints = memory.checkpoint_slots(budget_min, config.max_num_seqs, entries, per_slot,
+                                                                per_block, config.max_model_len, config.block_size,
+                                                                config.prefill_budget, kernels.ROW_INVARIANT)
         if auto:
             whole = (num_blocks * config.block_size >= config.max_model_len
                      and config.max_num_seqs >= memory.AUTO_FULL_STREAMS)
@@ -586,7 +588,7 @@ class Engine:
                             f"(--max-num-seqs sets them)")
         slots = config.max_num_seqs
         need = -(-config.max_model_len // config.block_size)
-        total_slots = slots + entries
+        total_slots = slots + entries + checkpoints
         state = (total_slots + 1) * per_slot
         if num_blocks < min(need, 64):
             offload = getattr(config, "expert_offload", 0.0) < 1.0 and memory.can_offload(self.model_config,
@@ -597,8 +599,9 @@ class Engine:
         if small:
             print(f"seventy: {small}", flush=True)
         if entries:
-            _stage("cache", f"{entries} saved prompt states on each GPU (long prompts: one every "
-                            f"{self._checkpoint:,} tokens while there is room)")
+            more = (f" and {checkpoints} checkpoints of long prompts (one every {self._checkpoint:,} tokens)"
+                    if checkpoints else "")
+            _stage("cache", f"{entries} saved prompt states{more} on each GPU")
         elif config.prefix_cache:
             _stage("cache", "no GPU memory is left for saved prompt states: the prefix cache is off")
         host = memory.host_tier(config.host_cache_gib, config.prefix_cache, tp, per_block, per_slot,
@@ -606,7 +609,7 @@ class Engine:
         if host[0]:
             _stage("cache", f"{host[0] * config.block_size} KV tokens and {host[1]} states in host memory "
                             f"({(host[0] * per_block + host[1] * per_slot) * tp / 2**30:.1f} GiB, all GPUs)")
-        graphs = self._build(num_blocks, total_slots, entries, config.cuda_graphs, host, narrow)
+        graphs = self._build(num_blocks, total_slots, entries, config.cuda_graphs, host, narrow, checkpoints)
         self.fallbacks = self._fallbacks()
         self._keep = memory.SERVE_KEEP if self.device.type == "cuda" else 0
         in_use = self._hold_cap()
@@ -618,9 +621,10 @@ class Engine:
                        **measured}
 
     def _build(self, num_blocks: int, total_slots: int, entries: int, graphs: bool,
-               host: tuple[int, int] = (0, 0), narrow: bool = False) -> int:
+               host: tuple[int, int] = (0, 0), narrow: bool = False, checkpoints: int = 0) -> int:
         """The KV cache, state slots, runner, CUDA graphs and scheduler on every rank, for num_blocks blocks and
-        total_slots slots (entries of them prefix-cache entries). The graphs have the buckets of the configured
+        total_slots slots (entries of them prefix-cache entries, checkpoints of them the checkpoints of long prompts:
+        memory.checkpoint_slots). The graphs have the buckets of the configured
         streams (start_streams of max_num_seqs: the profile run's small cache comes before the automatic count),
         also on a small cache; narrow: the speculative graphs' second set too (_narrow_set). Returns the memory the
         graphs took on this GPU: the allocator gives its cached free blocks back first, because the capture gives them
@@ -668,7 +672,8 @@ class Engine:
                                    cache_entries=entries, host_blocks=host[0], host_slots=host[1],
                                    single_prefill=kernels.ROW_INVARIANT, exact_reuse=kernels.ROW_INVARIANT,
                                    max_step_rows=ROW_INVARIANT_ROWS if kernels.ROW_INVARIANT or graphs else 0,
-                                   checkpoint_tokens=getattr(self, "_checkpoint", 0) if entries else 0)
+                                   checkpoint_tokens=getattr(self, "_checkpoint", 0) if entries else 0,
+                                   checkpoint_slots=checkpoints)
         self.eos = tuple(self.model_config.text.eos_token_ids)
         self._ids = itertools.count()
         self.requests: dict[str, Request] = {}

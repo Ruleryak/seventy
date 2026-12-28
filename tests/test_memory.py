@@ -42,3 +42,31 @@ def test_checkpoint_tokens_come_from_the_bytes_of_a_state_slot_and_of_the_kv_cac
     assert memory.checkpoint_tokens(22_068_373, 3_372 * 16, 16, 4096) == 53_248
     assert memory.checkpoint_tokens(22_068_373, 3_372 * 16, 16, 8192, 1_048_576, 24) == 90_112
     assert memory.checkpoint_tokens(10_690_000, 7_392 * 16, 16, 8192, 524_288, 24) == 49_152
+
+
+def test_checkpoint_slots_take_only_memory_past_one_request_at_the_full_context():
+    """The checkpoints of long prompts get state slots of their own: as many as a prompt of the full context keeps,
+    at most half the entries, and only from the memory past one request at the full context, so the automatic
+    streams and the KV target do not change. Qwen4-35B-A3B NVFP4 with DFlash2 on 4 GPUs (the budget of its 6,583,232
+    KV tokens with 8 streams and 24 entries): 12 slots of 22.1 MB, 1.2 % of the KV tokens."""
+    from seventy import memory
+
+    per_slot, per_block, ctx = 22_068_373, 3_372 * 16, 1_048_576
+    budget = 6_583_232 * 3_372 + 33 * per_slot
+    args = (per_slot, per_block, ctx, 16, True, 0, True)
+    assert memory.checkpoint_slots(budget, 8, 24, per_slot, per_block, ctx, 16, 8192) == (90_112, 12)
+    plain, entries = memory.kv_blocks(budget, 8, *args)
+    blocks, same = memory.kv_blocks(budget, 8, *args, prefill_budget=8192)
+    assert same == entries == 24 and blocks == (budget - (8 + 24 + 12 + 1) * per_slot) // per_block
+    assert blocks * 16 == 6_504_688 and plain * 16 == 6_583_232
+    edge = (8 + 24 + 1) * per_slot + ctx // 16 * per_block
+    assert memory.checkpoint_slots(edge + 5 * per_slot, 8, 24, per_slot, per_block, ctx, 16, 8192) == (90_112, 5)
+    assert memory.checkpoint_slots(edge + per_slot - 1, 8, 24, per_slot, per_block, ctx, 16, 8192) == (0, 0)
+    assert memory.kv_blocks(edge + 3 * per_slot, 8, *args, prefill_budget=8192)[0] * 16 >= ctx
+    assert memory.checkpoint_slots(budget, 8, 4, per_slot, per_block, ctx, 16, 8192)[1] == 2
+    assert memory.checkpoint_slots(budget, 8, 0, per_slot, per_block, ctx, 16, 8192) == (0, 0)
+    assert memory.checkpoint_slots(budget, 8, 24, per_slot, per_block, 65_536, 16, 8192) == (57_344, 1)
+    assert memory.checkpoint_slots(budget, 8, 24, per_slot, per_block, 32_768, 16, 8192) == (0, 0)
+    for b in range(edge - 3 * per_block, edge + 3 * per_slot, per_block // 3):
+        full = memory.kv_blocks(b, 8, *args)[0] * 16 >= ctx
+        assert (memory.kv_blocks(b, 8, *args, prefill_budget=8192)[0] * 16 >= ctx) == full

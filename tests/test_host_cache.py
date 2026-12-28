@@ -345,8 +345,9 @@ def test_a_document_on_the_host_keeps_one_copy_and_its_checkpoints_serve_another
     that it reads holds its token."""
     from seventy.engine.scheduler import SNAPSHOT_MIN
 
-    s = Scheduler(num_blocks=420, block_size=BS, num_slots=1 + 12, max_model_len=8192, prefill_budget=256,
-                  max_running=1, cache_entries=12, host_blocks=1000, host_slots=24, checkpoint_tokens=1024)
+    s = Scheduler(num_blocks=420, block_size=BS, num_slots=1 + 12 + 6, max_model_len=8192, prefill_budget=256,
+                  max_running=1, cache_entries=12, host_blocks=1000, host_slots=24, checkpoint_tokens=1024,
+                  checkpoint_slots=6)
     cache = TokenCache()
     doc = list(range(10_000, 15_000))
     one = [1, 2] + doc + list(range(500, 530))

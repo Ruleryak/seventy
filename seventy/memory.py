@@ -340,8 +340,61 @@ CHECKPOINT_SHARE = 8
 
 
 CHECKPOINT_ENTRY_SHARE = 2
-"""The checkpoints of one prompt at the full context take at most 1 / CHECKPOINT_ENTRY_SHARE of the prefix-cache
-entries (checkpoint_tokens)."""
+"""The checkpoints of one prompt at the full context take at most 1 / CHECKPOINT_ENTRY_SHARE as many state slots as
+the prefix-cache entries (checkpoint_tokens, checkpoint_slots)."""
+
+SNAPSHOT_MIN = 512
+"""The fewest tokens that a snapshot of a prompt saves against another snapshot or entry of it (scheduler.SNAPSHOT_MIN:
+no branch snapshot nearer than this to the end of a common start, no two checkpoints of a prompt this near, no host
+copy of an entry that another GPU entry covers this near)."""
+
+
+def checkpoint_points(prompt_len: int, every: int, prefill_budget: int, exact: bool = False) -> list[int]:
+    """The positions where the prefill of a prompt of prompt_len tokens from token 0 (no cache match, no images, no
+    branch point) keeps checkpoints, as scheduler.Scheduler places them with checkpoint_tokens every (a multiple of
+    prefill_budget): the tail, the last multiple of prefill_budget that is more than SNAPSHOT_MIN tokens before the
+    prompt snapshot (prompt_len - 1), when it is at least every; then each multiple of every that is more than
+    SNAPSHOT_MIN tokens before the tail (without a tail: before the prompt snapshot). With exact (exact_reuse) the
+    grid point (the last multiple of prefill_budget before the prompt snapshot) is a branch entry, not a checkpoint,
+    and the multiples of every end more than SNAPSHOT_MIN tokens before it. A longer prompt has at least as many."""
+    if not every or prompt_len < SNAPSHOT_MIN:
+        return []
+
+    def grid(point: int) -> int | None:
+        g = point // prefill_budget * prefill_budget
+        return g if g > 0 and g >= SNAPSHOT_MIN else None
+
+    tail = None
+    if exact:
+        end = grid(prompt_len - 1)
+        if end is None or end == prompt_len - 1:
+            end = prompt_len - 1
+    else:
+        tail = grid(prompt_len - 2 - SNAPSHOT_MIN)
+        if tail is not None and tail < every:
+            tail = None
+        end = prompt_len - 1 if tail is None else tail
+    points = list(range(every, end - SNAPSHOT_MIN, every))
+    return points + ([tail] if tail is not None else [])
+
+
+def checkpoint_slots(budget: int, streams: int, entries: int, per_slot: int, per_block: int, max_model_len: int,
+                     block_size: int, prefill_budget: int, exact: bool = False) -> tuple[int, int]:
+    """(checkpoint_tokens, checkpoint slots) of one GPU whose KV budget is budget bytes with streams state slots and
+    entries prefix-cache entries: the checkpoints of long prompts have state slots of their own, as many as one prompt
+    of the full context keeps (checkpoint_points of max_model_len - 1 tokens, the longest prompt), at most entries /
+    CHECKPOINT_ENTRY_SHARE, and only from the memory that the KV cache of one request at max_model_len leaves:
+    so they never make the longest request wait, and a full prefix cache still gives a new long prompt its
+    checkpoints (in the room of the entries, a cache full of other entries left a new 1M-token document none). Qwen4-
+    35B-A3B NVFP4 with DFlash2 on 4 GPUs: 12 slots of 22.1 MB, 1.2 % of the KV cache. (0, 0) without entries."""
+    if not entries or per_slot <= 0:
+        return 0, 0
+    every = checkpoint_tokens(per_slot, per_block, block_size, prefill_budget, max_model_len, entries)
+    need = -(-max_model_len // block_size)
+    fit = (budget - (streams + entries + 1) * per_slot - need * per_block) // per_slot
+    want = len(checkpoint_points(max_model_len - 1, every, prefill_budget, exact))
+    count = max(0, min(entries // CHECKPOINT_ENTRY_SHARE, want, fit))
+    return (every, count) if count else (0, 0)
 
 
 def checkpoint_tokens(per_slot: int, per_block: int, block_size: int, prefill_budget: int, max_model_len: int = 0,
@@ -2876,16 +2929,22 @@ def entry_floor(budget: int, streams: int, per_slot: int, per_block: int, max_mo
 
 
 def kv_blocks(budget: int, streams: int, per_slot: int, per_block: int, max_model_len: int, block_size: int,
-              prefix_cache: bool, cache_entries: int = 0, host: bool = False) -> tuple[int, int]:
+              prefix_cache: bool, cache_entries: int = 0, host: bool = False, prefill_budget: int = 0,
+              exact: bool = False) -> tuple[int, int]:
     """(KV blocks, prefix-cache entries) of one GPU whose KV budget is budget bytes with streams state slots, as the
     engine (Engine.__init__) and the panel's plan (planner.kv_plan) size them: the entries of prefix_entries with
-    entry_floor and the small KV cache of SMALL_KV_TOKENS (or max_model_len) as kv_want, one scratch slot, and at
-    most the blocks that all slots at the full context take."""
+    entry_floor and the small KV cache of SMALL_KV_TOKENS (or max_model_len) as kv_want, one scratch slot, with
+    prefill_budget the checkpoint slots (checkpoint_slots; exact: exact_reuse), and at most the blocks that all slots
+    at the full context take. The checkpoint slots take only memory past one request at max_model_len, so they change
+    no count of auto_streams or capacity, which leave them out."""
     need = -(-max_model_len // block_size)
     floor = entry_floor(budget, streams, per_slot, per_block, max_model_len, block_size, prefix_cache)
     want = -(-min(SMALL_KV_TOKENS, max_model_len) // block_size) * per_block
     entries = prefix_entries(streams, prefix_cache, cache_entries, budget, per_slot, host, floor, want)
     total = streams + entries
+    if prefill_budget:
+        total += checkpoint_slots(budget, streams, entries, per_slot, per_block, max_model_len, block_size,
+                                  prefill_budget, exact)[1]
     blocks = (budget - (total + 1) * per_slot) // per_block
     return max(0, min(blocks, need * total)), entries
 

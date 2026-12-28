@@ -304,7 +304,31 @@ def test_plan_counts_the_state_slots_the_engine_allocates(model_path):
     per_slot = memory.state_bytes_per_slot(cfg, 4)
     for prefix_cache, slots in ((True, 8 + 24), (False, 8)):
         s = Settings(model=str(model_path), gpus=[0, 1, 2, 3], max_num_seqs=8, prefix_cache=prefix_cache)
-        assert planner.plan(s, fake_inventory())["state"] == (slots + 1) * per_slot
+        p = planner.plan(s, fake_inventory())
+        assert p["state"] == (slots + p["checkpoints"] + 1) * per_slot
+        assert p["checkpoints"] > 0 if prefix_cache else p["checkpoints"] == 0
+
+
+def test_the_plan_keeps_the_checkpoint_slots_of_the_engine(tmp_path):
+    """The plan counts the state slots of the checkpoints of long prompts as the engine sizes them
+    (memory.checkpoint_slots with the prefill budget and the mode): its KV tokens are those of memory.kv_blocks of the
+    engine, and its state holds the slots of the streams, the entries and the checkpoints. Without the prefix cache
+    there are none."""
+    (tmp_path / "config.json").write_text(json.dumps(hub_config(max_position_embeddings=1_048_576)))
+    cfg = load_config(tmp_path)
+    for repeatable in (False, True):
+        s = Settings(model=str(tmp_path), gpus=[0, 1, 2, 3], max_num_seqs=8, repeatable=repeatable,
+                     kv_cache_dtype="int8")
+        p, entries, per_slot, per_block, streams, checkpoints = planner.kv_plan(s, cfg, 4, 32 << 30, 8 << 30,
+                                                                                2 << 30, None, 0, False)
+        room = (32 << 30) - (8 << 30) - (2 << 30)
+        engine = memory.kv_blocks(room, 8, per_slot, per_block, 1_048_576, 16, True, 0, True, s.prefill_budget,
+                                  repeatable)
+        assert checkpoints == memory.checkpoint_slots(room, 8, entries, per_slot, per_block, 1_048_576, 16,
+                                                      s.prefill_budget, repeatable)[1] > 0
+        assert (p.blocks, entries) == engine and p.state == (8 + entries + checkpoints + 1) * per_slot
+    off = Settings(model=str(tmp_path), gpus=[0, 1, 2, 3], max_num_seqs=8, prefix_cache=False, kv_cache_dtype="int8")
+    assert planner.kv_plan(off, cfg, 4, 32 << 30, 8 << 30, 2 << 30, None, 0, False)[5] == 0
 
 
 @pytest.mark.model
