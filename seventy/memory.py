@@ -320,18 +320,26 @@ def prefix_entries(max_num_seqs: int, prefix_cache: bool, cache_entries: int = 0
     least kv_floor) for the KV cache: so fewer streams never leave a smaller KV cache than more streams. In both
     cases, the default is never more than what leaves kv_floor for the KV cache (0 when the states of the streams do
     not fit). Without room or per_slot: three per stream."""
+    n, fit = _entry_target(max_num_seqs, prefix_cache, cache_entries, room, per_slot, host, kv_floor, kv_want)
+    return n if fit is None else min(n, fit)
+
+
+def _entry_target(max_num_seqs: int, prefix_cache: bool, cache_entries: int, room: int, per_slot: int, host: bool,
+                  kv_floor: int, kv_want: int) -> tuple[int, int | None]:
+    """(the entries that prefix_entries aims at, the most that leave kv_floor for the KV cache; None: no such
+    limit) of prefix_entries' arguments."""
     if not prefix_cache:
-        return 0
+        return 0, None
     if cache_entries:
-        return cache_entries
+        return cache_entries, None
     n = 3 * max_num_seqs
     if room <= 0 or per_slot <= 0:
-        return n
+        return n, None
     fit = max(0, (room - kv_floor) // per_slot - max_num_seqs - 1)
     if host or n > (room - max(kv_floor, kv_want)) // per_slot - max_num_seqs - 1:
         least = min(max_num_seqs, max(1, int(room * ENTRY_FLOOR_SHARE) // per_slot)) if host else max_num_seqs
         n = max(least, min(n, int(room * ENTRY_SHARE) // per_slot))
-    return min(n, fit)
+    return n, fit
 
 
 CHECKPOINT_SHARE = 8
@@ -2943,6 +2951,49 @@ def entry_floor(budget: int, streams: int, per_slot: int, per_block: int, max_mo
     if budget - (streams + 1 + int(prefix_cache)) * per_slot >= need * per_block:
         return need * per_block
     return min(need, 64) * per_block
+
+
+def kv_pinned(budget: int, streams: int, per_slot: int, per_block: int, max_model_len: int, block_size: int,
+              prefix_cache: bool, cache_entries: int = 0, host: bool = False, prefill_budget: int = 0,
+              exact: bool = False) -> bool:
+    """Whether one GPU's KV budget (kv_blocks) lies where more memory gives the prefix cache more state slots instead
+    of the KV cache more tokens: the KV cache holds one request at max_model_len, and the entries (prefix_entries) or
+    the checkpoint slots (checkpoint_pinned) are fewer than they would be with more memory, because each takes only
+    memory past that request. A start with a little more memory than a plan's estimate then keeps one request at the
+    full context and less than one slot more, so a plan there promises that one request only (planner.kv_plan)."""
+    need = -(-max_model_len // block_size)
+    blocks, entries = kv_blocks(budget, streams, per_slot, per_block, max_model_len, block_size, prefix_cache,
+                                cache_entries, host, prefill_budget, exact)
+    if not prefix_cache or blocks < need:
+        return False
+    floor = entry_floor(budget, streams, per_slot, per_block, max_model_len, block_size, prefix_cache)
+    want = -(-min(SMALL_KV_TOKENS, max_model_len) // block_size) * per_block
+    n, fit = _entry_target(streams, prefix_cache, cache_entries, budget, per_slot, host, floor, want)
+    if fit is not None and fit < n:
+        return True
+    return bool(prefill_budget) and checkpoint_pinned(budget, streams, entries, per_slot, per_block, max_model_len,
+                                                      block_size, prefill_budget, exact)
+
+
+def checkpoint_pinned(budget: int, streams: int, entries: int, per_slot: int, per_block: int, max_model_len: int,
+                      block_size: int, prefill_budget: int, exact: bool = False) -> bool:
+    """Whether one GPU's KV budget lies where more memory gives the checkpoints more slots instead of the KV cache more
+    tokens (checkpoint_slots): it holds one request at max_model_len, and the memory past that request holds fewer
+    slots than the checkpoints would take with more memory (kv_pinned). Mistral 5 Nano MXFP4 on 2 GPUs (a quarter of
+    the experts in host memory) was planned at 1,049,968 KV tokens with 17 entries and no slot, and its start kept 24
+    entries, 7 slots and 1,049,840 tokens."""
+    if not entries or per_slot <= 0:
+        return False
+    need = -(-max_model_len // block_size)
+    free = budget - (streams + entries + 1) * per_slot
+    past = free - need * per_block
+    if past < 0:
+        return False
+    tail = checkpoint_tokens(per_slot, per_block, block_size, prefill_budget)
+    want = len(checkpoint_points(max_model_len - 1, tail, prefill_budget, exact, tail))
+    kv = min(free // per_block, need * (streams + entries)) * per_block
+    most = min(entries // CHECKPOINT_ENTRY_SHARE, want, max(1, int(CHECKPOINT_KV_SHARE * kv) // per_slot))
+    return past // per_slot < most
 
 
 def kv_blocks(budget: int, streams: int, per_slot: int, per_block: int, max_model_len: int, block_size: int,

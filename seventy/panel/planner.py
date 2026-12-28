@@ -403,8 +403,10 @@ def kv_plan(s: Settings, cfg, tp: int, gpu_bytes: int, used: int, reserve: int, 
     or DSpark drafter; rings, the context of an MTP drafter in a file of its own per state slot; mtp, the MTP drafter
     (its attention layer in the KV cache). Streams: s.max_num_seqs, or with None (no --max-num-seqs) the engine's
     automatic count (memory.auto_streams of the room left). The state slots are those of the streams, the prefix-cache
-    entries and the checkpoints of long prompts (memory.checkpoint_slots), as the engine keeps them. The rule of plan,
-    which the Models page's estimates share (models.fit_tokens)."""
+    entries and the checkpoints of long prompts (memory.checkpoint_slots), as the engine keeps them; where more memory
+    would give the entries or the checkpoints more slots (memory.kv_pinned), the KV cache of one request at the full
+    context, the least that the engine keeps there. The rule of plan, which the Models page's estimates share
+    (models.fit_tokens)."""
     max_len = s.max_model_len or cfg.text.max_context
     per_slot = memory.state_bytes_per_slot(cfg, tp, kv_dtype=s.kv_cache_dtype) + \
         (memory.drafter_bytes_per_slot(drafter, tp) if drafter else 0) + rings
@@ -420,6 +422,9 @@ def kv_plan(s: Settings, cfg, tp: int, gpu_bytes: int, used: int, reserve: int, 
                                           s.repeatable)[1]
     p = memory.plan(cfg, gpu_bytes, used, tp, streams + entries + checkpoints, 16, s.kv_cache_dtype,
                     s.gpu_memory_utilization, reserve, drafter, max_len, int(mtp), rings)
+    if memory.kv_pinned(room, streams, per_slot, per_block, max_len, 16, s.prefix_cache, s.cache_entries,
+                        s.host_cache_gib != 0, s.prefill_budget, s.repeatable):
+        p = dataclasses.replace(p, blocks=min(p.blocks, -(-max_len // 16)))
     return p, entries, per_slot, per_block, streams, checkpoints
 
 

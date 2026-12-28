@@ -43,7 +43,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 262592
+"tokens": 262144
 },
 {
 "drafter": "incoai/Qwen3.8-27B-DFlash2",
@@ -373,7 +373,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1052848
+"tokens": 1048576
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -2082,7 +2082,7 @@
 "offload": 0.4,
 "source": "catalog",
 "state": "ram",
-"tokens": 269008
+"tokens": 262144
 },
 {
 "drafter": "MTP",
