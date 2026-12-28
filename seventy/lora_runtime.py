@@ -177,18 +177,20 @@ class LoraRuntime:
         if bad:
             raise lora_io.AdapterRefused(f"{bad[0].module}: {bad[0].kind} terms do not run in this model yet")
         res = Resident(adapter.name, adapter.sha256)
-        reached = set()
+        reached, shared, counted = set(), {}, set()
         for site in self.layout.sites:
             if isinstance(site.linear, ExpertSite):
                 parts = expert_parts(site.linear, expert_terms, self.device)
                 reached.update(key for key in site.linear.row_map if key in expert_terms)
             else:
-                parts = linear_parts(site.linear, terms, self.prefix, self.device)
+                parts = linear_parts(site.linear, terms, self.prefix, self.device, shared)
                 reached.update(m[len(self.prefix):] for m, *_ in site.linear.row_map
                                if m[len(self.prefix):] in terms)
             if parts:
                 res.parts[site.index] = parts
-                res.nbytes += sum(p.a.numel() * 2 + p.b_rows.numel() * 2 for p in parts)
+                for p in parts:
+                    res.nbytes += p.b_rows.numel() * 2 + (p.a.numel() * 2 if id(p.a) not in counted else 0)
+                    counted.add(id(p.a))
         missing = sorted(str(key) for key in set(terms) | set(expert_terms) if key not in reached)
         if missing:
             raise lora_io.AdapterRefused(f"{missing[0]}: no projection of this model takes this adapter term")
@@ -278,13 +280,18 @@ class LoraRuntime:
                 self.write(op[1], op[2])
 
     def _to_host(self, name: str) -> None:
-        """Move an adapter's parts to pinned host memory and drop the slots that hold it."""
+        """Move an adapter's parts to pinned host memory and drop the slots that hold it (an A that parts share moves
+        once and stays shared)."""
         a = self.adapters[name]
         if not a.on_gpu:
             return
+        moved: dict[int, tuple] = {}
         for parts in a.parts.values():
             for p in parts:
-                p.a, p.b_rows = p.a.cpu().pin_memory(), p.b_rows.cpu().pin_memory()
+                if id(p.a) not in moved:
+                    moved[id(p.a)] = (p.a, p.a.cpu().pin_memory())
+                p.a = moved[id(p.a)][1]
+                p.b_rows = p.b_rows.cpu().pin_memory()
         a.on_gpu = False
         self._drop_slots(name)
 
@@ -293,9 +300,12 @@ class LoraRuntime:
         a = self.adapters[name]
         if a.on_gpu:
             return
+        moved: dict[int, tuple] = {}
         for parts in a.parts.values():
             for p in parts:
-                p.a = p.a.to(self.device, non_blocking=True)
+                if id(p.a) not in moved:
+                    moved[id(p.a)] = (p.a, p.a.to(self.device, non_blocking=True))
+                p.a = moved[id(p.a)][1]
                 p.b_rows = p.b_rows.to(self.device, non_blocking=True)
         a.on_gpu = True
 
@@ -485,6 +495,9 @@ def start(model, model_path: str, modules: list[tuple[str, str]], hidden: int, d
 
     raw = families.folder_config(Path(model_path)) or {}
     family = families.for_raw(raw)
+    problem = lora_io.runtime_problem(family)
+    if problem:
+        raise lora_io.AdapterRefused(problem)
     runtime = LoraRuntime(model, text_prefix(model), hidden, device)
     for name, path in modules:
         try:

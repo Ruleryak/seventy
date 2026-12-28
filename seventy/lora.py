@@ -36,7 +36,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
-import torch
 
 MAX_RANK = 256
 """The highest rank that seventy applies: the FP32 u tile of the kernels holds 256 values per row."""
@@ -53,6 +52,20 @@ head: the output head."""
 SAFE_INITS = ("gaussian", "eva", "orthogonal", "mica", "lora_ga")
 """String values of init_lora_weights that only set the start values of A and B (as vLLM accepts them). The others
 (PiSSA, OLoRA, CorDA, LoftQ) change the base weights."""
+
+
+RUNTIME_FAMILIES = ("qwen",)
+"""The model families whose engine applies every term of an adapter, as end-to-end checks against an FP32 reference
+show (Qwen3.8-27B and Qwen4-35B-A3B). The reader has the names of the other families too (Family.lora_names), but
+their models have projections outside the products that take the terms."""
+
+
+def runtime_problem(family) -> str | None:
+    """Why the engine does not apply LoRA adapters to the models of family (RUNTIME_FAMILIES; None: a model of no
+    family), else None."""
+    if family is not None and family.name in RUNTIME_FAMILIES:
+        return None
+    return f"LoRA adapters do not run with {family.display_name if family else 'these'} models yet."
 
 
 class AdapterRefused(ValueError):
@@ -280,6 +293,12 @@ class Plan:
         """Bytes of the adapter's A and B as FP16."""
         return sum(2 * (math.prod(i.pair.a_shape) + math.prod(i.pair.b_shape)) for i in self.items)
 
+    def gpu_bytes(self) -> int:
+        """Bytes of the adapter in GPU memory on one GPU (all of it): A in FP16, and B in FP16 with each rank rounded up
+        to a multiple of 4 (ops.kernels.lora_b_rows)."""
+        return sum(2 * (math.prod(i.pair.a_shape) + math.prod(i.pair.b_shape) // max(i.rank, 1) * (-(-i.rank // 4) * 4))
+                   for i in self.items)
+
     def max_rank(self) -> int:
         """The highest rank of the adapter's pairs."""
         return max((i.rank for i in self.items), default=0)
@@ -412,17 +431,23 @@ class Term:
     def delta(self) -> torch.Tensor:
         """The FP32 change of the base weight: scale * B @ A ([out, in]; experts [E, out, in]); for the embedding the
         change of the table [vocab, hidden]."""
+        import torch
+
         d = torch.matmul(self.b.double(), self.a.double()) * self.scale
         return (d.T if self.kind == "embedding" else d).float()
 
 
 def _fp32(x) -> torch.Tensor:
+    import torch
+
     return torch.as_tensor(np.ascontiguousarray(x) if isinstance(x, np.ndarray) else x).float()
 
 
 def _join_b(parts: list[torch.Tensor], same_a: bool, module: str, names: NameMap) -> torch.Tensor:
     """The B of a module that several pairs make up: with one shared A the B rows of the pairs; else each pair's B
     placed in its own columns (block-diagonal, its own rank), then the rows assembled."""
+    import torch
+
     if not same_a:
         width = sum(b.shape[-1] for b in parts)
         out, col = [], 0
@@ -450,6 +475,8 @@ def _drop_zero_ranks(a: torch.Tensor, b: torch.Tensor) -> tuple[torch.Tensor, to
 
 def load(plan: Plan, fetch, names: NameMap) -> list[Term]:
     """The Terms of a plan. fetch(key) gives a file tensor as FP32 in PyTorch shape."""
+    import torch
+
     groups: dict[tuple[str, str], list] = {}
     for item in plan.items:
         a, b = _fp32(fetch(item.pair.a)), _fp32(fetch(item.pair.b))
@@ -485,6 +512,8 @@ def _term(module: str, part: str, entries: list, names: NameMap) -> Term:
     """One Term from the pieces of a module: a single pair, per-expert PEFT modules (stacked, a missing expert as
     zeros), or pairs that a converter split or merged (joined in slot order, with their scales folded into B when they
     differ)."""
+    import torch
+
     first = entries[0][0]
     keys = tuple(k for e in entries for k in (e[4].a, e[4].b))
     if first.expert is not None:
@@ -571,26 +600,38 @@ def adapter_file(path: str | Path) -> tuple[str, Path]:
     raise AdapterRefused(f"{p} is not a LoRA adapter: no {CONFIG} with {WEIGHTS}, and not one GGUF file.")
 
 
-def read(path: str | Path, family, raw: dict, name: str | None = None) -> Adapter:
-    """Read the adapter at path for a model of family with the raw configuration raw (config.json, or the family's
-    folder_config): AdapterRefused with the reason when seventy cannot apply it in full."""
+def _opened(path: str | Path, family, raw: dict):
+    """(format, tensor file, Plan, the open GGUFFile or None, NameMap) of the adapter at path for a model of family."""
     names = family.lora_names(raw)
     if names is None:
         raise AdapterRefused(f"LoRA adapters do not run with {family.display_name} models yet.")
     fmt, file = adapter_file(path)
     if fmt == "peft":
+        config = json.loads((file.parent / CONFIG).read_text())
+        return fmt, file, plan_peft(config, safetensors_header(file), names), None, names
+    from .gguf import GGUFFile
+
+    g = GGUFFile(file, tokenizer=False)
+    tensors = {n: (t.shape, t.type) for n, t in g.tensors.items()}
+    return fmt, file, plan_gguf(g.metadata, tensors, names, family.gguf_architectures), g, names
+
+
+def plan(path: str | Path, family, raw: dict) -> Plan:
+    """The Plan of the adapter at path for a model of family with the raw configuration raw, from the file's header
+    only (no tensor data): AdapterRefused with the reason when seventy cannot apply it in full."""
+    return _opened(path, family, raw)[2]
+
+
+def read(path: str | Path, family, raw: dict, name: str | None = None) -> Adapter:
+    """Read the adapter at path for a model of family with the raw configuration raw (config.json, or the family's
+    folder_config): AdapterRefused with the reason when seventy cannot apply it in full."""
+    fmt, file, plan, g, names = _opened(path, family, raw)
+    if fmt == "peft":
         from safetensors import safe_open
 
-        config = json.loads((file.parent / CONFIG).read_text())
-        plan = plan_peft(config, safetensors_header(file), names)
         with safe_open(str(file), framework="pt") as f:
             terms = load(plan, lambda key: f.get_tensor(key).float(), names)
     else:
-        from .gguf import GGUFFile
-
-        g = GGUFFile(file, tokenizer=False)
-        tensors = {n: (t.shape, t.type) for n, t in g.tensors.items()}
-        plan = plan_gguf(g.metadata, tensors, names, family.gguf_architectures)
         shapes = {i.pair.a: i.pair.a_shape for i in plan.items} | {i.pair.b: i.pair.b_shape for i in plan.items}
         terms = load(plan, lambda key: g.tensors[key].dequantize().reshape(shapes[key]), names)
     label = name or (Path(path).stem if Path(path).is_file() else Path(path).name)
@@ -600,6 +641,8 @@ def read(path: str | Path, family, raw: dict, name: str | None = None) -> Adapte
 def merged_weight(weight: torch.Tensor, terms: list[Term], weights: list[float] | None = None) -> torch.Tensor:
     """The CPU reference of an adapted weight: FP32 W + sum of w_i * scale_i * B_i @ A_i ([out, in]; experts
     [E, out, in]; the embedding table [vocab, hidden])."""
+    import torch
+
     out = weight.float().clone()
     for i, t in enumerate(terms):
         out += t.delta() * (1.0 if weights is None else weights[i])
@@ -610,6 +653,8 @@ def reference_forward(x: torch.Tensor, weight: torch.Tensor, terms: list[Term],
                       weights: list[float] | None = None) -> torch.Tensor:
     """The CPU reference of an adapted linear layer in FP32: x W^T + sum of w_i * scale_i * (x A_i^T) B_i^T, the
     order of the kernels (shrink, then expand)."""
+    import torch
+
     x = x.float()
     y = x @ weight.float().T
     for i, t in enumerate(terms):

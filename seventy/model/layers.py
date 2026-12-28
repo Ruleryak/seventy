@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 
 from dataclasses import dataclass
@@ -108,7 +109,9 @@ class HadamardInput:
 
 
 class Linear:
-    """y = x W^T, where W stacks the row ranges of all sources (so fused projections are one product).
+    """y = x W^T, where W stacks the row ranges of all sources (so fused projections are one product). row_map: per
+    source range (module, first row, end row, offset in y); module_rows: the rows of each source module's whole weight
+    (the shape that a LoRA adapter's B must have).
 
     cols restricts W to an input column range (the shard of a row-parallel layer). NVFP4 weights stay packed;
     on the GPU, batches of up to SMALL_BATCH rows use the fused NVFP4 GEMM kernel, and larger batches (prefill)
@@ -138,9 +141,15 @@ class Linear:
         self.dtype = dtype
         self.cols = cols
         self.row_map: list[tuple[str, int, int, int]] = []
+        self.module_rows: dict[str, int] = {}
         off = 0
         for s in sources:
-            for r0, r1 in s.rows or ((0, ckpt.out_rows(s.module)),):
+            if not s.rows:
+                self.module_rows[s.module] = ckpt.out_rows(s.module)
+            else:
+                with contextlib.suppress(KeyError, AttributeError, ValueError):
+                    self.module_rows[s.module] = ckpt.out_rows(s.module)
+            for r0, r1 in s.rows or ((0, self.module_rows[s.module]),):
                 self.row_map.append((s.module, r0, r1, off))
                 off += r1 - r0
         self.parts: list[Nvfp4Weight] = []

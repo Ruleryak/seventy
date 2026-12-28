@@ -41,26 +41,42 @@ class LinearPart:
     scale: float
 
 
-def linear_parts(linear, terms: dict, prefix: str, device) -> list[LinearPart]:
+def linear_parts(linear, terms: dict, prefix: str, device, shared: dict | None = None) -> list[LinearPart]:
     """The parts of one adapter on a Linear (its row_map, its input column range cols, and tiled: the tile-major input
     columns of a GGUF Gated DeltaNet output projection, as the loop adapters read it). terms maps a module name without
     the text model's prefix (lora.Term.module) to its linear Term; prefix is the checkpoint's text prefix of the
-    row_map names. A source without a term has no part."""
+    row_map names. A source without a term has no part. AdapterRefused when a term's B rows are not the module's
+    (Linear.module_rows) or its A has fewer input columns than the Linear's range: an adapter for another model.
+    shared: the A tensors of the adapter's parts made so far, by (module, columns): Linears that take rows of one
+    module (a split of q_proj or in_proj_qkv) hold one A in GPU memory."""
+    from .lora import AdapterRefused
     from .model.loop import tiled_columns
 
     out = []
     cols, tiled = getattr(linear, "cols", None), getattr(linear, "tiled", None)
+    whole = getattr(linear, "module_rows", {})
     for module, r0, r1, off in linear.row_map:
         name = module[len(prefix):] if prefix and module.startswith(prefix) else module
         term = terms.get(name)
         if term is None:
             continue
-        a = term.a if cols is None else term.a[:, cols[0]:cols[1]]
-        if tiled:
-            a = a[:, tiled_columns(*tiled)]
+        rows = whole.get(module)
+        if (rows is not None and term.b.shape[0] != rows) or term.b.shape[0] < r1 or \
+                (cols is not None and term.a.shape[1] < cols[1]):
+            raise AdapterRefused(f"The adapter's {name} is {[term.b.shape[0], term.a.shape[1]]}, which does not fit "
+                                 f"the model's weight of {rows if rows is not None else r1} rows. The adapter is for "
+                                 "another model.")
+        key = (name, cols, tuple(tiled) if tiled else None)
+        a = None if shared is None else shared.get(key)
+        if a is None:
+            a = term.a if cols is None else term.a[:, cols[0]:cols[1]]
+            if tiled:
+                a = a[:, tiled_columns(*tiled)]
+            a = a.to(device=device, dtype=torch.float16).contiguous()
+            if shared is not None:
+                shared[key] = a
         b = term.b[r0:r1]
-        out.append(LinearPart(a.to(device=device, dtype=torch.float16).contiguous(),
-                              kernels.lora_b_rows(b.to(device=device, dtype=torch.float16)), term.rank, off, r1 - r0,
+        out.append(LinearPart(a, kernels.lora_b_rows(b.to(device=device, dtype=torch.float16)), term.rank, off, r1 - r0,
                               term.scale))
     return out
 

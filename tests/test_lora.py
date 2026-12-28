@@ -592,6 +592,36 @@ def test_linear_parts_follow_tensor_parallel_shards():
     assert torch.allclose(halves, whole, atol=1e-9)
 
 
+def test_linear_parts_refuse_an_adapter_for_another_model():
+    """B rows other than the module's whole weight (Linear.module_rows), also on a shard, or an A narrower than the
+    Linear's input columns refuse the adapter (no kernel reads past its tensors)."""
+    from seventy import lora_mix
+
+    t = lora.Term("layers.1.mlp.down_proj", "linear", "", rnd(4, 32), rnd(16, 4, seed=1), 2.0)
+    terms = {t.module: t}
+    fits = SimpleNamespace(row_map=[("layers.1.mlp.down_proj", 8, 16, 0)], module_rows={"layers.1.mlp.down_proj": 16})
+    assert lora_mix.linear_parts(fits, terms, "", "cpu")[0].n == 8
+    for lin in (SimpleNamespace(row_map=[("layers.1.mlp.down_proj", 0, 12, 0)],
+                                module_rows={"layers.1.mlp.down_proj": 24}),
+                SimpleNamespace(row_map=[("layers.1.mlp.down_proj", 16, 24, 0)]),
+                SimpleNamespace(row_map=[("layers.1.mlp.down_proj", 0, 16, 0)], cols=(32, 64))):
+        with pytest.raises(lora.AdapterRefused, match="for another model"):
+            lora_mix.linear_parts(lin, terms, "", "cpu")
+
+
+def test_linears_that_split_a_module_share_its_a():
+    """Two Linears that take rows of one module hold one A (the adapter's GPU bytes are the planner's), each with its
+    own B rows."""
+    from seventy import lora_mix
+
+    t = lora.Term("layers.1.self_attn.q_proj", "linear", "", rnd(4, 16), rnd(24, 4, seed=1), 1.0)
+    shared = {}
+    halves = [lora_mix.linear_parts(SimpleNamespace(row_map=[(t.module, r0, r1, 0)], module_rows={t.module: 24}),
+                                    {t.module: t}, "", "cpu", shared)[0] for r0, r1 in ((0, 12), (12, 24))]
+    assert halves[0].a is halves[1].a and len(shared) == 1
+    assert torch.equal(halves[1].b_rows[:, :4].float(), t.b[12:24].half().float())
+
+
 def test_prefix_cache_key_folds_the_adapter_stack():
     """Requests without adapters keep their keys; an adapter stack changes the first key token; the same stack gives
     the same key, another order or weight another key."""
