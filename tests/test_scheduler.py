@@ -945,3 +945,16 @@ def test_a_checkpoint_inside_an_image_moves_to_the_end_of_the_image():
     image_end = r.images.spans[1][0] + r.images.spans[1][1]
     points = sorted(len(e.tokens) for e in s.cache.entries if e.checkpoint)
     assert r.images.spans[1][0] < 512 < image_end == 1220 and points == [1220, 2048]
+
+
+def test_a_key_range_is_the_start_of_the_key():
+    """Request.key_range(n) (the key of a snapshot or entry, built without the whole key) equals key_tokens[:n] for a
+    plain prompt, a salted one, one with images (cache_key) and with output tokens, at every cut."""
+    plain = Request("p", list(range(100, 140)), SamplingParams(max_tokens=4))
+    salted = Request("s", list(range(100, 140)), SamplingParams(max_tokens=4, cache_salt="tenant"))
+    imaged = Request("i", list(range(100, 140)), SamplingParams(max_tokens=4, cache_salt="tenant"))
+    imaged.cache_key = [-7] * 10 + list(range(110, 140))
+    for r in (plain, salted, imaged):
+        r.output = [7, 8, 9]
+        for n in (0, 1, 5, 39, 40, 41, 43, 50):
+            assert r.key_range(n) == r.key_tokens[:n], (r.id, n)

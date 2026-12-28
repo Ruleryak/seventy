@@ -192,6 +192,19 @@ class Request:
             key = [salt_tag(salt, key[0]), *key[1:]]
         return key
 
+    def key_range(self, end: int) -> list[int]:
+        """key_tokens[:end] in one new list, without building the whole key (a snapshot of a 1M-token prompt built
+        the key and then cut it: two copies of up to 1M tokens per checkpoint)."""
+        if self.cache_key is None:
+            key = self.token_range(0, end)
+        else:
+            p = len(self.cache_key)
+            key = self.cache_key[:end] if end <= p else self.cache_key + self.output[: end - p]
+        salt = self.params.cache_salt
+        if salt and key:
+            key[0] = salt_tag(salt, key[0])
+        return key
+
     @property
     def rope_delta(self) -> int:
         """Rotary position minus token index for every token after the last image (0 without images)."""
@@ -1301,7 +1314,7 @@ class Scheduler:
             return False
         keep = -(-r.computed // self.block_size)
         self.blocks.give(r.blocks[keep:])
-        self.cache.add(r.key_tokens[: r.computed], r.blocks[:keep], r.slot, owner=r.id, prompt_len=len(r.prompt))
+        self.cache.add(r.key_range(r.computed), r.blocks[:keep], r.slot, owner=r.id, prompt_len=len(r.prompt))
         r.blocks, r.slot = [], None
         return True
 
@@ -1541,7 +1554,7 @@ class Scheduler:
             r.snapshot_done = True
         if self._ends_in_image(r):
             return
-        key = r.key_tokens[: r.computed]
+        key = r.key_range(r.computed)
         same = self.cache.find(key)
         if same is not None:
             self.cache.touch(same)
@@ -1624,7 +1637,7 @@ class Scheduler:
                 and not self._ends_in_image(r)):
             keep = -(-r.computed // self.block_size)
             self.blocks.give(r.blocks[keep:])
-            self.cache.add(r.key_tokens[: r.computed], r.blocks[:keep], r.slot, prompt_len=len(r.prompt))
+            self.cache.add(r.key_range(r.computed), r.blocks[:keep], r.slot, prompt_len=len(r.prompt))
             r.blocks, r.slot = [], None
         else:
             self._release(r)
