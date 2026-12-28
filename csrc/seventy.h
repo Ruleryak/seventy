@@ -924,13 +924,14 @@ SEVENTY_API int seventy_lora_shrink(const void *parts, int64_t parts_stride, con
  * y[dst[t], y_col + c] += w * sum_p scale_p sum_j u[dst[t], u_col_p + j] b_p[c, j] for the parts of each step entry
  * (csrc/lora.cu): tensor cores with u split into two FP16 halves per row (FP32-level accuracy), FP32 sums, one rounding
  * into FP16 y or one add into FP32 y (y_fp32 1); y row stride y_ld even; w is row_weight[dst row], or 1 when
- * row_weight is NULL. cols: the width of y that parts reach (items: units x column tiles of 128; every grid gives the
- * same bits).
+ * row_weight is NULL. cols: the width of y that parts reach (items: units x column tiles of 128); unit_rows: the rows
+ * of a unit, 8 (less shared memory: more blocks at once, for steps of few rows) or 32 (B read once per 32 rows). Every
+ * grid and both unit sizes give the same bits.
  */
 SEVENTY_API int seventy_lora_expand(const void *parts, int64_t parts_stride, const void *heads, int64_t heads_stride,
                                     const void *steps, int n_steps, const int *dst, const void *u, int64_t u_ld,
-                                    void *y, int64_t y_ld, int y_fp32, const float *row_weight, int cols, int blocks,
-                                    cudaStream_t stream);
+                                    void *y, int64_t y_ld, int y_fp32, const float *row_weight, int cols,
+                                    int unit_rows, int blocks, cudaStream_t stream);
 
 /*
  * u[dst[t], u_col + j] = a[j, tokens[src[t]]] for the parts of each step entry of an embedding adapter (a FP16 [rank,

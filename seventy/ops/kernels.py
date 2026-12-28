@@ -1811,10 +1811,12 @@ def lora_shrink(parts: torch.Tensor, part0: int, parts_stride: int, heads: torch
 
 def lora_expand(parts: torch.Tensor, part0: int, parts_stride: int, heads: torch.Tensor, head0: int,
                 heads_stride: int, steps: torch.Tensor, n_steps: int, dst: torch.Tensor, u: torch.Tensor,
-                y: torch.Tensor, blocks: int = 0, row_weight: torch.Tensor | None = None) -> None:
+                y: torch.Tensor, blocks: int = 0, row_weight: torch.Tensor | None = None, unit_rows: int = 32
+                ) -> None:
     """y[dst[t], y_col + c] += w * sum_p scale_p (u[dst[t], u_col_p ..] B_p^T) for the parts of each step entry
     (seventy_lora_expand; tables as lora_shrink), y FP16 or FP32 rows, w = row_weight[dst[t]] (FP32) or 1; blocks: the
-    grid (0: the blocks that fit on the GPU at once), and every grid gives the same bits."""
+    grid (0: the blocks that fit on the GPU at once); unit_rows: rows per unit, 8 (more blocks at once, for steps of
+    few rows) or 32 (B read once per 32 rows). Every grid and both unit sizes give the same bits."""
     _tables(parts, heads, steps, n_steps)
     _int32(dst, "dst")
     _u(u, "lora_expand")
@@ -1826,7 +1828,7 @@ def lora_expand(parts: torch.Tensor, part0: int, parts_stride: int, heads: torch
     check("lora_expand", lib().seventy_lora_expand(
         parts.data_ptr() + 40 * part0, parts_stride, heads.data_ptr() + 8 * head0, heads_stride, steps.data_ptr(),
         n_steps, dst.data_ptr(), u.data_ptr(), u.stride(0), y.data_ptr(), y.stride(0), int(y.dtype == torch.float32),
-        None if row_weight is None else row_weight.data_ptr(), y.shape[1], blocks, _stream(u)))
+        None if row_weight is None else row_weight.data_ptr(), y.shape[1], unit_rows, blocks, _stream(u)))
 
 
 def lora_gather(parts: torch.Tensor, part0: int, parts_stride: int, heads: torch.Tensor, head0: int,

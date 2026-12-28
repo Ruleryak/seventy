@@ -119,8 +119,8 @@ def test_shrink_many_rows_one_block_per_unit():
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
 def test_expand_stacks_and_fused_columns(dtype):
     """Mix 3: a stack of 3 parts over one 96-column output; mix 7: two sources (columns 0-63 and 64-95), 4 parts. Each
-    part's scale applies to its own sum; the parts add in table order. Grids of 1, 5 and the occupancy grid (0) give the
-    same bits, and so does a row alone. Rows of u near 1e20 and 1e-20 and a zero row check the power-of-two row scale
+    part's scale applies to its own sum; the parts add in table order. Grids of 1, 5 and the occupancy grid (0), and
+    units of 8 or 32 rows, give the same bits, and so does a row alone. Rows of u near 1e20 and 1e-20 and a zero row check the power-of-two row scale
     of the FP16 split (FP32 y: each row to 1e-5 of its own size; FP32 y also takes row weights)."""
     rows, width = 40, 96
     u = torch.randn(rows, U_LD, generator=gen(2), device=DEV)
@@ -138,10 +138,10 @@ def test_expand_stacks_and_fused_columns(dtype):
     y0 = torch.randn(rows, width, generator=gen(3), device=DEV).to(dtype)
     weight = torch.rand(rows, generator=gen(4), device=DEV) if dtype == torch.float32 else None
 
-    def run(blocks, index=row_index):
+    def run(blocks, index=row_index, unit_rows=32):
         y = y0.clone()
         e, r, n = step(index)
-        kernels.lora_expand(*tabs[:1], 0, 8, tabs[1], 0, 1, e, n, r, u, y, blocks, weight)
+        kernels.lora_expand(*tabs[:1], 0, 8, tabs[1], 0, 1, e, n, r, u, y, blocks, weight, unit_rows)
         torch.cuda.synchronize()
         return y
 
@@ -162,7 +162,7 @@ def test_expand_stacks_and_fused_columns(dtype):
         keep = torch.ones(rows, dtype=torch.bool, device=DEV)
         keep[3] = False
         assert torch.allclose(y[keep].double(), ref[keep], rtol=tol, atol=tol * ref[keep].abs().max().item())
-    assert torch.equal(run(1), y) and torch.equal(run(0), y)
+    assert torch.equal(run(1), y) and torch.equal(run(0), y) and torch.equal(run(0, unit_rows=8), y)
     alone = [-1] * rows
     alone[9] = row_index[9]
     assert torch.equal(run(2, alone)[9], y[9])

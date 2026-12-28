@@ -24,6 +24,9 @@ from .ops import kernels
 SLOTS = 64
 """Mix slots of a rank: at most this many different mixes run at once."""
 
+SMALL_STEP = 16
+"""Graph steps of up to this many rows take expand units of 8 rows (a mix's B is read at most twice)."""
+
 
 @dataclass
 class Resident:
@@ -41,8 +44,9 @@ class Resident:
 @dataclass
 class StepTables:
     """The LoRA inputs of one step: the step table (int32 [entries, 4]), its row list (int32), the entry count of
-    the launches, whether every entry has at most kernels.LORA_TILE_ROWS rows (split shrink), u for its rows, and the
-    rows of the step (a hooked Linear must take them all)."""
+    the launches, whether every entry has at most kernels.LORA_TILE_ROWS rows (split shrink), u for its rows, the
+    rows of the step (a hooked Linear must take them all) and the expand's rows per unit (8 for steps of up to
+    SMALL_STEP rows: more blocks at once; else 32: B read once per 32 rows)."""
 
     entries: torch.Tensor
     rows: torch.Tensor
@@ -50,6 +54,7 @@ class StepTables:
     split: bool
     u: torch.Tensor
     total: int
+    unit_rows: int = 32
 
 
 class LoraRuntime:
@@ -79,7 +84,6 @@ class LoraRuntime:
         self.u = torch.zeros(rows, LORA_U_COLS, dtype=torch.float32, device=self.device)
         self.ws = torch.zeros(self.chunks, rows, LORA_U_COLS, dtype=torch.float32, device=self.device)
         self.tickets = kernels.lora_tickets(self.device)
-        self.side = torch.cuda.Stream(self.device)
         self.step: StepTables | None = None
 
     def nbytes(self) -> int:
@@ -256,7 +260,7 @@ class LoraRuntime:
         device views (packed inputs); the split shrink with the shared u and workspace."""
         total = n if total is None else total
         self.reserve_rows(total)
-        return StepTables(entries, rows, n, True, self.u, total)
+        return StepTables(entries, rows, n, True, self.u, total, 8 if total <= SMALL_STEP else 32)
 
     def reserve_rows(self, rows: int) -> None:
         """Hold u and the workspace for steps of up to rows rows (before any capture: graphs keep the addresses)."""
@@ -265,9 +269,8 @@ class LoraRuntime:
             self.ws = torch.zeros(self.chunks, rows, LORA_U_COLS, dtype=torch.float32, device=self.device)
 
     def begin(self, linear, x: torch.Tensor):
-        """Start the LoRA terms of linear for the step: the shrink runs on a side stream while the caller computes
-        the base product (the expand in finish waits for both). Returns what finish takes, or None when linear takes
-        no LoRA term."""
+        """Start the LoRA terms of linear for the step: the shrink, before the base product (the expand in finish
+        adds to it). Returns what finish takes, or None when linear takes no LoRA term."""
         site = self.layout.by_id.get(id(linear))
         st = self.step
         if site is None or st is None or not x.is_cuda:
@@ -277,13 +280,9 @@ class LoraRuntime:
                                f"{st.total}")
         if x.stride(-1) != 1 or x.stride(0) % 4:
             x = x.contiguous()
-        n_sites = len(self.layout.sites)
-        cur = torch.cuda.current_stream(self.device)
-        self.side.wait_stream(cur)
-        with torch.cuda.stream(self.side):
-            kernels.lora_shrink(self.parts, site.offset, self.layout.stride, self.heads, site.index, n_sites,
-                                st.entries, st.n, st.rows, st.rows, x, st.u, 0, self.ws if st.split else None,
-                                self.tickets if st.split else None)
+        kernels.lora_shrink(self.parts, site.offset, self.layout.stride, self.heads, site.index,
+                            len(self.layout.sites), st.entries, st.n, st.rows, st.rows, x, st.u, 0,
+                            self.ws if st.split else None, self.tickets if st.split else None)
         return site
 
     def finish(self, site, y: torch.Tensor) -> None:
@@ -291,9 +290,8 @@ class LoraRuntime:
         st = self.step
         if y.shape[0] != st.total:
             raise RuntimeError(f"a LoRA projection gave {y.shape[0]} rows of a step of {st.total}")
-        torch.cuda.current_stream(self.device).wait_stream(self.side)
         kernels.lora_expand(self.parts, site.offset, self.layout.stride, self.heads, site.index,
-                            len(self.layout.sites), st.entries, st.n, st.rows, st.u, y)
+                            len(self.layout.sites), st.entries, st.n, st.rows, st.u, y, unit_rows=st.unit_rows)
 
     def apply(self, linear, x: torch.Tensor, y: torch.Tensor) -> None:
         """Add the step's LoRA terms of linear to y (begin and finish in one call, after the base product)."""

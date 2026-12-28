@@ -34,6 +34,7 @@ constexpr int kMaxRank = 256;
 constexpr int kExpandWarps = 4;
 constexpr int kExpandCols = 32 * kExpandWarps;
 constexpr int kExpandRows = 32;
+constexpr int kPrefetch = 8;
 
 __device__ __forceinline__ uint2 load4(const half *p, bool live) {
   return live ? *reinterpret_cast<const uint2 *>(p) : make_uint2(0u, 0u);
@@ -274,27 +275,28 @@ __device__ __forceinline__ void add_out(float2 *y, float a, float b, float w) {
 }
 
 /*
- * A block takes items (unit (entry, group of kExpandRows rows), tile of kExpandCols columns), the column tile fastest;
- * warp w takes the 32 columns 32 w .. of the tile, its quad-pair q the 8 columns 8 q .., for the tiles of 8 rows that
- * hold rows. For each part of the entry that
- * holds columns of the block (in part order) the block scales each row's u by a power of two s (its largest |u| of the
- * part to [2^14, 2^15)), splits u s into two FP16 halves hi + lo (lo = u s - hi) in shared memory, and each warp adds
- * hi b and lo b for every 4 ranks with mma.m8n8k4 (FP32 accumulators; b FP16 [n, ranks padded to 4]); then it adds
- * scale times the sum / s to the row's total. The total goes into y once. Every value depends only on its own row: the
- * grid does not change the bits.
+ * A block takes items (unit (entry, group of ROWS rows: 8 or kExpandRows), tile of kExpandCols columns), the column
+ * tile fastest; warp w takes the 32 columns 32 w .. of the tile, its quad-pair q the 8 columns 8 q .., for the tiles of
+ * 8 rows that hold rows. The first kPrefetch groups of 4 ranks of B load before u is staged. For each part of the
+ * entry that holds columns of the block (in part order) the block scales each row's u by a power of two s (its largest
+ * |u| of the part to [2^14, 2^15)), splits u s into two FP16 halves hi + lo (lo = u s - hi) in shared memory, and each
+ * warp adds hi b and lo b for every 4 ranks with mma.m8n8k4 (FP32 accumulators; b FP16 [n, ranks padded to 4]); then
+ * it adds scale times the sum / s to the row's total. The total goes into y once. Every value depends only on its own
+ * row: neither the grid nor ROWS changes the bits.
  */
+template <int ROWS>
 __global__ void __launch_bounds__(kExpandWarps * 32)
     lora_expand_kernel(const SeventyLoraPart *parts, int64_t parts_stride, const int2 *heads, int64_t heads_stride,
                        const int4 *steps, int n_steps, const int *dst, const float *u, int64_t u_ld, void *y,
                        int64_t y_ld, int y_fp32, const float *row_weight, int cols) {
-  constexpr int kTiles = kExpandRows / 8;
-  __shared__ __align__(16) half uhi[kExpandRows * kMaxRank];
-  __shared__ __align__(16) half ulo[kExpandRows * kMaxRank];
-  __shared__ float rscale[kExpandRows], rinv[kExpandRows];
-  __shared__ int rows_s[kExpandRows];
+  constexpr int kTiles = ROWS / 8;
+  __shared__ __align__(16) half uhi[ROWS * kMaxRank];
+  __shared__ __align__(16) half ulo[ROWS * kMaxRank];
+  __shared__ float rscale[ROWS], rinv[ROWS];
+  __shared__ int rows_s[ROWS];
   __shared__ Work w;
   load_work(w, steps, n_steps, heads, heads_stride,
-            [](int rows, int2) { return (rows + kExpandRows - 1) / kExpandRows; });
+            [](int rows, int2) { return (rows + ROWS - 1) / ROWS; });
   const int ctiles = (cols + kExpandCols - 1) / kExpandCols;
   const int total = w.start[kMaxSteps] * ctiles;
   const int tid = static_cast<int>(threadIdx.x);
@@ -308,12 +310,12 @@ __global__ void __launch_bounds__(kExpandWarps * 32)
     const int col0 = wcol0 + 8 * quad;
     const int bcol = col0 + idx;
     const int s = entry_of(w, unit);
-    const int pos0 = w.first[s] + (unit - w.start[s]) * kExpandRows;
-    const int count = min(kExpandRows, w.first[s] + w.rows[s] - pos0);
+    const int pos0 = w.first[s] + (unit - w.start[s]) * ROWS;
+    const int count = min(ROWS, w.first[s] + w.rows[s] - pos0);
     const int live = (count + 7) / 8;
     const SeventyLoraPart *pp = parts + static_cast<int64_t>(w.index[s]) * parts_stride;
     __syncthreads();
-    if (tid < kExpandRows) rows_s[tid] = tid < count ? dst[pos0 + tid] : -1;
+    if (tid < ROWS) rows_s[tid] = tid < count ? dst[pos0 + tid] : -1;
     float total_v[kTiles][8];
 #pragma unroll
     for (int t = 0; t < kTiles; ++t)
@@ -327,6 +329,14 @@ __global__ void __launch_bounds__(kExpandWarps * 32)
           pt.b == nullptr)
         continue;
       const int ld = (rank + 3) & ~3;
+      const half *b = static_cast<const half *>(pt.b);
+      const int bc = bcol - pt.y_col;
+      const bool b_live = bc >= 0 && bc < pt.n;
+      uint2 bpre[kPrefetch];
+#pragma unroll
+      for (int q = 0; q < kPrefetch; ++q)
+        bpre[q] = b_live && 4 * q < ld ? *reinterpret_cast<const uint2 *>(b + static_cast<int64_t>(bc) * ld + 4 * q)
+                                       : make_uint2(0u, 0u);
       __syncthreads();
       for (int r = warp; r < count; r += kExpandWarps) {
         const float *ur = u + static_cast<int64_t>(rows_s[r]) * u_ld + pt.u_col;
@@ -351,15 +361,25 @@ __global__ void __launch_bounds__(kExpandWarps * 32)
       }
       __syncthreads();
       if (wcol0 >= pt.y_col + pt.n || wcol0 + 32 <= pt.y_col) continue;
-      const half *b = static_cast<const half *>(pt.b);
-      const int bc = bcol - pt.y_col;
-      const bool b_live = bc >= 0 && bc < pt.n;
       float acc[kTiles][8];
 #pragma unroll
       for (int t = 0; t < kTiles; ++t)
 #pragma unroll
         for (int j = 0; j < 8; ++j) acc[t][j] = 0.0f;
-      for (int j0 = 0; j0 < ld; j0 += 4) {
+#pragma unroll
+      for (int q = 0; q < kPrefetch; ++q) {
+        if (4 * q >= ld) break;
+#pragma unroll
+        for (int t = 0; t < kTiles; ++t) {
+          if (t >= live) break;
+          const int at = (8 * t + idx) * ld + 4 * q;
+          const uint2 hv = *reinterpret_cast<const uint2 *>(uhi + at);
+          const uint2 lv = *reinterpret_cast<const uint2 *>(ulo + at);
+          mma_m8n8k4(acc[t], hv.x, hv.y, bpre[q].x, bpre[q].y);
+          mma_m8n8k4(acc[t], lv.x, lv.y, bpre[q].x, bpre[q].y);
+        }
+      }
+      for (int j0 = 4 * kPrefetch; j0 < ld; j0 += 4) {
         const uint2 bv = b_live ? *reinterpret_cast<const uint2 *>(b + static_cast<int64_t>(bc) * ld + j0)
                                 : make_uint2(0u, 0u);
 #pragma unroll
@@ -450,18 +470,28 @@ SEVENTY_API int seventy_lora_shrink(const void *parts, int64_t parts_stride, con
 
 SEVENTY_API int seventy_lora_expand(const void *parts, int64_t parts_stride, const void *heads, int64_t heads_stride,
                                     const void *steps, int n_steps, const int *dst, const void *u, int64_t u_ld,
-                                    void *y, int64_t y_ld, int y_fp32, const float *row_weight, int cols, int blocks,
-                                    cudaStream_t stream) {
+                                    void *y, int64_t y_ld, int y_fp32, const float *row_weight, int cols,
+                                    int unit_rows, int blocks, cudaStream_t stream) {
   using namespace seventy;
   if (parts == nullptr || heads == nullptr || steps == nullptr || dst == nullptr || u == nullptr || y == nullptr ||
       n_steps < 0 || n_steps > kMaxSteps || u_ld < 1 || y_ld < 2 || (y_ld & 1) || cols < 0 || blocks < 0 ||
-      blocks > 65535)
+      blocks > 65535 || (unit_rows != 8 && unit_rows != kExpandRows))
     return SEVENTY_ERR_INVALID_ARGUMENT;
   if (n_steps == 0 || cols == 0) return SEVENTY_OK;
-  lora_expand_kernel<<<lora_grid(lora_expand_kernel, kExpandWarps * 32, blocks), kExpandWarps * 32, 0, stream>>>(
-      static_cast<const SeventyLoraPart *>(parts), parts_stride, static_cast<const int2 *>(heads), heads_stride,
-      static_cast<const int4 *>(steps), n_steps, dst, static_cast<const float *>(u), u_ld, y, y_ld, y_fp32,
-      row_weight, cols);
+  const auto *pt = static_cast<const SeventyLoraPart *>(parts);
+  const auto *hd = static_cast<const int2 *>(heads);
+  const auto *st = static_cast<const int4 *>(steps);
+  const auto *uf = static_cast<const float *>(u);
+  if (unit_rows == 8) {
+    lora_expand_kernel<8><<<lora_grid(lora_expand_kernel<8>, kExpandWarps * 32, blocks), kExpandWarps * 32, 0,
+                            stream>>>(pt, parts_stride, hd, heads_stride, st, n_steps, dst, uf, u_ld, y, y_ld, y_fp32,
+                                      row_weight, cols);
+  } else {
+    lora_expand_kernel<kExpandRows><<<lora_grid(lora_expand_kernel<kExpandRows>, kExpandWarps * 32, blocks),
+                                      kExpandWarps * 32, 0, stream>>>(pt, parts_stride, hd, heads_stride, st, n_steps,
+                                                                      dst, uf, u_ld, y, y_ld, y_fp32, row_weight,
+                                                                      cols);
+  }
   return launch_status();
 }
 
