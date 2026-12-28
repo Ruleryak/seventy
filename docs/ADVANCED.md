@@ -102,6 +102,9 @@ Tested on four Tesla V100-PCIE-16GB GPUs (no NVLink):
 
 - The KV cache holds the context of all running requests. The engine prints its size at start (`cache N KV tokens
   on each GPU`); a prompt larger than it gets an error.
+- The prefix cache keeps the state of a long prompt at fixed points (`cache 24 saved prompt states and 12 checkpoints
+  of long prompts (one every 90,112 tokens)`): another question after a long document that it holds computes only
+  the end of the document again. The checkpoints use only memory past one request at the full context.
 - For a MoE model, the engine prints `seventy: expert placement:`: per group of layers `gpu`, `host` or `cpu`, the
   layers, the expert formats (`Q4_K+Q5_0`), and the first GPU's experts in host memory (`80/128`) and slots
   (`slots 16`).
