@@ -2987,13 +2987,13 @@ def plan(cfg: ModelConfig, gpu_bytes: int, used: int, tp: int, slots: int, block
     """The KV blocks left on the tightest rank, as the engine computes them. gpu_bytes: the memory CUDA reports;
     used: what is in use after loading (weights, drafter, other); slots: state slots including prefix-cache
     entries (the scratch slot is added here); reserve: the activation reserve that the engine measures (None:
-    activation_estimate with the default settings); extra_layers: attention layers in the KV cache besides the
-    model's (1 for the MTP drafter); extra_slot_bytes: more bytes per state slot (the context of an MTP drafter in a
-    file of its own, families.Family.mtp_ring_bytes)."""
+    activation_estimate with the default settings); extra_layers: attention layers in the KV cache and the state
+    slots besides the model's (1 for the MTP drafter); extra_slot_bytes: more bytes per state slot (the context of
+    an MTP drafter in a file of its own, families.Family.mtp_ring_bytes)."""
     if reserve is None:
         reserve = activation_estimate(cfg, tp, dflash2=drafter is not None,
                                       drafter=drafter.method if drafter is not None else None)
-    per_slot = (state_bytes_per_slot(cfg, tp, kv_dtype=kv_dtype)
+    per_slot = (state_bytes_per_slot(cfg, tp, extra_layers, kv_dtype=kv_dtype)
                 + (drafter_bytes_per_slot(drafter, tp) if drafter else 0))
     per_slot += extra_slot_bytes
     state = (slots + 1) * per_slot

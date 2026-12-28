@@ -116,11 +116,11 @@
 {
 "drafter": "MTP",
 "gpus": 2,
-"host": 95786386566,
+"host": 95786550406,
 "host_parts": {
 "buffers": 515512320,
 "experts": 65294083584,
-"prefix_cache": 1176652422,
+"prefix_cache": 1176816262,
 "tables": 28800138240
 },
 "max_len": 262144,
@@ -128,16 +128,16 @@
 "offload": 0.9,
 "source": "catalog",
 "state": "ram",
-"tokens": 85440
+"tokens": 85424
 },
 {
 "drafter": "MTP",
 "gpus": 3,
-"host": 88197679359,
+"host": 88197925119,
 "host_parts": {
 "buffers": 515512320,
 "experts": 57556219446,
-"prefix_cache": 1325809353,
+"prefix_cache": 1326055113,
 "tables": 28800138240
 },
 "max_len": 262144,
@@ -145,16 +145,16 @@
 "offload": 0.75,
 "source": "catalog",
 "state": "ram",
-"tokens": 65632
+"tokens": 65616
 },
 {
 "drafter": "MTP",
 "gpus": 4,
-"host": 79870373388,
+"host": 79870701068,
 "host_parts": {
 "buffers": 515512320,
 "experts": 49368697344,
-"prefix_cache": 1186025484,
+"prefix_cache": 1186353164,
 "tables": 28800138240
 },
 "max_len": 262144,
@@ -162,7 +162,7 @@
 "offload": 0.6,
 "source": "catalog",
 "state": "ram",
-"tokens": 160928
+"tokens": 160896
 },
 {
 "drafter": "MTP",
@@ -209,11 +209,11 @@
 {
 "drafter": "MTP",
 "gpus": 1,
-"host": 55873267651,
+"host": 55873349571,
 "host_parts": {
 "buffers": 853227520,
 "experts": 25047936000,
-"prefix_cache": 1171965891,
+"prefix_cache": 1172047811,
 "tables": 28800138240
 },
 "max_len": 262144,
@@ -226,11 +226,11 @@
 {
 "drafter": "MTP",
 "gpus": 2,
-"host": 46546370182,
+"host": 46546534022,
 "host_parts": {
 "buffers": 853227520,
 "experts": 15716352000,
-"prefix_cache": 1176652422,
+"prefix_cache": 1176816262,
 "tables": 28800138240
 },
 "max_len": 262144,
@@ -238,16 +238,16 @@
 "offload": 0.5,
 "source": "catalog",
 "state": "ram",
-"tokens": 84784
+"tokens": 84768
 },
 {
 "drafter": "MTP",
 "gpus": 3,
-"host": 39558454322,
+"host": 39558700082,
 "host_parts": {
 "buffers": 853227520,
 "experts": 8579279209,
-"prefix_cache": 1325809353,
+"prefix_cache": 1326055113,
 "tables": 28800138240
 },
 "max_len": 262144,
@@ -255,23 +255,23 @@
 "offload": 0.15,
 "source": "catalog",
 "state": "ram",
-"tokens": 85136
+"tokens": 85120
 },
 {
 "drafter": "MTP",
 "gpus": 4,
-"host": 30839391244,
+"host": 30839718924,
 "host_parts": {
 "buffers": 853227520,
 "experts": 0,
-"prefix_cache": 1186025484,
+"prefix_cache": 1186353164,
 "tables": 28800138240
 },
 "max_len": 262144,
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 545792
+"tokens": 545760
 },
 {
 "drafter": "MTP",
@@ -1726,11 +1726,11 @@
 {
 "drafter": "MTP",
 "gpus": 1,
-"host": 29697776579,
+"host": 29697858499,
 "host_parts": {
 "buffers": 801576960,
 "experts": 16715612160,
-"prefix_cache": 660329411,
+"prefix_cache": 660411331,
 "tables": 11520258048
 },
 "max_len": 1048576,
@@ -1738,16 +1738,16 @@
 "offload": 0.7,
 "source": "catalog",
 "state": "ram",
-"tokens": 76160
+"tokens": 76144
 },
 {
 "drafter": "MTP",
 "gpus": 2,
-"host": 17957770374,
+"host": 17957934214,
 "host_parts": {
 "buffers": 801576960,
 "experts": 4971823104,
-"prefix_cache": 664112262,
+"prefix_cache": 664276102,
 "tables": 11520258048
 },
 "max_len": 1048576,
@@ -1755,16 +1755,16 @@
 "offload": 0.1,
 "source": "catalog",
 "state": "ram",
-"tokens": 74032
+"tokens": 74016
 },
 {
 "drafter": "MTP",
 "gpus": 3,
-"host": 13070342601,
+"host": 13070588361,
 "host_parts": {
 "buffers": 801576960,
 "experts": 0,
-"prefix_cache": 748507593,
+"prefix_cache": 748753353,
 "tables": 11520258048
 },
 "max_len": 1048576,
@@ -1772,23 +1772,23 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "tight",
-"tokens": 490784
+"tokens": 490752
 },
 {
 "drafter": "MTP",
 "gpus": 4,
-"host": 12993512972,
+"host": 12993840652,
 "host_parts": {
 "buffers": 801576960,
 "experts": 0,
-"prefix_cache": 671677964,
+"prefix_cache": 672005644,
 "tables": 11520258048
 },
 "max_len": 1048576,
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1514576
+"tokens": 1514512
 },
 {
 "drafter": "MTP",
@@ -2053,11 +2053,11 @@
 {
 "drafter": "MTP",
 "gpus": 1,
-"host": 87022737603,
+"host": 87022819523,
 "host_parts": {
 "buffers": 515512320,
 "experts": 56535121152,
-"prefix_cache": 1171965891,
+"prefix_cache": 1172047811,
 "tables": 28800138240
 },
 "max_len": 262144,
@@ -2065,16 +2065,16 @@
 "offload": 0.8,
 "source": "catalog",
 "state": "ram",
-"tokens": 98224
+"tokens": 98208
 },
 {
 "drafter": "MTP",
 "gpus": 2,
-"host": 61812229254,
+"host": 61812393094,
 "host_parts": {
 "buffers": 515512320,
 "experts": 31319926272,
-"prefix_cache": 1176652422,
+"prefix_cache": 1176816262,
 "tables": 28800138240
 },
 "max_len": 262144,
@@ -2087,11 +2087,11 @@
 {
 "drafter": "MTP",
 "gpus": 3,
-"host": 30641459913,
+"host": 30641705673,
 "host_parts": {
 "buffers": 515512320,
 "experts": 0,
-"prefix_cache": 1325809353,
+"prefix_cache": 1326055113,
 "tables": 28800138240
 },
 "max_len": 262144,
@@ -2099,23 +2099,23 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "tight",
-"tokens": 167024
+"tokens": 167008
 },
 {
 "drafter": "MTP",
 "gpus": 4,
-"host": 30501676044,
+"host": 30502003724,
 "host_parts": {
 "buffers": 515512320,
 "experts": 0,
-"prefix_cache": 1186025484,
+"prefix_cache": 1186353164,
 "tables": 28800138240
 },
 "max_len": 262144,
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1751392
+"tokens": 1751328
 },
 {
 "drafter": "MTP",
@@ -2162,11 +2162,11 @@
 {
 "drafter": "MTP",
 "gpus": 1,
-"host": 38683507651,
+"host": 38683589571,
 "host_parts": {
 "buffers": 853227520,
 "experts": 7858176000,
-"prefix_cache": 1171965891,
+"prefix_cache": 1172047811,
 "tables": 28800138240
 },
 "max_len": 262144,
@@ -2179,50 +2179,50 @@
 {
 "drafter": "MTP",
 "gpus": 2,
-"host": 30830018182,
+"host": 30830182022,
 "host_parts": {
 "buffers": 853227520,
 "experts": 0,
-"prefix_cache": 1176652422,
+"prefix_cache": 1176816262,
 "tables": 28800138240
 },
 "max_len": 262144,
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1321648
+"tokens": 1321616
 },
 {
 "drafter": "MTP",
 "gpus": 3,
-"host": 30979175113,
+"host": 30979420873,
 "host_parts": {
 "buffers": 853227520,
 "experts": 0,
-"prefix_cache": 1325809353,
+"prefix_cache": 1326055113,
 "tables": 28800138240
 },
 "max_len": 262144,
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1962112
+"tokens": 1962080
 },
 {
 "drafter": "MTP",
 "gpus": 4,
-"host": 30839391244,
+"host": 30839718924,
 "host_parts": {
 "buffers": 853227520,
 "experts": 0,
-"prefix_cache": 1186025484,
+"prefix_cache": 1186353164,
 "tables": 28800138240
 },
 "max_len": 262144,
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 4358480
+"tokens": 4358416
 },
 {
 "drafter": "MTP",
@@ -3683,11 +3683,11 @@
 {
 "drafter": "MTP",
 "gpus": 1,
-"host": 12982164419,
+"host": 12982246339,
 "host_parts": {
 "buffers": 801576960,
 "experts": 0,
-"prefix_cache": 660329411,
+"prefix_cache": 660411331,
 "tables": 11520258048
 },
 "max_len": 1048576,
@@ -3700,50 +3700,50 @@
 {
 "drafter": "MTP",
 "gpus": 2,
-"host": 12985947270,
+"host": 12986111110,
 "host_parts": {
 "buffers": 801576960,
 "experts": 0,
-"prefix_cache": 664112262,
+"prefix_cache": 664276102,
 "tables": 11520258048
 },
 "max_len": 1048576,
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2402400
+"tokens": 2402352
 },
 {
 "drafter": "MTP",
 "gpus": 3,
-"host": 13070342601,
+"host": 13070588361,
 "host_parts": {
 "buffers": 801576960,
 "experts": 0,
-"prefix_cache": 748507593,
+"prefix_cache": 748753353,
 "tables": 11520258048
 },
 "max_len": 1048576,
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 3016128
+"tokens": 3016096
 },
 {
 "drafter": "MTP",
 "gpus": 4,
-"host": 12993512972,
+"host": 12993840652,
 "host_parts": {
 "buffers": 801576960,
 "experts": 0,
-"prefix_cache": 671677964,
+"prefix_cache": 672005644,
 "tables": 11520258048
 },
 "max_len": 1048576,
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 6138160
+"tokens": 6138080
 },
 {
 "drafter": "MTP",

@@ -405,7 +405,7 @@ def kv_plan(s: Settings, cfg, tp: int, gpu_bytes: int, used: int, reserve: int, 
     automatic count (memory.auto_streams of the room left). The rule of plan, which the Models page's estimates share
     (models.fit_tokens)."""
     max_len = s.max_model_len or cfg.text.max_context
-    per_slot = memory.state_bytes_per_slot(cfg, tp, kv_dtype=s.kv_cache_dtype) + \
+    per_slot = memory.state_bytes_per_slot(cfg, tp, int(mtp), kv_dtype=s.kv_cache_dtype) + \
         (memory.drafter_bytes_per_slot(drafter, tp) if drafter else 0) + rings
     room = int(gpu_bytes * s.gpu_memory_utilization) - used - reserve
     per_block = memory.kv_bytes_per_block(cfg, 16, s.kv_cache_dtype, tp, int(mtp), memory.kv_split(cfg, tp, 16))

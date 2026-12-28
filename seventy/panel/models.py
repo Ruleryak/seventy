@@ -154,7 +154,7 @@ def host_tier_floor(cfg, n: int, mtp: bool = False) -> int:
     from ..memory import host_tier_minimum
 
     kv = families.of(cfg).kv_dtype_default(cfg)
-    return host_tier_minimum(state_bytes_per_slot(cfg, n, kv_dtype=kv),
+    return host_tier_minimum(state_bytes_per_slot(cfg, n, int(mtp), kv_dtype=kv),
                              kv_bytes_per_block(cfg, 16, kv, n, int(mtp), kv_split(cfg, n, 16)), n)
 
 
