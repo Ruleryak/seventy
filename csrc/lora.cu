@@ -1,4 +1,4 @@
-#include "common.cuh"
+#include "lora.cuh"
 
 /*
  * The products of LoRA adapters (seventy/lora.py) for rows that each use their own adapters, deterministic and
@@ -27,218 +27,18 @@
 namespace seventy {
 namespace {
 
-constexpr int kSub = 256;
-constexpr int kShrinkWarps = 4;
-constexpr int kChunk = kSub * kShrinkWarps;
-constexpr int kMaxRank = 256;
+using namespace lora_dev;
+
 constexpr int kExpandWarps = 4;
 constexpr int kExpandCols = 32 * kExpandWarps;
 constexpr int kExpandRows = 32;
-constexpr int kPrefetch = 8;
+constexpr int kPrefetch = 16;
 
-__device__ __forceinline__ uint2 load4(const half *p, bool live) {
-  return live ? *reinterpret_cast<const uint2 *>(p) : make_uint2(0u, 0u);
-}
-
-/*
- * One warp's 8 x 8 sum of sub-chunk s (k values kSub s .. kSub s + kSub - 1): rows pos0 .. pos0 + 7 of the item's
- * row list (src rows of x), ranks j0 .. j0 + 7. Lane layout of mma.m8n8k4 (csrc/nvfp4_gemm.cu): quad-pair q takes the
- * values 16 t + 4 q of the sub-chunk; out[j] of every lane is the sum of its accumulator over the four quad-pairs, in
- * quad-pair order.
- */
-__device__ __forceinline__ void sub_sum(float (&out)[8], const half *x, int64_t x_ld, int k, const half *a, int rank,
-                                        int j0, int sub, const int *src, int pos0, int pos_end) {
-  const int lane = static_cast<int>(threadIdx.x) & 31;
-  const int quad = (lane >> 2) & 3;
-  const int idx = (lane & 3) + ((lane >> 4) << 2);
-  const int pos = pos0 + idx;
-  const bool row_live = pos < pos_end;
-  const half *xr = x + (row_live ? static_cast<int64_t>(src[pos]) * x_ld : 0);
-  const bool rank_live = j0 + idx < rank;
-  const half *ar = a + (rank_live ? static_cast<int64_t>(j0 + idx) * k : 0);
-  float acc[8];
-#pragma unroll
-  for (int j = 0; j < 8; ++j) acc[j] = 0.0f;
-  const int base = sub * kSub + 4 * quad;
-  uint2 xv[16], av[16];
-#pragma unroll
-  for (int t = 0; t < 16; ++t) {
-    const int kk = base + 16 * t;
-    xv[t] = load4(xr + kk, row_live && kk < k);
-    av[t] = load4(ar + kk, rank_live && kk < k);
-  }
-#pragma unroll
-  for (int t = 0; t < 16; ++t) mma_m8n8k4(acc, xv[t].x, xv[t].y, av[t].x, av[t].y);
-  const int home = (lane & 3) + (lane & 16);
-#pragma unroll
-  for (int j = 0; j < 8; ++j) {
-    const float q0 = __shfl_sync(0xffffffffu, acc[j], home);
-    const float q1 = __shfl_sync(0xffffffffu, acc[j], home + 4);
-    const float q2 = __shfl_sync(0xffffffffu, acc[j], home + 8);
-    const float q3 = __shfl_sync(0xffffffffu, acc[j], home + 12);
-    out[j] = ((q0 + q1) + q2) + q3;
-  }
-}
-
-/*
- * The row and rank of accumulator j of a lane of quad-pair 0 (csrc/nvfp4_gemm.cu): row (i & 1) + 2 ((j >> 1) & 1)
- * + 4 (i >> 2), column (j & 1) + 2 ((i >> 1) & 1) + 4 (j >> 2).
- */
-__device__ __forceinline__ int acc_row(int i, int j) { return (i & 1) + 2 * ((j >> 1) & 1) + 4 * (i >> 2); }
-__device__ __forceinline__ int acc_col(int i, int j) { return (j & 1) + 2 * ((i >> 1) & 1) + 4 * (j >> 2); }
-
-/*
- * The work of a launch: the live entries of the step table (at most kMaxSteps), each with its rows and its units.
- * Every block computes the same exclusive prefix of the units per entry (one value per thread, then a scan over the
- * two warps) and then takes the units blockIdx + i gridDim in order. per_entry gives the units of an entry from its
- * row count and its header (parts, rank groups).
- */
-constexpr int kMaxSteps = 64;
-constexpr int kMaxTiles = 8;
-constexpr int kMaxGroups = 256;
-
-struct Work {
-  int first[kMaxSteps];
-  int rows[kMaxSteps];
-  int index[kMaxSteps];
-  int2 head[kMaxSteps];
-  int start[kMaxSteps + 1];
-};
-
-template <typename F>
-__device__ __forceinline__ void load_work(Work &w, const int4 *steps, int n_steps, const int2 *heads,
-                                          int64_t heads_stride, F per_entry) {
-  const int t = static_cast<int>(threadIdx.x);
-  int units = 0;
-  if (t < kMaxSteps) {
-    int4 e = make_int4(0, 0, 0, 0);
-    if (t < n_steps) e = steps[t];
-    const int rows = e.z > e.y ? e.z - e.y : 0;
-    const int2 h = rows > 0 ? heads[static_cast<int64_t>(e.x) * heads_stride] : make_int2(0, 0);
-    units = rows > 0 && h.x > 0 ? per_entry(rows, h) : 0;
-    w.first[t] = e.y;
-    w.rows[t] = rows;
-    w.index[t] = e.x;
-    w.head[t] = h;
-  }
-  const int lane = t & 31;
-  int sum = units;
-#pragma unroll
-  for (int o = 1; o < 32; o <<= 1) {
-    const int v = __shfl_up_sync(0xffffffffu, sum, o);
-    if (lane >= o) sum += v;
-  }
-  if (t < kMaxSteps) w.start[t + 1] = sum;
-  __syncthreads();
-  if (t >= 32 && t < kMaxSteps) w.start[t + 1] += w.start[32];
-  if (t == 0) w.start[0] = 0;
-  __syncthreads();
-}
-
-/* The entry of unit u: the last entry whose first unit is at most u (entries without units are skipped). */
-__device__ __forceinline__ int entry_of(const Work &w, int u) {
-  int lo = 0, hi = kMaxSteps - 1;
-  while (lo < hi) {
-    const int mid = (lo + hi + 1) >> 1;
-    if (w.start[mid] <= u) lo = mid; else hi = mid - 1;
-  }
-  return lo;
-}
-
-/*
- * A chunk is kShrinkWarps sub-chunks: warp w takes sub-chunk kShrinkWarps c + w, the block adds the warp sums in warp
- * order. Units: (entry, row tile of 8, rank group of 8 over the entry's parts in order). SPLIT: a block takes (unit,
- * chunk) items, the chunk fastest; thread e < 64 writes element e of the tile's chunk sum to ws [chunk][ws_rows][u_ld];
- * the block that finishes last for its unit (a ticket counter: it only counts, the order of the sums stays fixed) adds
- * the chunk sums in chunk order into u and sets the counter back to 0. Not SPLIT: a block takes units; thread e adds
- * the chunk sums of element e in chunk order and writes u.
- */
+/* The shrink products of a launch (shrink_items) on a grid of its own. */
 template <bool SPLIT>
-__global__ void __launch_bounds__(kShrinkWarps * 32)
-    lora_shrink_kernel(const SeventyLoraPart *parts, int64_t parts_stride, const int2 *heads, int64_t heads_stride,
-                       const int4 *steps, int n_steps, const int *src, const int *dst, const half *x, int64_t x_ld,
-                       int k, float *u, int64_t u_ld, float *ws, int64_t ws_rows, int *tickets) {
-  __shared__ float part[kShrinkWarps][64];
-  __shared__ int last;
-  __shared__ Work w;
-  load_work(w, steps, n_steps, heads, heads_stride,
-            [](int rows, int2 h) { return ((rows + 7) / 8) * h.y; });
-  const int chunks = (k + kChunk - 1) / kChunk;
-  const int per = SPLIT ? chunks : 1;
-  const int total = w.start[kMaxSteps] * per;
-  const int warp = static_cast<int>(threadIdx.x) >> 5, lane = static_cast<int>(threadIdx.x) & 31;
-  const int i = (lane & 3) + ((lane >> 4) << 2);
-  const bool writer = ((lane >> 2) & 3) == 0;
-  const int e = static_cast<int>(threadIdx.x);
-  for (int item = static_cast<int>(blockIdx.x); item < total; item += static_cast<int>(gridDim.x)) {
-    const int unit = item / per;
-    const int c_begin = SPLIT ? item % per : 0;
-    const int c_end = SPLIT ? c_begin + 1 : chunks;
-    const int s = entry_of(w, unit);
-    const int r = unit - w.start[s];
-    const int groups = w.head[s].y;
-    const int tile = r / groups;
-    int g = r % groups;
-    const SeventyLoraPart *pp = parts + static_cast<int64_t>(w.index[s]) * parts_stride;
-    int p = 0;
-    for (; p < w.head[s].x; ++p) {
-      const int pg = (pp[p].rank + 7) / 8;
-      if (g < pg) break;
-      g -= pg;
-    }
-    if (p >= w.head[s].x) continue;
-    const SeventyLoraPart pt = pp[p];
-    if (pt.rank <= 0 || pt.rank > kMaxRank || pt.a == nullptr) continue;
-    const half *a = static_cast<const half *>(pt.a);
-    const int j0 = 8 * g;
-    const int row_end = w.first[s] + w.rows[s];
-    const int pos0 = w.first[s] + 8 * tile;
-    float running = 0.0f;
-    for (int c = c_begin; c < c_end; ++c) {
-      float sum[8];
-      sub_sum(sum, x, x_ld, k, a, pt.rank, j0, c * kShrinkWarps + warp, src, pos0, row_end);
-      if (writer) {
-#pragma unroll
-        for (int j = 0; j < 8; ++j) part[warp][acc_row(i, j) * 8 + acc_col(i, j)] = sum[j];
-      }
-      __syncthreads();
-      if (e < 64) {
-        const float chunk = ((part[0][e] + part[1][e]) + part[2][e]) + part[3][e];
-        if constexpr (SPLIT) {
-          const int pos = pos0 + e / 8, col = j0 + e % 8;
-          if (pos < row_end && col < pt.rank)
-            ws[(static_cast<int64_t>(c) * ws_rows + dst[pos]) * u_ld + pt.u_col + col] = chunk;
-        } else {
-          running += chunk;
-        }
-      }
-      __syncthreads();
-    }
-    if constexpr (!SPLIT) {
-      const int pos = pos0 + e / 8, col = j0 + e % 8;
-      if (e < 64 && pos < row_end && col < pt.rank)
-        u[static_cast<int64_t>(dst[pos]) * u_ld + pt.u_col + col] = running;
-    } else {
-      int *ticket = tickets + (static_cast<int64_t>(s) * kMaxTiles + tile) * kMaxGroups + (r % groups);
-      __threadfence();
-      __syncthreads();
-      if (e == 0) last = atomicAdd(ticket, 1) == chunks - 1;
-      __syncthreads();
-      if (last) {
-        __threadfence();
-        for (int f = e; f < 64; f += kShrinkWarps * 32) {
-          const int pos = pos0 + f / 8, col = j0 + f % 8;
-          if (pos >= row_end || col >= pt.rank) continue;
-          const int64_t at = static_cast<int64_t>(dst[pos]) * u_ld + pt.u_col + col;
-          float acc = 0.0f;
-          for (int cc = 0; cc < chunks; ++cc) acc += __ldcg(ws + static_cast<int64_t>(cc) * ws_rows * u_ld + at);
-          u[at] = acc;
-        }
-        if (e == 0) *ticket = 0;
-      }
-      __syncthreads();
-    }
-  }
+__global__ void __launch_bounds__(kShrinkWarps * 32) lora_shrink_kernel(ShrinkJob job) {
+  __shared__ ShrinkShared<1> sh;
+  shrink_items<SPLIT, 1>(job, sh, static_cast<int>(blockIdx.x), static_cast<int>(gridDim.x));
 }
 
 /* The embedding's first product: u[dst, u_col + j] = a[j, token]; units (entry, part). */
@@ -262,11 +62,6 @@ __global__ void lora_gather_kernel(const SeventyLoraPart *parts, int64_t parts_s
   }
 }
 
-__device__ __forceinline__ void add_out(half2 *y, float a, float b, float w) {
-  const float2 old = __half22float2(*y);
-  *y = __floats2half2_rn(old.x + w * a, old.y + w * b);
-}
-
 __device__ __forceinline__ void add_out(float2 *y, float a, float b, float w) {
   float2 old = *y;
   old.x += w * a;
@@ -277,7 +72,9 @@ __device__ __forceinline__ void add_out(float2 *y, float a, float b, float w) {
 /*
  * A block takes items (unit (entry, group of ROWS rows: 8 or kExpandRows), tile of kExpandCols columns), the column
  * tile fastest; warp w takes the 32 columns 32 w .. of the tile, its quad-pair q the 8 columns 8 q .., for the tiles of
- * 8 rows that hold rows. The first kPrefetch groups of 4 ranks of B load before u is staged. For each part of the
+ * 8 rows that hold rows. The units come from the step table alone (an entry whose mix has no part here only finds no
+ * part), so that the row list, the entry's head and, for FP16 y, the old values of y load together. The first kPrefetch
+ * groups of 4 ranks of B (rank 64 in full) load before u is staged. For each part of the
  * entry that holds columns of the block (in part order) the block scales each row's u by a power of two s (its largest
  * |u| of the part to [2^14, 2^15)), splits u s into two FP16 halves hi + lo (lo = u s - hi) in shared memory, and each
  * warp adds hi b and lo b for every 4 ranks with mma.m8n8k4 (FP32 accumulators; b FP16 [n, ranks padded to 4]); then
@@ -294,9 +91,9 @@ __global__ void __launch_bounds__(kExpandWarps * 32)
   __shared__ __align__(16) half ulo[ROWS * kMaxRank];
   __shared__ float rscale[ROWS], rinv[ROWS];
   __shared__ int rows_s[ROWS];
+  __shared__ int2 head_s;
   __shared__ Work w;
-  load_work(w, steps, n_steps, heads, heads_stride,
-            [](int rows, int2) { return (rows + ROWS - 1) / ROWS; });
+  load_work(w, steps, n_steps, nullptr, heads_stride, [](int rows, int2) { return (rows + ROWS - 1) / ROWS; });
   const int ctiles = (cols + kExpandCols - 1) / kExpandCols;
   const int total = w.start[kMaxSteps] * ctiles;
   const int tid = static_cast<int>(threadIdx.x);
@@ -316,13 +113,28 @@ __global__ void __launch_bounds__(kExpandWarps * 32)
     const SeventyLoraPart *pp = parts + static_cast<int64_t>(w.index[s]) * parts_stride;
     __syncthreads();
     if (tid < ROWS) rows_s[tid] = tid < count ? dst[pos0 + tid] : -1;
+    if (tid == 0) head_s = heads[static_cast<int64_t>(w.index[s]) * heads_stride];
+    __syncthreads();
+    uint32_t yold[kTiles][4];
+#pragma unroll
+    for (int t = 0; t < kTiles; ++t)
+#pragma unroll
+      for (int j = 0; j < 8; j += 2) {
+        const int r = 8 * t + acc_row(idx, j);
+        yold[t][j / 2] = 0u;
+        const int col = col0 + acc_col(idx, j);
+        const int64_t at = static_cast<int64_t>(r < count ? rows_s[r] : 0) * (y_ld / 2) + col / 2;
+        if (!y_fp32 && r < count && col < cols)
+          yold[t][j / 2] = *reinterpret_cast<const uint32_t *>(static_cast<const half2 *>(y) + at);
+      }
+    const int n_parts = head_s.x;
     float total_v[kTiles][8];
 #pragma unroll
     for (int t = 0; t < kTiles; ++t)
 #pragma unroll
       for (int j = 0; j < 8; ++j) total_v[t][j] = 0.0f;
     unsigned covered = 0u;
-    for (int p = 0; p < w.head[s].x; ++p) {
+    for (int p = 0; p < n_parts; ++p) {
       const SeventyLoraPart pt = pp[p];
       const int rank = pt.rank;
       if (bcol0 >= pt.y_col + pt.n || bcol0 + kExpandCols <= pt.y_col || rank <= 0 || rank > kMaxRank ||
@@ -414,10 +226,12 @@ __global__ void __launch_bounds__(kExpandWarps * 32)
         const int col = col0 + acc_col(idx, j);
         const float wt = row_weight == nullptr ? 1.0f : row_weight[row];
         const int64_t at = static_cast<int64_t>(row) * (y_ld / 2) + col / 2;
-        if (y_fp32)
+        if (y_fp32) {
           add_out(static_cast<float2 *>(y) + at, total_v[t][j], total_v[t][j + 1], wt);
-        else
-          add_out(static_cast<half2 *>(y) + at, total_v[t][j], total_v[t][j + 1], wt);
+        } else {
+          const float2 old = __half22float2(*reinterpret_cast<const half2 *>(&yold[t][j / 2]));
+          static_cast<half2 *>(y)[at] = __floats2half2_rn(old.x + wt * total_v[t][j], old.y + wt * total_v[t][j + 1]);
+        }
       }
     }
   }
@@ -428,15 +242,15 @@ __global__ void __launch_bounds__(kExpandWarps * 32)
 
 namespace {
 
-/* blocks > 0, or (0) the blocks of kernel that fit on the device at once (one wave). */
+/* The blocks of kernel that fit on the device at once (one wave), at most blocks when blocks > 0. */
 template <typename K>
 int lora_grid(K kernel, int threads, int blocks) {
-  if (blocks > 0) return blocks;
   int dev = 0, sms = 0, per = 0;
   cudaGetDevice(&dev);
   cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
   cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, kernel, threads, 0);
-  return max(1, sms * max(per, 1));
+  const int wave = max(1, sms * max(per, 1));
+  return blocks > 0 ? min(blocks, wave) : wave;
 }
 
 }  // namespace
@@ -451,19 +265,29 @@ SEVENTY_API int seventy_lora_shrink(const void *parts, int64_t parts_stride, con
       blocks > 65535 || (ws != nullptr && (ws_rows < 1 || tickets == nullptr)))
     return SEVENTY_ERR_INVALID_ARGUMENT;
   if (n_steps == 0) return SEVENTY_OK;
-  const auto *pt = static_cast<const SeventyLoraPart *>(parts);
-  const auto *hd = static_cast<const int2 *>(heads);
-  const auto *st = static_cast<const int4 *>(steps);
-  const auto *xh = static_cast<const half *>(x);
-  float *uf = static_cast<float *>(u);
+  ShrinkJob job{};
+  job.parts = static_cast<const SeventyLoraPart *>(parts);
+  job.parts_stride = parts_stride;
+  job.heads = static_cast<const int2 *>(heads);
+  job.heads_stride = heads_stride;
+  job.steps = static_cast<const int4 *>(steps);
+  job.src = src;
+  job.dst = dst;
+  job.x = static_cast<const half *>(x);
+  job.x_ld = x_ld;
+  job.u = static_cast<float *>(u);
+  job.u_ld = u_ld;
+  job.ws = static_cast<float *>(ws);
+  job.ws_rows = ws_rows;
+  job.tickets = tickets;
+  job.n_steps = n_steps;
+  job.k = k;
   if (ws != nullptr) {
-    lora_shrink_kernel<true><<<lora_grid(lora_shrink_kernel<true>, kShrinkWarps * 32, blocks), kShrinkWarps * 32, 0,
-                                stream>>>(pt, parts_stride, hd, heads_stride, st, n_steps, src, dst, xh, x_ld, k, uf,
-                                          u_ld, static_cast<float *>(ws), ws_rows, tickets);
+    lora_shrink_kernel<true>
+        <<<lora_grid(lora_shrink_kernel<true>, kShrinkWarps * 32, blocks), kShrinkWarps * 32, 0, stream>>>(job);
   } else {
-    lora_shrink_kernel<false><<<lora_grid(lora_shrink_kernel<false>, kShrinkWarps * 32, blocks), kShrinkWarps * 32,
-                                 0, stream>>>(pt, parts_stride, hd, heads_stride, st, n_steps, src, dst, xh, x_ld, k,
-                                              uf, u_ld, nullptr, 0, nullptr);
+    lora_shrink_kernel<false>
+        <<<lora_grid(lora_shrink_kernel<false>, kShrinkWarps * 32, blocks), kShrinkWarps * 32, 0, stream>>>(job);
   }
   return launch_status();
 }
