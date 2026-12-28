@@ -1694,8 +1694,9 @@ NANO_PROBE_3 = _probe_data("probe_nano_3gpu.json")
 
 
 @pytest.mark.parametrize("repo, probe, settings, engine_tokens, reserve, weights, state", [
-    (INKLING, INKLING_PROBE_1, {"gpus": [0]}, 211_936, 3_068_089_856, 23_785_383_936, 3_080_059_541),
-    (NANO, NANO_PROBE_3, {"gpus": [0, 1, 2], "draft_model": "mtp"},
+    ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), INKLING_PROBE_1, {"gpus": [0]}, 211_936, 3_068_089_856, 23_785_383_936,
+     3_080_059_541),
+    ((NANO, "SEVENTY_TEST_NANO_MODEL"), NANO_PROBE_3, {"gpus": [0, 1, 2], "draft_model": "mtp"},
      1_367_856, 2_192_363_008, 21_754_817_024, 445_818_465),
 ])
 def test_a_first_plan_does_not_promise_more_kv_cache_than_the_engine_had(repo, probe, settings, engine_tokens,
@@ -1706,8 +1707,8 @@ def test_a_first_plan_does_not_promise_more_kv_cache_than_the_engine_had(repo, p
     weights and state and two blocks. Starts of seventy 2.1.0 with the default settings (GET /info): Inkling 2 Mini
     on one GPU without a drafter (with its probe of 2026-12-22), Mistral 5 Nano on 3 GPUs with its MTP layer (probe of
     2026-12-26, start of 2026-12-28 with the checkpoint slots of long prompts). A probe of another seventy version does
-    not count (Probes.get)."""
-    model = str(snapshot(repo))
+    not count (Probes.get). The model folder: the row's environment variable, else the Hugging Face cache."""
+    model = str(folder(repo[1], repo[0]))
     probes = planner.Probes(tmp_path)
     probes.path.write_text(json.dumps({planner.Probes.key(model, len(settings["gpus"])): probe}))
     inv = fake_inventory()
