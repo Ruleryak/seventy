@@ -220,7 +220,7 @@ from the prefix cache. To measure your own GPUs, see "Speed charts" in [docs/DEV
 | 512,000 | 4 | 70 | 276 |
 | 512,000 | 8 | 60 | 477 |
 | 1,000,000 | 1 | 90 | 90 |
-| 1,000,000 | 4 | 47 | 209 |
+| 1,000,000 | 4 | 51 | 205 |
 
 | Prompt (tokens) | Prefill tokens/s | Prefill time |
 |---:|---:|---:|
@@ -432,7 +432,7 @@ from the prefix cache. To measure your own GPUs, see "Speed charts" in [docs/DEV
 | 512,000 | 4 | 46 | 180 |
 | 512,000 | 8 | 37 | 298 |
 | 1,000,000 | 1 | 88 | 88 |
-| 1,000,000 | 4 | 30 | 125 |
+| 1,000,000 | 4 | 32 | 127 |
 
 | Prompt (tokens) | Prefill tokens/s | Prefill time |
 |---:|---:|---:|
@@ -481,7 +481,7 @@ from the prefix cache. To measure your own GPUs, see "Speed charts" in [docs/DEV
 | 256,000 | 4 | 87 | 346 |
 | 256,000 | 8 | 51 | 404 |
 | 512,000 | 1 | 181 | 181 |
-| 512,000 | 4 | 70 | 266 |
+| 512,000 | 4 | 68 | 263 |
 
 | Prompt (tokens) | Prefill tokens/s | Prefill time |
 |---:|---:|---:|

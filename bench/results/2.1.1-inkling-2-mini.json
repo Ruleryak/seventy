@@ -1,0 +1,70 @@
+{
+  "format": 1,
+  "method": 4,
+  "token_count": "exact: the server's usage counts in every stream chunk (stream_options continuous_usage_stats)",
+  "release": "2.1.1",
+  "key": "inkling-2-mini",
+  "name": "2.1.1",
+  "note": "Inkling 2 Mini NVFP4, DFlash2 drafter",
+  "commit": "5b51ee3",
+  "date": "2026-12-28T02:17Z",
+  "measured_with": "2.1.0, 1M x 4: 2.1.1",
+  "setup": {
+    "gpus": "4 x Tesla V100-SXM2-32GB",
+    "power_limit": "250 W",
+    "tensor_parallel": 4,
+    "server_version": "2.1.0",
+    "model": "inkling2-mini",
+    "drafter": "inkling2-dflash2",
+    "kv_cache": "int8",
+    "thinking": true,
+    "output_tokens": 1024,
+    "sampling": {
+      "temperature": 1.0
+    },
+    "prompt": "Python standard library source code"
+  },
+  "omitted": [
+    {
+      "context": 1000000,
+      "streams": 8,
+      "charts": [
+        "total",
+        "stream"
+      ],
+      "why": "8 streams at 1,000,000 tokens of context need more KV cache than the server has (8.01M against 4.78M tokens), so that cell is not measured.",
+      "note": "needs 8.01M KV tokens, the server has 4.78M"
+    }
+  ],
+  "decode": [
+    {"context": 2000, "streams": 1, "per_stream": [178.9, 143.3, 226.4, 163.6], "total": [178.9, 143.3, 226.4, 163.6], "ttft_cached": [0.061, 0.06, 0.06, 0.059], "texts": ["6ac0016c30f0e1af", "a4cd77bb05530cb9", "42e7dd4fe7fb4b49", "6707796d47aa33b9"], "steps": [{"plain": 80, "verify": 267, "drafted": 1876, "accepted": 672, "preempted": 0}, {"plain": 2, "verify": 393, "drafted": 2758, "accepted": 626, "preempted": 0}, {"plain": 0, "verify": 246, "drafted": 1729, "accepted": 777, "preempted": 0}, {"plain": 0, "verify": 343, "drafted": 2408, "accepted": 680, "preempted": 0}]},
+    {"context": 2000, "streams": 4, "per_stream": [85.2, 77.2, 99.0, 81.1], "total": [330.3, 306.7, 380.7, 312.0], "ttft_cached": [0.096, 0.113, 0.114, 0.112], "texts": ["0695eeec7c9322c0", "0d427721beb6f65d", "2554ec5f2499058b", "135ad4722c8acd97"], "steps": [{"plain": 49, "verify": 1403, "drafted": 9849, "accepted": 2591, "preempted": 0}, {"plain": 1125, "verify": 1069, "drafted": 7511, "accepted": 1821, "preempted": 0}, {"plain": 564, "verify": 1019, "drafted": 7161, "accepted": 2466, "preempted": 0}, {"plain": 46, "verify": 1494, "drafted": 10486, "accepted": 2506, "preempted": 0}]},
+    {"context": 2000, "streams": 8, "per_stream": [71.3, 68.2, 77.1, 68.3], "total": [563.7, 541.1, 609.9, 539.7], "ttft_cached": [0.125, 0.143, 0.124, 0.129], "texts": ["d07eea81dc7fd26c", "b380b7fe7efb0e8f", "641396bc6ef84ca8", "bdd6ebe23dfe89a2"], "steps": [{"plain": 113, "verify": 3182, "drafted": 10002, "accepted": 4776, "preempted": 0}, {"plain": 172, "verify": 3291, "drafted": 10193, "accepted": 4607, "preempted": 0}, {"plain": 394, "verify": 2868, "drafted": 9102, "accepted": 4816, "preempted": 0}, {"plain": 468, "verify": 3173, "drafted": 9821, "accepted": 4411, "preempted": 0}]},
+    {"context": 32000, "streams": 1, "per_stream": [114.2, 127.8, 174.0, 143.1], "total": [114.2, 127.8, 174.0, 143.1], "ttft_cached": [0.071, 0.081, 0.065, 0.068], "texts": ["b150b34dcf2ddc6f", "b8cf5e05d2aa7d6e", "34643a2d3d2e7fce", "1632825ca4d08278"], "steps": [{"plain": 0, "verify": 481, "drafted": 3374, "accepted": 542, "preempted": 0}, {"plain": 0, "verify": 432, "drafted": 3031, "accepted": 591, "preempted": 0}, {"plain": 0, "verify": 314, "drafted": 2205, "accepted": 709, "preempted": 0}, {"plain": 0, "verify": 382, "drafted": 2681, "accepted": 641, "preempted": 0}]},
+    {"context": 32000, "streams": 4, "per_stream": [68.8, 68.2, 82.6, 69.7], "total": [273.2, 271.3, 322.3, 276.5], "ttft_cached": [0.126, 0.208, 0.11, 0.148], "texts": ["146db28d3fa7abc8", "69cf8e6d3ac74b2e", "204dafee288e387a", "e51bb053326d96ba"], "steps": [{"plain": 2622, "verify": 553, "drafted": 3899, "accepted": 812, "preempted": 0}, {"plain": 3105, "verify": 348, "drafted": 2464, "accepted": 524, "preempted": 0}, {"plain": 1544, "verify": 736, "drafted": 5180, "accepted": 1744, "preempted": 0}, {"plain": 2232, "verify": 684, "drafted": 4816, "accepted": 1080, "preempted": 0}]},
+    {"context": 32000, "streams": 8, "per_stream": [60.7, 58.7, 67.5, 63.7], "total": [480.3, 467.0, 533.5, 505.2], "ttft_cached": [0.155, 0.284, 0.193, 0.206], "texts": ["879d228abec587fd", "7d524abb6604d8df", "384cbf2908534604", "2e7f91b32a486ed8"], "steps": [{"plain": 4521, "verify": 1460, "drafted": 4608, "accepted": 2018, "preempted": 0}, {"plain": 3370, "verify": 2149, "drafted": 6815, "accepted": 2476, "preempted": 0}, {"plain": 186, "verify": 3190, "drafted": 9908, "accepted": 4689, "preempted": 0}, {"plain": 221, "verify": 3388, "drafted": 10490, "accepted": 4467, "preempted": 0}]},
+    {"context": 100000, "streams": 1, "per_stream": [116.1, 116.3, 132.8, 134.3], "total": [116.1, 116.3, 132.8, 134.3], "ttft_cached": [0.105, 0.176, 0.11, 0.098], "texts": ["728bdea6de037ec3", "9c695d0fd21f6532", "441e284f76a2bd98", "1f89e4d53559148f"], "steps": [{"plain": 0, "verify": 455, "drafted": 3192, "accepted": 568, "preempted": 0}, {"plain": 0, "verify": 457, "drafted": 3206, "accepted": 566, "preempted": 0}, {"plain": 0, "verify": 397, "drafted": 2786, "accepted": 626, "preempted": 0}, {"plain": 0, "verify": 392, "drafted": 2751, "accepted": 631, "preempted": 0}]},
+    {"context": 100000, "streams": 4, "per_stream": [71.3, 62.5, 68.3, 64.5], "total": [275.5, 248.9, 266.0, 253.7], "ttft_cached": [0.259, 0.374, 0.222, 0.2], "texts": ["0fb096ec00f16d95", "8e963dc043cf6468", "4fb9c327536468fa", "09ff9c97be5ee54d"], "steps": [{"plain": 55, "verify": 1497, "drafted": 10507, "accepted": 2485, "preempted": 0}, {"plain": 3032, "verify": 394, "drafted": 2786, "accepted": 556, "preempted": 0}, {"plain": 1901, "verify": 758, "drafted": 5334, "accepted": 1344, "preempted": 0}, {"plain": 1819, "verify": 873, "drafted": 6139, "accepted": 1313, "preempted": 0}]},
+    {"context": 100000, "streams": 8, "per_stream": [55.5, 53.6, 58.3, 54.0], "total": [436.6, 427.2, 465.0, 429.0], "ttft_cached": [0.309, 0.558, 0.348, 0.333], "texts": ["388f9a0283dc9c2d", "075a8c603e4a900d", "9d241d0e3dcbc6de", "6d45354c9d332b0c"], "steps": [{"plain": 166, "verify": 3598, "drafted": 11384, "accepted": 4294, "preempted": 0}, {"plain": 211, "verify": 3685, "drafted": 11299, "accepted": 4152, "preempted": 0}, {"plain": 268, "verify": 3352, "drafted": 10264, "accepted": 4454, "preempted": 0}, {"plain": 2208, "verify": 2609, "drafted": 8007, "accepted": 3204, "preempted": 0}]},
+    {"context": 128000, "streams": 1, "per_stream": [143.6, 116.7, 135.6, 133.1], "total": [143.6, 116.7, 135.6, 133.1], "ttft_cached": [0.116, 0.29, 0.109, 0.124], "texts": ["2f437100097066bd", "dfc2429bb75beb3b", "7332a96619f82fba", "8f136872b54caaf5"], "steps": [{"plain": 0, "verify": 361, "drafted": 2534, "accepted": 662, "preempted": 0}, {"plain": 0, "verify": 447, "drafted": 3136, "accepted": 576, "preempted": 0}, {"plain": 0, "verify": 383, "drafted": 2688, "accepted": 640, "preempted": 0}, {"plain": 0, "verify": 391, "drafted": 2744, "accepted": 632, "preempted": 0}]},
+    {"context": 128000, "streams": 4, "per_stream": [59.5, 59.0, 72.5, 65.0], "total": [237.0, 231.1, 286.5, 250.9], "ttft_cached": [0.265, 0.447, 0.248, 0.241], "texts": ["60cf8e8d6b465225", "bb170051938d3761", "b0b05166f2918911", "b885d7d0d79e4f02"], "steps": [{"plain": 2252, "verify": 698, "drafted": 4914, "accepted": 1044, "preempted": 0}, {"plain": 183, "verify": 1688, "drafted": 11844, "accepted": 2213, "preempted": 0}, {"plain": 3, "verify": 1430, "drafted": 10038, "accepted": 2657, "preempted": 0}, {"plain": 0, "verify": 1631, "drafted": 11445, "accepted": 2461, "preempted": 0}]},
+    {"context": 128000, "streams": 8, "per_stream": [54.5, 54.4, 60.1, 55.4], "total": [431.9, 435.7, 474.5, 439.3], "ttft_cached": [0.309, 0.537, 0.361, 0.388], "texts": ["ef1b2eac51122157", "8169fcbf7fb75426", "01fecbd534bea269", "4cdb63e72390a221"], "steps": [{"plain": 114, "verify": 3551, "drafted": 11115, "accepted": 4405, "preempted": 0}, {"plain": 132, "verify": 3554, "drafted": 11102, "accepted": 4367, "preempted": 0}, {"plain": 120, "verify": 3221, "drafted": 10283, "accepted": 4751, "preempted": 0}, {"plain": 115, "verify": 3484, "drafted": 10766, "accepted": 4471, "preempted": 0}]},
+    {"context": 256000, "streams": 1, "per_stream": [128.3, 105.8, 153.4, 114.0], "total": [128.3, 105.8, 153.4, 114.0], "ttft_cached": [0.151, 0.389, 0.147, 0.129], "texts": ["3f6453045cbbae9d", "0d6c5f86ff0c3c70", "7587405a11a2bbe0", "c930b2a1093b95dd"], "steps": [{"plain": 0, "verify": 379, "drafted": 2660, "accepted": 644, "preempted": 0}, {"plain": 0, "verify": 462, "drafted": 3241, "accepted": 561, "preempted": 0}, {"plain": 0, "verify": 314, "drafted": 2205, "accepted": 709, "preempted": 0}, {"plain": 0, "verify": 426, "drafted": 2989, "accepted": 597, "preempted": 0}]},
+    {"context": 256000, "streams": 4, "per_stream": [54.5, 50.8, 65.5, 57.1], "total": [209.7, 201.1, 255.8, 226.1], "ttft_cached": [0.303, 0.723, 0.307, 0.31], "texts": ["bcc4e981c14b7251", "dbee44ec1eac5de9", "72a1b0d6989af8b8", "baa3c8c8fef5eddf"], "steps": [{"plain": 238, "verify": 1642, "drafted": 11522, "accepted": 2197, "preempted": 0}, {"plain": 32, "verify": 1801, "drafted": 12635, "accepted": 2255, "preempted": 0}, {"plain": 3, "verify": 1410, "drafted": 9898, "accepted": 2676, "preempted": 0}, {"plain": 3, "verify": 1612, "drafted": 11312, "accepted": 2474, "preempted": 0}]},
+    {"context": 256000, "streams": 8, "per_stream": [46.0, 45.7, 50.3, 46.1], "total": [366.2, 363.1, 399.9, 366.1], "ttft_cached": [0.527, 0.874, 0.536, 0.438], "texts": ["c10adb28cd677d80", "0c080d3620c18a57", "885bba8ce89731c7", "b8a557766c1154d4"], "steps": [{"plain": 209, "verify": 3593, "drafted": 11235, "accepted": 4253, "preempted": 0}, {"plain": 177, "verify": 3647, "drafted": 11281, "accepted": 4241, "preempted": 0}, {"plain": 82, "verify": 3338, "drafted": 10420, "accepted": 4677, "preempted": 0}, {"plain": 111, "verify": 3656, "drafted": 11520, "accepted": 4306, "preempted": 0}]},
+    {"context": 512000, "streams": 1, "per_stream": [116.4, 92.9, 121.4, 107.3], "total": [116.4, 92.9, 121.4, 107.3], "ttft_cached": [0.216, 0.216, 0.222, 0.185], "texts": ["816edbb505721371", "6d9df89d09568fd0", "c79eb05a1c830398", "d273ed1dae35aa6c"], "steps": [{"plain": 0, "verify": 368, "drafted": 2583, "accepted": 655, "preempted": 0}, {"plain": 0, "verify": 464, "drafted": 3255, "accepted": 559, "preempted": 0}, {"plain": 0, "verify": 353, "drafted": 2478, "accepted": 670, "preempted": 0}, {"plain": 0, "verify": 401, "drafted": 2814, "accepted": 622, "preempted": 0}]},
+    {"context": 512000, "streams": 4, "per_stream": [47.2, 44.4, 49.2, 42.9], "total": [185.4, 173.6, 192.4, 168.0], "ttft_cached": [0.496, 0.514, 0.615, 0.472], "texts": ["f34c9d7db2ed9efe", "6c850440d350b0f5", "3797d98cdd592297", "bc28342027e2134e"], "steps": [{"plain": 3, "verify": 1581, "drafted": 11095, "accepted": 2505, "preempted": 0}, {"plain": 385, "verify": 1528, "drafted": 10724, "accepted": 2165, "preempted": 0}, {"plain": 0, "verify": 1516, "drafted": 10640, "accepted": 2576, "preempted": 0}, {"plain": 131, "verify": 1679, "drafted": 11781, "accepted": 2272, "preempted": 0}]},
+    {"context": 512000, "streams": 8, "per_stream": [36.9, 35.3, 39.1, 38.5], "total": [293.4, 283.0, 312.4, 301.5], "ttft_cached": [0.847, 1.622, 0.776, 0.896], "texts": ["dc875e941b12fac0", "df9192309650c340", "04be018cebb0638b", "4cbe7abbafe1da3c"], "steps": [{"plain": 118, "verify": 3585, "drafted": 11337, "accepted": 4379, "preempted": 0}, {"plain": 123, "verify": 3755, "drafted": 11513, "accepted": 4232, "preempted": 0}, {"plain": 55, "verify": 3435, "drafted": 10745, "accepted": 4640, "preempted": 0}, {"plain": 56, "verify": 3543, "drafted": 11331, "accepted": 4529, "preempted": 0}]},
+    {"context": 1000000, "streams": 1, "per_stream": [92.9, 82.7, 97.7, 76.8], "total": [92.9, 82.7, 97.7, 76.8], "ttft_cached": [0.315, 0.434, 0.372, 0.359], "texts": ["d77fd7593770a74d", "11d0e1901d554d25", "3fc1b60f24e196f5", "c08347bd04dd3f6a"], "steps": [{"plain": 0, "verify": 380, "drafted": 2667, "accepted": 643, "preempted": 0}, {"plain": 0, "verify": 427, "drafted": 2996, "accepted": 596, "preempted": 0}, {"plain": 0, "verify": 357, "drafted": 2506, "accepted": 666, "preempted": 0}, {"plain": 0, "verify": 456, "drafted": 3199, "accepted": 567, "preempted": 0}]},
+    {"context": 1000000, "streams": 4, "per_stream": [33.8, 29.2, 33.4, 32.8], "total": [131.6, 117.5, 129.7, 129.2], "ttft_cached": [0.704, 0.914, 0.867, 0.824], "texts": ["626127324f1604ee", "9dd443bfd1d26506", "81e3e3ebdb44c3e5", "b19d831663819511"], "steps": [{"plain": 82, "verify": 1575, "drafted": 11053, "accepted": 2365, "preempted": 0}, {"plain": 2836, "verify": 493, "drafted": 3479, "accepted": 657, "preempted": 0}, {"plain": 1030, "verify": 1139, "drafted": 8001, "accepted": 1855, "preempted": 0}, {"plain": 55, "verify": 1604, "drafted": 11256, "accepted": 2378, "preempted": 0}], "cached": [{"hits": 4, "hit_tokens": 4000199, "host_hit_tokens": 0, "prompt_tokens": 4000203, "discarded": 0}, {"hits": 4, "hit_tokens": 4000295, "host_hit_tokens": 0, "prompt_tokens": 4000299, "discarded": 0}, {"hits": 4, "hit_tokens": 4000275, "host_hit_tokens": 0, "prompt_tokens": 4000279, "discarded": 0}, {"hits": 4, "hit_tokens": 4000255, "host_hit_tokens": 0, "prompt_tokens": 4000259, "discarded": 0}]}
+  ],
+  "prefill": [
+    {"context": 2000, "tokens_per_s": [5435, 5673, 5713, 5774, 5729, 5726, 5681, 5694]},
+    {"context": 32000, "tokens_per_s": [7934, 7997, 7997, 7943, 7988, 7982, 7904, 7916]},
+    {"context": 100000, "tokens_per_s": [7137, 7015, 7071, 7102, 7079, 7091, 7084, 7092]},
+    {"context": 128000, "tokens_per_s": [6831, 6801, 6760, 6791, 6756, 6758, 6741, 6762]},
+    {"context": 256000, "tokens_per_s": [5704, 5692, 5681, 5706, 5699, 5688, 5675, 5692]},
+    {"context": 512000, "tokens_per_s": [4314, 4308, 4302, 4295, 4310, 4193, 4306, 4303]},
+    {"context": 1000000, "tokens_per_s": [2830, 2932, 2941, 2941]}
+  ]
+}
