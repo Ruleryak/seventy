@@ -183,6 +183,7 @@
 "seventy_nvfp4_dequantize": "void *, const uint8_t *, const uint8_t *, float, int64_t, int64_t, cudaStream_t",
 "seventy_nvfp4_gemm": "void *, const void *, const void *, const void *, const float *, int, int, int, int, int, int, void *, int64_t, cudaStream_t",
 "seventy_nvfp4_gemm_dequantize": "void *, const void *, const void *, const float *, int, int, int, cudaStream_t",
+"seventy_nvfp4_gemm_lora": "void *, const void *, const void *, const void *, const float *, int, int, int, int, int, const SeventyLoraGemm *, cudaStream_t",
 "seventy_nvfp4_gemm_rows": "void *, const void *, const void *, const void *, const float *, int, int, int, int, int, cudaStream_t",
 "seventy_nvfp4_gemm_workspace": "int, int, int",
 "seventy_penalty_counts": "int *, int64_t, const int *, const int64_t *, int64_t, int, const int64_t *, int64_t, int, const void *, int, int, int, int, cudaStream_t",

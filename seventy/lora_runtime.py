@@ -27,6 +27,12 @@ SLOTS = 64
 SMALL_STEP = 16
 """Graph steps of up to this many rows take expand units of 8 rows (a mix's B is read at most twice)."""
 
+GEMM_SHRINK_BLOCKS = 160
+"""Most front blocks of a GEMM launch that also runs the shrink (kernels.nvfp4_gemm_lora; two items at a time in the
+8 warps of a decode GEMM block): the 160 blocks that a V100 holds at once of that kernel. A GEMM of one full wave (160
+column tiles) starts the tiles that the front blocks displace when they finish, so more front blocks, each with
+fewer items, cost less there."""
+
 
 @dataclass
 class Resident:
@@ -59,7 +65,9 @@ class StepTables:
 
 class LoraRuntime:
     """The LoRA state of one rank for a model whose decoder Linears have checkpoint names under prefix (the text
-    prefix + "layers."). hidden: the widest input of a hooked Linear without an input shard (the hidden size)."""
+    prefix + "layers."). hidden: the widest input of a hooked Linear without an input shard (the hidden size).
+    site_groups: per hooked Linear, the most rank groups of one loaded adapter there; with the step's rows it bounds
+    the grids of the launches (a step with more work loops over it; the grid never changes the bits)."""
 
     def __init__(self, model, prefix: str, hidden: int, device, budget: int | None = None):
         self.device = torch.device(device)
@@ -73,6 +81,7 @@ class LoraRuntime:
                                  device=self.device)
         self.heads = torch.zeros(SLOTS * n * 2, dtype=torch.int32, device=self.device)
         self.adapters: dict[str, Resident] = {}
+        self.site_groups: dict[int, int] = {}
         self.slot_mix: list[tuple | None] = [None] * SLOTS
         self.slot_of: dict[tuple, int] = {}
         self.slot_cols = [0] * SLOTS
@@ -112,6 +121,8 @@ class LoraRuntime:
         if missing:
             raise lora_io.AdapterRefused(f"{missing[0]}: no projection of this model takes this adapter term")
         self.adapters[adapter.name] = res
+        for i, parts in res.parts.items():
+            self.site_groups[i] = max(self.site_groups.get(i, 0), sum((p.rank + 7) // 8 for p in parts))
         return res
 
     def remove(self, name: str) -> None:
@@ -280,18 +291,52 @@ class LoraRuntime:
                                f"{st.total}")
         if x.stride(-1) != 1 or x.stride(0) % 4:
             x = x.contiguous()
+        bound = self._shrink_bound(site, st, x.shape[1] if st.split else 1)
         kernels.lora_shrink(self.parts, site.offset, self.layout.stride, self.heads, site.index,
-                            len(self.layout.sites), st.entries, st.n, st.rows, st.rows, x, st.u, 0,
+                            len(self.layout.sites), st.entries, st.n, st.rows, st.rows, x, st.u, min(bound, 65535),
                             self.ws if st.split else None, self.tickets if st.split else None)
         return site
+
+    def _shrink_bound(self, site, st: StepTables, k: int) -> int:
+        """An upper bound of the split shrink items of a step on site (row tiles x rank groups x chunks of k)."""
+        tiles = min(st.total, st.n + st.total // 8)
+        groups = max(self.site_groups.get(site.index, 1), 1)
+        return tiles * groups * -(-k // kernels.LORA_CHUNK)
+
+    def product(self, linear, x: torch.Tensor, out: torch.Tensor | None = None) -> tuple | None:
+        """(x W^T, what finish takes) with the shrink of the step's LoRA terms of linear in the product's own launch
+        (kernels.nvfp4_gemm_lora: front blocks; the same u and the same product as begin and the GEMM) when the base
+        product is the NVFP4 GEMM of up to 64 rows (seventy.model.layers.Linear._product), else None: then begin runs
+        the shrink before the product. finish adds the terms in both cases."""
+        site = self.layout.by_id.get(id(linear))
+        st = self.step
+        if site is None or st is None or not st.split or not x.is_cuda:
+            return None
+        if linear.gguf is not None or linear.gemm is None or not kernels.nvfp4_lora_fits(linear.gemm, x.shape[0]):
+            return None
+        if x.shape[0] != st.total:
+            raise RuntimeError(f"a LoRA projection ({linear.row_map[0][0]}) took {x.shape[0]} rows of a step of "
+                               f"{st.total}")
+        xg = linear.rot_input(x) if linear.rot_input is not None else x
+        if not xg.is_contiguous():
+            return None
+        if x.stride(-1) != 1 or x.stride(0) % 4:
+            x = x.contiguous()
+        blocks = min(-(-self._shrink_bound(site, st, x.shape[1]) // 2), GEMM_SHRINK_BLOCKS)
+        lora = kernels.lora_gemm(self.parts, site.offset, self.layout.stride, self.heads, site.index,
+                                 len(self.layout.sites), st.entries, st.n, st.rows, x, st.u, self.ws, self.tickets,
+                                 blocks)
+        return kernels.nvfp4_gemm_lora(xg, linear.gemm, lora, out), site
 
     def finish(self, site, y: torch.Tensor) -> None:
         """Add the LoRA terms that begin started to the base product y (after the shrink)."""
         st = self.step
         if y.shape[0] != st.total:
             raise RuntimeError(f"a LoRA projection gave {y.shape[0]} rows of a step of {st.total}")
+        units = min(st.total, st.n + st.total // st.unit_rows)
         kernels.lora_expand(self.parts, site.offset, self.layout.stride, self.heads, site.index,
-                            len(self.layout.sites), st.entries, st.n, st.rows, st.u, y, unit_rows=st.unit_rows)
+                            len(self.layout.sites), st.entries, st.n, st.rows, st.u, y,
+                            min(units * -(-y.shape[1] // 128), 65535), unit_rows=st.unit_rows)
 
     def apply(self, linear, x: torch.Tensor, y: torch.Tensor) -> None:
         """Add the step's LoRA terms of linear to y (begin and finish in one call, after the base product)."""

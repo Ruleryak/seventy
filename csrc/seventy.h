@@ -893,8 +893,8 @@ SEVENTY_API int seventy_lora_add_lanes(void *y, int64_t y_ld, const void *u, int
  * Tables of a launch: parts[index * parts_stride + p] for p < heads[index * heads_stride].x, heads int2 {parts, rank
  * groups (the sum of ceil(rank / 8) over the parts, at most 256)}; the step table steps (int4 per entry, 16-byte
  * aligned, at most 64: table index, first, end, unused) gives each mix its rows first .. end - 1 of the row lists src
- * (rows of x) and dst (rows of u and y). blocks: the fixed one-dimensional grid (each block takes every blocks-th
- * item of the step), or 0: the blocks that fit on the device at once.
+ * (rows of x) and dst (rows of u and y). blocks: the one-dimensional grid is the blocks that fit on the device at once,
+ * at most blocks when blocks > 0 (an upper bound of the step's items); each block takes every grid-th item.
  */
 typedef struct SeventyLoraPart {
   const void *a;
@@ -940,6 +940,39 @@ SEVENTY_API int seventy_lora_expand(const void *parts, int64_t parts_stride, con
 SEVENTY_API int seventy_lora_gather(const void *parts, int64_t parts_stride, const void *heads, int64_t heads_stride,
                                     const void *steps, int n_steps, const int *tokens, const int *src, const int *dst,
                                     int vocab, void *u, int64_t u_ld, int blocks, cudaStream_t stream);
+
+/*
+ * The LoRA shrink in an NVFP4 GEMM's own launch (seventy_nvfp4_gemm_lora; csrc/lora.cuh, csrc/nvfp4_gemm.cu), for steps
+ * of up to 64 rows: the first shrink_blocks blocks (front blocks) run the split shrink of seventy_lora_shrink (the same
+ * tables: parts, heads, steps, src, dst; x FP16 [.., x_ld] the LoRA input of k values, u, ws [ceil(k / 1024)][ws_rows]
+ * [u_ld] with ws_rows at least m, tickets) and write the same u; the other blocks compute the product of
+ * seventy_nvfp4_gemm (share 0) or seventy_nvfp4_gemm_rows (share 1, 2 or 4) with the same bits. seventy_lora_expand
+ * after the launch adds the terms. Any shrink_blocks gives the same bits.
+ */
+typedef struct SeventyLoraGemm {
+  const void *parts;
+  int64_t parts_stride;
+  const void *heads;
+  int64_t heads_stride;
+  const void *steps;
+  const int *src;
+  const int *dst;
+  const void *x;
+  int64_t x_ld;
+  void *u;
+  int64_t u_ld;
+  void *ws;
+  int64_t ws_rows;
+  int *tickets;
+  int32_t n_steps;
+  int32_t k;
+  int32_t shrink_blocks;
+  int32_t reserved;
+} SeventyLoraGemm;
+
+SEVENTY_API int seventy_nvfp4_gemm_lora(void *out, const void *x, const void *wpk, const void *wsc, const float *alpha,
+                                        int m, int n, int n_padded, int k, int share, const SeventyLoraGemm *lora,
+                                        cudaStream_t stream);
 
 /*
  * Routed experts in GGUF block formats (csrc/gguf.cu; type: the GGML type id: Q4_0 2, Q4_1 3, Q5_0 6, Q5_1 7,

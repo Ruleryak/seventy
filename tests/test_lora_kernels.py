@@ -292,3 +292,91 @@ def test_slot_tables_in_a_cuda_graph():
         launches()
         torch.cuda.synchronize()
         assert torch.equal(y1, got[0]) and torch.equal(y2, got[1]), row_slots
+
+
+def gemm_lora_case(m: int, k: int, n: int, seed: int, wide: bool = False):
+    """An NVFP4 weight [n, k], x [m, k] and three slots: one part over all columns (rank 16); a stack of two parts on
+    overlapping column ranges (ranks 5 and 24: 5 of the 8 padded ranks used); one part on 64 columns. Rows cycle
+    through slots 0, none, 1, 2. wide: also a stack of 5 parts on all columns and 6 slots of rank 64 on all columns,
+    rows cycling through 0, none, 1 .. 9 (many mixes in one step)."""
+    from seventy import nvfp4
+
+    torch.manual_seed(seed)
+    w = nvfp4.pack_for_gemm([nvfp4.quantize(torch.randn(n, k) * 0.02).to(DEV)])
+    x = half(m, k, seed=seed)
+    specs = {0: [(16, 0, n, 0.5)], 1: [(5, 0, 2048, 2.0), (24, 1024, n - 1024, 0.25)], 2: [(8, 4096, 64, 1.0)]}
+    if wide:
+        specs[3] = [(4, 0, n, 0.5 + 0.25 * j) for j in range(5)]
+        specs.update({s: [(64, 0, n, 0.125 * s)] for s in range(4, 10)})
+    keep, slots, terms = [], {}, {}
+    for s, ps in specs.items():
+        u_col = 0
+        for j, (r, y_col, cols, scale) in enumerate(ps):
+            a = half(r, k, seed=seed + 10 * s + j + 1, scale=0.05)
+            b = half(cols, r, seed=seed + 10 * s + j + 5, scale=0.05)
+            b_rows = kernels.lora_b_rows(b)
+            keep += [a, b_rows]
+            slots.setdefault(s, []).append((a, b_rows, scale, r, u_col, y_col, cols))
+            terms.setdefault(s, []).append((a, b, scale, y_col, cols))
+            u_col += (r + 7) // 8 * 8
+    cycle = (0, -1, 1, 2, 3, 4, 5, 6, 7, 8, 9) if wide else (0, -1, 1, 2)
+    row_slot = [cycle[t % len(cycle)] for t in range(m)]
+    return w, x, tables(slots), terms, row_slot, keep
+
+
+def gemm_lora(w, x, tabs, row_slot, blocks):
+    """The LoRA product of x through w on its fused path (nvfp4_gemm_lora: the shrink in front blocks of the GEMM
+    launch, then lora_expand) and on its separate path (lora_shrink, nvfp4_gemm, lora_expand), with NaN u and
+    workspaces (values that a launch must not read): (out, u) of each."""
+    parts, heads = tabs
+    entries, rows, n = step(row_slot)
+    m, k = x.shape
+    chunks = -(-k // kernels.LORA_CHUNK)
+    res = []
+    for fused in (True, False):
+        u = torch.full((m, U_LD), math.nan, device=DEV)
+        ws = torch.full((chunks, m, U_LD), math.nan, device=DEV)
+        tickets = kernels.lora_tickets(DEV)
+        if fused:
+            out = kernels.nvfp4_gemm_lora(x, w, kernels.lora_gemm(parts, 0, 8, heads, 0, 1, entries, n, rows, x, u, ws,
+                                                                  tickets, blocks))
+        else:
+            kernels.lora_shrink(parts, 0, 8, heads, 0, 1, entries, n, rows, rows, x, u, blocks, ws, tickets)
+            out = kernels.nvfp4_gemm(x, w)
+        kernels.lora_expand(parts, 0, 8, heads, 0, 1, entries, n, rows, u, out, unit_rows=8)
+        torch.cuda.synchronize()
+        assert not tickets.any()
+        res.append((out, u))
+    return res
+
+
+@pytest.mark.parametrize("row_invariant", [False, True])
+@pytest.mark.parametrize("m, k, wide", [(1, 1024, False), (8, 1024, False), (13, 1024, False), (40, 1024, False),
+                                        (1, 5120, False), (8, 5120, True), (13, 5120, True), (40, 1024, True)])
+def test_gemm_with_lora_shrink(m, k, wide, row_invariant, monkeypatch):
+    """The NVFP4 GEMM with the LoRA shrink in its launch, then the expand: the same u and the same output bits as the
+    separate shrink, GEMM and expand, for every front block count; rows without an adapter and columns that no part
+    holds keep the bits of nvfp4_gemm, the others change; in the row-invariant mode each row has the bits it gets
+    alone."""
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", row_invariant)
+    n = 6400
+    w, x, tabs, terms, row_slot, _keep = gemm_lora_case(m, k, n, seed=m + k, wide=wide)
+    plain = kernels.nvfp4_gemm(x, w)
+    got = None
+    for blocks in (40, 1, 3):
+        (out, u), (out_s, u_s) = gemm_lora(w, x, tabs, row_slot, blocks)
+        assert torch.equal(u.view(torch.int32), u_s.view(torch.int32))
+        assert torch.equal(out, out_s)
+        if got is None:
+            got = out
+        assert torch.equal(out, got)
+    covered = torch.zeros(m, n, dtype=torch.bool, device=DEV)
+    for t, s in enumerate(row_slot):
+        for _a, _b, _scale, y_col, cols in terms.get(s, []):
+            covered[t, y_col:y_col + cols] = True
+    assert torch.equal(got[~covered], plain[~covered])
+    assert bool((got[covered] != plain[covered]).any())
+    if row_invariant:
+        for t in range(m):
+            (alone, _), _ = gemm_lora(w, x[t:t + 1].contiguous(), tabs, [row_slot[t]], 40)
+            assert torch.equal(alone[0], got[t]), t

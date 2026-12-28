@@ -1,4 +1,4 @@
-#include "common.cuh"
+#include "lora.cuh"
 
 #include <cstdlib>
 #include <cstring>
@@ -229,6 +229,20 @@ __global__ void __launch_bounds__(W * 32) nvfp4_gemm_kernel(half *out, float *ws
   }
 }
 
+/* The shared memory bytes of nvfp4_gemm_wk and nvfp4_gemm_wkc (the stages; the reduction reuses them). */
+template <int MT, int kW>
+constexpr int wk_bytes() {
+  return kW * MT * 8 * kRowStride * static_cast<int>(sizeof(uint4));
+}
+
+template <int MT, int kW, int kC>
+constexpr int wkc_bytes() {
+  return (kW / kC) * 2 * MT * 8 * kRowStride * static_cast<int>(sizeof(uint4)) >
+                 (kW - kC) * MT * 8 * 32 * static_cast<int>(sizeof(float))
+             ? (kW / kC) * 2 * MT * 8 * kRowStride * static_cast<int>(sizeof(uint4))
+             : (kW - kC) * MT * 8 * 32 * static_cast<int>(sizeof(float));
+}
+
 /*
  * nvfp4_gemm_wk (at least 8 k steps; selection in seventy_nvfp4_gemm): one block of W warps per 32-column tile
  * (W = 8 up to 16 rows; from 17 rows W = 4, or 2 with 200 or more tiles: more blocks share an SM and each warp gets
@@ -240,17 +254,24 @@ __global__ void __launch_bounds__(W * 32) nvfp4_gemm_kernel(half *out, float *ws
  * stored there after a warp barrier. On sm_70 all of a warp's outstanding global loads wait together, so the
  * prefetch is covered by one whole step of tensor-core work. Weights and scales are prefetched one step ahead.
  */
-template <int MT, int kW>
+template <int MT, int kW, bool LORA>
 __global__ void __launch_bounds__(kW * 32, (MT >= 4 ? 8 / kW : 16 / kW)) nvfp4_gemm_wk_kernel(
-    half *out, const half *x, const uint4 *wpk, const uint32_t *wsc, const float *alpha, int m, int n, int k) {
+    half *out, const half *x, const uint4 *wpk, const uint32_t *wsc, const float *alpha, int m, int n, int k,
+    lora_dev::GemmLora lora) {
   constexpr int kRows = MT * 8;
   constexpr int kLoads = kRows * 8 / 32;
   extern __shared__ uint4 wk_smem[];
+  if constexpr (LORA) {
+    if (static_cast<int>(blockIdx.x) < lora.shrink_blocks) {
+      lora_dev::gemm_lora_front<kW>(lora, wk_smem);
+      return;
+    }
+  }
   auto stage = reinterpret_cast<uint4 (*)[kRows * kRowStride]>(wk_smem);
   float *red = reinterpret_cast<float *>(wk_smem);
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
-  const int tile = blockIdx.x;
+  const int tile = static_cast<int>(blockIdx.x) - (LORA ? lora.shrink_blocks : 0);
   const int ksteps = k / kStepK;
   const int s0 = warp * ksteps / kW;
   const int s1 = (warp + 1) * ksteps / kW;
@@ -335,20 +356,27 @@ __global__ void __launch_bounds__(kW * 32, (MT >= 4 ? 8 / kW : 16 / kW)) nvfp4_g
  * barrier of the k-group per step. Each warp then computes its own tile from the shared stage, so each block reads
  * the activations once for kC tiles. The k-groups add their partial tiles in shared memory at the end.
  */
-template <int MT, int kW, int kC>
+template <int MT, int kW, int kC, bool LORA>
 __global__ void __launch_bounds__(kW * 32) nvfp4_gemm_wkc_kernel(half *out, const half *x, const uint4 *wpk,
                                                                  const uint32_t *wsc, const float *alpha, int m,
-                                                                 int n, int k, int n_tiles) {
+                                                                 int n, int k, int n_tiles,
+                                                                 lora_dev::GemmLora lora) {
   constexpr int kG = kW / kC;
   constexpr int kRows = MT * 8;
   constexpr int kLoads = (kRows * 8 / 32 + kC - 1) / kC;
   constexpr int kStage = kRows * kRowStride;
   extern __shared__ uint4 wk_smem[];
+  if constexpr (LORA) {
+    if (static_cast<int>(blockIdx.x) < lora.shrink_blocks) {
+      lora_dev::gemm_lora_front<kW>(lora, wk_smem);
+      return;
+    }
+  }
   float *red = reinterpret_cast<float *>(wk_smem);
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
   const int cg = warp % kC, kg = warp / kC;
-  const int tile = blockIdx.x * kC + cg;
+  const int tile = (static_cast<int>(blockIdx.x) - (LORA ? lora.shrink_blocks : 0)) * kC + cg;
   const bool active = tile < n_tiles;
   const int safe_tile = active ? tile : 0;
   const int ksteps = k / kStepK;
@@ -443,37 +471,45 @@ __global__ void __launch_bounds__(kW * 32) nvfp4_gemm_wkc_kernel(half *out, cons
     }
 }
 
-template <int MT, int W, int C>
+template <int MT, int W, int C, bool LORA = false>
 void launch_wkc_w(half *out, const half *x, const uint4 *wpk, const uint32_t *wsc, const float *alpha, int m, int n,
-                  int k, int n_tiles, cudaStream_t stream) {
-  constexpr int kStageBytes = (W / C) * 2 * MT * 8 * kRowStride * static_cast<int>(sizeof(uint4));
-  constexpr int kRedBytes = (W - C) * MT * 8 * 32 * static_cast<int>(sizeof(float));
-  constexpr int kBytes = kStageBytes > kRedBytes ? kStageBytes : kRedBytes;
+                  int k, int n_tiles, cudaStream_t stream,
+                  const lora_dev::GemmLora &lora = {}) {
+  constexpr int kBytes = wkc_bytes<MT, W, C>();
+  static_assert(!LORA || W >= 4, "the shrink blocks need 4 warps");
+  static_assert(!LORA || kBytes >= static_cast<int>(sizeof(lora_dev::ShrinkShared<W / lora_dev::kShrinkWarps>)),
+                "the shrink blocks use the shared memory of the GEMM");
   if constexpr (kBytes > 48 * 1024) {
     static bool configured = false;
     if (!configured) {
-      cudaFuncSetAttribute(nvfp4_gemm_wkc_kernel<MT, W, C>, cudaFuncAttributeMaxDynamicSharedMemorySize, kBytes);
+      cudaFuncSetAttribute(nvfp4_gemm_wkc_kernel<MT, W, C, LORA>, cudaFuncAttributeMaxDynamicSharedMemorySize, kBytes);
       configured = true;
     }
   }
-  nvfp4_gemm_wkc_kernel<MT, W, C><<<(n_tiles + C - 1) / C, W * 32, kBytes, stream>>>(out, x, wpk, wsc, alpha, m, n, k,
-                                                                                    n_tiles);
+  nvfp4_gemm_wkc_kernel<MT, W, C, LORA>
+      <<<(n_tiles + C - 1) / C + (LORA ? lora.shrink_blocks : 0), W * 32, kBytes, stream>>>(
+      out, x, wpk, wsc, alpha, m, n, k, n_tiles, lora);
 }
 
-template <int MT, int W>
+template <int MT, int W, bool LORA = false>
 void launch_wk_w(half *out, const half *x, const uint4 *wpk, const uint32_t *wsc, const float *alpha, int m, int n,
-                 int k, int n_tiles, cudaStream_t stream) {
-  constexpr int kBytes = W * MT * 8 * kRowStride * static_cast<int>(sizeof(uint4));
+                 int k, int n_tiles, cudaStream_t stream,
+                 const lora_dev::GemmLora &lora = {}) {
+  constexpr int kBytes = wk_bytes<MT, W>();
   static_assert(kBytes >= (W - 1) * MT * 8 * 32 * static_cast<int>(sizeof(float)),
                 "reduction must fit the staging area");
+  static_assert(!LORA || W >= 4, "the shrink blocks need 4 warps");
+  static_assert(!LORA || kBytes >= static_cast<int>(sizeof(lora_dev::ShrinkShared<W / lora_dev::kShrinkWarps>)),
+                "the shrink blocks use the shared memory of the GEMM");
   if constexpr (kBytes > 48 * 1024) {
     static bool configured = false;
     if (!configured) {
-      cudaFuncSetAttribute(nvfp4_gemm_wk_kernel<MT, W>, cudaFuncAttributeMaxDynamicSharedMemorySize, kBytes);
+      cudaFuncSetAttribute(nvfp4_gemm_wk_kernel<MT, W, LORA>, cudaFuncAttributeMaxDynamicSharedMemorySize, kBytes);
       configured = true;
     }
   }
-  nvfp4_gemm_wk_kernel<MT, W><<<n_tiles, W * 32, kBytes, stream>>>(out, x, wpk, wsc, alpha, m, n, k);
+  nvfp4_gemm_wk_kernel<MT, W, LORA><<<n_tiles + (LORA ? lora.shrink_blocks : 0), W * 32, kBytes, stream>>>(
+      out, x, wpk, wsc, alpha, m, n, k, lora);
 }
 
 /*
@@ -482,29 +518,30 @@ void launch_wk_w(half *out, const half *x, const uint4 *wpk, const uint32_t *wsc
  * from 9 rows when they have fewer than 400 tiles (16 warps up to 40 rows, 8 above); the others from 33 rows take nvfp4_gemm_wkc with 2 tiles per block (4 warps for 41 to 48
  * rows, 8 otherwise); the rest nvfp4_gemm_wk.
  */
-template <int MT>
+template <int MT, bool LORA = false>
 void launch_wk(half *out, const half *x, const uint4 *wpk, const uint32_t *wsc, const float *alpha, int m, int n,
-               int k, int n_tiles, cudaStream_t stream) {
+               int k, int n_tiles, cudaStream_t stream,
+               const lora_dev::GemmLora &lora = {}) {
   if constexpr (MT >= 2) {
     if (n_tiles >= 200 && (MT >= 3 || n_tiles < 400)) {
-      if constexpr (MT >= 6) launch_wkc_w<MT, 8, 4>(out, x, wpk, wsc, alpha, m, n, k, n_tiles, stream);
-      else launch_wkc_w<MT, 16, 4>(out, x, wpk, wsc, alpha, m, n, k, n_tiles, stream);
+      if constexpr (MT >= 6) launch_wkc_w<MT, 8, 4, LORA>(out, x, wpk, wsc, alpha, m, n, k, n_tiles, stream, lora);
+      else launch_wkc_w<MT, 16, 4, LORA>(out, x, wpk, wsc, alpha, m, n, k, n_tiles, stream, lora);
       return;
     }
   }
   if constexpr (MT == 6) {
-    launch_wkc_w<MT, 4, 2>(out, x, wpk, wsc, alpha, m, n, k, n_tiles, stream);
+    launch_wkc_w<MT, 4, 2, LORA>(out, x, wpk, wsc, alpha, m, n, k, n_tiles, stream, lora);
     return;
   }
   if constexpr (MT >= 5) {
-    launch_wkc_w<MT, 8, 2>(out, x, wpk, wsc, alpha, m, n, k, n_tiles, stream);
+    launch_wkc_w<MT, 8, 2, LORA>(out, x, wpk, wsc, alpha, m, n, k, n_tiles, stream, lora);
     return;
   }
   if constexpr (MT >= 3) {
-    if (n_tiles >= 200) launch_wk_w<MT, 2>(out, x, wpk, wsc, alpha, m, n, k, n_tiles, stream);
-    else launch_wk_w<MT, 4>(out, x, wpk, wsc, alpha, m, n, k, n_tiles, stream);
+    if (n_tiles >= 200) launch_wk_w<MT, LORA ? 4 : 2, LORA>(out, x, wpk, wsc, alpha, m, n, k, n_tiles, stream, lora);
+    else launch_wk_w<MT, 4, LORA>(out, x, wpk, wsc, alpha, m, n, k, n_tiles, stream, lora);
   } else {
-    launch_wk_w<MT, 8>(out, x, wpk, wsc, alpha, m, n, k, n_tiles, stream);
+    launch_wk_w<MT, 8, LORA>(out, x, wpk, wsc, alpha, m, n, k, n_tiles, stream, lora);
   }
 }
 
@@ -1052,16 +1089,17 @@ namespace {
  * The row-invariant launch of MT m-tiles: 8 ranges of k, `share` column tiles per block (1, 2 or 4), the largest one
  * up to share whose shared memory fits in 96 KB (share 4 up to 3 m-tiles, share 2 up to 5; the same bits for each).
  */
-template <int MT>
+template <int MT, bool LORA = false>
 void launch_rows(half *out, const half *x, const uint4 *wpk, const uint32_t *wsc, const float *alpha, int m, int n,
-                 int k, int n_tiles, int share, cudaStream_t stream) {
+                 int k, int n_tiles, int share, cudaStream_t stream,
+                 const lora_dev::GemmLora &lora = {}) {
   if constexpr (MT >= 2 && MT <= 3) {
-    if (share == 4) return launch_wkc_w<MT, 32, 4>(out, x, wpk, wsc, alpha, m, n, k, n_tiles, stream);
+    if (share == 4) return launch_wkc_w<MT, 32, 4, LORA>(out, x, wpk, wsc, alpha, m, n, k, n_tiles, stream, lora);
   }
   if constexpr (MT >= 2 && MT <= 5) {
-    if (share >= 2) return launch_wkc_w<MT, 16, 2>(out, x, wpk, wsc, alpha, m, n, k, n_tiles, stream);
+    if (share >= 2) return launch_wkc_w<MT, 16, 2, LORA>(out, x, wpk, wsc, alpha, m, n, k, n_tiles, stream, lora);
   }
-  launch_wk_w<MT, 8>(out, x, wpk, wsc, alpha, m, n, k, n_tiles, stream);
+  launch_wk_w<MT, 8, LORA>(out, x, wpk, wsc, alpha, m, n, k, n_tiles, stream, lora);
 }
 }  // namespace
 }  // namespace seventy
@@ -1187,4 +1225,76 @@ SEVENTY_API int seventy_moe_mma(void *out, const void *x, int row_div, const voi
   return seventy_moe_mma_act(out, x, row_div, wpk, wsc, alpha, wpk_ptrs, wsc_ptrs, w_stride, s_stride, n, n_padded, k,
                              order, slot_expert, slot_start, slot_count, num_slots, max_slots, rows, warps,
                              pair_weight, compact, 0, 0.0f, 8, 16, stream);
+}
+
+/*
+ * seventy_nvfp4_gemm (share 0: the default kernels, k of at least 512) or seventy_nvfp4_gemm_rows (share 1, 2 or 4)
+ * with the LoRA shrink of the rows in front blocks of the same launch (seventy.h).
+ */
+SEVENTY_API int seventy_nvfp4_gemm_lora(void *out, const void *x, const void *wpk, const void *wsc, const float *alpha,
+                                        int m, int n, int n_padded, int k, int share, const SeventyLoraGemm *lora,
+                                        cudaStream_t stream) {
+  using namespace seventy;
+  if (out == nullptr || x == nullptr || wpk == nullptr || wsc == nullptr || alpha == nullptr || lora == nullptr)
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  if (m <= 0 || m > 64 || n <= 0 || n_padded < n || n_padded % 32 || k <= 0 || k % kStepK ||
+      (share != 0 && share != 1 && share != 2 && share != 4) || (share == 0 && k / kStepK < 8))
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  const SeventyLoraGemm &l = *lora;
+  if (l.parts == nullptr || l.heads == nullptr || l.steps == nullptr || l.src == nullptr || l.dst == nullptr ||
+      l.x == nullptr || l.u == nullptr || l.ws == nullptr || l.tickets == nullptr ||
+      l.n_steps < 0 || l.n_steps > lora_dev::kMaxSteps || l.k < 4 || l.k % 4 || l.x_ld < l.k || l.x_ld % 4 ||
+      l.u_ld < 1 || l.ws_rows < m || l.shrink_blocks < 1 || l.shrink_blocks > 4096)
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  if (!aligned(x, 16) || !aligned(wpk, 16) || !aligned(wsc, 4) || !aligned(out, 2) || !aligned(l.steps, 16) ||
+      !aligned(l.x, 8) || !aligned(l.parts, 8) || !aligned(l.heads, 8))
+    return SEVENTY_ERR_MISALIGNED;
+  lora_dev::GemmLora g{};
+  g.job.parts = static_cast<const SeventyLoraPart *>(l.parts);
+  g.job.parts_stride = l.parts_stride;
+  g.job.heads = static_cast<const int2 *>(l.heads);
+  g.job.heads_stride = l.heads_stride;
+  g.job.steps = static_cast<const int4 *>(l.steps);
+  g.job.src = l.src;
+  g.job.dst = l.dst;
+  g.job.x = static_cast<const half *>(l.x);
+  g.job.x_ld = l.x_ld;
+  g.job.u = static_cast<float *>(l.u);
+  g.job.u_ld = l.u_ld;
+  g.job.ws = static_cast<float *>(l.ws);
+  g.job.ws_rows = l.ws_rows;
+  g.job.tickets = l.tickets;
+  g.job.n_steps = l.n_steps;
+  g.job.k = l.k;
+  g.shrink_blocks = l.shrink_blocks;
+  auto *o = static_cast<half *>(out);
+  const auto *xh = static_cast<const half *>(x);
+  const auto *wp = static_cast<const uint4 *>(wpk);
+  const auto *sp = static_cast<const uint32_t *>(wsc);
+  const int n_tiles = n_padded / 32;
+  const int mt = (m + 7) / 8;
+  if (share == 0) {
+    switch (mt) {
+      case 1: launch_wk<1, true>(o, xh, wp, sp, alpha, m, n, k, n_tiles, stream, g); break;
+      case 2: launch_wk<2, true>(o, xh, wp, sp, alpha, m, n, k, n_tiles, stream, g); break;
+      case 3: launch_wk<3, true>(o, xh, wp, sp, alpha, m, n, k, n_tiles, stream, g); break;
+      case 4: launch_wk<4, true>(o, xh, wp, sp, alpha, m, n, k, n_tiles, stream, g); break;
+      case 5: launch_wk<5, true>(o, xh, wp, sp, alpha, m, n, k, n_tiles, stream, g); break;
+      case 6: launch_wk<6, true>(o, xh, wp, sp, alpha, m, n, k, n_tiles, stream, g); break;
+      case 7: launch_wk<7, true>(o, xh, wp, sp, alpha, m, n, k, n_tiles, stream, g); break;
+      default: launch_wk<8, true>(o, xh, wp, sp, alpha, m, n, k, n_tiles, stream, g); break;
+    }
+    return launch_status();
+  }
+  switch (mt) {
+    case 1: launch_rows<1, true>(o, xh, wp, sp, alpha, m, n, k, n_tiles, share, stream, g); break;
+    case 2: launch_rows<2, true>(o, xh, wp, sp, alpha, m, n, k, n_tiles, share, stream, g); break;
+    case 3: launch_rows<3, true>(o, xh, wp, sp, alpha, m, n, k, n_tiles, share, stream, g); break;
+    case 4: launch_rows<4, true>(o, xh, wp, sp, alpha, m, n, k, n_tiles, share, stream, g); break;
+    case 5: launch_rows<5, true>(o, xh, wp, sp, alpha, m, n, k, n_tiles, share, stream, g); break;
+    case 6: launch_rows<6, true>(o, xh, wp, sp, alpha, m, n, k, n_tiles, share, stream, g); break;
+    case 7: launch_rows<7, true>(o, xh, wp, sp, alpha, m, n, k, n_tiles, share, stream, g); break;
+    default: launch_rows<8, true>(o, xh, wp, sp, alpha, m, n, k, n_tiles, share, stream, g); break;
+  }
+  return launch_status();
 }

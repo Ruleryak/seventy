@@ -118,6 +118,31 @@ def nvfp4_gemm_rows(x: torch.Tensor, w: GemmWeight, out: torch.Tensor | None = N
     return out
 
 
+def nvfp4_lora_fits(w: GemmWeight, m: int) -> bool:
+    """Whether a product of m rows with the weight w can run the LoRA shrink in its own launch (nvfp4_gemm_lora): up
+    to 64 rows, and k of at least 512 outside the row-invariant mode (the kernels of nvfp4_gemm for those rows)."""
+    return 0 < m <= 64 and (ROW_INVARIANT or w.k // 64 >= 8)
+
+
+def nvfp4_gemm_lora(x: torch.Tensor, w: GemmWeight, lora: "LoraGemm", out: torch.Tensor | None = None
+                    ) -> torch.Tensor:
+    """x W^T with the shrink of lora (lora_gemm) in front blocks of the same launch (seventy_nvfp4_gemm_lora): FP16 x
+    [m, k] (nvfp4_lora_fits); the product has the kernels and bits of nvfp4_gemm (nvfp4_gemm_rows in the row-invariant
+    mode) for those rows, and u those of lora_shrink. lora_expand adds the terms after it."""
+    _expect(x, "x", torch.float16)
+    m, k = x.shape
+    if k != w.k:
+        raise ValueError(f"x has k = {k}, the weight has k = {w.k}")
+    if not nvfp4_lora_fits(w, m):
+        raise ValueError(f"nvfp4_gemm_lora: {m} rows and k = {k} take the GEMM and the LoRA kernels apart")
+    share = (NVFP4_ROWS_SHARE if m > 8 and w.n_padded // 32 >= 200 else 1) if ROW_INVARIANT else 0
+    out = torch.empty(m, w.n, dtype=torch.float16, device=x.device) if out is None else out
+    check("nvfp4_gemm_lora", lib().seventy_nvfp4_gemm_lora(
+        out.data_ptr(), x.data_ptr(), w.wpk.data_ptr(), w.wsc.data_ptr(), w.alpha.data_ptr(), m, w.n, w.n_padded, k,
+        share, ctypes.byref(lora), _stream(x)))
+    return out
+
+
 def nvfp4_gemm(x: torch.Tensor, w: GemmWeight, splits: int | None = None, warps: int | None = None,
                out: torch.Tensor | None = None, workspace: torch.Tensor | None = None) -> torch.Tensor:
     _expect(x, "x", torch.float16)
@@ -1784,8 +1809,8 @@ def lora_shrink(parts: torch.Tensor, part0: int, parts_stride: int, heads: torch
     the parts of table index i are entries part0 + i * parts_stride + p of parts (p < heads[head0 + i *
     heads_stride].x), steps int32 [.., 4] (index, first, end, 0) per entry, x FP16 rows. ws: None (a block per unit),
     or FP32 [chunks, rows, u.stride(0)] (chunks = ceil(k / LORA_CHUNK)) with tickets (lora_tickets) for the split form
-    (a block per unit and chunk; at most LORA_TILE_ROWS rows per entry); both forms give the same bits. blocks: the
-    grid (0: the blocks that fit on the GPU at once); every grid gives the same bits."""
+    (a block per unit and chunk; at most LORA_TILE_ROWS rows per entry); both forms give the same bits. blocks: at
+    most this many blocks (0: the blocks that fit on the GPU at once); every grid gives the same bits."""
     _tables(parts, heads, steps, n_steps)
     for t, name in ((src, "src"), (dst, "dst")):
         _int32(t, name)
@@ -1809,14 +1834,50 @@ def lora_shrink(parts: torch.Tensor, part0: int, parts_stride: int, heads: torch
         ws_ptr, ws_rows, None if tickets is None else tickets.data_ptr(), blocks, _stream(u)))
 
 
+class LoraGemm(ctypes.Structure):
+    """The shrink of a GEMM launch (SeventyLoraGemm, seventy.h): the tables and the split shrink of lora_shrink and
+    the launch's front blocks."""
+
+    _fields_ = [("parts", ctypes.c_void_p), ("parts_stride", ctypes.c_int64), ("heads", ctypes.c_void_p),
+                ("heads_stride", ctypes.c_int64), ("steps", ctypes.c_void_p), ("src", ctypes.c_void_p),
+                ("dst", ctypes.c_void_p), ("x", ctypes.c_void_p), ("x_ld", ctypes.c_int64), ("u", ctypes.c_void_p),
+                ("u_ld", ctypes.c_int64), ("ws", ctypes.c_void_p), ("ws_rows", ctypes.c_int64),
+                ("tickets", ctypes.c_void_p), ("n_steps", ctypes.c_int32), ("k", ctypes.c_int32),
+                ("shrink_blocks", ctypes.c_int32), ("reserved", ctypes.c_int32)]
+
+
+def lora_gemm(parts: torch.Tensor, part0: int, parts_stride: int, heads: torch.Tensor, head0: int, heads_stride: int,
+              steps: torch.Tensor, n_steps: int, rows: torch.Tensor, x: torch.Tensor, u: torch.Tensor,
+              ws: torch.Tensor, tickets: torch.Tensor, shrink_blocks: int) -> LoraGemm:
+    """The LoraGemm of one projection (tables as lora_shrink with src = dst = rows, the split form): x FP16 [m, k] the
+    LoRA input, shrink_blocks (front blocks) 1 to 4096 (every count gives the same bits)."""
+    _tables(parts, heads, steps, n_steps)
+    _int32(rows, "rows")
+    _u(u, "lora_gemm")
+    if x.dtype != torch.float16 or not x.is_cuda or x.dim() != 2 or x.stride(1) != 1 or x.shape[1] % 4 or \
+            x.stride(0) % 4:
+        raise ValueError("lora_gemm: x must be FP16 CUDA rows with a width and row stride divisible by 4")
+    chunks = -(-x.shape[1] // LORA_CHUNK)
+    if ws.dtype != torch.float32 or ws.dim() != 3 or ws.shape[0] < chunks or ws.shape[1] < x.shape[0] or \
+            ws.shape[2] != u.stride(0) or not ws.is_contiguous():
+        raise ValueError("lora_gemm: ws must be a contiguous FP32 [chunks, rows, u row stride] tensor")
+    if tickets.dtype != torch.int32 or tickets.numel() < LORA_STEPS * LORA_TILE_ROWS // 8 * LORA_GROUPS:
+        raise ValueError("lora_gemm: tickets must be lora_tickets")
+    if not 1 <= shrink_blocks <= 4096:
+        raise ValueError("lora_gemm: shrink_blocks must be 1 to 4096")
+    return LoraGemm(parts.data_ptr() + 40 * part0, parts_stride, heads.data_ptr() + 8 * head0, heads_stride,
+                    steps.data_ptr(), rows.data_ptr(), rows.data_ptr(), x.data_ptr(), x.stride(0), u.data_ptr(),
+                    u.stride(0), ws.data_ptr(), ws.shape[1], tickets.data_ptr(), n_steps, x.shape[1], shrink_blocks, 0)
+
+
 def lora_expand(parts: torch.Tensor, part0: int, parts_stride: int, heads: torch.Tensor, head0: int,
                 heads_stride: int, steps: torch.Tensor, n_steps: int, dst: torch.Tensor, u: torch.Tensor,
                 y: torch.Tensor, blocks: int = 0, row_weight: torch.Tensor | None = None, unit_rows: int = 32
                 ) -> None:
     """y[dst[t], y_col + c] += w * sum_p scale_p (u[dst[t], u_col_p ..] B_p^T) for the parts of each step entry
-    (seventy_lora_expand; tables as lora_shrink), y FP16 or FP32 rows, w = row_weight[dst[t]] (FP32) or 1; blocks: the
-    grid (0: the blocks that fit on the GPU at once); unit_rows: rows per unit, 8 (more blocks at once, for steps of
-    few rows) or 32 (B read once per 32 rows). Every grid and both unit sizes give the same bits."""
+    (seventy_lora_expand; tables as lora_shrink), y FP16 or FP32 rows, w = row_weight[dst[t]] (FP32) or 1; blocks: at
+    most this many blocks (0: the blocks that fit on the GPU at once); unit_rows: rows per unit, 8 (more blocks at once,
+    for steps of few rows) or 32 (B read once per 32 rows). Every grid and both unit sizes give the same bits."""
     _tables(parts, heads, steps, n_steps)
     _int32(dst, "dst")
     _u(u, "lora_expand")

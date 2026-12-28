@@ -5,7 +5,8 @@
 
 /*
  * Device code of the multi-adapter LoRA products that more than one kernel file uses (csrc/lora.cu, the LoRA terms of
- * the NVFP4 GEMM in csrc/nvfp4_gemm.cu): the shrink sums in their one order and the step table scan.
+ * the NVFP4 GEMM in csrc/nvfp4_gemm.cu): the shrink sums in their one order, the step table scan, and the front
+ * blocks of a GEMM launch that run the shrink.
  */
 namespace seventy {
 namespace lora_dev {
@@ -285,6 +286,25 @@ __device__ __forceinline__ void shrink_items(const ShrinkJob &job, ShrinkShared<
       __syncthreads();
     }
   }
+}
+
+/*
+ * The shrink in a base GEMM launch for steps of up to 64 rows (seventy_nvfp4_gemm_lora): the first shrink_blocks blocks
+ * of the grid (front blocks) run the split shrink (shrink_items, a group of kShrinkWarps warps per item: the u of
+ * seventy_lora_shrink) and return; the other blocks run the GEMM unchanged. Nothing waits for the front blocks:
+ * seventy_lora_expand, after the launch, reads u.
+ */
+struct GemmLora {
+  ShrinkJob job;
+  int shrink_blocks;
+};
+
+/* A front block: the shrink items of block blockIdx.x of the shrink_blocks (kW / kShrinkWarps items at a time). */
+template <int kW>
+__device__ __forceinline__ void gemm_lora_front(const GemmLora &lora, void *smem) {
+  constexpr int G = kW / kShrinkWarps;
+  shrink_items<true, G>(lora.job, *static_cast<ShrinkShared<G> *>(smem), static_cast<int>(blockIdx.x),
+                        lora.shrink_blocks);
 }
 
 }  // namespace lora_dev

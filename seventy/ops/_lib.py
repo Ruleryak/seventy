@@ -150,6 +150,7 @@ SIGNATURES = {
                                      _I32, _I32, _I32, _F32, _I32, _I32, _I32, _I32, _P]),
     "seventy_nvfp4_gemm": (_I32, [_P, _P, _P, _P, _P, _I32, _I32, _I32, _I32, _I32, _I32, _P, _I64, _P]),
     "seventy_nvfp4_gemm_rows": (_I32, [_P, _P, _P, _P, _P, _I32, _I32, _I32, _I32, _I32, _P]),
+    "seventy_nvfp4_gemm_lora": (_I32, [_P, _P, _P, _P, _P, _I32, _I32, _I32, _I32, _I32, _P, _P]),
     "seventy_attention_combine": (_I32, [_P, _P, _P, _I32, _I32, _I32, _I32, _P]),
     "seventy_qsa_pool": (_I32, [_P, _P, _P, _I32, _P, _P, _P, _I32, _P, _P, _I32, _I32, _P, _P, _F32, _I32, _I32,
                                 _I32, _I32, _I32, _F32, _P]),

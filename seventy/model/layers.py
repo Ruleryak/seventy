@@ -464,10 +464,16 @@ class Linear:
 
     def __call__(self, x: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
         """x W^T, written to out when given (a contiguous [rows, out_features] tensor), plus the low-rank terms that
-        ACTIVE_LORA holds for this layer and the adapters' terms of the step's rows (LORA_HOOK)."""
+        ACTIVE_LORA holds for this layer and the adapters' terms of the step's rows (LORA_HOOK): their first product
+        in the product's own launch where the runtime can (LoraRuntime.product), else before it (LoraRuntime.begin);
+        their second product after it (LoraRuntime.finish)."""
         runtime = LORA_HOOK.runtime
-        site = runtime.begin(self, x) if runtime is not None else None
-        y = self._product(x, out)
+        fused = runtime.product(self, x, out) if runtime is not None else None
+        if fused is not None:
+            y, site = fused
+        else:
+            site = runtime.begin(self, x) if runtime is not None else None
+            y = self._product(x, out)
         group = ACTIVE_LORA.get(id(self)) if ACTIVE_LORA else None
         if group is not None:
             group.apply(x, y)

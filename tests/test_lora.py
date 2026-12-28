@@ -482,6 +482,34 @@ def test_kernel_tables_follow_the_header():
         assert getattr(kernels.LoraPart, name).offset == kernels.LORA_PART_DTYPE.fields[name][1], name
 
 
+def test_gemm_lora_table_follows_the_header():
+    """kernels.LoraGemm has the fields of the C typedef SeventyLoraGemm of csrc/seventy.h in their order: 14 pointers
+    and 8-byte numbers, then 4 int32 (128 bytes)."""
+    import ctypes
+    import re
+
+    from seventy.ops import kernels
+
+    header = (Path(__file__).resolve().parents[1] / "csrc" / "seventy.h").read_text()
+    body = re.search(r"typedef struct SeventyLoraGemm {(.*?)}", header, re.S).group(1)
+    assert re.findall(r"(\w+);", body) == [f[0] for f in kernels.LoraGemm._fields_]
+    assert ctypes.sizeof(kernels.LoraGemm) == 128
+    assert kernels.LoraGemm.n_steps.offset == 112
+
+
+def test_gemm_launches_take_lora_terms_where_the_kernels_do(monkeypatch):
+    """nvfp4_lora_fits: up to 64 rows, and k of at least 512 outside the row-invariant mode (the default kernels of
+    those rows), any k of the GEMM in the row-invariant mode."""
+    from seventy.ops import kernels
+
+    w512, w448 = SimpleNamespace(k=512), SimpleNamespace(k=448)
+    for invariant in (False, True):
+        monkeypatch.setattr(kernels, "ROW_INVARIANT", invariant)
+        assert kernels.nvfp4_lora_fits(w512, 1) and kernels.nvfp4_lora_fits(w512, 64)
+        assert not kernels.nvfp4_lora_fits(w512, 65) and not kernels.nvfp4_lora_fits(w512, 0)
+        assert kernels.nvfp4_lora_fits(w448, 8) == invariant
+
+
 def test_slot_blocks_and_step_tables_follow_mixes_and_sources():
     """Two Linears (a fused q/k/v and an o_proj) and two adapters: a slot block gives each Linear's region the parts of
     each adapter in stack order, then source order, with consecutive u columns and the weighted scales, and heads
