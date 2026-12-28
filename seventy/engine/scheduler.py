@@ -313,7 +313,8 @@ class CacheEntry:
     """The number of leading tokens that were the prompt of the request that made the entry (the tokens after them
     are its output tokens); None: all of its tokens (a snapshot, or a request that ended inside its prompt)."""
     checkpoint: bool = False
-    """A checkpoint of a long prompt: a branch entry that only its own use makes more recent (PrefixCache.touch)."""
+    """A checkpoint of a long prompt (a branch entry that takes only room that no other entry needs:
+    PrefixCache.evict)."""
 
     @property
     def on_host(self) -> bool:
@@ -782,6 +783,9 @@ class PrefixCache(_IndexedList):
         the plan's copies before anything else can evict (Scheduler.finish after the step)."""
         self.hits = 0
         self.hit_tokens = 0
+        self.copy_held = True
+        """Whether evict() moves a checkpoint whose blocks a longer GPU entry holds to the host tier (no prompt is
+        prefilled: Scheduler.schedule sets it at the start of each pass)."""
 
     def _all(self) -> list[CacheEntry]:
         return self._entries + self.host._entries if self.host is not None else self._entries
@@ -889,13 +893,15 @@ class PrefixCache(_IndexedList):
         shortest last). A branch entry serves every way that goes on from it, so eviction takes it only after the
         entries that go on from it. An entry that starts with the tokens of a branch entry but holds blocks of its
         own (computed before that branch entry was made) does not make it more recent: the two hold separate copies
-        of those tokens, and the copy used least recently leaves first. A checkpoint (CacheEntry.checkpoint) becomes
-        more recent only by its own use: the use of a later entry of its prompt does not keep it, so the checkpoints of
-        a prompt that no request leaves go by least recent use, its first ones first."""
+        of those tokens, and the copy used least recently leaves first. The checkpoints among them come first, the
+        longest last, and a checkpoint e after them: when the room of the entries runs short, a prompt keeps its last
+        checkpoints longest (another question after the same document goes on from the last one)."""
         e.used = next(self.clock)
-        forks = [b for b in self._entries if b.branch and not b.checkpoint and b is not e and shares_blocks(e, b)]
-        for b in sorted(forks, key=lambda x: -len(x.tokens)):
+        forks = [b for b in self._entries if b.branch and b is not e and shares_blocks(e, b)]
+        for b in sorted(forks, key=lambda x: (not x.checkpoint, len(x.tokens) if x.checkpoint else -len(x.tokens))):
             b.used = next(self.clock)
+        if e.checkpoint:
+            e.used = next(self.clock)
 
     def find(self, tokens: list[int]) -> CacheEntry | None:
         """The entry with exactly these tokens."""
@@ -928,11 +934,12 @@ class PrefixCache(_IndexedList):
                 best = max(best, common_prefix(tokens, e.tokens, end))
         return best - 1 if need <= best < end else None
 
-    def room(self) -> bool:
+    def room(self, checkpoint: bool = False) -> bool:
         """Whether add() can keep one more entry now: the cache holds fewer than max_entries entries, or evict() can
-        take one (an entry that is neither pinned nor fresh)."""
+        take one (an entry that is neither pinned nor fresh; for a checkpoint: a checkpoint)."""
         return len(self._entries) < self.max_entries or any(
-            x is not self.pinned and id(x) not in self.fresh for x in self._entries)
+            x is not self.pinned and id(x) not in self.fresh and (x.checkpoint or not checkpoint)
+            for x in self._entries)
 
     def add(self, tokens: list[int], blocks: list[int], slot: int, snapshot: bool = False,
             branch: bool = False, owner: str | None = None, prompt_len: int | None = None,
@@ -965,7 +972,7 @@ class PrefixCache(_IndexedList):
             self.blocks.give(blocks)
             self.slots.give(slot)
             return True
-        if not self.room():
+        if not self.room(checkpoint):
             self.blocks.give(blocks)
             self.slots.give(slot)
             return False
@@ -999,7 +1006,7 @@ class PrefixCache(_IndexedList):
         elif host is not None:
             for e in host.index.exact(tokens):
                 e.superseded = True
-        while len(self._entries) >= self.max_entries and self.evict():
+        while len(self._entries) >= self.max_entries and self.evict(True if checkpoint else None):
             pass
         entry = CacheEntry(tokens, blocks, slot, next(self.clock), snapshot, branch=branch or checkpoint, owner=owner,
                            prompt_len=prompt_len, checkpoint=checkpoint)
@@ -1024,19 +1031,26 @@ class PrefixCache(_IndexedList):
         return e.owner is None and any(b is not e and n - len(b.tokens) <= SNAPSHOT_MIN and shares_blocks(e, b)
                                        for b in self._entries)
 
-    def evict(self) -> bool:
-        """Free the GPU blocks and slot of one entry (spare first, then the least recently used); an entry that is
-        not spare moves to the host tier if there is one, unless another GPU entry covers it (covered) or it is a
-        checkpoint whose blocks a longer GPU entry holds (its host copy would copy blocks that stay on the GPU, beside
-        the steps; when that entry leaves first, the checkpoint shares its host blocks)."""
+    def evict(self, checkpoint: bool | None = None, blocks: bool = False) -> bool:
+        """Free the GPU blocks and slot of one entry: spare first, then checkpoints, then the least recently used
+        (checkpoint True: only a checkpoint); for KV blocks (blocks) spare first, then the least recently used, since
+        a checkpoint frees no blocks while a longer entry of its prompt holds them (PrefixCache.touch makes them more
+        recent than it). An entry that is not spare moves to the host tier if there is one, unless another GPU entry
+        covers it (covered); a checkpoint shares the host blocks that its prompt has there already (HostTier.shared).
+        While prompts are prefilled (copy_held False), a checkpoint whose blocks a longer GPU entry holds leaves without
+        a copy: the copy would move blocks that stay on the GPU, beside the prefill steps (Qwen4-35B-A3B on 4 GPUs: 1
+        to 3 % slower prefills). Checkpoints so take only room that no other entry needs."""
         if not self._entries:
             return False
-        candidates = [x for x in self._entries if x is not self.pinned and id(x) not in self.fresh]
+        candidates = [x for x in self._entries if x is not self.pinned and id(x) not in self.fresh
+                      and (checkpoint is None or x.checkpoint == checkpoint)]
         if not candidates:
             return False
-        e = min(candidates, key=lambda x: (not x.spare, x.used))
+        e = min(candidates, key=(lambda x: (not x.spare, x.used)) if blocks else
+                (lambda x: (not x.spare, not x.checkpoint, x.used)))
         keep = (self.host is not None and not e.spare and not self.covered(e)
-                and not (e.checkpoint and any(b is not e and shares_blocks(b, e) for b in self._entries)))
+                and (self.copy_held or not e.checkpoint or not any(b is not e and shares_blocks(b, e)
+                                                                    for b in self._entries)))
         if self._index is not None:
             self.index.remove(e)
         self._entries.remove(e)
@@ -1197,7 +1211,7 @@ class Scheduler:
 
     def _take_blocks(self, n: int) -> list[int] | None:
         got = self.blocks.take(n)
-        while got is None and (self.cache.release() or self.cache.evict()):
+        while got is None and (self.cache.release() or self.cache.evict(blocks=True)):
             got = self.blocks.take(n)
         return got
 
@@ -1287,6 +1301,7 @@ class Scheduler:
     def schedule(self) -> Plan:
         plan = Plan()
         self.cache.fresh.clear()
+        self.cache.copy_held = not self.waiting and all(x.computed >= x.length - 1 for x in self.running)
         decoders = [r for r in self.running if r.computed == r.length - 1 or self._replays(r)]
         draft_room = self.max_step_rows - len(decoders) if self.max_step_rows else None
         for r in sorted(decoders, key=lambda x: x.arrival):
@@ -1491,7 +1506,7 @@ class Scheduler:
     def _take_snapshot(self, plan: Plan, r: Request) -> None:
         """Keep the state after r's computed tokens as a snapshot entry: a branch entry at its branch point, grid
         point or checkpoint (which then moves to the next one), else its prompt snapshot. A checkpoint (also the grid
-        point outside exact_reuse, unless it is the branch point) is a checkpoint entry (PrefixCache.touch)."""
+        point outside exact_reuse, unless it is the branch point) takes the place of another checkpoint only."""
         n = r.computed
         branch = n in (r.branch, r.grid_point, r.checkpoint)
         ck = n != r.branch and (n == r.checkpoint or (n == r.grid_point and not self.exact_reuse))
@@ -1511,10 +1526,10 @@ class Scheduler:
             self.cache.touch(same)
             same.branch = same.branch or branch
             return
-        if not self.cache.room():
+        if not self.cache.room(ck):
             return
         slot = self.slots.take()
-        while slot is None and (self.cache.release() or self.cache.entries and self.cache.evict()):
+        while slot is None and (self.cache.release() or self.cache.entries and self.cache.evict(True if ck else None)):
             slot = self.slots.take()
         if slot is None:
             return
