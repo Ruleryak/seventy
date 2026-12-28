@@ -28,3 +28,15 @@ def test_table_bytes_is_one_int32_row_per_stream_at_the_longest_context():
 
     assert memory.table_bytes(8, 1048576, 16) == 2 << 20
     assert memory.table_bytes(1, 1044837, 16) == 65303 * 4
+
+
+def test_checkpoint_tokens_come_from_the_bytes_of_a_state_slot_and_of_the_kv_cache():
+    """The tokens between two checkpoints of a long prompt: the smallest multiple of the prefill budget whose KV
+    bytes are at least CHECKPOINT_SHARE times one state slot. Qwen4-35B-A3B NVFP4 with DFlash2 on 4 GPUs (22,068,373
+    bytes per slot, 3,372 KV bytes per token): 57,344 tokens; a slot of a few bytes: one prefill budget."""
+    from seventy import memory
+
+    assert memory.checkpoint_tokens(22_068_373, 3_372 * 16, 16, 8192) == 57_344
+    assert memory.checkpoint_tokens(56_858_252, 4_224 * 16, 16, 8192) == 114_688
+    assert memory.checkpoint_tokens(1000, 3_372 * 16, 16, 8192) == 8192
+    assert memory.checkpoint_tokens(22_068_373, 3_372 * 16, 16, 4096) == 53_248

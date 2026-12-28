@@ -539,10 +539,10 @@ def _bounded_evict(monkeypatch, calls: int = 1000) -> None:
 
     real, count = PrefixCache.evict, [0]
 
-    def evict(self):
+    def evict(self, checkpoint=None):
         count[0] += 1
         assert count[0] <= calls, "evict() called again and again: a loop that does not end"
-        return real(self)
+        return real(self, checkpoint)
 
     monkeypatch.setattr(PrefixCache, "evict", evict)
 
@@ -802,3 +802,79 @@ def test_snapshots_and_preemptions_inside_an_image_keep_no_entry():
     assert p.computed == 0 and not s.cache.entries and not s.cache.host.entries
     finish_all(s, steps=20)
     assert p.status is Status.FINISHED
+
+
+def _ask(s: Scheduler, rid: str, prompt: list[int]) -> tuple[int, list[int]]:
+    """Run one request to its end alone: (the prompt tokens that its prefill steps computed, their first rows)."""
+    r = Request(rid, list(prompt), SamplingParams(max_tokens=2))
+    s.add(r)
+    computed, starts = 0, []
+    while r.status is not Status.FINISHED:
+        plan = s.schedule()
+        for w in plan.prefill:
+            computed += w.count
+            starts.append(w.start)
+        run_step(s, plan)
+    return computed, starts
+
+
+def test_a_second_question_on_a_cached_document_computes_only_the_tokens_after_a_checkpoint():
+    """A second, different question after a cached document matched no entry (each entry is the state after all of
+    its tokens) and computed the whole prompt again: about 4 minutes for a 1M-token document on Qwen4-35B-A3B. With
+    checkpoint_tokens the first prompt keeps its state at each multiple of it and at the start of its last prefill
+    chunk: a question after the same document computes at most the prefill budget, SNAPSHOT_MIN and its own tokens;
+    a prompt that leaves the document in its middle computes at most checkpoint_tokens of it. The checkpoints add no
+    prefill step to the cold prompt (its steps end at multiples of the budget anyway)."""
+    from seventy.engine.scheduler import SNAPSHOT_MIN
+
+    budget, every = 256, 1024
+    doc = list(range(10_000, 16_000))
+    one = [1, 2, 3] + doc + list(range(500, 540)) + [6, 7]
+    two = [1, 2, 3] + doc + list(range(700, 747)) + [6, 7]
+    part = [1, 2, 3] + doc[:3500] + list(range(900, 960))
+
+    def make(checkpoints: bool) -> Scheduler:
+        return Scheduler(num_blocks=4000, block_size=16, num_slots=4 + 12, max_model_len=16384,
+                         prefill_budget=budget, max_running=4, cache_entries=12,
+                         checkpoint_tokens=every if checkpoints else 0)
+
+    plain, with_points = make(False), make(True)
+    cold_plain, starts_plain = _ask(plain, "a", one)
+    cold, starts = _ask(with_points, "a", one)
+    assert cold == cold_plain == len(one) - 1 and starts == starts_plain
+    assert _ask(plain, "b", two)[0] == len(two) - 1
+    assert _ask(with_points, "b", two)[0] <= budget + SNAPSHOT_MIN + 47 + 2
+    assert _ask(with_points, "c", part)[0] <= every + 60
+    points = sorted(len(e.tokens) for e in with_points.cache.entries if e.checkpoint)
+    assert points[:5] == [1024, 2048, 3072, 4096, 5376] and len(points) <= 8
+
+
+def test_checkpoints_take_only_the_room_that_no_other_entry_needs():
+    """Checkpoints use the room of the prefix cache's entries that the requests leave free: a new entry evicts a spare
+    entry first, then a checkpoint, then the least recently used, and a checkpoint takes the place of another
+    checkpoint only. So the prompt snapshots and final entries of two documents stay (the same prompt again computes
+    one token), and the newer document's checkpoints take the rest, its last checkpoint longest."""
+    s = Scheduler(num_blocks=6000, block_size=16, num_slots=2 + 5, max_model_len=16384, prefill_budget=256,
+                  max_running=2, cache_entries=5, checkpoint_tokens=512)
+    docs = [[1, 2] + list(range(10_000 * k, 10_000 * k + 3000)) for k in (1, 2)]
+    _ask(s, "d0", docs[0])
+    assert sorted((len(e.tokens), e.checkpoint) for e in s.cache.entries) == [
+        (1024, True), (1536, True), (2304, True), (3001, False), (3003, False)]
+    _ask(s, "d1", docs[1])
+    kept = sorted((e.tokens[2] // 10_000, len(e.tokens), e.checkpoint) for e in s.cache.entries)
+    assert kept == [(1, 3001, False), (1, 3003, False), (2, 2304, True), (2, 3001, False), (2, 3003, False)]
+    assert _ask(s, "again", docs[0])[0] == 1
+
+
+def test_checkpoints_in_the_exact_mode_are_grid_points_that_a_fork_reuses():
+    """With exact_reuse a request reuses only entries that hold the rows it computes itself from token 0: the
+    checkpoints are multiples of the prefill budget (grid points), so a prompt that leaves a cached document in its
+    middle reuses the last checkpoint before that point, and its prefill steps start on the grid."""
+    s = Scheduler(num_blocks=4000, block_size=16, num_slots=1 + 12, max_model_len=16384, prefill_budget=256,
+                  max_running=1, cache_entries=12, single_prefill=True, exact_reuse=True, checkpoint_tokens=1024)
+    doc = list(range(10_000, 16_000))
+    _ask(s, "a", [1, 2, 3] + doc + list(range(500, 540)))
+    part = [1, 2, 3] + doc[:3500] + list(range(900, 960))
+    computed, starts = _ask(s, "b", part)
+    assert computed == len(part) - 1 - 3072 and starts[0] == 3072
+    assert all(x % 256 == 0 for x in starts)

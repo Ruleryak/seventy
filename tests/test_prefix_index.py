@@ -31,6 +31,14 @@ class OldHostTier:
         self.stored = 0
         self.hits = 0
         self.hit_tokens = 0
+        self.grid = 0
+
+    @property
+    def _entries(self) -> list[CacheEntry]:
+        return self.entries
+
+    shared = HostTier.shared
+    _computed_rows = HostTier._computed_rows
 
     def _evict(self) -> bool:
         candidates = [e for e in self.entries if id(e) not in self.busy]
@@ -47,21 +55,26 @@ class OldHostTier:
         n = len(e.blocks)
         if n > self.blocks.total or not self.slots.total:
             return False
-        got = self.blocks.take(n)
+        source, k = self.shared(e)
+        reuse = list(source.host_blocks[:k]) if source is not None else []
+        self.blocks.share(reuse)
+        got = self.blocks.take(n - k)
         while got is None and self._evict():
-            got = self.blocks.take(n)
+            got = self.blocks.take(n - k)
         if got is None:
+            self.blocks.give(reuse)
             return False
         slot = self.slots.take()
         while slot is None and self._evict():
             slot = self.slots.take()
         if slot is None:
-            self.blocks.give(got)
+            self.blocks.give(reuse + got)
             return False
-        self.spills.append(("spill", list(e.blocks), got))
+        if got:
+            self.spills.append(("spill", list(e.blocks[k:]), got))
         self.spills.append(("spill_slot", e.slot, slot))
-        self.entries.append(CacheEntry(e.tokens, [], None, e.used, e.snapshot, e.superseded, e.diverged, got, slot,
-                                       e.branch, prompt_len=e.prompt_len))
+        self.entries.append(CacheEntry(e.tokens, [], None, e.used, e.snapshot, e.superseded, e.diverged, reuse + got,
+                                       slot, e.branch, prompt_len=e.prompt_len))
         self.stored += 1
         return True
 

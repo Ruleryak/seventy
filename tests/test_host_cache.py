@@ -335,3 +335,43 @@ def test_a_spill_on_the_side_stream_takes_no_gpu_memory_past_its_staging_buffer(
     assert torch.cuda.max_memory_allocated() - before <= SPILL_STAGE_BYTES + 8 * n
     for (t, d), h in zip(cache.block_tensors(), cache.host_block_data):
         assert torch.equal(t.movedim(d, 0)[:n].cpu(), h)
+
+
+def test_a_document_on_the_host_keeps_one_copy_and_its_checkpoints_serve_another_question():
+    """The checkpoints and the other entries of a long prompt move to the host tier with about one host copy of its
+    KV blocks: each entry shares the host blocks of the whole blocks that it has in common with a host entry
+    (HostTier.shared) and copies the rest. Another question after the same document then fetches that copy and the
+    slot of the last checkpoint, computes at most the prefill budget, SNAPSHOT_MIN and its own tokens, and every row
+    that it reads holds its token."""
+    from seventy.engine.scheduler import SNAPSHOT_MIN
+
+    s = Scheduler(num_blocks=420, block_size=BS, num_slots=1 + 12, max_model_len=8192, prefill_budget=256,
+                  max_running=1, cache_entries=12, host_blocks=1000, host_slots=24, checkpoint_tokens=1024)
+    cache = TokenCache()
+    doc = list(range(10_000, 15_000))
+    one = [1, 2] + doc + list(range(500, 530))
+    run(s, cache, [Request("a", one, SamplingParams(max_tokens=3))])
+    run(s, cache, [Request("o", [3, 4] + list(range(20_000, 25_000)), SamplingParams(max_tokens=3))])
+    host = s.cache.host
+    mine = [e for e in host.entries if e.tokens[:2] == [1, 2]]
+    assert len(mine) >= 5 and max(len(e.tokens) for e in mine) >= len(one)
+    used = {b for e in mine for b in e.host_blocks}
+    assert len(used) <= -(-(len(one) + 3) // BS) + len(mine)
+    two = [1, 2] + doc + list(range(700, 747))
+    assert run(s, cache, [Request("b", two, SamplingParams(max_tokens=2))]) <= 256 + SNAPSHOT_MIN + 47 + 2
+
+
+def test_the_exact_mode_shares_host_blocks_of_whole_prefill_steps_only():
+    """With exact_reuse (grid: the prefill budget) a host entry shares only the blocks of rows that both entries
+    computed in whole prefill steps from token 0: the last prompt row and the output rows of a finished request are
+    decode rows, and a step's rows depend on its first row and its number of rows."""
+    from seventy.engine.scheduler import CacheEntry, HostTier
+
+    for grid, shared in ((64, 12), (0, 18)):
+        host = HostTier(100, 4, BS, grid)
+        a = CacheEntry(list(range(300)), list(range(19)), 0, 1, prompt_len=200)
+        b = CacheEntry(list(range(300)) + [7] * 20, list(range(19)) + [50], 1, 2, snapshot=True)
+        assert host.store(a) and host.store(b)
+        ha, hb = host.entries[0].host_blocks, host.entries[1].host_blocks
+        assert hb[:shared] == ha[:shared] and not set(hb[shared:]) & set(ha)
+        assert host.spills[2] == ("spill", list(b.blocks[shared:]), hb[shared:])

@@ -334,6 +334,21 @@ def prefix_entries(max_num_seqs: int, prefix_cache: bool, cache_entries: int = 0
     return min(n, fit)
 
 
+CHECKPOINT_SHARE = 8
+"""A checkpoint of a long prompt (scheduler.Scheduler checkpoint_tokens) holds one state slot, which takes at most
+1 / CHECKPOINT_SHARE of the KV cache bytes of the tokens since the one before it (checkpoint_tokens)."""
+
+
+def checkpoint_tokens(per_slot: int, per_block: int, block_size: int, prefill_budget: int) -> int:
+    """The tokens between two checkpoints of a long prompt (the prefix cache keeps its state there, so that a request
+    that goes on differently computes at most these tokens of the common start again): the smallest multiple of
+    prefill_budget whose KV cache bytes (per_block per block_size tokens) are at least CHECKPOINT_SHARE times the bytes
+    of one state slot (per_slot). Qwen4-35B-A3B NVFP4 with DFlash2 on 4 GPUs (22.1 MB per slot, 3,372 KV bytes per
+    token): 57,344 tokens at the prefill budget of 8,192."""
+    tokens = math.ceil(CHECKPOINT_SHARE * per_slot * block_size / max(1, per_block))
+    return max(1, math.ceil(tokens / prefill_budget)) * prefill_budget
+
+
 def state_bytes_per_slot(cfg: ModelConfig, tp: int = 1, extra_layers: int = 0, kv_dtype: str = "int8") -> int:
     """Bytes of one state slot on one rank (of the fullest rank when the heads do not split evenly), from the
     family's cache layout (families.CacheLayout.bytes_per_slot), with the sampling-penalty counts. For the qwen
