@@ -354,7 +354,7 @@ def test_a_document_on_the_host_keeps_one_copy_and_its_checkpoints_serve_another
     run(s, cache, [Request("a", one, SamplingParams(max_tokens=3))])
     run(s, cache, [Request("o", [3, 4] + list(range(20_000, 25_000)), SamplingParams(max_tokens=3))])
     host = s.cache.host
-    mine = [e for e in host.entries if e.tokens[:2] == [1, 2]]
+    mine = [e for e in host.entries if e.tokens[:2] == (1, 2)]
     assert any(e.checkpoint for e in mine) and max(len(e.tokens) for e in mine) >= len(one)
     used = {b for e in mine for b in e.host_blocks}
     assert len(used) <= -(-(len(one) + 3) // BS) + len(mine)
