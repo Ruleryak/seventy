@@ -1767,6 +1767,8 @@ def _tables(parts: torch.Tensor, heads: torch.Tensor, steps: torch.Tensor, n_ste
     _int32(steps, "steps")
     if not 0 <= n_steps <= LORA_STEPS or steps.numel() < 4 * n_steps:
         raise ValueError(f"lora: n_steps must be 0 to {LORA_STEPS} entries of steps (int32 x 4 each)")
+    if steps.data_ptr() % 16 or parts.data_ptr() % 8:
+        raise ValueError("lora: steps must be 16-byte aligned (int4 entries) and parts 8-byte aligned")
 
 
 def _u(u: torch.Tensor, name: str) -> None:
@@ -1776,13 +1778,14 @@ def _u(u: torch.Tensor, name: str) -> None:
 
 def lora_shrink(parts: torch.Tensor, part0: int, parts_stride: int, heads: torch.Tensor, head0: int,
                 heads_stride: int, steps: torch.Tensor, n_steps: int, src: torch.Tensor, dst: torch.Tensor,
-                x: torch.Tensor, u: torch.Tensor, blocks: int, ws: torch.Tensor | None = None,
+                x: torch.Tensor, u: torch.Tensor, blocks: int = 0, ws: torch.Tensor | None = None,
                 tickets: torch.Tensor | None = None) -> None:
     """u[dst[t], u_col + j] = sum_k x[src[t], k] A[j, k] in FP32 for the parts of each step entry (seventy_lora_shrink):
     the parts of table index i are entries part0 + i * parts_stride + p of parts (p < heads[head0 + i *
-    heads_stride].x), steps int32 [.., 4] (index, first, end, 0) per entry, x FP16 rows. ws: None (one block per unit,
-    grid blocks), or FP32 [chunks, rows, u.stride(0)] (chunks = ceil(k / LORA_CHUNK)) with tickets (lora_tickets) for
-    the split form (grid chunks x blocks; at most LORA_TILE_ROWS rows per entry); both forms give the same bits."""
+    heads_stride].x), steps int32 [.., 4] (index, first, end, 0) per entry, x FP16 rows. ws: None (a block per unit),
+    or FP32 [chunks, rows, u.stride(0)] (chunks = ceil(k / LORA_CHUNK)) with tickets (lora_tickets) for the split form
+    (a block per unit and chunk; at most LORA_TILE_ROWS rows per entry); both forms give the same bits. blocks: the
+    grid (0: the blocks that fit on the GPU at once); every grid gives the same bits."""
     _tables(parts, heads, steps, n_steps)
     for t, name in ((src, "src"), (dst, "dst")):
         _int32(t, name)
@@ -1808,10 +1811,10 @@ def lora_shrink(parts: torch.Tensor, part0: int, parts_stride: int, heads: torch
 
 def lora_expand(parts: torch.Tensor, part0: int, parts_stride: int, heads: torch.Tensor, head0: int,
                 heads_stride: int, steps: torch.Tensor, n_steps: int, dst: torch.Tensor, u: torch.Tensor,
-                y: torch.Tensor, blocks: int, row_weight: torch.Tensor | None = None) -> None:
+                y: torch.Tensor, blocks: int = 0, row_weight: torch.Tensor | None = None) -> None:
     """y[dst[t], y_col + c] += w * sum_p scale_p (u[dst[t], u_col_p ..] B_p^T) for the parts of each step entry
-    (seventy_lora_expand; tables as lora_shrink), y FP16 or FP32 rows, w = row_weight[dst[t]] (FP32) or 1; the grid
-    is ceil(y width / 128) x blocks, and every grid gives the same bits."""
+    (seventy_lora_expand; tables as lora_shrink), y FP16 or FP32 rows, w = row_weight[dst[t]] (FP32) or 1; blocks: the
+    grid (0: the blocks that fit on the GPU at once), and every grid gives the same bits."""
     _tables(parts, heads, steps, n_steps)
     _int32(dst, "dst")
     _u(u, "lora_expand")
@@ -1828,7 +1831,7 @@ def lora_expand(parts: torch.Tensor, part0: int, parts_stride: int, heads: torch
 
 def lora_gather(parts: torch.Tensor, part0: int, parts_stride: int, heads: torch.Tensor, head0: int,
                 heads_stride: int, steps: torch.Tensor, n_steps: int, tokens: torch.Tensor, src: torch.Tensor,
-                dst: torch.Tensor, vocab: int, u: torch.Tensor, blocks: int) -> None:
+                dst: torch.Tensor, vocab: int, u: torch.Tensor, blocks: int = 0) -> None:
     """u[dst[t], u_col + j] = A[j, tokens[src[t]]] for the parts of each step entry of an embedding adapter (A FP16
     [rank, vocab]; seventy_lora_gather; tables as lora_shrink); then lora_expand adds B."""
     _tables(parts, heads, steps, n_steps)

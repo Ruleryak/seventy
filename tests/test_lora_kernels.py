@@ -72,8 +72,8 @@ def shrink(x, tabs, row_index, split, blocks, stride=8, src=None):
 @pytest.mark.parametrize("k", [64, 1000, 5120, 17408])
 def test_shrink_matches_fp64_and_is_row_invariant(k):
     """Six mixes of one part (ranks 1 to 256) and one of three parts (consecutive u columns), 60 rows: FP64 match;
-    split form (grids of 1, 7 and 200 blocks per chunk) and one-block-per-unit form (1, 13 and 500 blocks) give the
-    same bits; a row alone gives the bits it has in the batch."""
+    split form and one-block-per-unit form, each with grids of 1, 7 or 13, 200 or 500 blocks and the occupancy grid
+    (0), give the same bits; a row alone gives the bits it has in the batch."""
     rows = 60
     x = half(rows, k, seed=1)
     ranks = [1, 8, 16, 33, 64, 256]
@@ -83,7 +83,7 @@ def test_shrink_matches_fp64_and_is_row_invariant(k):
     tabs = tables(slots)
     row_index = [t % 8 if t % 8 < 7 else -1 for t in range(rows)]
     runs = [shrink(x, tabs, row_index, split, blocks) for split, blocks in
-            ((True, 1), (True, 7), (True, 200), (False, 1), (False, 13), (False, 500))]
+            ((True, 1), (True, 7), (True, 200), (True, 0), (False, 1), (False, 13), (False, 500), (False, 0))]
     for i, ps in slots.items():
         idx = torch.tensor([t for t in range(rows) if row_index[t] == i], device=DEV)
         for pa, _, _, r, uc, _, _ in ps:
@@ -119,9 +119,9 @@ def test_shrink_many_rows_one_block_per_unit():
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
 def test_expand_stacks_and_fused_columns(dtype):
     """Mix 3: a stack of 3 parts over one 96-column output; mix 7: two sources (columns 0-63 and 64-95), 4 parts. Each
-    part's scale applies to its own sum; the parts add in table order. Grids of 1 and 5 blocks give the same bits, and
-    so does a row alone. Rows of u near 1e20 and 1e-20 and a zero row check the power-of-two row scale of the FP16
-    split (FP32 y: each row to 1e-5 of its own size; FP32 y also takes row weights)."""
+    part's scale applies to its own sum; the parts add in table order. Grids of 1, 5 and the occupancy grid (0) give the
+    same bits, and so does a row alone. Rows of u near 1e20 and 1e-20 and a zero row check the power-of-two row scale
+    of the FP16 split (FP32 y: each row to 1e-5 of its own size; FP32 y also takes row weights)."""
     rows, width = 40, 96
     u = torch.randn(rows, U_LD, generator=gen(2), device=DEV)
     u[3] *= 1e20
@@ -162,7 +162,7 @@ def test_expand_stacks_and_fused_columns(dtype):
         keep = torch.ones(rows, dtype=torch.bool, device=DEV)
         keep[3] = False
         assert torch.allclose(y[keep].double(), ref[keep], rtol=tol, atol=tol * ref[keep].abs().max().item())
-    assert torch.equal(run(1), y)
+    assert torch.equal(run(1), y) and torch.equal(run(0), y)
     alone = [-1] * rows
     alone[9] = row_index[9]
     assert torch.equal(run(2, alone)[9], y[9])

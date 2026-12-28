@@ -146,11 +146,11 @@ __device__ __forceinline__ int entry_of(const Work &w, int u) {
 
 /*
  * A chunk is kShrinkWarps sub-chunks: warp w takes sub-chunk kShrinkWarps c + w, the block adds the warp sums in warp
- * order. Units: (entry, row tile of 8, rank group of 8 over the entry's parts in order). SPLIT: block (chunk, units);
- * thread e < 64 writes element e of the tile's chunk sum to ws [chunk][ws_rows][u_ld]; the block that finishes last
- * for its unit (a ticket counter: it only counts, the order of the sums stays fixed) adds the chunk sums in chunk
- * order into u and sets the counter back to 0. Not SPLIT: block (units); thread e adds the chunk sums of element e in
- * chunk order and writes u.
+ * order. Units: (entry, row tile of 8, rank group of 8 over the entry's parts in order). SPLIT: a block takes (unit,
+ * chunk) items, the chunk fastest; thread e < 64 writes element e of the tile's chunk sum to ws [chunk][ws_rows][u_ld];
+ * the block that finishes last for its unit (a ticket counter: it only counts, the order of the sums stays fixed) adds
+ * the chunk sums in chunk order into u and sets the counter back to 0. Not SPLIT: a block takes units; thread e adds
+ * the chunk sums of element e in chunk order and writes u.
  */
 template <bool SPLIT>
 __global__ void __launch_bounds__(kShrinkWarps * 32)
@@ -162,18 +162,17 @@ __global__ void __launch_bounds__(kShrinkWarps * 32)
   __shared__ Work w;
   load_work(w, steps, n_steps, heads, heads_stride,
             [](int rows, int2 h) { return ((rows + 7) / 8) * h.y; });
-  const int total = w.start[kMaxSteps];
   const int chunks = (k + kChunk - 1) / kChunk;
+  const int per = SPLIT ? chunks : 1;
+  const int total = w.start[kMaxSteps] * per;
   const int warp = static_cast<int>(threadIdx.x) >> 5, lane = static_cast<int>(threadIdx.x) & 31;
   const int i = (lane & 3) + ((lane >> 4) << 2);
   const bool writer = ((lane >> 2) & 3) == 0;
   const int e = static_cast<int>(threadIdx.x);
-  const int c_begin = SPLIT ? static_cast<int>(blockIdx.x) : 0;
-  const int c_end = SPLIT ? c_begin + 1 : chunks;
-  const int unit0 = static_cast<int>(SPLIT ? blockIdx.y : blockIdx.x);
-  const int units_step = static_cast<int>(SPLIT ? gridDim.y : gridDim.x);
-  if (SPLIT && c_begin >= chunks) return;
-  for (int unit = unit0; unit < total; unit += units_step) {
+  for (int item = static_cast<int>(blockIdx.x); item < total; item += static_cast<int>(gridDim.x)) {
+    const int unit = item / per;
+    const int c_begin = SPLIT ? item % per : 0;
+    const int c_end = SPLIT ? c_begin + 1 : chunks;
     const int s = entry_of(w, unit);
     const int r = unit - w.start[s];
     const int groups = w.head[s].y;
@@ -275,8 +274,9 @@ __device__ __forceinline__ void add_out(float2 *y, float a, float b, float w) {
 }
 
 /*
- * Block (kExpandCols columns, units (entry, group of kExpandRows rows)); warp w takes the 32 columns 32 w .. of the
- * block, its quad-pair q the 8 columns 8 q .., for the tiles of 8 rows that hold rows. For each part of the entry that
+ * A block takes items (unit (entry, group of kExpandRows rows), tile of kExpandCols columns), the column tile fastest;
+ * warp w takes the 32 columns 32 w .. of the tile, its quad-pair q the 8 columns 8 q .., for the tiles of 8 rows that
+ * hold rows. For each part of the entry that
  * holds columns of the block (in part order) the block scales each row's u by a power of two s (its largest |u| of the
  * part to [2^14, 2^15)), splits u s into two FP16 halves hi + lo (lo = u s - hi) in shared memory, and each warp adds
  * hi b and lo b for every 4 ranks with mma.m8n8k4 (FP32 accumulators; b FP16 [n, ranks padded to 4]); then it adds
@@ -286,7 +286,7 @@ __device__ __forceinline__ void add_out(float2 *y, float a, float b, float w) {
 __global__ void __launch_bounds__(kExpandWarps * 32)
     lora_expand_kernel(const SeventyLoraPart *parts, int64_t parts_stride, const int2 *heads, int64_t heads_stride,
                        const int4 *steps, int n_steps, const int *dst, const float *u, int64_t u_ld, void *y,
-                       int64_t y_ld, int y_fp32, const float *row_weight) {
+                       int64_t y_ld, int y_fp32, const float *row_weight, int cols) {
   constexpr int kTiles = kExpandRows / 8;
   __shared__ __align__(16) half uhi[kExpandRows * kMaxRank];
   __shared__ __align__(16) half ulo[kExpandRows * kMaxRank];
@@ -295,16 +295,18 @@ __global__ void __launch_bounds__(kExpandWarps * 32)
   __shared__ Work w;
   load_work(w, steps, n_steps, heads, heads_stride,
             [](int rows, int2) { return (rows + kExpandRows - 1) / kExpandRows; });
-  const int total = w.start[kMaxSteps];
+  const int ctiles = (cols + kExpandCols - 1) / kExpandCols;
+  const int total = w.start[kMaxSteps] * ctiles;
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5, lane = tid & 31;
   const int quad = (lane >> 2) & 3;
   const int idx = (lane & 3) + ((lane >> 4) << 2);
-  const int bcol0 = static_cast<int>(blockIdx.x) * kExpandCols;
-  const int wcol0 = bcol0 + 32 * warp;
-  const int col0 = wcol0 + 8 * quad;
-  const int bcol = col0 + idx;
-  for (int unit = static_cast<int>(blockIdx.y); unit < total; unit += static_cast<int>(gridDim.y)) {
+  for (int item = static_cast<int>(blockIdx.x); item < total; item += static_cast<int>(gridDim.x)) {
+    const int unit = item / ctiles;
+    const int bcol0 = (item % ctiles) * kExpandCols;
+    const int wcol0 = bcol0 + 32 * warp;
+    const int col0 = wcol0 + 8 * quad;
+    const int bcol = col0 + idx;
     const int s = entry_of(w, unit);
     const int pos0 = w.first[s] + (unit - w.start[s]) * kExpandRows;
     const int count = min(kExpandRows, w.first[s] + w.rows[s] - pos0);
@@ -404,13 +406,28 @@ __global__ void __launch_bounds__(kExpandWarps * 32)
 }  // namespace
 }  // namespace seventy
 
+namespace {
+
+/* blocks > 0, or (0) the blocks of kernel that fit on the device at once (one wave). */
+template <typename K>
+int lora_grid(K kernel, int threads, int blocks) {
+  if (blocks > 0) return blocks;
+  int dev = 0, sms = 0, per = 0;
+  cudaGetDevice(&dev);
+  cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+  cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, kernel, threads, 0);
+  return max(1, sms * max(per, 1));
+}
+
+}  // namespace
+
 SEVENTY_API int seventy_lora_shrink(const void *parts, int64_t parts_stride, const void *heads, int64_t heads_stride,
                                     const void *steps, int n_steps, const int *src, const int *dst, const void *x,
                                     int64_t x_ld, int k, void *u, int64_t u_ld, void *ws, int64_t ws_rows,
                                     int *tickets, int blocks, cudaStream_t stream) {
   using namespace seventy;
   if (parts == nullptr || heads == nullptr || steps == nullptr || src == nullptr || dst == nullptr || x == nullptr ||
-      u == nullptr || n_steps < 0 || n_steps > kMaxSteps || k < 1 || x_ld < k || u_ld < 1 || blocks < 1 ||
+      u == nullptr || n_steps < 0 || n_steps > kMaxSteps || k < 1 || x_ld < k || u_ld < 1 || blocks < 0 ||
       blocks > 65535 || (ws != nullptr && (ws_rows < 1 || tickets == nullptr)))
     return SEVENTY_ERR_INVALID_ARGUMENT;
   if (n_steps == 0) return SEVENTY_OK;
@@ -420,13 +437,13 @@ SEVENTY_API int seventy_lora_shrink(const void *parts, int64_t parts_stride, con
   const auto *xh = static_cast<const half *>(x);
   float *uf = static_cast<float *>(u);
   if (ws != nullptr) {
-    const int chunks = (k + kChunk - 1) / kChunk;
-    lora_shrink_kernel<true><<<dim3(chunks, blocks), kShrinkWarps * 32, 0, stream>>>(
-        pt, parts_stride, hd, heads_stride, st, n_steps, src, dst, xh, x_ld, k, uf, u_ld, static_cast<float *>(ws),
-        ws_rows, tickets);
+    lora_shrink_kernel<true><<<lora_grid(lora_shrink_kernel<true>, kShrinkWarps * 32, blocks), kShrinkWarps * 32, 0,
+                                stream>>>(pt, parts_stride, hd, heads_stride, st, n_steps, src, dst, xh, x_ld, k, uf,
+                                          u_ld, static_cast<float *>(ws), ws_rows, tickets);
   } else {
-    lora_shrink_kernel<false><<<blocks, kShrinkWarps * 32, 0, stream>>>(
-        pt, parts_stride, hd, heads_stride, st, n_steps, src, dst, xh, x_ld, k, uf, u_ld, nullptr, 0, nullptr);
+    lora_shrink_kernel<false><<<lora_grid(lora_shrink_kernel<false>, kShrinkWarps * 32, blocks), kShrinkWarps * 32,
+                                 0, stream>>>(pt, parts_stride, hd, heads_stride, st, n_steps, src, dst, xh, x_ld, k,
+                                              uf, u_ld, nullptr, 0, nullptr);
   }
   return launch_status();
 }
@@ -437,15 +454,14 @@ SEVENTY_API int seventy_lora_expand(const void *parts, int64_t parts_stride, con
                                     cudaStream_t stream) {
   using namespace seventy;
   if (parts == nullptr || heads == nullptr || steps == nullptr || dst == nullptr || u == nullptr || y == nullptr ||
-      n_steps < 0 || n_steps > kMaxSteps || u_ld < 1 || y_ld < 2 || (y_ld & 1) || cols < 0 || blocks < 1 ||
+      n_steps < 0 || n_steps > kMaxSteps || u_ld < 1 || y_ld < 2 || (y_ld & 1) || cols < 0 || blocks < 0 ||
       blocks > 65535)
     return SEVENTY_ERR_INVALID_ARGUMENT;
   if (n_steps == 0 || cols == 0) return SEVENTY_OK;
-  const dim3 grid((cols + kExpandCols - 1) / kExpandCols, blocks);
-  lora_expand_kernel<<<grid, kExpandWarps * 32, 0, stream>>>(
+  lora_expand_kernel<<<lora_grid(lora_expand_kernel, kExpandWarps * 32, blocks), kExpandWarps * 32, 0, stream>>>(
       static_cast<const SeventyLoraPart *>(parts), parts_stride, static_cast<const int2 *>(heads), heads_stride,
       static_cast<const int4 *>(steps), n_steps, dst, static_cast<const float *>(u), u_ld, y, y_ld, y_fp32,
-      row_weight);
+      row_weight, cols);
   return launch_status();
 }
 
@@ -454,11 +470,11 @@ SEVENTY_API int seventy_lora_gather(const void *parts, int64_t parts_stride, con
                                     int vocab, void *u, int64_t u_ld, int blocks, cudaStream_t stream) {
   using namespace seventy;
   if (parts == nullptr || heads == nullptr || steps == nullptr || tokens == nullptr || src == nullptr ||
-      dst == nullptr || u == nullptr || n_steps < 0 || n_steps > kMaxSteps || vocab < 1 || u_ld < 1 || blocks < 1 ||
+      dst == nullptr || u == nullptr || n_steps < 0 || n_steps > kMaxSteps || vocab < 1 || u_ld < 1 || blocks < 0 ||
       blocks > 65535)
     return SEVENTY_ERR_INVALID_ARGUMENT;
   if (n_steps == 0) return SEVENTY_OK;
-  lora_gather_kernel<<<blocks, 256, 0, stream>>>(
+  lora_gather_kernel<<<lora_grid(lora_gather_kernel, 256, blocks), 256, 0, stream>>>(
       static_cast<const SeventyLoraPart *>(parts), parts_stride, static_cast<const int2 *>(heads), heads_stride,
       static_cast<const int4 *>(steps), n_steps, tokens, src, dst, vocab, static_cast<float *>(u), u_ld);
   return launch_status();

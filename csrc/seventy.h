@@ -891,9 +891,10 @@ SEVENTY_API int seventy_lora_add_lanes(void *y, int64_t y_ld, const void *u, int
  * multiple of 4 (the extra ranks zero), rank 1 to 256, scale; the shrink writes u columns u_col .., the expand adds
  * scale times the sums into y columns y_col .. y_col + n - 1 (y_col and n even).
  * Tables of a launch: parts[index * parts_stride + p] for p < heads[index * heads_stride].x, heads int2 {parts, rank
- * groups (the sum of ceil(rank / 8) over the parts, at most 256)}; the step table steps (int4 per entry, at most 64:
- * table index, first, end, unused) gives each mix its rows first .. end - 1 of the row lists src (rows of x) and dst
- * (rows of u and y). blocks: the fixed grid (each block takes every blocks-th unit of the step).
+ * groups (the sum of ceil(rank / 8) over the parts, at most 256)}; the step table steps (int4 per entry, 16-byte
+ * aligned, at most 64: table index, first, end, unused) gives each mix its rows first .. end - 1 of the row lists src
+ * (rows of x) and dst (rows of u and y). blocks: the fixed one-dimensional grid (each block takes every blocks-th
+ * item of the step), or 0: the blocks that fit on the device at once.
  */
 typedef struct SeventyLoraPart {
   const void *a;
@@ -910,7 +911,7 @@ typedef struct SeventyLoraPart {
  * u[dst[t], u_col + j] = sum_k x[src[t], k] a[j, k] in FP32 for the parts of each step entry (csrc/lora.cu): x FP16
  * [.., x_ld] (x_ld and k multiples of 4), FP32 u [.., u_ld]. Sums over k in chunks of 1024 values, added in chunk
  * order: bit-identical for each row whatever the other rows, the grid and the form. ws: NULL (one block per unit), or
- * FP32 [ceil(k / 1024)][ws_rows][u_ld] for the split form (grid: chunks x blocks; at most 64 rows per entry) with
+ * FP32 [ceil(k / 1024)][ws_rows][u_ld] for the split form (a block per unit and chunk; at most 64 rows per entry) with
  * tickets: int32 [64][8][256], zero before the first launch (the last block of each unit adds the chunk sums and sets
  * its ticket back to 0). The parts of an entry must not share u columns.
  */
@@ -923,8 +924,8 @@ SEVENTY_API int seventy_lora_shrink(const void *parts, int64_t parts_stride, con
  * y[dst[t], y_col + c] += w * sum_p scale_p sum_j u[dst[t], u_col_p + j] b_p[c, j] for the parts of each step entry
  * (csrc/lora.cu): tensor cores with u split into two FP16 halves per row (FP32-level accuracy), FP32 sums, one rounding
  * into FP16 y or one add into FP32 y (y_fp32 1); y row stride y_ld even; w is row_weight[dst row], or 1 when
- * row_weight is NULL. cols: the width of y that parts reach (it sets the grid with blocks; every grid gives the same
- * bits).
+ * row_weight is NULL. cols: the width of y that parts reach (items: units x column tiles of 128; every grid gives the
+ * same bits).
  */
 SEVENTY_API int seventy_lora_expand(const void *parts, int64_t parts_stride, const void *heads, int64_t heads_stride,
                                     const void *steps, int n_steps, const int *dst, const void *u, int64_t u_ld,
