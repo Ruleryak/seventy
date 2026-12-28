@@ -337,29 +337,29 @@ def test_a_spill_on_the_side_stream_takes_no_gpu_memory_past_its_staging_buffer(
         assert torch.equal(t.movedim(d, 0)[:n].cpu(), h)
 
 
-def test_a_document_on_the_host_keeps_one_copy_and_its_checkpoints_serve_another_question():
-    """The checkpoints and the other entries of a long prompt move to the host tier with about one host copy of its
-    KV blocks: each entry shares the host blocks of the whole blocks that it has in common with a host entry
-    (HostTier.shared) and copies the rest; a checkpoint that leaves while a longer entry of its prompt holds its
-    blocks on the GPU leaves without a copy. Another question after the same document then fetches that copy and the
-    slot of the last checkpoint, computes at most the prefill budget, SNAPSHOT_MIN and its own tokens, and every row
-    that it reads holds its token."""
+def test_a_document_on_the_host_keeps_one_copy_and_serves_another_question():
+    """The entries of a long prompt that move to the host tier hold about one host copy of its KV blocks: each entry
+    shares the host blocks of the whole blocks that it has in common with a host entry (HostTier.shared) and copies
+    the rest; a checkpoint that leaves while a longer entry of its prompt holds its blocks on the GPU leaves without a
+    copy. A second question goes on from the document's last checkpoint (its own use keeps it); after another
+    document pushed them all to the host, a third question fetches them, computes at most the prefill budget,
+    SNAPSHOT_MIN and its own tokens, and every row that it reads holds its token."""
     from seventy.engine.scheduler import SNAPSHOT_MIN
 
     s = Scheduler(num_blocks=420, block_size=BS, num_slots=1 + 12, max_model_len=8192, prefill_budget=256,
                   max_running=1, cache_entries=12, host_blocks=1000, host_slots=24, checkpoint_tokens=1024)
     cache = TokenCache()
     doc = list(range(10_000, 15_000))
-    one = [1, 2] + doc + list(range(500, 530))
-    run(s, cache, [Request("a", one, SamplingParams(max_tokens=3))])
+    bound = 256 + SNAPSHOT_MIN + 47 + 2
+    run(s, cache, [Request("a", [1, 2] + doc + list(range(500, 530)), SamplingParams(max_tokens=3))])
+    assert run(s, cache, [Request("b", [1, 2] + doc + list(range(600, 647)), SamplingParams(max_tokens=3))]) <= bound
     run(s, cache, [Request("o", [3, 4] + list(range(20_000, 25_000)), SamplingParams(max_tokens=3))])
-    host = s.cache.host
-    mine = [e for e in host.entries if e.tokens[:2] == [1, 2]]
-    assert any(e.checkpoint for e in mine) and max(len(e.tokens) for e in mine) >= len(one)
+    mine = [e for e in s.cache.host.entries if e.tokens[:2] == [1, 2]]
+    assert len(mine) >= 3 and not any(e.tokens[:2] == [1, 2] for e in s.cache.entries)
     used = {b for e in mine for b in e.host_blocks}
-    assert len(used) <= -(-(len(one) + 3) // BS) + len(mine)
+    assert len(used) <= -(-(len(doc) + 60) // BS) + len(mine)
     two = [1, 2] + doc + list(range(700, 747))
-    assert run(s, cache, [Request("b", two, SamplingParams(max_tokens=2))]) <= 256 + SNAPSHOT_MIN + 47 + 2
+    assert run(s, cache, [Request("c", two, SamplingParams(max_tokens=2))]) <= bound
 
 
 def test_the_exact_mode_shares_host_blocks_of_whole_prefill_steps_only():

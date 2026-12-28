@@ -539,10 +539,10 @@ def _bounded_evict(monkeypatch, calls: int = 1000) -> None:
 
     real, count = PrefixCache.evict, [0]
 
-    def evict(self, checkpoint=None, blocks=False):
+    def evict(self):
         count[0] += 1
         assert count[0] <= calls, "evict() called again and again: a loop that does not end"
-        return real(self, checkpoint, blocks)
+        return real(self)
 
     monkeypatch.setattr(PrefixCache, "evict", evict)
 
@@ -849,21 +849,23 @@ def test_a_second_question_on_a_cached_document_computes_only_the_tokens_after_a
     assert points[:5] == [1024, 2048, 3072, 4096, 5376] and len(points) <= 8
 
 
-def test_checkpoints_take_only_the_room_that_no_other_entry_needs():
-    """Checkpoints use the room of the prefix cache's entries that the requests leave free: a new entry evicts a spare
-    entry first, then a checkpoint, then the least recently used, and a checkpoint takes the place of another
-    checkpoint only. So the prompt snapshots and final entries of two documents stay (the same prompt again computes
-    one token), and the newer document's checkpoints take the rest, its last checkpoint longest."""
+def test_checkpoints_leave_by_least_recent_use_and_only_their_own_use_keeps_them():
+    """Checkpoints share the entries with the other entries and leave by least recent use, the first ones of a prompt
+    first; the use of a later entry of their prompt does not make them more recent, their own use does. A second
+    question on the newest document then finds its last checkpoint, also when older entries filled the cache."""
     s = Scheduler(num_blocks=6000, block_size=16, num_slots=2 + 5, max_model_len=16384, prefill_budget=256,
                   max_running=2, cache_entries=5, checkpoint_tokens=512)
     docs = [[1, 2] + list(range(10_000 * k, 10_000 * k + 3000)) for k in (1, 2)]
     _ask(s, "d0", docs[0])
     assert sorted((len(e.tokens), e.checkpoint) for e in s.cache.entries) == [
         (1024, True), (1536, True), (2304, True), (3001, False), (3003, False)]
+    _ask(s, "d0 again", docs[0])
+    tail = next(e for e in s.cache.entries if len(e.tokens) == 2304)
+    assert tail.used < max(e.used for e in s.cache.entries if not e.checkpoint)
     _ask(s, "d1", docs[1])
     kept = sorted((e.tokens[2] // 10_000, len(e.tokens), e.checkpoint) for e in s.cache.entries)
-    assert kept == [(1, 3001, False), (1, 3003, False), (2, 2304, True), (2, 3001, False), (2, 3003, False)]
-    assert _ask(s, "again", docs[0])[0] == 1
+    assert kept == [(2, 1024, True), (2, 1536, True), (2, 2304, True), (2, 3001, False), (2, 3003, False)]
+    assert _ask(s, "q", docs[1][:1800] + [7, 8, 9])[0] == 1803 - 1 - 1536
 
 
 def test_checkpoints_in_the_exact_mode_are_grid_points_that_a_fork_reuses():

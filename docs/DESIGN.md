@@ -325,8 +325,9 @@ The planner and the engine use one memory model. Per GPU:
 - Prefix-cache entries (`memory.prefix_entries`): 3 states per stream, fewer when memory is tight, never so many
   that one request at the full context does not fit (`memory.entry_floor`).
 - Checkpoints (`Scheduler` `checkpoint_tokens`, `memory.checkpoint_tokens`): the prefill of a long prompt keeps its
-  state every N tokens (N: the smallest multiple of the prefill budget whose KV bytes are 8 times a state slot) and
-  at the start of its last prefill step, in entries that take only room that no other entry needs. Another question
+  state every N tokens (N: the smallest multiple of the prefill budget whose KV bytes are 8 times a state slot, and
+  at least the context over half the entries) and at the start of its last prefill step. Checkpoints leave by least
+  recent use like the other entries, but only their own use keeps them. Another question
   after a cached document computes at most the prefill budget and 512 tokens of it again, a prompt that leaves it
   earlier at most N. The host tier keeps one copy of the blocks that its entries have in common (`HostTier.shared`).
 - Host tier: `--host-cache-gib` of page-locked memory; each rank keeps its share in its GPU layout.

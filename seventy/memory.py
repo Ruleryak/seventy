@@ -339,13 +339,24 @@ CHECKPOINT_SHARE = 8
 1 / CHECKPOINT_SHARE of the KV cache bytes of the tokens since the one before it (checkpoint_tokens)."""
 
 
-def checkpoint_tokens(per_slot: int, per_block: int, block_size: int, prefill_budget: int) -> int:
+CHECKPOINT_ENTRY_SHARE = 2
+"""The checkpoints of one prompt at the full context take at most 1 / CHECKPOINT_ENTRY_SHARE of the prefix-cache
+entries (checkpoint_tokens)."""
+
+
+def checkpoint_tokens(per_slot: int, per_block: int, block_size: int, prefill_budget: int, max_model_len: int = 0,
+                      entries: int = 0) -> int:
     """The tokens between two checkpoints of a long prompt (the prefix cache keeps its state there, so that a request
     that goes on differently computes at most these tokens of the common start again): the smallest multiple of
     prefill_budget whose KV cache bytes (per_block per block_size tokens) are at least CHECKPOINT_SHARE times the bytes
-    of one state slot (per_slot). Qwen4-35B-A3B NVFP4 with DFlash2 on 4 GPUs (22.1 MB per slot, 3,372 KV bytes per
-    token): 57,344 tokens at the prefill budget of 8,192."""
+    of one state slot (per_slot), and with which a prompt of max_model_len tokens keeps at most entries /
+    CHECKPOINT_ENTRY_SHARE checkpoints. Qwen4-35B-A3B NVFP4 with DFlash2 on 4 GPUs (22.1 MB per slot, 3,372 KV bytes per
+    token, 24 entries, 1,048,576 tokens): 90,112 tokens at the prefill budget of 8,192 (57,344 by the bytes alone).
+    MiniCPM5-15B-A2.5B with DSpark (512K tokens): 49,152 instead of 16,384, which kept 12 checkpoints of a 200K prompt,
+    so that two such prompts filled the 24 entries and pushed out the first one's checkpoints."""
     tokens = math.ceil(CHECKPOINT_SHARE * per_slot * block_size / max(1, per_block))
+    if max_model_len and entries:
+        tokens = max(tokens, math.ceil(max_model_len / max(1, entries // CHECKPOINT_ENTRY_SHARE)))
     return max(1, math.ceil(tokens / prefill_budget)) * prefill_budget
 
 

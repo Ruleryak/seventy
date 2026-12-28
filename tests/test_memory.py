@@ -40,3 +40,5 @@ def test_checkpoint_tokens_come_from_the_bytes_of_a_state_slot_and_of_the_kv_cac
     assert memory.checkpoint_tokens(56_858_252, 4_224 * 16, 16, 8192) == 114_688
     assert memory.checkpoint_tokens(1000, 3_372 * 16, 16, 8192) == 8192
     assert memory.checkpoint_tokens(22_068_373, 3_372 * 16, 16, 4096) == 53_248
+    assert memory.checkpoint_tokens(22_068_373, 3_372 * 16, 16, 8192, 1_048_576, 24) == 90_112
+    assert memory.checkpoint_tokens(10_690_000, 7_392 * 16, 16, 8192, 524_288, 24) == 49_152

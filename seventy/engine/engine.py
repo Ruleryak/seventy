@@ -575,7 +575,8 @@ class Engine:
         num_blocks, entries = memory.kv_blocks(budget_min, config.max_num_seqs, per_slot, per_block,
                                                config.max_model_len, config.block_size, config.prefix_cache,
                                                config.cache_entries, has_host)
-        self._checkpoint = memory.checkpoint_tokens(per_slot, per_block, config.block_size, config.prefill_budget)
+        self._checkpoint = memory.checkpoint_tokens(per_slot, per_block, config.block_size, config.prefill_budget,
+                                                    config.max_model_len, entries)
         if auto:
             whole = (num_blocks * config.block_size >= config.max_model_len
                      and config.max_num_seqs >= memory.AUTO_FULL_STREAMS)
