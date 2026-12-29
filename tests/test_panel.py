@@ -177,7 +177,8 @@ weights and drafter on GPU 0 (GET /info): 4,950,888,960 and 261,091,840 bytes.""
 @pytest.mark.model
 def test_plan_for_the_real_checkpoint(model_path, tmp_path):
     """The first plan (no measured start of the family) never promises more KV cache than the real start holds, and
-    its high end (the least start overhead) holds it: MEASURED_KV_4_GPUS lies in [kv_tokens, kv_tokens_high]."""
+    its high end (the least start overhead and the least reserve) holds it: MEASURED_KV_4_GPUS lies in
+    [kv_tokens, kv_tokens_high]."""
     inv = fake_inventory()
     s = Settings(model=str(model_path), gpus=[0, 1, 2, 3], max_model_len=262144)
     p = planner.plan(s, inv, planner.Profiles(tmp_path))
