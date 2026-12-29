@@ -342,6 +342,7 @@ int g_workers[kNodes] = {0, 0};
 int g_numa[kNodes] = {-1, -1};
 std::vector<int> g_cpus[kNodes];
 bool g_started = false;
+std::atomic<int> g_running{0};
 float *g_y = nullptr;
 
 /* Pin the calling thread to one CPU: sched_setaffinity with pid 0 (glibc 2.3.4). Built on glibc 2.34 or later,
@@ -571,6 +572,7 @@ void worker_main(int node, int cpu) {
         run_node_part(node);
         g_finished.fetch_add(1, std::memory_order_acq_rel);
     }
+    g_running.fetch_sub(1, std::memory_order_acq_rel);
 }
 
 double now_seconds() {
@@ -699,6 +701,7 @@ __attribute__((visibility("default"))) int seventy_cpu_experts_init(const int *c
     g_numa[1] = numa1;
     g_cpus[0].assign(cpus0, cpus0 + n0);
     g_cpus[1].assign(cpus1, cpus1 + n1);
+    g_running.store(n0 + n1);
     for (int i = 0; i < n0; i++) std::thread(worker_main, 0, cpus0[i]).detach();
     for (int i = 0; i < n1; i++) std::thread(worker_main, 1, cpus1[i]).detach();
     g_started = true;
@@ -788,16 +791,6 @@ __attribute__((visibility("default"))) int seventy_cpu_experts_add_layer2(int ac
     return static_cast<int>(g_layers.size()) - 1;
 }
 
-/* The layer of the latent MoE (Nano): seventy_cpu_experts_add_layer2 with the clamped squared ReLU, W1 = up rows of
-   up_type over `latent` values and `hidden` of them, sums per token. */
-__attribute__((visibility("default"))) int seventy_cpu_experts_add_layer(int up_type, int down_type, int experts,
-                                                                          int slots, int latent, int hidden,
-                                                                          float clamp, int mode) {
-    const float params[3] = {clamp, 1.0f, 1.0f};
-    return seventy_cpu_experts_add_layer2(kActRelu2, -1, up_type, down_type, 0, experts, slots, latent, hidden, params,
-                                          mode, 0);
-}
-
 /* Set the FP32 factor of each output row of projection proj (0 W1: the up rows, or the gate then the up rows, as
    in region 0; 1 down) for `count` held experts (ids experts[i]): alpha [count][rows], the GPU's per-row alpha of
    NVFP4 GEMM tiles without its factor 2^7. Returns 0, or -1 for an expert not held. */
@@ -851,16 +844,6 @@ __attribute__((visibility("default"))) int seventy_cpu_experts_load2(int layer, 
     for (int n = 0; n < kNodes; n++) copies[n] = std::thread(copy_halves, &L, n, count, slots.data(), s, strides);
     for (int n = 0; n < kNodes; n++) copies[n].join();
     return first;
-}
-
-/* seventy_cpu_experts_load2 of a latent MoE layer: up rows at up + i * up_stride, down rows at down + i *
-   down_stride. */
-__attribute__((visibility("default"))) int seventy_cpu_experts_load(int layer, int count, const int *experts,
-                                                                     const void *up, size_t up_stride,
-                                                                     const void *down, size_t down_stride) {
-    const void *src[kRegions] = {up, down, nullptr, nullptr, nullptr};
-    const size_t strides[kRegions] = {up_stride, down_stride, 0, 0, 0};
-    return seventy_cpu_experts_load2(layer, count, experts, src, strides);
 }
 
 /* After the last load: give the layer's host memory the MPOL_BIND policy of both nodes (keeps automatic NUMA
@@ -937,13 +920,6 @@ __attribute__((visibility("default"))) int seventy_cpu_experts_run2(int layer, i
         }
     }
     return done;
-}
-
-/* seventy_cpu_experts_run2 without scale factors (latent MoE layers). */
-__attribute__((visibility("default"))) int seventy_cpu_experts_run(int layer, int tokens, int k,
-                                                                    const uint16_t *latent, const int32_t *ids,
-                                                                    const float *weights, float *y) {
-    return seventy_cpu_experts_run2(layer, tokens, k, latent, ids, weights, nullptr, y);
 }
 
 /* The FP16 bits of the hidden values of a gated layer (act, mode, gate_cap, up_cap) for n gate and up products g, u
@@ -1044,7 +1020,33 @@ __attribute__((visibility("default"))) void seventy_cpu_experts_host_fn(void *ar
     seventy_cpu_experts_run2(a->layer, a->tokens, a->k, a->x, a->ids, a->weights, a->scales, a->y);
 }
 
-/* Stop the workers (they leave their loop; the threads are detached). */
-__attribute__((visibility("default"))) void seventy_cpu_experts_shutdown(void) { g_stop.store(true); }
+/* Stop the workers and wait until they have left their loop (they are detached, so that a process that ends
+   without this call does not wait for them), and free every layer (the memory of its regions, except attached ones):
+   seventy_cpu_experts_init then starts new workers, and the layer indices start at 0 again. Call it only when no
+   layer call runs or is queued (the caller synchronizes its streams first). */
+__attribute__((visibility("default"))) void seventy_cpu_experts_shutdown(void) {
+    g_stop.store(true);
+    while (g_running.load(std::memory_order_acquire) > 0) {
+        struct timespec ts = {0, 100000};
+        nanosleep(&ts, nullptr);
+    }
+    g_stop.store(false);
+    g_started = false;
+    g_generation.store(0);
+    g_finished.store(0);
+    for (NodeState &n : g_node) {
+        n.up_next.store(0);
+        n.up_done.store(0);
+        n.down_next.store(0);
+    }
+    for (Layer *L : g_layers) {
+        for (int r = 0; r < kRegions; r++)
+            if (L->region[r] && !L->external) munmap(L->region[r], L->region_expert[r] * L->slots);
+        delete L;
+    }
+    g_layers.clear();
+    g_job = Job();
+    g_y = nullptr;
+}
 
 }

@@ -54,11 +54,13 @@ class Engine:
 
 
 def make_app(tmp_path, monkeypatch, thinking: bool = False, max_model_len: int = 256, closing: bool = True,
-             close_with: bool = True, bos: bool = False, template: str | None = None, **server_options):
+             close_with: bool = True, bos: bool = False, template: str | None = None, lora_modules=None,
+             **server_options):
     """(TestClient context manager, Engine) of a server over the stand-in model; thinking: the chat prompt ends with
     an open thinking block; closing: the model has an end of thinking (</think>, closing tokens "z </think>");
     close_with: a thinking budget can close with another text (ChatSetup.close_with); bos: the tokenizer puts <s>
-    before a text; template: a chat template (Jinja) for the prompt, with the prompt options it takes."""
+    before a text; template: a chat template (Jinja) for the prompt, with the prompt options it takes; lora_modules:
+    the engine's LoRA adapters ((name, path), ...)."""
     from fastapi.testclient import TestClient
 
     from seventy.api import server
@@ -158,6 +160,7 @@ def make_app(tmp_path, monkeypatch, thinking: bool = False, max_model_len: int =
                 yield out
 
     monkeypatch.setattr(server, "EngineClient", StandIn)
-    config = server.ServerConfig(engine=EngineConfig(model=str(tmp_path), max_model_len=max_model_len),
+    config = server.ServerConfig(engine=EngineConfig(model=str(tmp_path), max_model_len=max_model_len,
+                                                     lora_modules=lora_modules),
                                  served_model_name="m", **server_options)
     return TestClient(server.create_app(config)), engine

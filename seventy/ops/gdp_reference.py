@@ -53,11 +53,6 @@ class GdpLayout:
     dv: int = DV
 
     @property
-    def q_off(self) -> int:
-        """First column of q."""
-        return 0
-
-    @property
     def k_off(self) -> int:
         """First column of k."""
         return self.heads * self.dk

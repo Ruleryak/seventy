@@ -5,7 +5,7 @@ architecture.
 Cache layout: each layer visit has a cache index (config.LoopSpec.visit_index: the layer in the first pass, p * 1000 +
 layer in pass p of the loop core). A local visit keeps a windowed KV cache ("local", a ring of window + 64 rows per
 state slot), FP16 on CUDA (INT8 keys and values of the local visits put errors of 1 to 1.5 nats into a few early
-positions; FP16 keeps them under 0.3 nats); SEVENTY_INKLING_LOCAL_KV=kv gives the rings the engine's KV format. A
+positions; FP16 keeps them under 0.3 nats). A
 global visit keeps a paged KV cache ("global") in the engine's KV format (INT8 by default). Every visit keeps the last
 conv_kernel - 1 inputs of its four short convolutions, oldest first, in the activation dtype: "conv_k" and "conv_v"
 [KV heads x head size, 3], "conv_attn" and "conv_mlp" [hidden, 3] (the layout of the attention ops of
@@ -506,7 +506,7 @@ class Inkling2Family(Family):
         ic = text.family_config
         lags = ic.conv_kernel - 1
         local_dtype = KV_FORMAT
-        if device_type == "cuda" and os.environ.get("SEVENTY_INKLING_LOCAL_KV", "fp16") != "kv":
+        if device_type == "cuda":
             local_dtype = "float16"
         hidden = (StateSpec("conv_attn", (ic.hidden_size, lags), ACTIVATION, "window"),
                   StateSpec("conv_mlp", (ic.hidden_size, lags), ACTIVATION, "window"))
@@ -830,6 +830,41 @@ class Inkling2Family(Family):
     def split_counts(self, cfg) -> list[tuple[str, int]]:
         ic = cfg.text.family_config
         return [("attention heads", ic.num_heads), ("KV heads", ic.num_kv_heads)]
+
+    def lora_names(self, raw: dict):
+        """The LoRA names of Inkling 2: the names of the checkpoint (layers.N.attn.wq_du after model.llm.), the
+        names of the Hugging Face port (self_attn.q_proj.linear; the output gate self_attn.o_proj.gate_proj, as
+        llama.cpp's converter reads them), the GGUF names of gguf_inkling2, and the routed experts as gate, up and
+        down (the port's fused gate_up_proj and the GGUF ffn_gate_up_exps hold the gate rows, then the up rows)."""
+        from .. import gguf_inkling2
+        from ..lora import NameMap, table_places
+
+        t = raw.get("text_config") or raw
+        inter = int(t.get("intermediate_size") or 0)
+        linear = ("attn.wq_du", "attn.wk_dv", "attn.wv_dv", "attn.wo_ud", "attn.gate_attn", "attn.wr_du",
+                  "attn.attn_sink_proj")
+        native = {m: (m, "linear") for m in linear} | {"mlp.gate": ("mlp.gate", "router")}
+        port = {"self_attn.q_proj.linear": "attn.wq_du", "self_attn.k_proj.linear": "attn.wk_dv",
+                "self_attn.v_proj.linear": "attn.wv_dv", "self_attn.r_proj.linear": "attn.wr_du",
+                "self_attn.o_proj.linear": "attn.wo_ud", "self_attn.o_proj.gate_proj": "attn.gate_attn",
+                "self_attn.sink_proj": "attn.attn_sink_proj"}
+        fused = {"mlp.experts": "mlp.experts", "mlp.experts.base_layer": "mlp.experts"}
+        top = {"embed_tokens": ("embed", "embedding"), "embed": ("embed", "embedding"), "lm_head": ("unembed", "head"),
+               "unembed": ("unembed", "head")}
+        peft = table_places(native | {r: native[m] for r, m in port.items()}, top=top, fused=fused)
+        tables = {k[:-7]: native[v[:-7]] for k, v in gguf_inkling2._LAYER.items()
+                  if k.endswith(".weight") and v.endswith(".weight") and v[:-7] in native}
+
+        def splits(rest, pair):
+            if rest != "ffn_gate_up_exps":
+                return None
+            return [("mlp.experts", "experts", 0, inter, "gate"), ("mlp.experts", "experts", inter, 2 * inter, "up")]
+
+        gguf_places = table_places(tables, {"ffn_down_exps": ("mlp.experts", "down")},
+                                   {"token_embd": ("embed", "embedding"), "output": ("unembed", "head")},
+                                   splits=splits, suffix=".weight")
+        return NameMap(peft, gguf_places, prefixes=("model.language_model.", "model.llm.", "model.", "language_model."),
+                       experts=int(t.get("n_routed_experts") or 0), hidden=int(t["hidden_size"]), inter=inter)
 
 
 FAMILY = Inkling2Family()

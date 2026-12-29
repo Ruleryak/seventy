@@ -65,6 +65,8 @@ Object.assign(TIPS, {
   prefix: ["Prefix cache", "Keeps recent prompts, so that the next turn of a conversation starts sooner."],
   model: ["Model", "The model to serve, from the models on this machine."],
   draft: ["Drafter", "A drafter guesses tokens ahead, so that each step can make several tokens."],
+  lora: ["LoRA adapters", "Small add-on files that change how the model answers. A request uses one when it names it as its model."],
+  loramem: ["Adapter memory", "GPU memory kept for the adapters on each GPU. Adapters that do not fit wait in host memory until a request uses them."],
   gpus: ["GPUs", "The GPUs that the model runs on: more GPUs give more memory and faster replies."],
   host: ["Listen on", "Who can reach the API: this machine only, or every machine on the network."],
   port: ["API port", "The port of the API."],
@@ -237,11 +239,12 @@ const SAMPLING_ROWS = [
 ];
 const targets = () => (START.models || []).filter((m) => m.kind === "target");
 const drafters = () => (START.models || []).filter((m) => m.kind === "drafter");
+/* The installed LoRA adapters that fit the model at path (their details.targets: the scan's fit check). */
+const modelAdapters = (path) => (START.models || []).filter((m) => m.kind === "lora" && m.ok && ((m.details || {}).targets || []).includes(path));
 function curModel() { return (START.models || []).find((m) => m.path === S().model); }
 function details() { const m = curModel(); return (m && m.details) || {}; }
 function modelSampling() { return details().sampling || {}; }
 function thinkingMode() { return details().thinking || "switch"; }
-function modelIsGguf() { return details().weights === "gguf"; }
 function modelAdapter() {
   const d = details();
   return START.adapters.find((a) => a.fits && a.fits.layers === d.layers && a.fits.hidden === d.hidden
@@ -294,6 +297,7 @@ function modelDefaults(m) {
     activation_reserve: null, cache_entries: 0, host_cache_gib: null, max_tokens_default: null,
     temperature: null, top_p: null, top_k: null, min_p: null, presence_penalty: null, frequency_penalty: null, repetition_penalty: null,
     penalty_window: null, thinking_budget: null, chat_template_kwargs: null, reasoning_effort: null, loop_adapter: null, loop_passes: 1,
+    lora_modules: [], lora_memory: null,
   };
 }
 /* The settings that stay when the model changes (access, and what the user set for the engine as a whole). */
@@ -447,6 +451,29 @@ const FIELDS = [
     opts.push(["", "None"]);
     const ctl = pillsEl(opts.map(([v, t]) => [v, label(v, t)]), s.draft_model || "", (v) => set("draft_model", v || null), "Drafter", { "data-key": "draft_model" });
     return [ctl];
+  } },
+  { id: "lora_modules", g: "model", label: "LoRA adapters", tip: "lora", wide: true, render(s, d, set) {
+    const fit = modelAdapters(s.model), on = s.lora_modules || [];
+    if (!fit.length) return [pillsEl([["", "None"]], "", () => {}, "LoRA adapters", { "data-key": "lora_modules" }), "No adapters for this model on this machine.", { na: true }];
+    const ctl = el("div", { class: "pills", role: "group", "aria-labelledby": "lbl-lora_modules", "data-key": "lora_modules" }, ...fit.map((a) => {
+      const picked = on.includes(a.path), name = a.details.name;
+      return el("button", { type: "button", class: "pill" + (picked ? " on" : ""), "aria-pressed": String(picked), "data-value": name, "data-label": name, title: a.name,
+        onclick: () => set("lora_modules", picked ? on.filter((p) => p !== a.path) : [...on, a.path]) }, name);
+    }));
+    return [ctl];
+  } },
+  { id: "lora_memory", g: "model", label: "Adapter memory", tip: "loramem", render(s, d, set) {
+    const lp = loraPlanOf(pickedAdapters(s), START.plan, START.plannedBody), hand = s.lora_memory !== null && s.lora_memory !== undefined;
+    const why = !pickedAdapters(s).length ? "On with an adapter." : !lp ? "Shown when the plan of the adapters is ready." : "";
+    const all = lp ? Math.ceil(lp.all / 2 ** 20) : 1, least = lp ? Math.max(1, Math.ceil(lp.largest / 2 ** 20)) : 1;
+    const auto = lp ? `Room for every adapter (${(lp.all / 2 ** 20).toFixed(1)} MiB)` : "Room for every adapter";
+    const ctl = pillsEl([["auto", auto, why || null], ["hand", "Set by hand", why || null]], hand && !why ? "hand" : "auto",
+      (v) => set("lora_memory", v === "hand" ? all / 1024 : null), "Adapter memory", { "data-key": "lora_memory" });
+    const extra = sliderEl({ key: "loramem", label: "Adapter memory in MiB", min: least, max: Math.max(least, all), step: 1,
+      value: hand ? Math.round(s.lora_memory * 1024) : all, format: (v) => `${v} MiB`, disabled: !!why || !hand,
+      onInput: (v, live) => set("lora_memory", v / 1024, live) });
+    return [el("div", { class: "stack tight" + (why ? " is-na" : ""), "data-planned": loraPlanKey(lp) }, ctl, extra),
+      why || (hand ? "The adapters that do not fit wait in host memory." : ""), { na: !!why }];
   } },
   { id: "mtp_tokens", g: "model", label: "Draft tokens per step", tip: "mtp", render(s, d, set) {
     const why = mtpTokensBlock(s, d);
@@ -807,6 +834,8 @@ function body() {
   if (out.nano_fp8 && nanoFp8Block(out, d)) out.nano_fp8 = false;
   if (out.mxfp8_rows && mxfp8Block(out, d)) out.mxfp8_rows = false;
   if (out.repeatable && repeatableBlock(out, d)) out.repeatable = false;
+  out.lora_modules = pickedAdapters(out);
+  if (!out.lora_modules.length) out.lora_memory = null;
   if (mtpTokensBlock(out, d)) out.mtp_tokens = null;
   if (mtpExpertsBlock(out, d)) out.mtp_experts = "model";
   if (visionPrecisionBlock(out, d)) out.vision_precision = "fp16";
@@ -853,15 +882,32 @@ async function runPlan() {
   renderSide();
   refreshPlanFields();
 }
-/* The fields whose shown values come from the plan while they are not set by hand (the automatic stream count):
-   drawn again in place when a plan arrives, with the same room, without drawing the page again. */
-const PLAN_FIELDS = ["max_num_seqs"];
+/* The fields whose shown values come from the plan: drawn again in place when a plan arrives, with the same room,
+   without drawing the page again. The stream count while it is automatic; Adapter memory when the plan's adapter
+   sizes are not those it shows (it shows sizes only from a plan of the adapters picked now). */
+const PLAN_FIELDS = ["max_num_seqs", "lora_memory"];
+function planStale(id, s, node) {
+  if (id !== "lora_memory") return s[id] === null || s[id] === undefined;
+  const drawn = node.querySelector("[data-planned]");
+  return !drawn || drawn.dataset.planned !== loraPlanKey(loraPlanOf(pickedAdapters(s), START.plan, START.plannedBody));
+}
+/* The picked adapters of s that are adapters of its model on this machine (the ones that a start takes, body). */
+function pickedAdapters(s) { return (s.lora_modules || []).filter((p) => modelAdapters(s.model).some((a) => a.path === p)); }
+/* The adapter sizes of plan (plan.lora) when plannedBody, the settings it was made for, picks the adapters picked;
+   else null (a plan of other adapters, or none). */
+function loraPlanOf(picked, plan, plannedBody) {
+  if (!plan || !plan.lora || !plannedBody) return null;
+  const key = (list) => JSON.stringify([...(list || [])].sort());
+  return key(JSON.parse(plannedBody).lora_modules) === key(picked) ? plan.lora : null;
+}
+/* The adapter sizes of lp that the Adapter memory field shows, as a key ("" without sizes). */
+function loraPlanKey(lp) { return lp ? `${lp.all} ${lp.largest}` : ""; }
 function refreshPlanFields() {
   const s = S(), d = details();
   const set = (k, v, live) => { setValue(k, v); if (!live) renderStart(); };
-  for (const f of FIELDS.filter((x) => PLAN_FIELDS.includes(x.id) && (s[x.id] === null || s[x.id] === undefined))) {
+  for (const f of FIELDS.filter((x) => PLAN_FIELDS.includes(x.id))) {
     const node = document.querySelector(`[data-field="${f.id}"]`);
-    if (!node) continue;
+    if (!node || !planStale(f.id, s, node)) continue;
     const [ctl, note, opts = {}] = f.render(s, d, set);
     const tag = fieldTag(f.id);
     if (tag && opts.na) { tag.style.visibility = "hidden"; tag.setAttribute("aria-hidden", "true"); }
@@ -1260,6 +1306,8 @@ function valueText(id, s) {
     case "reasoning_effort": return thinkingMode() === "effort" ? v || `${(d.efforts || {}).default || "default"} (default)` : null;
     case "thinking_budget": return v ? fmt.int(v) : "no limit";
     case "expert_offload": return v > 0 ? `${Math.round(v * 100)} %` : "none";
+    case "lora_memory": return v === null || v === undefined ? "room for every adapter" : `${Math.round(v * 1024)} MiB`;
+    case "lora_modules": return (v || []).length ? v.map((p) => { const a = (START.models || []).find((m) => m.path === p); return a ? a.details.name : p.split("/").pop(); }).join(", ") : "none";
     default: return v === null || v === undefined ? "default" : String(v);
   }
 }

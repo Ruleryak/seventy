@@ -237,10 +237,6 @@ class ModelCache:
         """Bytes of one KV block, all layers (one host block)."""
         return self._bytes_per(self.block_tensors())
 
-    def bytes_per_slot(self) -> int:
-        """Bytes of one state slot, all layers and the drafter's ring (one host slot)."""
-        return self._bytes_per(self.slot_tensors())
-
     def allocate_host(self, blocks: int, slots: int) -> None:
         """Host blocks and slots for the host tier of the prefix cache, page-locked on CUDA (seventy.pinned)."""
         from .. import pinned

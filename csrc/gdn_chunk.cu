@@ -2,27 +2,25 @@
 
 /*
  * Gated DeltaNet prefill: the sequential part of the chunked delta rule (see seventy/ops/gdn_prefill.py for the
- * parallel part and the algebra). One block of 8 warps per (sequence, value head) walks the sequence's chunks of
- * 64 tokens in order. With the state S [Dk = 128, Dv = 128] at the start of chunk c:
+ * parallel part and the algebra). Each sequence walks its chunks of 64 tokens in order. With the state
+ * S [Dk = 128, Dv = 128] at the start of chunk c:
  *
  *   U = U' - W S                      (64 x 128)
  *   O = (Gamma Q) S + P U             (64 x 128, written as FP16)
  *   S = exp(G_last) S + (K Lambda)^T U
  *
- * S stays in FP32 registers in mma accumulator layout (warp w: rows 16 w .. 16 w + 15, all 128 columns); an FP16
- * copy of S^T in shared memory feeds the tensor cores. Inputs per chunk (FP16, padded rows are zero): W, U',
- * Gamma Q [64, 128], P [64, 64], (K Lambda)^T [128, 64], and exp(G_last) in FP32.
+ * Inputs per chunk (FP16, padded rows are zero): W, U', Gamma Q [64, 128], P [64, 64], (K Lambda)^T [128, 64], and
+ * exp(G_last) in FP32. Shared-memory rows are padded (132 or 68 halves) so the fragment loads of a warp hit distinct
+ * bank pairs.
  *
- * Shared-memory rows are padded (132 or 68 halves) so the fragment loads of a warp hit distinct bank pairs.
- *
- * With a workspace, two kernels run instead, as flash-linear-attention's chunked gated delta rule splits the work
- * (FLA, MIT license): only the state recurrence is sequential.
+ * Two kernels share the work, as flash-linear-attention's chunked gated delta rule splits it (FLA, MIT license): only
+ * the state recurrence is sequential.
  *   gdn_state_scan_kernel: one block per (sequence, value head, 32 state columns); the columns of S are
  *     independent in U = U' - W S and S = exp(G_last) S + (K Lambda)^T U, so 4 blocks share a head. Per chunk it
  *     writes S at the chunk start (FP16, as S^T [Dv, Dk]) and U (FP16, as U^T [Dv, 64]) to the workspace. The next
  *     chunk's inputs load into registers while the current one computes.
  *   gdn_chunk_out_kernel: one block per (chunk, value head), all in parallel: O = (Gamma Q) S + P U.
- * The FP16 roundings are those of gdn_chunk_scan_kernel (S and U feed the tensor cores in FP16 there too).
+ * S and U feed the tensor cores in FP16.
  */
 
 namespace seventy {
@@ -87,120 +85,6 @@ __device__ __forceinline__ void load_tile(half *dst, int ld, const half *src, in
     *reinterpret_cast<uint2 *>(dst + r * ld + c + 4) = make_uint2(v.z, v.w);
   }
 }
-
-__global__ void __launch_bounds__(kWarps * 32, 1) gdn_chunk_scan_kernel(
-    half *out, float *state, const half *w_g, const half *u_g, const half *gq_g, const half *p_g, const half *klt_g,
-    const float *eg_g, const int *chunk_start, const int *query_start, const int *context_lens,
-    const int *state_slots, int hv, int64_t total_chunks) {
-  extern __shared__ half smem[];
-  half *wq = smem;
-  half *st = wq + kL * kLdD;
-  half *ut = st + kD * kLdD;
-  half *pk = ut + kD * kLdL;
-  const int b = blockIdx.x;
-  const int h = blockIdx.y;
-  const int warp = threadIdx.x >> 5;
-  const int t0 = query_start[b];
-  const int tokens = query_start[b + 1] - t0;
-  const int nchunks = (tokens + kL - 1) / kL;
-  const int slot = state_slots[b];
-  const bool fresh = context_lens[b] == 0;
-  float *sp = state + (static_cast<int64_t>(slot) * hv + h) * kD * kD;
-
-  float S[2][4][8];
-#pragma unroll
-  for (int t = 0; t < 2; ++t)
-#pragma unroll
-    for (int n = 0; n < 4; ++n)
-#pragma unroll
-      for (int j = 0; j < 8; ++j) {
-        const int row = 16 * warp + 8 * t + frag_row(j);
-        const int col = 32 * n + frag_col(j);
-        S[t][n][j] = fresh ? 0.0f : sp[row * kD + col];
-      }
-
-  for (int c = 0; c < nchunks; ++c) {
-    const int64_t ci = static_cast<int64_t>(h) * total_chunks + chunk_start[b] + c;
-#pragma unroll
-    for (int t = 0; t < 2; ++t)
-#pragma unroll
-      for (int n = 0; n < 4; ++n)
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-          const int row = 16 * warp + 8 * t + frag_row(j);
-          const int col = 32 * n + frag_col(j);
-          st[col * kLdD + row] = __float2half_rn(S[t][n][j]);
-        }
-    load_tile(wq, kLdD, w_g + ci * kL * kD, kL, kD);
-    __syncthreads();
-
-    float U[1][4][8];
-#pragma unroll
-    for (int n = 0; n < 4; ++n)
-#pragma unroll
-      for (int j = 0; j < 8; ++j) U[0][n][j] = 0.0f;
-    warp_mma<1, 4>(U, wq, kLdD, 8 * warp, st, kLdD, 0, kD);
-    const half *ug = u_g + ci * kL * kD;
-#pragma unroll
-    for (int n = 0; n < 4; ++n)
-#pragma unroll
-      for (int j = 0; j < 8; ++j) {
-        const int row = 8 * warp + frag_row(j);
-        const int col = 32 * n + frag_col(j);
-        const float u = __half2float(ug[row * kD + col]) - U[0][n][j];
-        U[0][n][j] = u;
-        ut[col * kLdL + row] = __float2half_rn(u);
-      }
-    __syncthreads();
-    load_tile(wq, kLdD, gq_g + ci * kL * kD, kL, kD);
-    load_tile(pk, kLdL, p_g + ci * kL * kL, kL, kL);
-    __syncthreads();
-
-    float O[1][4][8];
-#pragma unroll
-    for (int n = 0; n < 4; ++n)
-#pragma unroll
-      for (int j = 0; j < 8; ++j) O[0][n][j] = 0.0f;
-    warp_mma<1, 4>(O, wq, kLdD, 8 * warp, st, kLdD, 0, kD);
-    warp_mma<1, 4>(O, pk, kLdL, 8 * warp, ut, kLdL, 0, kL);
-    const int valid = min(kL, tokens - c * kL);
-#pragma unroll
-    for (int n = 0; n < 4; ++n)
-#pragma unroll
-      for (int j = 0; j < 8; ++j) {
-        const int row = 8 * warp + frag_row(j);
-        const int col = 32 * n + frag_col(j);
-        if (row < valid)
-          out[(static_cast<int64_t>(t0 + c * kL + row) * hv + h) * kD + col] = __float2half_rn(O[0][n][j]);
-      }
-    __syncthreads();
-    load_tile(pk, kLdL, klt_g + ci * kD * kL, kD, kL);
-    __syncthreads();
-
-    const float decay = eg_g[ci];
-#pragma unroll
-    for (int t = 0; t < 2; ++t)
-#pragma unroll
-      for (int n = 0; n < 4; ++n)
-#pragma unroll
-        for (int j = 0; j < 8; ++j) S[t][n][j] *= decay;
-    warp_mma<2, 4>(S, pk, kLdL, 16 * warp, ut, kLdL, 0, kL);
-    __syncthreads();
-  }
-
-#pragma unroll
-  for (int t = 0; t < 2; ++t)
-#pragma unroll
-    for (int n = 0; n < 4; ++n)
-#pragma unroll
-      for (int j = 0; j < 8; ++j) {
-        const int row = 16 * warp + 8 * t + frag_row(j);
-        const int col = 32 * n + frag_col(j);
-        sp[row * kD + col] = S[t][n][j];
-      }
-}
-
-constexpr int kSmemBytes = (kL * kLdD + kD * kLdD + kD * kLdL + kD * kLdL) * static_cast<int>(sizeof(half));
 
 constexpr int kCols = 32;
 constexpr int kSplits = kD / kCols;
@@ -397,27 +281,18 @@ SEVENTY_API int seventy_gdn_chunk_scan(void *out, float *state, const void *w, c
       context_lens == nullptr || state_slots == nullptr || hv <= 0 || num_seqs < 0)
     return SEVENTY_ERR_INVALID_ARGUMENT;
   if (num_seqs == 0) return SEVENTY_OK;
-  if (hs != nullptr && vt != nullptr) {
-    cudaError_t e = cudaFuncSetAttribute(gdn_state_scan_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kScanSmem);
-    if (e == cudaSuccess)
-      e = cudaFuncSetAttribute(gdn_chunk_out_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kOutSmem);
-    if (e != cudaSuccess) return static_cast<int>(e);
-    gdn_state_scan_kernel<<<dim3(num_seqs, hv * kSplits), kWarps * 32, kScanSmem, stream>>>(
-        state, static_cast<half *>(hs), static_cast<half *>(vt), static_cast<const half *>(w),
-        static_cast<const half *>(u), static_cast<const half *>(klt), eg, chunk_start, query_start, context_lens,
-        state_slots, hv, total_chunks);
-    gdn_chunk_out_kernel<<<dim3(static_cast<unsigned>(total_chunks), hv), kWarps * 32, kOutSmem, stream>>>(
-        static_cast<half *>(out), static_cast<const half *>(hs), static_cast<const half *>(vt),
-        static_cast<const half *>(gq), static_cast<const half *>(p), chunk_start, query_start, num_seqs, hv,
-        total_chunks);
-    return launch_status();
-  }
-  const cudaError_t e =
-      cudaFuncSetAttribute(gdn_chunk_scan_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes);
+  if (hs == nullptr || vt == nullptr) return SEVENTY_ERR_INVALID_ARGUMENT;
+  cudaError_t e = cudaFuncSetAttribute(gdn_state_scan_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kScanSmem);
+  if (e == cudaSuccess)
+    e = cudaFuncSetAttribute(gdn_chunk_out_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kOutSmem);
   if (e != cudaSuccess) return static_cast<int>(e);
-  gdn_chunk_scan_kernel<<<dim3(num_seqs, hv), kWarps * 32, kSmemBytes, stream>>>(
-      static_cast<half *>(out), state, static_cast<const half *>(w), static_cast<const half *>(u),
-      static_cast<const half *>(gq), static_cast<const half *>(p), static_cast<const half *>(klt), eg, chunk_start,
-      query_start, context_lens, state_slots, hv, total_chunks);
+  gdn_state_scan_kernel<<<dim3(num_seqs, hv * kSplits), kWarps * 32, kScanSmem, stream>>>(
+      state, static_cast<half *>(hs), static_cast<half *>(vt), static_cast<const half *>(w),
+      static_cast<const half *>(u), static_cast<const half *>(klt), eg, chunk_start, query_start, context_lens,
+      state_slots, hv, total_chunks);
+  gdn_chunk_out_kernel<<<dim3(static_cast<unsigned>(total_chunks), hv), kWarps * 32, kOutSmem, stream>>>(
+      static_cast<half *>(out), static_cast<const half *>(hs), static_cast<const half *>(vt),
+      static_cast<const half *>(gq), static_cast<const half *>(p), chunk_start, query_start, num_seqs, hv,
+      total_chunks);
   return launch_status();
 }

@@ -1588,9 +1588,8 @@ def test_start_page_fields_stay_in_place_and_say_why_they_are_off():
     apply): Draft tokens per step, Experts of the MTP layer (Qwen GGUF MoE only), the n-gram table, the expert profile
     (pills, no empty-box rule), the sliders of "Set by hand" and of the sampling values, the API key row and the served
     name; YaRN is off with the family's reason, the 8-bit GGUF products with experts in host memory; the API key pill
-    selects at once (the key is made in the page); the template options are pills. A note that changes with a click
-    keeps the room of its longest text (alts), a disabled field keeps the room of its Guided tag, and the overrides row
-    has one height, so no click moves the page."""
+    selects at once (the key is made in the page); the template options are pills. A disabled field keeps the room of
+    its Guided tag, and the overrides row has one height, so no click moves the page."""
     import re
 
     js = (Path(planner.__file__).parent / "webui" / "start.js").read_text()
@@ -1604,7 +1603,7 @@ def test_start_page_fields_stay_in_place_and_say_why_they_are_off():
         assert "hand ? sliderEl" not in block and '"hand" ? sliderEl' not in block, fid
     assert "tipButton(f.tip, f.label, said)" in js
     css = (Path(planner.__file__).parent / "webui" / "app.css").read_text()
-    assert ".note-stack > .ghost { visibility: hidden; }" in css and "height: 40px" in css
+    assert "height: 40px" in css
     assert 'if (tag && opts.na) { tag.style.visibility = "hidden";' in js and "samp-chip" not in js
     assert "Leave the box clear" not in js and "Empty uses" not in js and "TIPS.pixels[2]" not in js
     assert ('pillsEl([["builtin", d.builtin_profile ? "Built-in profile" : "Expert number order"], '

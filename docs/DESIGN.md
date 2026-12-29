@@ -414,6 +414,8 @@ The planner and the engine use one memory model. Per GPU:
 - Family `nemochonk`: Mistral's format (`params.json`, `consolidated-*.safetensors`, `tekken.json`) or GGUF. 40
   blocks of a mixer (`M` Gated DeltaProduct or `*` sparse attention) and mostly an FFN (`E` latent MoE or `-` dense).
 - Residual streams: 3 FP32 streams per token; `csrc/nano_streams.cu` writes one branch and reads the next in one launch.
+  A row gets the same bits in a step of any number of rows: the launch for up to 16 rows (one block per 256 columns)
+  adds a row's squares in the order of the launch for more rows (one block per row).
 - Gated DeltaProduct (`csrc/gdp.cu`, `csrc/gdp_chunk.cu`): 24 heads, 3 Householder updates per token, FP32 state;
   prefill runs a chunked scan.
 - Sparse attention (`csrc/dsa.cu`, `csrc/dsa_prefill.cu`): one KV head of 256; the indexer scores the cached tokens
@@ -469,6 +471,52 @@ The planner and the engine use one memory model. Per GPU:
   rows; `SpecGraphs.choose()` takes the count with the most expected tokens per second.
 - GGUF (`seventy/gguf_minicpm5.py`): `minicpm5_moe` and `llama` files.
 - API: `seventy/api/minicpm5_chat.py`: thinking when the prompt ends with `<think>\n`; XML tool calls.
+
+## LoRA adapters
+
+- Reader (`seventy/lora.py`): a PEFT folder or a GGUF LoRA file becomes Terms (FP32 A and B) in the layout of the
+  base checkpoint: its module names (`Family.lora_names`) and its row orders (the converters' GGUF orders undone).
+  `plan` reads the headers only: the start, the panel and the planner check and size an adapter with it. A key with
+  no target refuses the whole adapter.
+- Runtime (`seventy/lora_runtime.py`, `seventy/lora_mix.py`): each adapter's parts in GPU memory (FP16 A, FP16 B rows
+  with the rank rounded up to 4); 64 slots of mixes (a request's stack with its scales); the step tables (each
+  entry's slot and rows) are inputs of the CUDA graphs. A request whose adapters do not fit beside the running ones
+  waits. At load the B rows of each term must equal the module's rows (`Linear.module_rows`).
+- Products: `Linear.__call__` takes the input before any rotation. The shrink makes u = x A (FP32), the expand adds
+  c u B to y. In NVFP4 GEMM launches the shrink runs in front blocks of the same launch (the same bits as its own
+  launch); decode-size steps expand with `seventy_lora_expand_rows`. Routed experts: `seventy_lora_moe_shrink` and
+  `seventy_lora_moe_expand` on the plan's pairs (gate_up before the activation, down with the pair weights).
+- A row's terms do not depend on the other rows of the step, so a request gets the same bits beside other adapters.
+- Memory: the planner counts each adapter as the start places it (`lora.gpu_bytes`: the header gives most terms;
+  joined and split parts take the tensor values, read with numpy) and `memory.LORA_TABLE_BYTES` (22 MiB of tables).
+  The start's profile run applies the largest stack of adapters on the GPU (`LoraRuntime.profile_stack`), so the
+  measured activation reserve holds the LoRA workspaces.
+- `--lora-memory`: the adapters go to pinned host memory first, then the largest to the GPU while they fit (so the
+  profile run gets the largest stack that fits). Each step moves idle adapters out, least recently used first, and
+  its own adapters in. The pinned copies stay (the parts do not change): a move out copies and allocates nothing.
+  The KV cache leaves out the budget's spare (`LoraRuntime.spare`: the budget less the adapters on the GPU), and
+  `memory.HostMemory.lora` counts the copies in the host-memory rule of the engine and the panel.
+- Families: the engine applies adapters to the Qwen, Inkling 2 and Mistral 5 Nano families
+  (`lora.RUNTIME_FAMILIES`), where end-to-end runs match an FP32 reference of the terms. The other families have name
+  maps only, and the start refuses their adapters.
+- MiniCPM5 and the Llama family (MiniCPM5-2B, MiniCPM5-1B) stay out. Their kernels match the FP32 reference of each
+  term, but with the INT8 KV cache the log-probabilities move from the reference by 0.080 on MiniCPM5-15B (limit
+  0.05), and by 0.045 on MiniCPM5-1B, whose adapter moves them by only 0.152 (the check asks for 10 times that).
+  Differences of one unit in the last place change the INT8 rounding of keys and values: with an FP16 KV cache the
+  same runs move by 0.007 and 0.0008. MiniCPM5-2B passes (0.027; adapter 0.725), but its family is the one of
+  MiniCPM5-1B.
+- Inkling 2: steps of up to 64 rows compute q, k and v in one launch over the fused weight
+  (`kernels.dense_gemm_seg`), so `Inkling2Attention.project` adds the terms of each side after that launch through
+  `LORA_HOOK`, as `Linear.__call__` does for one product.
+- Mistral 5 Nano: `nemochonk.Projection` and the latent MoE's products (latent down and up projections, shared
+  expert) are `layers.LoraSite`s: products outside `Linear` with its row map. The terms go in before the clamped
+  squared ReLU (FP32); rows without terms keep the bits of the fused FP8 epilogue. The fused FP8 launch of q, k, v
+  and the indexer query adds the terms of each product after it. The latent MoE's products on its side streams
+  (latent down projection, shared expert) take the side workspaces (`LoraSite.side`, `LoraRuntime.side`: the shrink
+  and the expand of one product share one u, so a second stream needs its own). CUDA graph steps and eager steps of
+  up to 64 rows keep the side streams with terms there; larger eager steps run them on the current stream. Terms on
+  the shared expert's second projection end its addend form (the bits of the one-stream sum). Routed experts take no
+  terms.
 
 ## Correctness
 

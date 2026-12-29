@@ -24,13 +24,6 @@ context or less) and that minimum."""
 JOBS_CONTEXT = 32768
 JOBS_REPLY = 8192
 DOCS_PREFILL = 16384
-SLOT_KEYS = {
-    "gpus": ("gpus", "expert_offload"),
-    "use": ("max_num_seqs", "max_model_len", "prefill_budget", "max_tokens_default", "draft_model"),
-    "priority": ("kv_cache_dtype", "dense_q8", "gguf_int8"),
-    "think": ("thinking", "reasoning_effort", "thinking_budget"),
-}
-"""The settings that each slot of the sentence decides (the other settings keep the model's defaults)."""
 GGUF_INT8_FAMILIES: tuple[str, ...] = ("inkling2", "nemochonk")
 """Families (details["family"]) whose GGUF models decode faster with --gguf-int8 than with the exact products: the
 only GGUF models for which "speed" turns it on. Measured against exact (decode at 1 / 4 / 8 streams, two starts of
@@ -80,7 +73,7 @@ def kv_format(priority: str, details: dict) -> str:
 
 def derive(profile: dict, details: dict, inv: Inventory, profiles: Profiles | None = None,
            probes: Probes | None = None) -> dict:
-    """The settings that the profile decides (SLOT_KEYS, and the model): its GPUs (the GPU count with the most
+    """The model and the settings that the profile decides: its GPUs (the GPU count with the most
     memory), the share of experts in host memory that the GPU count needs (planner.offload_share, the rule of the
     Models page's rows, with the fewest streams of the use; no drafter when the start fits only without it), the
     stream count of its use that leaves each stream enough room by the plan, the context and the reply limit of many

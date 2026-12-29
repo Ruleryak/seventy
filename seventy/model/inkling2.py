@@ -51,7 +51,6 @@ short convolutions (keys, values, attention output, MLP output).
 from __future__ import annotations
 
 import math
-import os
 
 import torch
 
@@ -63,12 +62,9 @@ from ..families.inkling2 import Inkling2Config, tp_problems
 from ..ops.reference import quantize_int8
 from ..parallel import SINGLE, VOCAB_ALIGN, Parallel
 from ..upload import to_device
-from .layers import Linear, Source, _to_dtype
+from .layers import LORA_HOOK, Linear, Source, _to_dtype
 from .qwen3_5 import Qwen35TextModel
 
-PREFILL_MMA = os.environ.get("SEVENTY_INKLING_PREFILL", "mma") != "group"
-"""Global layers attend in prefill steps on attention_hd.prefill_mma (128-token query tiles, the relative bias in the
-kernel); SEVENTY_INKLING_PREFILL=group keeps the groups of 21 tokens on seventy.ops.inkling.attention."""
 
 PREFIX = "model.llm."
 QUERY_CHUNK = 256
@@ -276,15 +272,22 @@ class Inkling2Attention:
 
     def project(self, xq: torch.Tensor, xk: torch.Tensor, xv: torch.Tensor):
         """The q side, k side and v side outputs (FP16, row-strided views for a fused weight) of their normed inputs:
-        one launch over the fused weight for steps of up to 64 rows (kernels.dense_gemm_seg), else one product per
-        side."""
+        one launch over the fused weight for steps of up to 64 rows (kernels.dense_gemm_seg), then the LoRA terms of
+        the step's adapters on each side (LORA_HOOK, as Linear.__call__ adds them), else one product per side."""
         if self.fused is not None and 0 < xq.shape[0] <= 64:
             from ..ops.kernels import dense_gemm_seg
 
             y = dense_gemm_seg((xk, xv, xq), self.fused, self.fused_ends)
             k0, v0, q0 = self.fused_starts
-            return (y[:, q0 : q0 + self.q_side.out_features], y[:, k0 : k0 + self.k_side.out_features],
-                    y[:, v0 : v0 + self.v_side.out_features])
+            out = (y[:, q0 : q0 + self.q_side.out_features], y[:, k0 : k0 + self.k_side.out_features],
+                   y[:, v0 : v0 + self.v_side.out_features])
+            runtime = LORA_HOOK.runtime
+            if runtime is not None:
+                for side, x, part in zip((self.q_side, self.k_side, self.v_side), (xq, xk, xv), out):
+                    site = runtime.begin(side, x)
+                    if site is not None:
+                        runtime.finish(site, part)
+            return out
         return self.q_side(xq), self.k_side(xk), self.v_side(xv)
 
     def owned(self, o: torch.Tensor) -> torch.Tensor:
@@ -637,7 +640,7 @@ class Inkling2TextModel(Qwen35TextModel):
             if direct:
                 return ka.attention(q, kc, vc, ks, vs, qst, clt, rows, scale, rel, a.proj_t, sink, gate,
                                     block_tables=step.block_tables)
-            if PREFILL_MMA and attention_hd.fits(a.d):
+            if attention_hd.fits(a.d):
                 return attention_hd.prefill_mma(q, kc, vc, step.block_tables, step.query_start, qst, clt, scale, ks,
                                                 vs, (gate, gate.stride(0), a.d, 0), sink, rel, a.proj_t)
             g = ka.prefill_groups(step.query_start, step.context_lens, ka.MAX_ROWS * a.hkv // a.hq, q.device)

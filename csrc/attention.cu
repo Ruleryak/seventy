@@ -381,16 +381,6 @@ SEVENTY_API int seventy_attention_merge(void *out, const float *parts, int kv_sp
   return launch_status();
 }
 
-SEVENTY_API int seventy_attn_prep(void *q_out, void *k_cache, void *v_cache, float *k_scale, float *v_scale,
-                                  int kv_type, const void *qkv, int ld, const float *q_norm, const float *k_norm,
-                                  const int64_t *positions, int64_t pos_stride, const float *inv_freq,
-                                  float rope_scale, int section1, int section2, int rotary_dim, const int *slots,
-                                  int tokens, int hq, int hkv, int head_dim, float eps, cudaStream_t stream) {
-  return seventy_attn_prep_split(q_out, k_cache, v_cache, k_scale, v_scale, kv_type, qkv, ld, q_norm, k_norm,
-                                 positions, pos_stride, inv_freq, rope_scale, section1, section2, rotary_dim, slots,
-                                 tokens, hq, hkv, head_dim, eps, 1, 0, stream);
-}
-
 namespace seventy {
 namespace {
 

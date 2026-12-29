@@ -115,10 +115,6 @@ class LoopMath:
         return delta * (self.rms(ref) / self.rms(delta)) if self.delta_rms else delta
 
 
-def _rms_norm(v: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-    return LoopMath().norm(v, w)
-
-
 def _rms(v: torch.Tensor) -> torch.Tensor:
     return torch.sqrt(v.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
 

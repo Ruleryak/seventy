@@ -53,8 +53,8 @@ import os
 from pathlib import Path
 
 from .. import inuse
-from .models import (GGUF_SOURCE, folder_links, gguf_source, hub_cache, hub_error, incomplete_files, is_checkpoint,
-                     part_of)
+from .models import (GGUF_SOURCE, entry_folder, folder_links, gguf_source, hub_cache, hub_error, incomplete_files,
+                     is_checkpoint, part_of)
 
 STAGING = ".seventy-update"
 """The folder of a cache repository where an update downloads its files and makes its new snapshot folder; it exists
@@ -112,7 +112,7 @@ def source(path: str | Path, cache: Path | None = None) -> dict | None:
     {repository: {"revisions": [the cache revisions of the files], "files": {repository path: hash},
     "links": {repository path: [the folder's links to it, relative]}}}; unknown: the folder's files of no known
     source (a GGUF folder's files that are no links into the cache)."""
-    p = Path(path)
+    p = entry_folder(path)
     cache = cache or hub_cache()
     snap = _snapshot_of(p, cache)
     if snap is not None:
@@ -513,7 +513,7 @@ def source_repo(path: str | Path, cache: Path | None = None) -> str | None:
     """The repository of a model folder whose source the panel knows, without a Hub request or a read of a model
     file: the repository of a cache snapshot, the GGUF repository of a panel GGUF folder (its GGUF_SOURCE file);
     else None."""
-    p = Path(path)
+    p = entry_folder(path)
     snap = _snapshot_of(p, cache or hub_cache())
     if snap is not None:
         return snap[0]

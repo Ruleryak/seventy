@@ -36,7 +36,7 @@ from ..expert_profiles import PROFILE_VERSION, builtin_profile, load_profile, pr
 from ..parallel import MLP_ALIGN, Parallel
 from ..split import balanced
 from ..upload import to_device
-from .layers import ACTIVE_LORA, Linear, Source, _to_dtype, device_index, side_stream
+from .layers import ACTIVE_LORA, LORA_HOOK, Linear, Source, _to_dtype, device_index, side_stream
 
 SMALL_TOKENS = 64
 FUSED_ROUTE_TOKENS = 8
@@ -1028,10 +1028,6 @@ def join_prefetch(device) -> None:
         for m in layers:
             m.pf_open = False
         torch.cuda.current_stream(device).wait_stream(side_stream(device, PREFETCH_STREAM))
-
-
-SIDE_STREAM = os.environ.get("SEVENTY_SIDE_STREAM", "1") == "1"
-"""Decode steps run each MoE layer's shared expert on a side stream beside the routed experts (SEVENTY_SIDE_STREAM)."""
 
 
 def note_gpu_layout(kinds: tuple) -> None:
@@ -2062,10 +2058,10 @@ class MoE:
         self.disk_pending = None
 
     def _shared_side(self, x: torch.Tensor):
-        """(the shared expert's output, join) for a decode step on the GPU: with SIDE_STREAM the shared expert runs on
-        the device's side stream, beside the router and the routed experts on the current stream (in a CUDA graph two
-        branches); join(shared) makes the current stream wait for it and returns it. Else both on the current stream."""
-        if not (SIDE_STREAM and x.is_cuda):
+        """(the shared expert's output, join) for a decode step: on the GPU the shared expert runs on the device's side
+        stream, beside the router and the routed experts on the current stream (in a CUDA graph two branches);
+        join(shared) makes the current stream wait for it and returns it. On the CPU both run on the current stream."""
+        if not x.is_cuda:
             return self.shared_down(ops.silu_mul(self.shared_gate_up(x))), lambda v: v
         cur = torch.cuda.current_stream(x.device)
         side = side_stream(x.device, 3)
@@ -2352,9 +2348,14 @@ class MoE:
         pairs = t * k
         h = torch.empty(pairs, self.gate_up.n, dtype=torch.float16, device=x.device)
         self._experts(x, k, self.gate_up, plan, per, h)
+        lora = LORA_HOOK.runtime
+        if lora is not None:
+            lora.moe_terms(self, "gate_up", x, h, ids)
         a = ops.silu_mul(h)
         y = torch.empty(pairs, x.shape[1], dtype=torch.float32, device=x.device)
         self._experts(a, 1, self.down, plan, per, y, pair_weight=weights.reshape(-1))
+        if lora is not None:
+            lora.moe_terms(self, "down", a, y, ids, pair_weight=weights.reshape(-1))
         return kernels.moe_finish(y, ids, k, self.e0, self.e1, shared, gate, norm=norm)
 
     def _large(self, x: torch.Tensor, norm: tuple | None = None):
@@ -2378,9 +2379,14 @@ class MoE:
         ptrs = self.stage_ptrs[bank] if bank is not None else (None, None)
         h = torch.empty(m, self.gate_up.n, dtype=torch.float16, device=x.device)
         self._experts(x, k, self.gate_up, plan, per, h, compact=2, ptrs=ptrs[0])
+        lora = LORA_HOOK.runtime
+        if lora is not None:
+            lora.moe_terms(self, "gate_up", x, h, ids, prow=rows)
         a = ops.silu_mul(h)
         y = torch.empty(m, x.shape[1], dtype=torch.float32, device=x.device)
         self._experts(a, 1, self.down, plan, per, y, pair_weight=weights.reshape(-1), compact=3, ptrs=ptrs[1])
+        if lora is not None:
+            lora.moe_terms(self, "down", a, y, ids, prow=rows, pair_weight=weights.reshape(-1))
         if bank is not None:
             self.stage.release(self, bank)
         return kernels.moe_finish(y, ids, k, self.e0, self.e1, shared, gate, rows=rows, norm=norm)

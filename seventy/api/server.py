@@ -57,6 +57,49 @@ def sampling_settings(model_path: Path, given: dict, source: str = "auto") -> di
     return {**found, **{k: v for k, v in given.items() if v is not None}}
 
 
+def lora_request(body: dict, adapters: list[str]) -> tuple[tuple[tuple[str, float], ...], str | None]:
+    """(the request's LoRA stack ((adapter name, scale), ...), the adapter that its model field names or None) for the
+    loaded adapters (in --lora-modules order: their ids). vLLM's form: a model field that names an adapter applies it
+    at scale 1. llama.cpp's form: the lora field, a list of {"id" or "name", "scale"} (a missing scale is 0, as in
+    llama.cpp; [] is the default stack, which is empty). An unknown id or name, a name given twice, more than LORA_STACK
+    adapters, or both forms in one request are refused (ValueError) with the reason."""
+    from ..lora_mix import LORA_STACK
+
+    named = body.get("model") if body.get("model") in adapters else None
+    given = body.get("lora")
+    if given is None:
+        return (((named, 1.0),) if named else ()), named
+    if given and not adapters:
+        raise ValueError("lora: this server has no LoRA adapters (start it with --lora-modules)")
+    if named:
+        raise ValueError(f"lora: the model field names the adapter {named} already; send the adapter in one of "
+                         "the two fields")
+    if not isinstance(given, list) or not all(isinstance(x, dict) for x in given):
+        raise ValueError("lora must be a list of objects with an id or a name and a scale")
+    loaded = ", ".join(f"{i} = {n}" for i, n in enumerate(adapters)) or "none"
+    stack: dict[str, float] = {}
+    for item in given:
+        i, name, scale = item.get("id"), item.get("name"), item.get("scale", 0.0)
+        if i is not None and (isinstance(i, bool) or not isinstance(i, int) or not 0 <= i < len(adapters)):
+            raise ValueError(f"lora: no adapter has the id {i!r} (loaded: {loaded})")
+        if name is not None and name not in adapters:
+            raise ValueError(f"lora: no adapter has the name {name!r} (loaded: {loaded})")
+        if i is None and name is None:
+            raise ValueError("lora: each item needs an id or a name")
+        if i is not None and name is not None and adapters[i] != name:
+            raise ValueError(f"lora: the id {i} is the adapter {adapters[i]}, not {name}")
+        if isinstance(scale, bool) or not isinstance(scale, (int, float)) or not math.isfinite(scale):
+            raise ValueError("lora: scale must be a number")
+        key = adapters[i] if i is not None else name
+        if key in stack:
+            raise ValueError(f"lora: the adapter {key} is in the list twice")
+        stack[key] = float(scale)
+    out = tuple((n, w) for n, w in stack.items() if w != 0.0)
+    if len(out) > LORA_STACK:
+        raise ValueError(f"lora: a request applies at most {LORA_STACK} adapters")
+    return out, None
+
+
 def logit_bias(raw, vocab: int, encode=None) -> tuple[tuple[int, float], ...]:
     """The logit_bias field as (token id, value) pairs. The OpenAI form: an object of token ids (as text or numbers)
     and values from -100 to 100. llama.cpp's forms too (encode: text -> token ids): a list of [token, value] pairs, a
@@ -432,6 +475,7 @@ def create_app(config: ServerConfig) -> FastAPI:
     client = EngineClient(config.engine)
     invalid_calls = [0]
     max_len = config.engine.max_model_len
+    adapters = [name for name, _ in config.engine.lora_modules or ()]
     images_cfg = multimodal.ImageSettings.from_model(model_path)
     videos_cfg = multimodal.VideoSettings.from_model(model_path)
     media_tokens = multimodal.MediaTokens(model_cfg.image_token_id, model_cfg.video_token_id,
@@ -585,7 +629,7 @@ def create_app(config: ServerConfig) -> FastAPI:
             logprobs=n_lp, prompt_logprobs=body.get("prompt_logprobs"), min_tokens=int(body.get("min_tokens") or 0),
             logit_bias=logit_bias(body.get("logit_bias"), model_cfg.text.vocab_size,
                                   lambda text: encode_text(tokenizer, text)),
-            **engine_fields(body))
+            lora=lora_request(body, adapters)[0], **engine_fields(body))
         if body.get("repeat_last_n") == 0:
             p.presence_penalty, p.frequency_penalty, p.repetition_penalty = 0.0, 0.0, 1.0
         p.check()
@@ -784,8 +828,27 @@ def create_app(config: ServerConfig) -> FastAPI:
     @app.get("/v1/models")
     async def models(request: Request):
         check_key(request)
+        cards = [{"id": name, "object": "model", "created": 0, "owned_by": "seventy", "root": path,
+                  "parent": config.served_model_name, "max_model_len": max_len}
+                 for name, path in config.engine.lora_modules or ()]
         return {"object": "list", "data": [{"id": config.served_model_name, "object": "model", "created": 0,
-                                            "owned_by": "seventy", "max_model_len": max_len}]}
+                                            "owned_by": "seventy", "max_model_len": max_len}, *cards]}
+
+    @app.get("/lora-adapters")
+    async def lora_adapters(request: Request):
+        check_key(request)
+        return [{"id": i, "name": name, "path": path, "scale": 0.0, "task_name": "", "prompt_prefix": ""}
+                for i, (name, path) in enumerate(config.engine.lora_modules or ())]
+
+    @app.post("/lora-adapters")
+    async def lora_scales(request: Request):
+        check_key(request)
+        return error(400, "seventy has no global adapter scales: a request applies adapters with its lora field or "
+                          "names one in its model field")
+
+    def reply_model(body: dict) -> str:
+        """The model field of a reply: the adapter that the request's model field names, else the served name."""
+        return body.get("model") if body.get("model") in adapters else config.served_model_name
 
     @app.post("/tokenize")
     async def tokenize(request: Request):
@@ -1008,7 +1071,7 @@ def create_app(config: ServerConfig) -> FastAPI:
                 if ids_on:
                     choice["token_ids"] = g["ids"]
                 choices.append(choice)
-            result = {"id": rid, "object": "chat.completion", "created": created, "model": config.served_model_name,
+            result = {"id": rid, "object": "chat.completion", "created": created, "model": reply_model(body),
                       "choices": choices, "usage": usage(ptok, sum(g["tokens"] for g in got)), **tier, **extra}
             if params.prompt_logprobs is not None and prompt_lps:
                 result["prompt_logprobs"] = prompt_entries(prompt_lps)
@@ -1031,7 +1094,7 @@ def create_app(config: ServerConfig) -> FastAPI:
                 if ids_on:
                     ch["token_ids"] = toks or []
                 data = {"id": rid, "object": "chat.completion.chunk", "created": created,
-                        "model": config.served_model_name, **tier, "choices": [ch], **(top or {})}
+                        "model": reply_model(body), **tier, "choices": [ch], **(top or {})}
                 if every_event:
                     data["usage"] = usage(ptok, sum(ctok))
                 return "data: " + json.dumps(data, ensure_ascii=False) + "\n\n"
@@ -1075,7 +1138,7 @@ def create_app(config: ServerConfig) -> FastAPI:
                 yield "data: " + json.dumps({"error": {"message": str(e), "type": "server_error"}}) + "\n\n"
             if include_usage:
                 yield "data: " + json.dumps({"id": rid, "object": "chat.completion.chunk", "created": created,
-                                             "model": config.served_model_name, **tier, "choices": [],
+                                             "model": reply_model(body), **tier, "choices": [],
                                              "usage": usage(ptok, sum(ctok))}) + "\n\n"
             yield "data: [DONE]\n\n"
 
@@ -1225,7 +1288,7 @@ def create_app(config: ServerConfig) -> FastAPI:
                     choice["prompt_token_ids"], choice["token_ids"] = prompt, g["ids"]
                 choices.append(choice)
             return {"id": rid, "object": "text_completion", "created": created,
-                    "model": config.served_model_name, **tier, "choices": choices,
+                    "model": reply_model(body), **tier, "choices": choices,
                     "usage": usage(len(prompt), sum(g["tokens"] for g in got))}
 
         stream_options = body.get("stream_options") or {}
@@ -1247,7 +1310,7 @@ def create_app(config: ServerConfig) -> FastAPI:
                     ch["token_ids"] = toks or []
                 started[i] = True
                 data = {"id": rid, "object": "text_completion", "created": created,
-                        "model": config.served_model_name, **tier, "choices": [ch]}
+                        "model": reply_model(body), **tier, "choices": [ch]}
                 if every_event:
                     data["usage"] = usage(len(prompt), sum(ctok))
                 return "data: " + json.dumps(data, ensure_ascii=False) + "\n\n"
@@ -1274,7 +1337,7 @@ def create_app(config: ServerConfig) -> FastAPI:
                 yield "data: " + json.dumps({"error": {"message": str(e), "type": "server_error"}}) + "\n\n"
             if include_usage:
                 yield "data: " + json.dumps({"id": rid, "object": "text_completion", "created": created,
-                                             "model": config.served_model_name, **tier, "choices": [],
+                                             "model": reply_model(body), **tier, "choices": [],
                                              "usage": usage(len(prompt), sum(ctok))}) + "\n\n"
             yield "data: [DONE]\n\n"
 

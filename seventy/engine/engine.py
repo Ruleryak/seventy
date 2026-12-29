@@ -79,6 +79,12 @@ class EngineConfig:
     vision: bool = True
     max_image_pixels: int | None = None
     vision_precision: str = "fp16"
+    lora_modules: tuple[tuple[str, str], ...] | None = None
+    """LoRA adapters: None turns LoRA off (no LoRA launch anywhere); a tuple of (name, path) turns it on and loads
+    these adapters at the start (an empty tuple: on, without adapters)."""
+    lora_memory_gib: float | None = None
+    """GPU memory for LoRA adapters (None: the start adapters' size); the others wait in pinned host memory, and a
+    request waits while its adapters do not fit beside those of the running requests."""
 
 
 @dataclass
@@ -313,8 +319,9 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> str | N
     (memory.expert_host_share; in the layers that the CPU computes, memory.cpu_expert_layers, those of their GPU
     expert pool, which keeps a second copy of the row factors of NVFP4 experts on the GPU: memory.pool_factor_bytes),
     and each GPU keeps two banks of its host experts for prefill (moe.PrefillStage). The host-memory
-    check counts these experts, a GGUF embedding table and the logits buffer in page-locked memory (memory.host_memory,
-    the rule of the panel's figure), and the n-gram tables when they are preloaded. When the copies of the GPU expert
+    check counts these experts, a GGUF embedding table, the logits buffer and the copies of the LoRA adapters with
+    --lora-memory in page-locked memory (memory.host_memory, the rule of the panel's figure), and the n-gram tables
+    when they are preloaded. When the copies of the GPU expert
     pool's experts make the host memory short (the available memory less memory.CPU_POOL_SPARE) and the start fits
     without them, the pool turns off (memory.cpu_pool_off) with a note, and the weights are those without the pool. An
     MTP drafter in a separate GGUF file (Family.gguf_mtp_bytes) counts as a drafter.
@@ -344,6 +351,9 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> str | N
     setting = os.environ.get("SEVENTY_NGRAM_TABLE")
     gib = getattr(config, "host_cache_gib", None)
     hand = int(gib * 2**30) if gib and getattr(config, "prefix_cache", True) else 0
+    lora_gib = getattr(config, "lora_memory_gib", None)
+    lora = memory.lora_host_bytes(config.model, [p for _, p in getattr(config, "lora_modules", None) or ()],
+                                  None if lora_gib is None else int(lora_gib * 2**30), len(devices))
 
     def table_mode(pinned: memory.HostMemory, free: int | None) -> tuple[str | None, int]:
         """The n-gram table mode with the page-locked memory pinned, and the table bytes that it keeps in host
@@ -357,7 +367,7 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> str | N
         drafts = memory.draft_tokens(cfg, config.draft_model, getattr(config, "mtp_tokens", None))
     if offload > 0:
         ram, _, in_files = memory.expert_disk_split(config.model, cfg, len(devices), offload, disk, host=host)
-        pinned = memory.host_memory(config.model, cfg, ram, streams, drafts)
+        pinned = memory.host_memory(config.model, cfg, ram, streams, drafts, lora=lora)
         free = memory.available_host_memory()
         mode, kept = table_mode(pinned, free)
         if (pool_layers and free is not None
@@ -366,7 +376,7 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> str | N
                                                           cpu_layers=layers.cpu)
             ram_alone, _, files_alone = memory.expert_disk_split(config.model, cfg, len(devices), offload, disk,
                                                                  host=host_alone)
-            pinned_alone = memory.host_memory(config.model, cfg, ram_alone, streams, drafts)
+            pinned_alone = memory.host_memory(config.model, cfg, ram_alone, streams, drafts, lora=lora)
             mode_alone, kept_alone = table_mode(pinned_alone, free)
             if pinned_alone.total + kept_alone <= free:
                 fallbacks.report(f"the GPU expert cache is off: with the copies of its experts, host memory needs "
@@ -380,12 +390,19 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> str | N
         if free is not None and pinned.total + kept > free:
             files = f", {in_files / 2**30:.1f} GiB stay in the model files" if disk else ""
             tables = f"the model's n-gram tables take {kept / 2**30:.1f} GiB, " if kept else ""
+            adapters = f", the LoRA adapters' copies {lora / 2**30:.1f} GiB" if lora else ""
             raise RuntimeError(f"--expert-offload {offload} keeps about {ram / 2**30:.1f} GiB of "
                                f"experts in host memory{files} (and {tables}its embedding table and logits buffer "
-                               f"{pinned.buffers / 2**30:.1f} GiB), but {free / 2**30:.1f} GiB is available; use a "
-                               f"smaller share{' or a larger --expert-disk' if disk < 1 else ''}")
+                               f"{pinned.buffers / 2**30:.1f} GiB{adapters}), but {free / 2**30:.1f} GiB is "
+                               f"available; use a smaller share{' or a larger --expert-disk' if disk < 1 else ''}")
     elif table:
-        mode, _ = table_mode(memory.host_memory(config.model, cfg, 0, streams, drafts), memory.available_host_memory())
+        mode, _ = table_mode(memory.host_memory(config.model, cfg, 0, streams, drafts, lora=lora),
+                             memory.available_host_memory())
+    if lora and offload == 0:
+        free = memory.available_host_memory()
+        if free is not None and lora > free:
+            raise RuntimeError(f"--lora-memory keeps a copy of every LoRA adapter in host memory, "
+                               f"{lora / 2**30:.1f} GiB, but {free / 2**30:.1f} GiB is available; leave it out")
     drafter = bool(config.draft_model and config.draft_model != "mtp")
     own = 0
     if drafter:
@@ -496,7 +513,9 @@ class Engine:
                                             expert_compute=getattr(config, "expert_compute", None),
                                             expert_disk=config.expert_disk,
                                             memory_limit=config.gpu_memory_limit, ngram_mode=ngram,
-                                            row_invariant=kernels.ROW_INVARIANT))
+                                            row_invariant=kernels.ROW_INVARIANT,
+                                            lora_modules=config.lora_modules,
+                                            lora_budget=self._lora_budget(config)))
                 p.start()
                 child.close()
                 self.workers.append(p)
@@ -541,6 +560,15 @@ class Engine:
                                  "change them.")
         torch.cuda.synchronize()
         drafter_bytes = torch.cuda.memory_allocated(self.device) - weights
+        self.lora = None
+        if config.lora_modules is not None:
+            from .. import lora_runtime
+
+            _stage("adapters", f"loading {len(config.lora_modules)} LoRA adapter(s)")
+            self.lora = lora_runtime.start(self.model, str(path), list(config.lora_modules),
+                                           self.model_config.text.hidden_size, self.device, self._lora_budget(config))
+            _stage("adapters", f"{', '.join(self.lora.adapters)}: {self.lora.gpu_bytes() / 2**20:.1f} MiB and "
+                               f"{self.lora.nbytes() / 2**20:.1f} MiB of tables on the first GPU")
         upload.release()
         for conn, proc in zip(peers, self.workers):
             _expect(conn, "loaded", proc)
@@ -552,7 +580,8 @@ class Engine:
         else:
             reserve, measured = int(config.activation_reserve_gib * 2**30), {}
         distributed.hold_cap(self.device, self._cap)
-        budgets = [distributed.memory_budget(self.device, config.gpu_memory_utilization, reserve,
+        spare = self.lora.spare() if self.lora is not None else 0
+        budgets = [distributed.memory_budget(self.device, config.gpu_memory_utilization, reserve + spare,
                                              config.gpu_memory_limit)]
         for conn, proc in zip(peers, self.workers):
             conn.send(("budget", reserve))
@@ -648,7 +677,8 @@ class Engine:
             self.cache.allocate_host(*host)
         for conn, proc in zip(self._peers, self.workers):
             _expect(conn, "ok", proc)
-        self.runner = ModelRunner(self.model, self.cache, self.device, self._peers, self.drafter)
+        self.runner = ModelRunner(self.model, self.cache, self.device, self._peers, self.drafter,
+                                  getattr(self, "lora", None))
         self._mtp_ready: dict[int, bool] = {}
         slots = start_streams(config.max_num_seqs)
         need = -(-config.max_model_len // config.block_size)
@@ -674,7 +704,10 @@ class Engine:
                                    max_step_rows=ROW_INVARIANT_ROWS if kernels.ROW_INVARIANT or graphs else 0,
                                    checkpoint_tokens=getattr(self, "_checkpoint", 0) if entries else 0,
                                    checkpoint_slots=checkpoints,
-                                   checkpoint_tail=getattr(self, "_checkpoint_tail", 0))
+                                   checkpoint_tail=getattr(self, "_checkpoint_tail", 0),
+                                   draft_reach=getattr(self.drafter, "draft_reach", lambda: 0)())
+        if getattr(self, "lora", None) is not None:
+            self.scheduler.admit = self._lora_admit
         self.eos = tuple(self.model_config.text.eos_token_ids)
         self._ids = itertools.count()
         self.requests: dict[str, Request] = {}
@@ -821,7 +854,8 @@ class Engine:
         rows with logits for every token, the drafter), twice: once with one token repeated (a mixture of experts
         routes every row to the same experts, so the GPUs that hold them take all of the step's expert work) and once
         with the tokens of profile_tokens (the rows spread over the experts: every expert active, with its padding),
-        the larger peak counts, plus the block tables of a step at the longest context (memory.table_bytes: the
+        with LoRA the largest adapter stack (LoraRuntime.profile_stack: the step's LoRA workspaces), the larger peak
+        counts, plus the block tables of a step at the longest context (memory.table_bytes: the
         profile's prompts are short); and the vision tower on the largest image the server takes (_vision_peak). The
         CUDA graphs of the configured buckets are captured once to measure them, less the memory that the profile made
         and keeps after it (kept: buffers that the model makes once and keeps, such as Mistral 5 Nano's
@@ -848,12 +882,13 @@ class Engine:
             graphs = self._build(blocks, max(2, len(sizes)), 0, config.cuda_graphs)
             vision, embeddings, rows = self._vision_peak() if self.vision else (0, 0, 1)
             peaks = []
+            stack = self.lora.profile_stack() if getattr(self, "lora", None) is not None else ()
             for spread in (False, True):
                 self._peak_reset()
                 for i, n in enumerate(sizes):
                     self.add_request(profile_tokens(n, i, self.model_config.text.vocab_size, spread),
                                      SamplingParams(max_tokens=2, temperature=0.0, ignore_eos=True,
-                                                    prompt_logprobs=None if i else 1))
+                                                    prompt_logprobs=None if i else 1, lora=stack))
                 while self.has_work():
                     self.step()
                 peaks.append(self._peak())
@@ -963,6 +998,11 @@ class Engine:
                 raise ValueError("image positions do not match the prompt")
         else:
             images = None
+        if params.lora:
+            params.lora = self._lora_mix(params.lora)
+            params.lora_key = self.lora.key(params.lora) if params.lora else ""
+            if params.lora and not self.lora.fits([params.lora]):
+                raise ValueError("the adapters of this request do not fit the LoRA GPU memory together")
         grammar = self._grammar(params.constraint) if params.constraint is not None else None
         gen = torch.Generator()
         gen.manual_seed(params.seed if params.seed is not None else torch.randint(0, 2**62, ()).item())
@@ -971,6 +1011,33 @@ class Engine:
         self.scheduler.add(r)
         self.requests[rid] = r
         return rid
+
+    @staticmethod
+    def _lora_budget(config: EngineConfig) -> int | None:
+        """GPU bytes for LoRA adapters per rank (None: the start adapters' size)."""
+        return None if config.lora_memory_gib is None else int(config.lora_memory_gib * 2**30)
+
+    def _lora_admit(self, running: list, request) -> bool:
+        """Scheduler.admit: the request's adapters fit beside those of the running requests."""
+        if not request.params.lora:
+            return True
+        return self.lora.fits([r.params.lora for r in running] + [request.params.lora])
+
+    def _lora_mix(self, stack) -> tuple:
+        """A request's adapter stack as a mix: ((name, weight), ...) in stack order without the zero weights.
+        ValueError for adapters that are not loaded, a name given twice, or more than lora_mix.LORA_STACK."""
+        from ..lora_mix import LORA_STACK
+
+        names = [n for n, _ in stack]
+        loaded = sorted(self.lora.adapters) if self.lora is not None else []
+        unknown = [n for n in names if n not in loaded]
+        if unknown:
+            raise ValueError(f"LoRA adapter {unknown[0]!r} is not loaded; loaded: {', '.join(loaded) or 'none'}")
+        if len(set(names)) < len(names):
+            raise ValueError("a LoRA stack names an adapter twice")
+        if len(names) > LORA_STACK:
+            raise ValueError(f"a LoRA stack holds at most {LORA_STACK} adapters")
+        return tuple((n, float(w)) for n, w in stack if float(w) != 0.0)
 
     def _grammar(self, constraint: constrain.Constraint) -> constrain.Constrained:
         """The matcher of a request's grammar, compiled on a worker thread (seventy.engine.constrain.Grammars; the
@@ -1326,7 +1393,8 @@ class Engine:
                    "table": r.blocks, "table_key": (r.id, r.blocks_epoch),
                    "temp": p.temperature, "top_k": p.top_k if p.temperature > 0 else 1, "top_p": p.top_p,
                    "min_p": p.min_p, "q": r.draft_q, "cand": r.draft_cand, "stop": stop, "limit": limit,
-                   "logprobs": p.logprobs is not None, "bias": p.logit_bias, "ban": ban, "ban_rows": early}
+                   "logprobs": p.logprobs is not None, "bias": p.logit_bias, "ban": ban, "ban_rows": early,
+                   "lora": p.lora}
             if penalties.has_penalty(p):
                 row.update(zip(penalties.PEN_FIELDS, penalties.values(p)))
                 if r.pen_slot != r.slot or r.pen_len != len(r.output):
@@ -1598,7 +1666,9 @@ class Engine:
 
     def close(self) -> None:
         """Stop the workers. Every rank tears its process group down at the same time (NCCL needs that). With
-        --expert-profile, every rank first adds its expert counts to the profile file."""
+        --expert-profile, every rank first adds its expert counts to the profile file. Last, the PLE stagers close
+        their files and the CPU expert workers stop and free their layers, so that a new engine in this process
+        starts clean."""
         self._closing = True
         grammars = getattr(self, "_grammars", None)
         if grammars is not None:
@@ -1618,6 +1688,10 @@ class Engine:
             if p.is_alive():
                 p.terminate()
                 p.join(timeout=10)
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        kernels.close_ple_stagers()
+        cpu_experts.shutdown()
 
     def generate(self, prompts: list[list[int]], params: SamplingParams) -> list[list[int]]:
         """Run prompts to completion (offline use and tests). Returns the generated tokens of each prompt."""

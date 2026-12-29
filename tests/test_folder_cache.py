@@ -64,7 +64,7 @@ def test_a_change_of_a_file_runs_the_count_again(folder):
 
 
 def test_a_change_of_a_seventy_setting_runs_the_count_again(folder, monkeypatch):
-    """A count can read a setting of the environment (memory.fp8_experts reads SEVENTY_FP8_EXPERTS): a new value of
+    """A count can read a setting of the environment (memory.fp8_experts_stay reads SEVENTY_FP8_EXPERTS): a new value of
     a variable that starts with SEVENTY_ gives another key, and the earlier value gets its kept result again. Other
     variables do not count."""
     size, runs = counting()

@@ -17,7 +17,6 @@ and the shared expert split their columns; the routed experts split by expert (s
 from __future__ import annotations
 
 import math
-import os
 
 import torch
 
@@ -39,9 +38,6 @@ from ..ops.latent_moe import moe_route_sigmoid_plan as ROUTE_PLAN_KERNEL
 ROUTE_PLAN_PAIRS = 4096
 """Most pairs (tokens x picks) of a step whose route and plan run in one launch (moe_route_sigmoid_plan)."""
 
-PACK_DENSE = os.environ.get("SEVENTY_MINICPM5_PACK_DENSE", "1") == "1"
-"""Keep the dense FP16 weights of BF16 and FP16 checkpoints packed for the dense GEMM kernel (decode batches) instead
-of cuBLAS, as GGUF checkpoints do (Linear, pack_dense); SEVENTY_MINICPM5_PACK_DENSE=0 keeps cuBLAS."""
 
 SHARED_GATE_LOGIT = 100.0
 """The gate logit of an ungated shared expert for moe_finish: sigmoid(100) is 1.0 in FP32 (exp(-100) is below half
@@ -240,6 +236,6 @@ class MiniCPM5TextModel(Qwen35TextModel):
     NORM_OFFSET = 0.0
 
     def make_layer(self, cfg: TextConfig, ckpt: Checkpoint, index: int, par: Parallel, dtype, device, keep_dense):
-        if PACK_DENSE and torch.device(device).type == "cuda" and dtype == torch.float16:
+        if torch.device(device).type == "cuda" and dtype == torch.float16:
             ckpt.pack_dense = True
         return MiniCPM5Layer(cfg, ckpt, index, par, dtype, device, keep_dense)

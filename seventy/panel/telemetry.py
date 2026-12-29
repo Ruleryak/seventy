@@ -283,10 +283,6 @@ class Telemetry:
         with self._db() as db:
             db.execute("INSERT OR REPLACE INTO samples (t, data) VALUES (?, ?)", (row["t"], json.dumps(row)))
 
-    def latest(self) -> dict | None:
-        with self.lock:
-            return self.samples[-1] if self.samples else None
-
     def _counts(self) -> tuple[float, float, dict] | None:
         """(time of the last reading, engine start, counters of TOTALS and "energy" since the engine run started), or
         None when no engine is ready. "energy" is in joules from the first reading of the run, or None where the GPUs

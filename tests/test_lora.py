@@ -1,0 +1,850 @@
+"""The LoRA adapter reader (seventy.lora) and the family name maps: PEFT and GGUF copies of one adapter give the same
+Terms, PEFT's fused expert layout, the refusals with their messages, the scales and the CPU reference. The GGUF copies
+are made here with the row and column orders of llama.cpp's converters (convert_lora_to_gguf with conversion/qwen.py,
+minicpm.py, llama.py, nemochonk.py), so the reader's inverse orders are checked against the converters' forward
+orders, not against themselves.
+
+SEVENTY_TEST_LORA_PAIRS (optional): a folder of adapter folders, each with adapter_config.json,
+adapter_model.safetensors, one GGUF LoRA file of the same adapter and the base model's config.json (or params.json):
+the PEFT and GGUF copies must give the same Terms (equal values after rounding to the GGUF file's type; a pair that a
+converter merged: the same product on random rows, as the merged file's rank changes its scale)."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import struct
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+from safetensors.torch import save_file
+
+from seventy import families, lora
+
+QWEN = {"architectures": ["Qwen4ExpForConditionalGeneration"],
+        "text_config": {"model_type": "qwen4_exp_text", "num_hidden_layers": 4, "num_experts": 4, "hidden_size": 16,
+                        "moe_intermediate_size": 8, "linear_num_key_heads": 2, "linear_num_value_heads": 6,
+                        "linear_key_head_dim": 4, "linear_value_head_dim": 3, "hc_lowrank": 6}}
+MINICPM5 = {"architectures": ["MiniCPM5MoEForCausalLM"], "model_type": "minicpm5_moe", "num_attention_heads": 4,
+            "num_key_value_heads": 2, "head_dim": 4, "hidden_size": 16, "n_routed_experts": 4,
+            "moe_intermediate_size": 8}
+LLAMA = {"architectures": ["LlamaForCausalLM"], "model_type": "llama", "num_attention_heads": 4,
+         "num_key_value_heads": 2, "head_dim": 4, "hidden_size": 16}
+NANO = {"params": {"hybrid_layer_pattern": "M-*EM-", "gdp": {"n_qk_heads": 2, "num_householder": 3,
+                                                               "qk_head_dim": 4, "n_v_heads": 2, "v_head_dim": 2},
+                   "moe": {"num_experts": 4}}}
+INKLING = {"architectures": ["Inkling2LoopForConditionalGeneration"],
+           "text_config": {"model_type": "inkling2_loop_text", "hidden_size": 16, "n_routed_experts": 4,
+                           "intermediate_size": 8}}
+GGUF_IDS = {"F32": 0, "F16": 1, "BF16": 30, "Q8_0": 8, "Q4_K": 12}
+
+
+def names(family: str, raw: dict) -> lora.NameMap:
+    return families.named(family).lora_names(raw)
+
+
+def rnd(*shape: int, seed: int = 0) -> torch.Tensor:
+    return torch.randn(*shape, generator=torch.Generator().manual_seed(seed + 7 * len(shape) + sum(shape)))
+
+
+def peft_plan(config: dict, pairs: dict[str, tuple[torch.Tensor, torch.Tensor]], nm: lora.NameMap):
+    """The plan and Terms of a PEFT adapter given as {module: (A, B)} (embedding modules: lora_embedding_A/B)."""
+    header, data = {}, {}
+    for module, (a, b) in pairs.items():
+        emb = module.endswith("embed_tokens")
+        ka = f"{lora.PEFT_ROOT}{module}.{'lora_embedding_A' if emb else 'lora_A.weight'}"
+        kb = f"{lora.PEFT_ROOT}{module}.{'lora_embedding_B' if emb else 'lora_B.weight'}"
+        header[ka], header[kb] = {"dtype": "F32", "shape": list(a.shape)}, {"dtype": "F32", "shape": list(b.shape)}
+        data[ka], data[kb] = a, b
+    plan = lora.plan_peft(config, header, nm)
+    return plan, {(t.module, t.part): t for t in lora.load(plan, data.__getitem__, nm)}
+
+
+def gguf_plan(arch: str, alpha: float, pairs: dict[str, tuple[torch.Tensor, torch.Tensor]], nm: lora.NameMap,
+              family: str):
+    """The plan and Terms of a GGUF adapter given as {base tensor name: (lora_a, lora_b)} in PyTorch order."""
+    meta = {"general.type": "adapter", "adapter.type": "lora", "general.architecture": arch,
+            "adapter.lora.alpha": alpha}
+    tensors, data = {}, {}
+    for name, (a, b) in pairs.items():
+        tensors[name + ".lora_a"], tensors[name + ".lora_b"] = (tuple(a.shape), "F32"), (tuple(b.shape), "F32")
+        data[name + ".lora_a"], data[name + ".lora_b"] = a, b
+    plan = lora.plan_gguf(meta, tensors, nm, families.named(family).gguf_architectures)
+    return plan, {(t.module, t.part): t for t in lora.load(plan, data.__getitem__, nm)}
+
+
+def same(x: dict, y: dict) -> None:
+    assert set(x) == set(y)
+    for k in x:
+        assert torch.equal(x[k].a, y[k].a), k
+        assert torch.equal(x[k].b, y[k].b), k
+        assert x[k].scale == y[k].scale, k
+        assert x[k].kind == y[k].kind, k
+
+
+def tile(n: int, kh: int, vpk: int, hd: int) -> torch.Tensor:
+    """llama.cpp conversion/qwen.py _reorder_v_heads: grouped value heads to tile-major."""
+    return torch.arange(n).reshape(kh, vpk, hd).permute(1, 0, 2).reshape(n)
+
+
+def test_scale_rules():
+    s = lora.read_settings({"r": 16, "lora_alpha": 32})
+    assert s.scale("model.layers.0.self_attn.q_proj") == 2.0
+    s = lora.read_settings({"r": 16, "lora_alpha": 32, "use_rslora": True})
+    assert s.scale("x") == pytest.approx(32 / 4)
+    s = lora.read_settings({"r": 16, "lora_alpha": 32, "rank_pattern": {"q_proj": 8, "proj": 4},
+                            "alpha_pattern": {"layers.1.self_attn.q_proj": 4}})
+    assert s.rank("model.layers.0.self_attn.q_proj") == 8
+    assert s.rank("model.layers.0.self_attn.k_proj") == 16
+    assert s.scale("model.layers.1.self_attn.q_proj") == 0.5
+    assert s.scale("model.layers.11.self_attn.q_proj") == 4.0
+
+
+@pytest.mark.parametrize("field, value, words", [
+    ("peft_type", "LOHA", "LOHA"), ("use_dora", True, "DoRA"), ("modules_to_save", ["lm_head"], "modules_to_save"),
+    ("trainable_token_indices", [5], "trainable_token_indices"), ("alora_invocation_tokens", [1], "aLoRA"),
+    ("lora_bias", True, "lora_bias"), ("bias", "all", "bias: all"), ("fan_in_fan_out", True, "Conv1D"),
+    ("init_lora_weights", "pissa", "pissa"), ("layer_replication", [[0, 2]], "layer_replication"),
+    ("use_bdlora", {"x": 1}, "BD-LoRA"), ("use_qalora", True, "QALoRA"), ("kasa_config", {"x": 1}, "KaSA"),
+    ("arrow_config", {"x": 1}, "Arrow"), ("r", 512, "ranks 1 to 256"), ("rank_pattern", {"q_proj": 0}, "q_proj"),
+])
+def test_config_refusals(field, value, words):
+    with pytest.raises(lora.AdapterRefused, match=words.replace("(", r"\(")):
+        lora.read_settings({"r": 8, "lora_alpha": 16, field: value})
+
+
+def test_config_accepts_safe_inits():
+    for init in (True, False, "gaussian", "eva", "orthogonal"):
+        assert lora.read_settings({"r": 8, "lora_alpha": 16, "init_lora_weights": init}).r == 8
+
+
+def test_unmapped_key_names_the_key():
+    nm = names("qwen", QWEN)
+    pairs = {"model.layers.0.self_attn.q_proj": (rnd(2, 16), rnd(48, 2)),
+             "model.layers.0.input_layernorm": (rnd(2, 16), rnd(16, 2))}
+    with pytest.raises(lora.AdapterRefused, match=r"input_layernorm.*lora_A\.weight"):
+        peft_plan({"r": 2, "lora_alpha": 2}, pairs, nm)
+
+
+def test_peft_key_and_pair_refusals():
+    nm = names("qwen", QWEN)
+    a = {"dtype": "F32", "shape": [2, 16]}
+    with pytest.raises(lora.AdapterRefused, match="lora_A.default.weight"):
+        lora.plan_peft({"r": 2, "lora_alpha": 2}, {"base_model.model.model.layers.0.mlp.up_proj.lora_A.default.weight":
+                                                   a}, nm)
+    with pytest.raises(lora.AdapterRefused, match="only one tensor"):
+        lora.plan_peft({"r": 2, "lora_alpha": 2}, {"base_model.model.model.layers.0.mlp.up_proj.lora_A.weight": a}, nm)
+    header = {"base_model.model.model.layers.0.mlp.up_proj.lora_A.weight": {"dtype": "I8", "shape": [2, 16]},
+              "base_model.model.model.layers.0.mlp.up_proj.lora_B.weight": {"dtype": "F32", "shape": [8, 2]}}
+    with pytest.raises(lora.AdapterRefused, match="type I8"):
+        lora.plan_peft({"r": 2, "lora_alpha": 2}, header, nm)
+    with pytest.raises(lora.AdapterRefused, match="config.json gives 4"):
+        peft_plan({"r": 4, "lora_alpha": 2}, {"model.layers.0.mlp.up_proj": (rnd(2, 16), rnd(8, 2))}, nm)
+
+
+def test_peft_fused_experts_follow_peft_layout():
+    """PEFT ParamWrapper.get_delta_weight for a (E, out, in) parameter: einsum("o r e, e r i -> e o i") of B viewed
+    (out, r, E) and A viewed (E, r, in)."""
+    nm = names("qwen", QWEN)
+    e, r, hidden, inter = 4, 3, 16, 8
+    a_down, b_down = rnd(e * r, inter, seed=1), rnd(hidden, r * e, seed=2)
+    a_gu, b_gu = rnd(e * r, hidden, seed=3), rnd(2 * inter, r * e, seed=4)
+    config = {"r": r, "lora_alpha": 6, "alpha_pattern": {"experts.down_proj": 3},
+              "target_parameters": ["mlp.experts.down_proj", "mlp.experts.gate_up_proj"]}
+    plan, terms = peft_plan(config, {"model.language_model.layers.1.mlp.experts": (a_down, b_down),
+                                     "model.language_model.layers.1.mlp.experts.base_layer": (a_gu, b_gu)}, nm)
+    assert plan.max_rank() == r
+    peft = {
+        "down": torch.einsum("o r e, e r i -> e o i", b_down.reshape(hidden, r, e), a_down.reshape(e, r, inter)),
+        "gate_up": torch.einsum("o r e, e r i -> e o i", b_gu.reshape(2 * inter, r, e), a_gu.reshape(e, r, hidden)),
+    }
+    down = terms[("layers.1.mlp.experts", "down")]
+    assert down.scale == 1.0
+    assert torch.allclose(down.delta(), peft["down"], atol=1e-5)
+    gate, up = terms[("layers.1.mlp.experts", "gate")], terms[("layers.1.mlp.experts", "up")]
+    assert gate.scale == up.scale == 2.0
+    assert torch.allclose(torch.cat([gate.delta(), up.delta()], dim=1), 2.0 * peft["gate_up"], atol=1e-5)
+
+
+def test_qwen_gguf_copy_gives_peft_terms():
+    """A GGUF copy made with llama.cpp's Qwen converter orders (value heads tile-major in B rows of in_proj_qkv's
+    value part, in_proj_z, in_proj_a, in_proj_b and in A columns of out_proj; token_embd.lora_a transposed;
+    experts stacked) gives the PEFT Terms."""
+    nm = names("qwen", QWEN)
+    kh, vh, kd, vd, r = 2, 6, 4, 3, 2
+    qk, v = 2 * kh * kd, vh * vd
+    p = "model.language_model.layers.0."
+    peft = {p + "linear_attn.in_proj_qkv": (rnd(r, 16), rnd(qk + v, r)), p + "linear_attn.in_proj_z": (rnd(r, 16, seed=1),
+            rnd(v, r)), p + "linear_attn.in_proj_a": (rnd(r, 16, seed=2), rnd(vh, r)),
+            p + "linear_attn.in_proj_b": (rnd(r, 16, seed=3), rnd(vh, r, seed=3)),
+            p + "linear_attn.out_proj": (rnd(r, v), rnd(16, r, seed=4)), p + "self_attn.q_proj": (rnd(r, 16, seed=5),
+            rnd(24, r)), p + "mlp.shared_expert_gate": (rnd(r, 16, seed=6), rnd(1, r)),
+            "model.language_model.embed_tokens": (rnd(r, 50), rnd(16, r, seed=7)), "lm_head": (rnd(r, 16, seed=8),
+            rnd(50, r)), "mtp.layers.0.self_attn.o_proj": (rnd(r, 24), rnd(16, r, seed=9))}
+    experts = {k: (rnd(r, 16 if k != "down" else 8, seed=10 + i), rnd(16 if k == "down" else 8, r, seed=20 + i))
+               for i, k in enumerate(("gate", "up", "down"))}
+    for e in range(4):
+        for k, (a, b) in experts.items():
+            peft[f"{p}mlp.experts.{e}.{k}_proj"] = (a * (e + 1), b)
+    _, want = peft_plan({"r": r, "lora_alpha": 4}, peft, nm)
+    g = {}
+    for name, (a, b) in peft.items():
+        if "experts." in name:
+            continue
+        a, b = a.clone(), b.clone()
+        if "in_proj_qkv" in name:
+            b[qk:] = b[qk:][tile(v, kh, vh // kh, vd)]
+        elif "in_proj_z" in name:
+            b = b[tile(v, kh, vh // kh, vd)]
+        elif "in_proj_a" in name or "in_proj_b" in name:
+            b = b[tile(vh, kh, vh // kh, 1)]
+        elif "out_proj" in name:
+            a = a[:, tile(v, kh, vh // kh, vd)]
+        gname = {p + "linear_attn.in_proj_qkv": "blk.0.attn_qkv", p + "linear_attn.in_proj_z": "blk.0.attn_gate",
+                 p + "linear_attn.in_proj_a": "blk.0.ssm_alpha", p + "linear_attn.in_proj_b": "blk.0.ssm_beta",
+                 p + "linear_attn.out_proj": "blk.0.ssm_out", p + "self_attn.q_proj": "blk.0.attn_q",
+                 p + "mlp.shared_expert_gate": "blk.0.ffn_gate_inp_shexp", "lm_head": "output",
+                 "model.language_model.embed_tokens": "token_embd", "mtp.layers.0.self_attn.o_proj": "blk.4.attn_output",
+                 }[name]
+        g[gname + ".weight"] = (a.T.contiguous() if gname == "token_embd" else a, b)
+    for k, (a, b) in experts.items():
+        g[f"blk.0.ffn_{k}_exps.weight"] = (torch.stack([a * (e + 1) for e in range(4)]), torch.stack([b] * 4))
+    plan, got = gguf_plan("qwen4exp", 4.0, g, nm, "qwen")
+    same(want, got)
+    assert want[("embed_tokens", "")].kind == "embedding" and want[("lm_head", "")].kind == "head"
+    assert want[("layers.0.mlp.shared_expert_gate", "")].kind == "router"
+    assert ("mtp.layers.0.self_attn.o_proj", "") in want
+
+
+def test_qwen_merged_gguf_tensors_split():
+    """attn_qkv_gate (block-diagonal: rank 2 + 2), ssm_beta_alpha (one A) and the indexer's q_proj and k_proj (one
+    module) give the modules of the checkpoint with the converter's scale (alpha / file rank)."""
+    nm = names("qwen", QWEN)
+    kh, vh, kd, vd = 2, 6, 4, 3
+    qkv, v = 2 * kh * kd + vh * vd, vh * vd
+    a1, a2, b1, b2 = rnd(2, 16), rnd(2, 16, seed=1), rnd(qkv, 2), rnd(v, 2)
+    b = torch.zeros(qkv + v, 4)
+    b[:qkv, :2], b[qkv:, 2:] = b1, b2
+    a_ba, b_ba = rnd(2, 16, seed=2), rnd(2 * vh, 2)
+    g = {"blk.1.attn_qkv_gate.weight": (torch.cat([a1, a2]), b), "blk.1.ssm_beta_alpha.weight": (a_ba, b_ba),
+         "blk.3.indexer.q_proj.weight": (a1, rnd(8, 2, seed=3)), "blk.3.indexer.k_proj.weight": (a1, rnd(4, 2))}
+    _, t = gguf_plan("qwen4exp", 4.0, g, nm, "qwen")
+    qkv_t, z_t = t[("layers.1.linear_attn.in_proj_qkv", "")], t[("layers.1.linear_attn.in_proj_z", "")]
+    assert qkv_t.rank == 2 and z_t.rank == 2 and qkv_t.scale == 1.0
+    want = b1.clone()
+    want[2 * kh * kd:] = want[2 * kh * kd:][torch.as_tensor(lora.head_order(kh, vd, vh // kh))]
+    assert torch.equal(qkv_t.a, a1) and torch.equal(qkv_t.b, want)
+    assert torch.equal(z_t.a, a2)
+    beta, alpha = t[("layers.1.linear_attn.in_proj_b", "")], t[("layers.1.linear_attn.in_proj_a", "")]
+    order = torch.as_tensor(lora.head_order(kh, 1, vh // kh))
+    assert torch.equal(beta.b, b_ba[:vh][order]) and torch.equal(alpha.b, b_ba[vh:][order])
+    idx = t[("layers.3.self_attn.indexer.index_qk_proj", "")]
+    assert idx.rank == 2 and idx.b.shape == (12, 2) and torch.equal(idx.a, a1)
+
+
+def test_minicpm5_gguf_copy_gives_peft_terms():
+    """minicpm5_moe: the converter stores the query and gate rows of each head of q_proj as attn_q and attn_gate;
+    llama: the converter permutes the rows of q_proj and k_proj (LlamaModel.permute)."""
+    d, heads, kv, r = 4, 4, 2, 2
+    q_a, q_b, k_a, k_b = rnd(r, 16), rnd(2 * heads * d, r), rnd(r, 16, seed=1), rnd(kv * d, r)
+    nm = names("minicpm5", MINICPM5)
+    _, want = peft_plan({"r": r, "lora_alpha": 2}, {"model.layers.2.self_attn.q_proj": (q_a, q_b),
+                                                    "model.layers.2.self_attn.k_proj": (k_a, k_b)}, nm)
+    per_head = q_b.reshape(heads, 2, d, r)
+    g = {"blk.2.attn_q.weight": (q_a, per_head[:, 0].reshape(-1, r)),
+         "blk.2.attn_gate.weight": (q_a, per_head[:, 1].reshape(-1, r)), "blk.2.attn_k.weight": (k_a, k_b)}
+    _, got = gguf_plan("minicpm5_moe", 2.0, g, nm, "minicpm5")
+    same(want, got)
+
+    def permute(w: torch.Tensor, n: int) -> torch.Tensor:
+        return w.reshape(n, 2, w.shape[0] // n // 2, *w.shape[1:]).swapaxes(1, 2).reshape(w.shape)
+
+    nm = names("llama", LLAMA)
+    q_b = rnd(heads * d, r)
+    _, want = peft_plan({"r": r, "lora_alpha": 2}, {"model.layers.0.self_attn.q_proj": (q_a, q_b),
+                                                    "model.layers.0.self_attn.k_proj": (k_a, k_b)}, nm)
+    g = {"blk.0.attn_q.weight": (q_a, permute(q_b, heads)), "blk.0.attn_k.weight": (k_a, permute(k_b, kv))}
+    _, got = gguf_plan("llama", 2.0, g, nm, "llama")
+    same(want, got)
+
+
+def test_nano_names():
+    """Mistral 5 Nano: the Hugging Face port's block names and the GGUF blocks reach the consolidated checkpoint's
+    sublayers (pattern M-*EM-: blocks [M-] [*E] [M-], sublayers 0 1 | 2 3 | 4 5); the converter's update-major rows
+    of wk, wv and w_beta of the "M" mixers are put back; in_proj_qkv holds wq, wk and wv."""
+    nm = names("nemochonk", NANO)
+    heads, updates, dq, dv, r = 2, 3, 4, 2, 2
+    q, k, v = heads * dq, heads * updates * dq, heads * updates * dv
+    qkv_a, qkv_b = rnd(r, 16), rnd(q + k + v, r)
+    port = {"model.language_model.layers.2.self_attn.in_proj_qkv": (qkv_a, qkv_b),
+            "model.language_model.layers.2.mlp.up_proj": (rnd(r, 16, seed=1), rnd(32, r)),
+            "model.language_model.layers.1.mlp.fc1_latent_proj": (rnd(r, 16, seed=2), rnd(8, r)),
+            "model.language_model.layers.1.self_attn.q_proj": (rnd(r, 16, seed=3), rnd(16, r, seed=3))}
+    _, want = peft_plan({"r": r, "lora_alpha": 2}, port, nm)
+    assert set(want) == {("layers.4.attention.wq", ""), ("layers.4.attention.wk", ""), ("layers.4.attention.wv", ""),
+                         ("layers.5.ffn.ffn.w1", ""), ("layers.2.routed_expert_down_proj", ""),
+                         ("layers.2.attention.wq", "")}
+    native = {"layers.4.attention.wq": (qkv_a, qkv_b[:q]), "layers.4.attention.wk": (qkv_a, qkv_b[q:q + k]),
+              "layers.4.attention.wv": (qkv_a, qkv_b[q + k:]), "layers.5.ffn.ffn.w1": port[
+                  "model.language_model.layers.2.mlp.up_proj"], "layers.2.routed_expert_down_proj": port[
+                  "model.language_model.layers.1.mlp.fc1_latent_proj"], "layers.2.attention.wq": port[
+                  "model.language_model.layers.1.self_attn.q_proj"]}
+    _, by_native = peft_plan({"r": r, "lora_alpha": 2}, native, nm)
+    same(want, by_native)
+
+    def updates_first(w: torch.Tensor) -> torch.Tensor:
+        return w.reshape(heads, updates, -1, w.shape[1]).transpose(0, 1).reshape(w.shape)
+
+    g = {"blk.2.attn_q.weight": (qkv_a, qkv_b[:q]), "blk.2.attn_k.weight": (qkv_a, updates_first(qkv_b[q:q + k])),
+         "blk.2.attn_v.weight": (qkv_a, updates_first(qkv_b[q + k:])), "blk.2.ffn_up.weight": native[
+             "layers.5.ffn.ffn.w1"], "blk.1.ffn_latent_down.weight": native["layers.2.routed_expert_down_proj"],
+         "blk.1.attn_q.weight": native["layers.2.attention.wq"]}
+    _, got = gguf_plan("nemochonk", 2.0, g, nm, "nemochonk")
+    same(want, got)
+
+
+def test_inkling_names():
+    nm = names("inkling2", INKLING)
+    r, e = 2, 4
+    a_gu, b_gu = rnd(e * r, 16), rnd(16, r * e)
+    port = {"model.language_model.layers.3.self_attn.q_proj.linear": (rnd(r, 16), rnd(24, r)),
+            "model.language_model.layers.3.self_attn.o_proj.gate_proj": (rnd(r, 16, seed=1), rnd(24, r, seed=1)),
+            "model.language_model.layers.3.mlp.experts.base_layer": (a_gu, b_gu)}
+    _, want = peft_plan({"r": r, "lora_alpha": 2}, port, nm)
+    assert set(want) == {("layers.3.attn.wq_du", ""), ("layers.3.attn.gate_attn", ""), ("layers.3.mlp.experts", "gate"),
+                         ("layers.3.mlp.experts", "up")}
+    a3 = a_gu.reshape(e, r, 16)
+    b3 = b_gu.reshape(16, r, e).permute(2, 0, 1)
+    g = {"blk.3.attn_q.weight": port["model.language_model.layers.3.self_attn.q_proj.linear"],
+         "blk.3.attn_gate.weight": port["model.language_model.layers.3.self_attn.o_proj.gate_proj"],
+         "blk.3.ffn_gate_up_exps.weight": (a3, b3)}
+    _, got = gguf_plan("inkling2_loop", 2.0, g, nm, "inkling2")
+    same(want, got)
+
+
+def test_gguf_refusals():
+    nm = names("qwen", QWEN)
+    ok = {"blk.0.attn_q.weight.lora_a": ((2, 16), "F16"), "blk.0.attn_q.weight.lora_b": ((24, 2), "F16")}
+    meta = {"general.type": "adapter", "adapter.type": "lora", "general.architecture": "qwen35"}
+    archs = families.named("qwen").gguf_architectures
+    assert lora.plan_gguf(meta, ok, nm, archs).items[0].scale == 1.0
+    cases = [({**meta, "general.type": "model"}, ok, "not an adapter"),
+             ({**meta, "adapter.type": "ia3"}, ok, "'ia3'"),
+             ({**meta, "general.architecture": "llama"}, ok, "'llama'"),
+             (meta, {**ok, "blk.0.attn_norm.weight": ((16,), "F32")}, "attn_norm.weight is not a LoRA tensor"),
+             (meta, {"blk.0.attn_q.weight.lora_a": ((2, 16), "F16")}, "only one tensor"),
+             (meta, {k: (s, "Q4_K") for k, (s, _) in ok.items()}, "type Q4_K"),
+             (meta, {"blk.0.attn_q.weight.lora_a": ((2, 16), "F16"), "blk.0.attn_q.weight.lora_b": ((24, 3), "F16")},
+              "do not make a LoRA pair"),
+             (meta, {"blk.0.attn_q_norm.weight.lora_a": ((2, 16), "F16"),
+                     "blk.0.attn_q_norm.weight.lora_b": ((4, 2), "F16")}, "blk.0.attn_q_norm.weight.lora_a")]
+    for m, tensors, words in cases:
+        with pytest.raises(lora.AdapterRefused, match=words):
+            lora.plan_gguf(m, tensors, nm, archs)
+
+
+def test_gguf_rank_one_lora_a_padded_to_four_dims():
+    pairs = lora.gguf_pairs({"blk.0.attn_q.weight.lora_a": ((16,), "F16"), "blk.0.attn_q.weight.lora_b": ((24, 1),
+                                                                                                          "F16")})
+    assert pairs[0].a_shape == (1, 16)
+
+
+def gguf_value(v):
+    if isinstance(v, str):
+        b = v.encode()
+        return struct.pack("<IQ", 8, len(b)) + b
+    if isinstance(v, float):
+        return struct.pack("<If", 6, v)
+    return struct.pack("<II", 4, v)
+
+
+def write_gguf(path: Path, meta: dict, tensors: dict[str, np.ndarray]) -> None:
+    """A GGUF v3 file of F32 tensors (PyTorch shapes; dims written fastest first)."""
+    def s(x: str) -> bytes:
+        return struct.pack("<Q", len(x.encode())) + x.encode()
+
+    head = struct.pack("<4sIQQ", b"GGUF", 3, len(tensors), len(meta))
+    for k, v in meta.items():
+        head += s(k) + gguf_value(v)
+    offset, body = 0, b""
+    for name, arr in tensors.items():
+        dims = tuple(reversed(arr.shape))
+        head += s(name) + struct.pack("<I", len(dims)) + b"".join(struct.pack("<Q", d) for d in dims)
+        head += struct.pack("<IQ", GGUF_IDS["F32"], offset)
+        raw = np.ascontiguousarray(arr, dtype=np.float32).tobytes()
+        body += raw + b"\0" * (-len(raw) % 32)
+        offset += -(-len(raw) // 32) * 32
+    head += b"\0" * (-len(head) % 32)
+    path.write_bytes(head + body)
+
+
+def test_read_files(tmp_path):
+    """read() on a PEFT folder and on a GGUF file of the same adapter; a folder with only adapter_model.bin is
+    refused."""
+    family = families.named("qwen")
+    q_a, q_b, o_a, o_b = rnd(4, 16), rnd(24, 4), rnd(4, 24), rnd(16, 4)
+    peft = tmp_path / "peft"
+    peft.mkdir()
+    (peft / lora.CONFIG).write_text(json.dumps({"r": 4, "lora_alpha": 8, "peft_type": "LORA",
+                                                "base_model_name_or_path": "org/base"}))
+    save_file({"base_model.model.model.layers.3.self_attn.q_proj.lora_A.weight": q_a,
+               "base_model.model.model.layers.3.self_attn.q_proj.lora_B.weight": q_b,
+               "base_model.model.model.layers.3.self_attn.o_proj.lora_A.weight": o_a,
+               "base_model.model.model.layers.3.self_attn.o_proj.lora_B.weight": o_b}, str(peft / lora.WEIGHTS))
+    g = tmp_path / "copy.gguf"
+    write_gguf(g, {"general.architecture": "qwen4exp", "general.type": "adapter", "adapter.type": "lora",
+                   "adapter.lora.alpha": 8.0},
+               {"blk.3.attn_q.weight.lora_a": q_a.numpy(), "blk.3.attn_q.weight.lora_b": q_b.numpy(),
+                "blk.3.attn_output.weight.lora_a": o_a.numpy(), "blk.3.attn_output.weight.lora_b": o_b.numpy()})
+    x, y = lora.read(peft, family, QWEN, name="tone"), lora.read(g, family, QWEN)
+    assert (x.name, x.format, x.base, y.name, y.format) == ("tone", "peft", "org/base", "copy", "gguf")
+    same({(t.module, t.part): t for t in x.terms}, {(t.module, t.part): t for t in y.terms})
+    assert len(x.sha256) == 64 and x.nbytes() == 2 * (4 * 16 + 24 * 4 + 4 * 24 + 16 * 4)
+    pickled = tmp_path / "old"
+    pickled.mkdir()
+    (pickled / lora.CONFIG).write_text("{}")
+    (pickled / lora.PICKLE).write_bytes(b"\x80")
+    with pytest.raises(lora.AdapterRefused, match="pickle"):
+        lora.read(pickled, family, QWEN)
+    with pytest.raises(lora.AdapterRefused, match="do not run with"):
+        lora.read(peft, type("NoLora", (families.Family,), {"name": "none", "title": ""})(), LLAMA)
+
+
+def _runtime_bytes(adapter: lora.Adapter) -> int:
+    """The GPU bytes that LoraRuntime.add counts for adapter on one GPU whose Linears hold each module of its linear
+    Terms whole."""
+    from seventy import lora_runtime
+
+    rt = object.__new__(lora_runtime.LoraRuntime)
+    sites = [SimpleNamespace(index=i, linear=SimpleNamespace(row_map=[(t.module, 0, t.b.shape[0], 0)],
+                                                             module_rows={t.module: t.b.shape[0]}))
+             for i, t in enumerate(adapter.terms)]
+    rt.layout = SimpleNamespace(sites=sites)
+    rt.prefix, rt.device, rt.adapters, rt.site_groups = "", torch.device("cpu"), {}, {}
+    return rt.add(adapter).nbytes
+
+
+def test_planner_bytes_follow_the_runtime_layout(tmp_path):
+    """lora.gpu_bytes (the planner) gives the bytes that the runtime places for every layout of a module: one pair,
+    two pairs of one module with one A (a converted adapter: one A in GPU memory) or with two A (block-diagonal B),
+    and a merged pair that the reader splits (the zero ranks of each part dropped)."""
+    meta = {"general.type": "adapter", "adapter.type": "lora", "adapter.lora.alpha": 4.0}
+    d, heads, r = 4, 4, 4
+    q_a, g_a, k_a, k_b = rnd(r, 16), rnd(r, 16, seed=1), rnd(r, 16, seed=2), rnd(2 * d, r)
+    q_b, g_b = rnd(heads * d, r, seed=3), rnd(heads * d, r, seed=4)
+    for a_gate in (q_a, g_a):
+        f = tmp_path / f"cpm5-{len(list(tmp_path.iterdir()))}.gguf"
+        write_gguf(f, meta | {"general.architecture": "minicpm5_moe"},
+                   {"blk.2.attn_q.weight.lora_a": q_a.numpy(), "blk.2.attn_q.weight.lora_b": q_b.numpy(),
+                    "blk.2.attn_gate.weight.lora_a": a_gate.numpy(), "blk.2.attn_gate.weight.lora_b": g_b.numpy(),
+                    "blk.2.attn_k.weight.lora_a": k_a.numpy(), "blk.2.attn_k.weight.lora_b": k_b.numpy()})
+        family = families.named("minicpm5")
+        assert lora.gpu_bytes(f, family, MINICPM5) == _runtime_bytes(lora.read(f, family, MINICPM5)), a_gate is q_a
+    kh, vh, kd, vd = 2, 6, 4, 3
+    qkv, v = 2 * kh * kd + vh * vd, vh * vd
+    b = torch.zeros(qkv + v, 4)
+    b[:qkv, :2], b[qkv:, 2:] = rnd(qkv, 2), rnd(v, 2)
+    f = tmp_path / "qwen.gguf"
+    write_gguf(f, meta | {"general.architecture": "qwen4exp"},
+               {"blk.1.attn_qkv_gate.weight.lora_a": torch.cat([q_a[:2], g_a[:2]]).numpy(),
+                "blk.1.attn_qkv_gate.weight.lora_b": b.numpy(),
+                "blk.1.ssm_beta_alpha.weight.lora_a": k_a[:2].numpy(),
+                "blk.1.ssm_beta_alpha.weight.lora_b": rnd(2 * vh, 2).numpy()})
+    family = families.named("qwen")
+    assert lora.gpu_bytes(f, family, QWEN) == _runtime_bytes(lora.read(f, family, QWEN))
+
+
+def test_reference_forward_and_shapes():
+    w = rnd(24, 16)
+    t1 = lora.Term("layers.0.self_attn.q_proj", "linear", "", rnd(4, 16), rnd(24, 4), 2.0)
+    t2 = lora.Term("layers.0.self_attn.q_proj", "linear", "", rnd(2, 16, seed=1), rnd(24, 2, seed=1), 0.5)
+    x = rnd(5, 16, seed=2)
+    y = lora.reference_forward(x, w, [t1, t2], [1.0, 0.25])
+    assert torch.allclose(y, x @ lora.merged_weight(w, [t1, t2], [1.0, 0.25]).T, atol=1e-4)
+    emb = lora.Term("embed_tokens", "embedding", "", rnd(3, 50), rnd(16, 3), 1.5)
+    assert emb.delta().shape == (50, 16)
+    lora.check_shapes([t1, emb], {"layers.0.self_attn.q_proj": (24, 16), "embed_tokens": (50, 16)}.get)
+    with pytest.raises(lora.AdapterRefused, match="another model"):
+        lora.check_shapes([t1], {"layers.0.self_attn.q_proj": (24, 32)}.get)
+    with pytest.raises(lora.AdapterRefused, match="does not have"):
+        lora.check_shapes([t1], {}.get)
+
+
+PAIRS = os.environ.get("SEVENTY_TEST_LORA_PAIRS")
+
+
+@pytest.mark.skipif(not PAIRS, reason="SEVENTY_TEST_LORA_PAIRS is not set (folders of real PEFT + GGUF adapter pairs)")
+def test_real_peft_and_gguf_copies_match():
+    from seventy.gguf import GGUFFile
+
+    folders = sorted(p for p in Path(PAIRS).iterdir() if (p / lora.CONFIG).is_file())
+    assert folders
+    for folder in folders:
+        cfg = folder / "config.json"
+        raw = json.loads(cfg.read_text()) if cfg.is_file() else {"params": json.loads(
+            (folder / "params.json").read_text())}
+        family = families.for_raw(raw) if cfg.is_file() else families.named("nemochonk")
+        x = lora.read(folder, family, raw)
+        gguf_file = next(folder.glob("*.gguf"))
+        y = lora.read(gguf_file, family, raw)
+        kinds = {t.type for t in GGUFFile(gguf_file, tokenizer=False).tensors.values()}
+        rounding = {"F16": torch.float16, "BF16": torch.bfloat16}.get(next(iter(kinds)), torch.float32)
+        tx, ty = {(t.module, t.part): t for t in x.terms}, {(t.module, t.part): t for t in y.terms}
+        assert set(tx) == set(ty), folder.name
+        for key, t in tx.items():
+            u = ty[key]
+            if t.a.shape == u.a.shape and math.isclose(t.scale, u.scale):
+                assert torch.equal(t.a.to(rounding).float(), u.a), (folder.name, key)
+                assert torch.equal(t.b.to(rounding).float(), u.b), (folder.name, key)
+            else:
+                x = torch.randn(*t.a.shape[:-2], 4, t.a.shape[-1], generator=torch.Generator().manual_seed(0),
+                                dtype=torch.float64)
+                want = (x @ t.a.double().transpose(-1, -2)) @ t.b.double().transpose(-1, -2) * t.scale
+                got = (x @ u.a.double().transpose(-1, -2)) @ u.b.double().transpose(-1, -2) * u.scale
+                assert float((want - got).norm() / want.norm()) < 1e-2, (folder.name, key)
+
+
+def test_kernel_tables_follow_the_header():
+    """The LoRA part of the kernels (seventy.ops.kernels LoraPart and its numpy record LORA_PART_DTYPE) has the fields
+    of the C typedef SeventyLoraPart of csrc/seventy.h in their order, with C's sizes (8-byte pointers, 4-byte
+    numbers): 40 bytes."""
+    import ctypes
+    import re
+
+    from seventy.ops import kernels
+
+    header = (Path(__file__).resolve().parents[1] / "csrc" / "seventy.h").read_text()
+    body = re.search(r"typedef struct SeventyLoraPart {(.*?)}", header, re.S).group(1)
+    fields = re.findall(r"(\w+);", body)
+    assert fields == [f[0] for f in kernels.LoraPart._fields_] == list(kernels.LORA_PART_DTYPE.names)
+    assert ctypes.sizeof(kernels.LoraPart) == kernels.LORA_PART_DTYPE.itemsize == 40
+    for name, _ in kernels.LoraPart._fields_:
+        assert getattr(kernels.LoraPart, name).offset == kernels.LORA_PART_DTYPE.fields[name][1], name
+
+
+def test_gemm_lora_table_follows_the_header():
+    """kernels.LoraGemm has the fields of the C typedef SeventyLoraGemm of csrc/seventy.h in their order: 14 pointers
+    and 8-byte numbers, then 4 int32 (128 bytes)."""
+    import ctypes
+    import re
+
+    from seventy.ops import kernels
+
+    header = (Path(__file__).resolve().parents[1] / "csrc" / "seventy.h").read_text()
+    body = re.search(r"typedef struct SeventyLoraGemm {(.*?)}", header, re.S).group(1)
+    assert re.findall(r"(\w+);", body) == [f[0] for f in kernels.LoraGemm._fields_]
+    assert ctypes.sizeof(kernels.LoraGemm) == 128
+    assert kernels.LoraGemm.n_steps.offset == 112
+
+
+def test_gemm_launches_take_lora_terms_where_the_kernels_do(monkeypatch):
+    """nvfp4_lora_fits: up to 64 rows, and k of at least 512 outside the row-invariant mode (the default kernels of
+    those rows), any k of the GEMM in the row-invariant mode."""
+    from seventy.ops import kernels
+
+    w512, w448 = SimpleNamespace(k=512), SimpleNamespace(k=448)
+    for invariant in (False, True):
+        monkeypatch.setattr(kernels, "ROW_INVARIANT", invariant)
+        assert kernels.nvfp4_lora_fits(w512, 1) and kernels.nvfp4_lora_fits(w512, 64)
+        assert not kernels.nvfp4_lora_fits(w512, 65) and not kernels.nvfp4_lora_fits(w512, 0)
+        assert kernels.nvfp4_lora_fits(w448, 8) == invariant
+
+
+def test_slot_blocks_and_step_tables_follow_mixes_and_sources():
+    """Two Linears (a fused q/k/v and an o_proj) and two adapters: a slot block gives each Linear's region the parts of
+    each adapter in stack order, then source order, with consecutive u columns and the weighted scales, and heads
+    (parts, rank groups); the FP64 model of the tables (lora_mix.reference) adds each row's own mix's terms at each
+    source's columns. The step table holds the rows of each slot in row order, slots in order."""
+    from seventy import lora_mix
+
+    qkv = [("model.layers.0.self_attn.q_proj", 0, 24, 0), ("model.layers.0.self_attn.k_proj", 0, 8, 24),
+           ("model.layers.0.self_attn.v_proj", 0, 8, 32)]
+    o = [("model.layers.0.self_attn.o_proj", 0, 16, 0)]
+
+    def term(module, r, n, k, seed):
+        return lora.Term(f"layers.0.self_attn.{module}", "linear", "", rnd(r, k, seed=seed), rnd(n, r, seed=seed + 1),
+                         0.5 * seed)
+
+    adapters = {"A": {t.module: t for t in (term("q_proj", 4, 24, 16, 1), term("v_proj", 3, 8, 16, 3),
+                                            term("o_proj", 2, 16, 12, 7))},
+                "B": {t.module: t for t in (term("k_proj", 5, 8, 16, 5),)}}
+    layout = lora_mix.SlotLayout([SimpleNamespace(row_map=qkv), SimpleNamespace(row_map=o)])
+    assert [(s.index, s.offset, s.capacity) for s in layout.sites] == [(0, 0, 24), (1, 24, 8)] and layout.stride == 32
+    by_site = {k: {s.index: lora_mix.linear_parts(s.linear, v, "model.", "cpu") for s in layout.sites}
+               for k, v in adapters.items()}
+    mixes = {0: [("A", 1.0)], 1: [("A", 0.5), ("B", 2.0)], 2: [("B", 1.0)]}
+    blocks = {s: layout.block([(by_site[k], w) for k, w in m]) for s, m in mixes.items()}
+    parts, heads, widest = blocks[1]
+    assert widest == 12 and heads.tolist() == [[3, 3], [1, 1]]
+    assert parts["u_col"][:3].tolist() == [0, 4, 7] and parts["u_col"][24] == 0
+    assert parts["scale"][:3].tolist() == [0.25, 0.75, 5.0] and parts["scale"][24] == 1.75
+    assert parts["y_col"][:3].tolist() == [0, 32, 24] and parts["rank"][3:24].tolist() == [0] * 21
+    all_parts = np.concatenate([blocks[s][0] for s in range(3)])
+    all_heads = np.concatenate([blocks[s][1] for s in range(3)])
+    row_slots = [1, -1, 0, 1, 2, 0, -1]
+    entries, rows = lora_mix.step_entries(row_slots, 4)
+    assert entries.tolist() == [[0, 0, 2, 0], [1, 2, 4, 0], [2, 4, 5, 0], [0, 0, 0, 0]]
+    assert rows[:5].tolist() == [2, 5, 0, 3, 4]
+    x1, x2 = rnd(7, 16, seed=9).half(), rnd(7, 12, seed=11).half()
+    y1, y2 = rnd(7, 40, seed=10).half(), rnd(7, 16, seed=12)
+    tensors = {}
+    for ps_by in by_site.values():
+        for ps in ps_by.values():
+            for p in ps:
+                tensors[p.a.data_ptr()], tensors[p.b_rows.data_ptr()] = p.a, p.b_rows
+    got1 = lora_mix.reference(x1, y1, all_parts, all_heads, layout.sites[0], 2, 32, entries, rows, tensors)
+    got2 = lora_mix.reference(x2, y2, all_parts, all_heads, layout.sites[1], 2, 32, entries, rows, tensors)
+    offsets = {"q_proj": 0, "k_proj": 24, "v_proj": 32, "o_proj": 0}
+    for r, m in enumerate(row_slots):
+        want1, want2 = y1[r].double().clone(), y2[r].double().clone()
+        for key, w in mixes.get(m, []):
+            for name, tm in adapters[key].items():
+                short = name.rsplit(".", 1)[1]
+                x, want = (x2, want2) if short == "o_proj" else (x1, want1)
+                o0 = offsets[short]
+                a16, b16 = tm.a.half().double(), tm.b.half().double()
+                want[o0:o0 + tm.b.shape[0]] += w * tm.scale * ((x[r].double() @ a16.T) @ b16.T)
+        assert torch.allclose(got1[r], want1, atol=1e-9), r
+        assert torch.allclose(got2[r], want2, atol=1e-9), r
+    with pytest.raises(ValueError, match="at most 8 adapters"):
+        layout.block([(by_site["A"], 1.0)] * 9)
+    with pytest.raises(ValueError, match="at most 2 fit"):
+        lora_mix.step_entries([0, 1, 2], 2)
+
+
+def test_linear_parts_follow_tensor_parallel_shards():
+    """Column-parallel shards take the B rows of their row ranges; row-parallel shards take A's input columns, and
+    their partial products add up to the whole product (the all-reduce of the base output sums them)."""
+    from seventy import lora_mix
+
+    t = lora.Term("layers.1.mlp.down_proj", "linear", "", rnd(4, 32), rnd(16, 4, seed=1), 2.0)
+    terms = {t.module: t}
+    rows = lora_mix.linear_parts(SimpleNamespace(row_map=[("layers.1.mlp.down_proj", 8, 16, 0)]), terms, "",
+                                 "cpu")[0]
+    assert torch.equal(rows.b_rows[:, :4].float(), t.b[8:16].half().float()) and rows.n == 8
+    x = rnd(3, 32, seed=2)
+    whole = (x.double() @ t.a.half().double().T) @ t.b.half().double().T
+    halves = 0
+    for c0, c1 in ((0, 16), (16, 32)):
+        lin = SimpleNamespace(row_map=[("layers.1.mlp.down_proj", 0, 16, 0)], cols=(c0, c1))
+        p = lora_mix.linear_parts(lin, terms, "", "cpu")[0]
+        halves = halves + (x[:, c0:c1].double() @ p.a.double().T) @ p.b_rows[:, :4].double().T
+    assert torch.allclose(halves, whole, atol=1e-9)
+
+
+def test_linear_parts_refuse_an_adapter_for_another_model():
+    """B rows other than the module's whole weight (Linear.module_rows), also on a shard, or an A narrower than the
+    Linear's input columns refuse the adapter (no kernel reads past its tensors)."""
+    from seventy import lora_mix
+
+    t = lora.Term("layers.1.mlp.down_proj", "linear", "", rnd(4, 32), rnd(16, 4, seed=1), 2.0)
+    terms = {t.module: t}
+    fits = SimpleNamespace(row_map=[("layers.1.mlp.down_proj", 8, 16, 0)], module_rows={"layers.1.mlp.down_proj": 16})
+    assert lora_mix.linear_parts(fits, terms, "", "cpu")[0].n == 8
+    for lin in (SimpleNamespace(row_map=[("layers.1.mlp.down_proj", 0, 12, 0)],
+                                module_rows={"layers.1.mlp.down_proj": 24}),
+                SimpleNamespace(row_map=[("layers.1.mlp.down_proj", 16, 24, 0)]),
+                SimpleNamespace(row_map=[("layers.1.mlp.down_proj", 0, 16, 0)], cols=(32, 64))):
+        with pytest.raises(lora.AdapterRefused, match="for another model"):
+            lora_mix.linear_parts(lin, terms, "", "cpu")
+
+
+def test_linears_that_split_a_module_share_its_a():
+    """Two Linears that take rows of one module hold one A (the adapter's GPU bytes are the planner's), each with its
+    own B rows."""
+    from seventy import lora_mix
+
+    t = lora.Term("layers.1.self_attn.q_proj", "linear", "", rnd(4, 16), rnd(24, 4, seed=1), 1.0)
+    shared = {}
+    halves = [lora_mix.linear_parts(SimpleNamespace(row_map=[(t.module, r0, r1, 0)], module_rows={t.module: 24}),
+                                    {t.module: t}, "", "cpu", shared)[0] for r0, r1 in ((0, 12), (12, 24))]
+    assert halves[0].a is halves[1].a and len(shared) == 1
+    assert torch.equal(halves[1].b_rows[:, :4].float(), t.b[12:24].half().float())
+
+
+def test_prefix_cache_key_folds_the_adapter_stack():
+    """Requests without adapters keep their keys; an adapter stack changes the first key token; the same stack gives
+    the same key, another order or weight another key."""
+    from seventy import lora_mix
+    from seventy.engine.sampling import SamplingParams
+    from seventy.engine.scheduler import Request, salt_tag
+
+    def key(salt="", stack=()):
+        r = Request("r", [11, 12, 13], SamplingParams(cache_salt=salt, lora_key=lora_mix.stack_key(list(stack))))
+        return r.key_tokens
+
+    assert key() == [11, 12, 13]
+    assert key("s") == [salt_tag("s", 11), 12, 13]
+    one = key(stack=[("aa", 1.0)])
+    assert one[0] < 0 and one[1:] == [12, 13] and one == key(stack=[("aa", 1.0)])
+    assert len({key(stack=[("aa", 1.0), ("bb", 0.5)])[0], key(stack=[("bb", 0.5), ("aa", 1.0)])[0],
+                key(stack=[("aa", 1.0), ("bb", 0.25)])[0], one[0], key("s", [("aa", 1.0)])[0]}) == 5
+    assert lora_mix.stack_key([]) == ""
+
+
+def test_linear_parts_follow_tiled_columns_and_find_linears():
+    """A GGUF Gated DeltaNet output projection with tile-major input columns (Linear.tiled) takes A's columns in that
+    order, as the loop adapters do; find_linears reaches Linears through attributes and lists once each."""
+    from seventy import lora_mix
+    from seventy.model.layers import Linear
+    from seventy.model.loop import tiled_columns
+
+    t = lora.Term("layers.0.linear_attn.out_proj", "linear", "", rnd(2, 24), rnd(8, 2, seed=1), 1.0)
+    lin = SimpleNamespace(row_map=[("layers.0.linear_attn.out_proj", 0, 8, 0)], tiled=(3, 2, 4))
+    p = lora_mix.linear_parts(lin, {t.module: t}, "", "cpu")[0]
+    assert torch.equal(p.a.float(), t.a[:, tiled_columns(3, 2, 4)].half().float())
+    a, b = object.__new__(Linear), object.__new__(Linear)
+    node = type("Node", (), {"__module__": "seventy.model.test"})
+    holder, layer, mixer = node(), node(), node()
+    mixer.in_proj, mixer.again, mixer.scale = a, a, rnd(3)
+    layer.mixer = mixer
+    holder.layers = [layer, {"mlp": b}]
+    assert lora_mix.find_linears(holder) == [a, b]
+
+
+def test_lora_sites_outside_linear_are_found_and_take_terms():
+    """A product that does not run through Linear (layers.LoraSite: Mistral 5 Nano's projections and latent MoE) has
+    Linear's row_map, module_rows and cols; find_linears takes it, and walks into one without rows (a Projection in
+    its Linear form) to the Linear inside. The runtime launches nothing on a site that no loaded adapter has terms on,
+    and refuses routed-expert terms that no expert site takes with the reason."""
+    from seventy import lora_mix, lora_runtime
+    from seventy.model.layers import Linear, LoraSite, Source
+
+    ckpt = SimpleNamespace(out_rows={"layers.0.attention.wq": 8, "layers.0.attention.wk": 4}.__getitem__)
+    site = LoraSite(ckpt, [Source("layers.0.attention.wq", ((2, 6),)), Source("layers.0.attention.wk")], cols=(0, 16))
+    assert site.row_map == [("layers.0.attention.wq", 2, 6, 0), ("layers.0.attention.wk", 0, 4, 4)]
+    assert site.module_rows == {"layers.0.attention.wq": 8, "layers.0.attention.wk": 4} and site.cols == (0, 16)
+    t = lora.Term("layers.0.attention.wk", "linear", "", rnd(2, 32), rnd(4, 2, seed=1), 1.0)
+    (part,) = lora_mix.linear_parts(site, {t.module: t}, "", "cpu")
+    assert (part.y_col, part.n) == (4, 4) and torch.equal(part.a.float(), t.a[:, :16].half().float())
+    inner, empty = object.__new__(Linear), LoraSite()
+    empty.linear = inner
+    node = type("Node", (), {"__module__": "seventy.model.test"})
+    holder = node()
+    holder.layers = [{"mixer": site}, empty]
+    assert lora_mix.find_linears(holder) == [site, inner]
+    rt = object.__new__(lora_runtime.LoraRuntime)
+    rt.layout, rt.site_groups, rt.step, rt.prefix, rt.adapters = lora_mix.SlotLayout([site]), {}, None, "", {}
+    rt.expert_sites, rt.device = {}, torch.device("cpu")
+    assert not rt.takes(site) and not rt.takes(empty)
+    rt.site_groups[0] = 1
+    assert rt.takes(site)
+    expert = lora.Term("layers.0.experts", "experts", "w1", rnd(4, 2, 16), rnd(4, 8, 2, seed=2), 1.0)
+    adapter = lora.Adapter("zh", Path("zh"), "peft", "", [expert], "0")
+    with pytest.raises(lora.AdapterRefused, match="layers.0.experts.w1: adapters on routed experts"):
+        rt.add(adapter)
+
+
+def _runtime(budget, sizes):
+    """A LoraRuntime without a GPU (slot and memory bookkeeping only): adapters of the given byte sizes, on the GPU."""
+    from seventy import lora_runtime
+
+    rt = object.__new__(lora_runtime.LoraRuntime)
+    rt.budget = budget
+    rt.adapters = {n: lora_runtime.Resident(n, n, {}, size) for n, size in sizes.items()}
+    rt.slot_mix = [None] * lora_runtime.SLOTS
+    rt.slot_of, rt.slot_cols, rt.slot_age, rt.clock = {}, [0] * lora_runtime.SLOTS, [0] * lora_runtime.SLOTS, 0
+    return rt
+
+
+def test_slots_follow_mixes_and_evictions_follow_the_budget():
+    """A mix keeps its slot across steps and rows without adapters get -1; a new mix takes a free slot and is written
+    once; when the step's adapters do not fit the budget, idle adapters leave, least recently used first, never one
+    of the step; a step beyond the budget or beyond SLOTS mixes is refused, and fits() tells the scheduler."""
+    a, b, c = (("a", 1.0),), (("b", 1.0), ("a", 0.5)), (("c", 1.0),)
+    rt = _runtime(30, {"a": 10, "b": 10, "c": 15})
+    rt.adapters["c"].on_gpu = False
+    slots, ops = rt.slots_for([a, (), b, a])
+    assert slots[1] == -1 and slots[0] == slots[3] != slots[2] and ops == [("write", slots[0], a),
+                                                                            ("write", slots[2], b)]
+    assert rt.slots_for([b, a]) == ([slots[2], slots[0]], [])
+    rt.slots_for([a])
+    slots2, ops2 = rt.slots_for([c, a])
+    assert ops2[0] == ("evict", "b") and ops2[1] == ("write", slots2[0], c) and slots2[1] == slots[0]
+    assert rt.fits([a, c]) and not rt.fits([a, b, c])
+    with pytest.raises(ValueError, match="budget"):
+        rt.slots_for([a, b, c])
+    many = [((f"x{i}", 1.0),) for i in range(65)]
+    rt2 = _runtime(None, {f"x{i}": 1 for i in range(65)})
+    assert not rt2.fits(many) and rt2.fits(many[:64])
+    with pytest.raises(ValueError, match="at most 64"):
+        rt2.slots_for(many)
+
+
+def test_requests_whose_adapters_do_not_fit_wait_in_place():
+    """With an admission rule (the engine's LoRA budget), a waiting request that may not start stays first in the
+    queue while the request behind it starts; it starts once the running request ends."""
+    from seventy.engine.sampling import SamplingParams
+    from seventy.engine.scheduler import Request, Scheduler
+
+    s = Scheduler(num_blocks=64, block_size=16, num_slots=4, max_model_len=4096, prefill_budget=1000)
+    s.admit = lambda running, r: not (r.params.lora and any(x.params.lora for x in running))
+    first = Request("a", list(range(20)), SamplingParams(max_tokens=2, lora=(("x", 1.0),)))
+    blocked = Request("b", list(range(20)), SamplingParams(max_tokens=2, lora=(("y", 1.0),)))
+    plain = Request("c", list(range(20)), SamplingParams(max_tokens=2))
+    for r in (first, blocked, plain):
+        s.add(r)
+    plan = s.schedule()
+    assert [w.request.id for w in plan.prefill] == ["a", "c"] and [r.id for r in s.waiting] == ["b"]
+    s.running.remove(first)
+    plan = s.schedule()
+    assert "b" in [w.request.id for w in plan.prefill]
+
+
+def test_planner_reads_safetensors_values_as_the_reader_does(tmp_path):
+    """The planner's tensor reads without torch (lora._np_fetch) give the values that the reader takes from
+    safetensors for F32, F16 and BF16 tensors."""
+    x = rnd(3, 5)
+    f = tmp_path / lora.WEIGHTS
+    save_file({"f32": x, "f16": x.half(), "bf16": x.bfloat16()}, str(f))
+    fetch = lora._np_fetch(f, lora.Plan("peft", []), None)
+    for key, t in (("f32", x), ("f16", x.half()), ("bf16", x.bfloat16())):
+        assert np.array_equal(fetch(key), t.float().numpy()), key
+
+
+def test_side_workspaces_serve_products_on_a_side_stream():
+    """Products that run on a side stream beside other hooked products (LoraSite side, the latent MoE of Mistral 5
+    Nano) get their own u, split workspace and tickets in LoraRuntime.side(), sized for the widest side input; graph
+    steps and eager steps of up to 64 rows carry them, larger eager steps do not (their products with terms run on
+    one stream). A runtime without side sites keeps none."""
+    from seventy import lora_runtime
+    from seventy.model.layers import LoraSite, Source
+    from seventy.ops import kernels
+
+    rows = {"layers.0.attention.wq": 8, "layers.0.mlp.down": 4, "layers.0.mlp.w2": 16}
+    ckpt = SimpleNamespace(out_rows=rows.__getitem__)
+    main = LoraSite(ckpt, [Source("layers.0.attention.wq")])
+    down = LoraSite(ckpt, [Source("layers.0.mlp.down")], side=True)
+    w2 = LoraSite(ckpt, [Source("layers.0.mlp.w2")], cols=(0, 2560), side=True)
+    node = type("Node", (), {"__module__": "seventy.model.test"})
+    holder = node()
+    holder.layers = [{"mixer": main, "down": down, "w2": w2}]
+    rt = lora_runtime.LoraRuntime(holder, "", 1024, "cpu")
+    assert rt.side_chunks == -(-2560 // kernels.LORA_CHUNK) == 3
+    assert rt.side_ws.shape[0] == 3 and rt.side_u.shape == rt.u.shape
+    plain = lora_runtime.LoraRuntime(type("Node", (), {"__module__": "seventy.model.test"})(), "", 1024, "cpu")
+    assert plain.side_u is None and plain.side_ws is None
+    extra = sum(t.numel() * t.element_size() for t in (rt.side_u, rt.side_ws, rt.side_tickets))
+    assert rt.nbytes() == extra + sum(t.numel() * t.element_size() for t in (rt.parts, rt.heads, rt.u, rt.ws,
+                                                                               rt.tickets))
+    entries = torch.zeros(4, 4, dtype=torch.int32)
+    st = rt.graph_step(entries, torch.zeros(8, dtype=torch.int32), 4, 8)
+    assert st.side_u is rt.side_u and plain.graph_step(entries, torch.zeros(8, dtype=torch.int32), 4, 8).side_u is None
+    rt.step = st
+    assert rt.side_ready() and rt._work(st)[0] is rt.u
+    with rt.side():
+        u, ws, tickets = rt._work(st)
+        assert u is rt.side_u and ws is rt.side_ws and tickets is rt.side_tickets
+    assert not rt.on_side and rt._work(st)[1] is rt.ws
+    rt.slot_cols[0] = 16
+    big = rt.eager_step([0] * (kernels.LORA_TILE_ROWS + 1))
+    assert not big.split and big.side_u is None
+    rt.step = big
+    assert not rt.side_ready()
+    with rt.side(), pytest.raises(RuntimeError, match="side workspaces"):
+        rt._work(big)
+    assert rt.eager_step([0, -1, 0]).side_u is rt.side_u

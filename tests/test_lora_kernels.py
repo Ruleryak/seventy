@@ -1,0 +1,474 @@
+"""The LoRA kernels (csrc/lora.cu) against FP64 references: shrink (both launch forms, several grids), expand into FP16
+and FP32 outputs with stacks of parts, the embedding gather, routed experts through row maps, and slot tables built by
+seventy.lora_mix replayed in a CUDA graph while the step table, the rows and a slot change. A row's result is
+bit-identical whatever the other rows of the launch and whichever launch form or grid runs. Every u and workspace is
+filled with NaN before each launch, so a value that a launch does not write shows."""
+
+from __future__ import annotations
+
+import math
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+from seventy import lora, lora_mix
+from seventy.ops import kernels
+
+pytestmark = pytest.mark.gpu
+
+DEV = "cuda"
+U_LD = lora_mix.LORA_U_COLS
+
+
+def gen(seed: int) -> torch.Generator:
+    return torch.Generator(device=DEV).manual_seed(seed)
+
+
+def half(*shape: int, seed: int, scale: float = 1.0) -> torch.Tensor:
+    return (torch.randn(*shape, generator=gen(seed), device=DEV) * scale).half()
+
+
+def tables(slots: dict[int, list[tuple]], stride: int = 8):
+    """Device tables of one projection: {index: [(a, b_rows, scale, rank, u_col, y_col, n)]} -> (parts, heads)."""
+    n_index = max(slots) + 1
+    parts = np.zeros(n_index * stride, dtype=kernels.LORA_PART_DTYPE)
+    heads = np.zeros((n_index, 2), dtype=np.int32)
+    for i, ps in slots.items():
+        for j, (a, b, s, r, uc, yc, n) in enumerate(ps):
+            parts[i * stride + j] = (0 if a is None else a.data_ptr(), 0 if b is None else b.data_ptr(), s, r, uc,
+                                     yc, n, 0)
+        heads[i] = (len(ps), sum((p[3] + 7) // 8 for p in ps))
+    return (torch.from_numpy(parts.view(np.uint8)).to(DEV), torch.from_numpy(heads.reshape(-1)).to(DEV))
+
+
+def step(row_index: list[int], capacity: int = 64):
+    """(entries, rows, n) on the GPU for rows whose row t uses table index row_index[t] (-1: none)."""
+    entries, rows = lora_mix.step_entries(row_index, capacity)
+    n = len({i for i in row_index if i >= 0})
+    return torch.from_numpy(entries).to(DEV), torch.from_numpy(rows).to(DEV), n
+
+
+def shrink(x, tabs, row_index, split, blocks, stride=8, src=None):
+    """lora_shrink into a NaN u [rows, U_LD]; the split form (NaN workspace) runs twice: its tickets must return to
+    0."""
+    parts, heads = tabs
+    entries, rows, n = step(row_index)
+    u = torch.full((len(row_index), U_LD), math.nan, device=DEV)
+    ws = tickets = None
+    if split:
+        ws = torch.full((-(-x.shape[1] // kernels.LORA_CHUNK), len(row_index), U_LD), math.nan, device=DEV)
+        tickets = kernels.lora_tickets(DEV)
+    for _ in range(2 if split else 1):
+        kernels.lora_shrink(parts, 0, stride, heads, 0, 1, entries, n, rows if src is None else src, rows, x, u,
+                            blocks, ws, tickets)
+    torch.cuda.synchronize()
+    if split:
+        assert int(tickets.abs().sum()) == 0
+    return u
+
+
+@pytest.mark.parametrize("k", [64, 1000, 5120, 17408])
+def test_shrink_matches_fp64_and_is_row_invariant(k):
+    """Six mixes of one part (ranks 1 to 256) and one of three parts (consecutive u columns), 60 rows: FP64 match;
+    split form and one-block-per-unit form, each with grids of 1, 7 or 13, 200 or 500 blocks and the occupancy grid
+    (0), give the same bits; a row alone gives the bits it has in the batch."""
+    rows = 60
+    x = half(rows, k, seed=1)
+    ranks = [1, 8, 16, 33, 64, 256]
+    a = [half(r, k, seed=10 + i, scale=0.05) for i, r in enumerate(ranks)]
+    slots = {i: [(a[i], None, 1.0, r, 0, 0, 2)] for i, r in enumerate(ranks)}
+    slots[6] = [(a[2], None, 1.0, 16, 0, 0, 2), (a[3], None, 1.0, 33, 16, 0, 2), (a[0], None, 1.0, 1, 49, 0, 2)]
+    tabs = tables(slots)
+    row_index = [t % 8 if t % 8 < 7 else -1 for t in range(rows)]
+    runs = [shrink(x, tabs, row_index, split, blocks) for split, blocks in
+            ((True, 1), (True, 7), (True, 200), (True, 0), (False, 1), (False, 13), (False, 500), (False, 0))]
+    for i, ps in slots.items():
+        idx = torch.tensor([t for t in range(rows) if row_index[t] == i], device=DEV)
+        for pa, _, _, r, uc, _, _ in ps:
+            ref = x[idx].double() @ pa.double().T
+            got = runs[0][idx, uc:uc + r]
+            assert torch.allclose(got.double(), ref, rtol=1e-4, atol=1e-4 * ref.abs().max().item()), (k, i, r)
+            for other in runs[1:]:
+                assert torch.equal(other[idx, uc:uc + r], got), (k, i, r)
+    for t in (4, 6, 13):
+        alone = [-1] * rows
+        alone[t] = row_index[t]
+        cols = sum(p[3] for p in slots[row_index[t]])
+        for split in (True, False):
+            assert torch.equal(shrink(x, tabs, alone, split, 3)[t, :cols], runs[0][t, :cols]), t
+
+
+def test_shrink_many_rows_one_block_per_unit():
+    """300 rows in 6 mixes of 50 (beyond the split form's 64): FP64 match, and grids of 1 and 1000 blocks agree."""
+    rows, k = 300, 1000
+    x = half(rows, k, seed=2)
+    ranks = [1, 8, 16, 33, 64, 256]
+    a = [half(r, k, seed=30 + i, scale=0.05) for i, r in enumerate(ranks)]
+    tabs = tables({i: [(a[i], None, 1.0, r, 0, 0, 2)] for i, r in enumerate(ranks)})
+    row_index = [t % 6 for t in range(rows)]
+    one, many = shrink(x, tabs, row_index, False, 1), shrink(x, tabs, row_index, False, 1000)
+    for i, r in enumerate(ranks):
+        idx = torch.tensor(list(range(i, rows, 6)), device=DEV)
+        ref = x[idx].double() @ a[i].double().T
+        assert torch.allclose(one[idx, :r].double(), ref, rtol=1e-4, atol=1e-4 * ref.abs().max().item()), r
+        assert torch.equal(one[idx, :r], many[idx, :r]), r
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_expand_stacks_and_fused_columns(dtype):
+    """Mix 3: a stack of 3 parts over one 96-column output; mix 7: two sources (columns 0-63 and 64-95), 4 parts. Each
+    part's scale applies to its own sum; the parts add in table order. Grids of 1, 5 and the occupancy grid (0), and
+    units of 8 or 32 rows, give the same bits, and so does a row alone. Rows of u near 1e20 and 1e-20 and a zero row check the power-of-two row scale
+    of the FP16 split (FP32 y: each row to 1e-5 of its own size; FP32 y also takes row weights)."""
+    rows, width = 40, 96
+    u = torch.randn(rows, U_LD, generator=gen(2), device=DEV)
+    u[3] *= 1e20
+    u[5] *= 1e-20
+    u[7] = 0.0
+    bs = [half(r, n, seed=20 + i, scale=0.1) for i, (r, n) in enumerate([(16, 96), (33, 96), (1, 96), (8, 64),
+                                                                          (64, 32), (8, 64), (16, 32)])]
+    spec = [(0, 0, 0.5), (16, 0, 2.0), (49, 0, 1.0), (0, 0, 1.0), (8, 64, 0.25), (72, 0, 3.0), (80, 64, 1.5)]
+    rows_b = [kernels.lora_b_rows(b.T) for b in bs]
+    entries = [(rb, s, b.shape[0], uc, yc, b.shape[1]) for b, rb, (uc, yc, s) in zip(bs, rows_b, spec)]
+    tabs = tables({3: [(None, rb, s, r, uc, yc, n) for rb, s, r, uc, yc, n in entries[:3]],
+                   7: [(None, rb, s, r, uc, yc, n) for rb, s, r, uc, yc, n in entries[3:]]})
+    row_index = [3 if t % 2 == 0 else 7 for t in range(rows)]
+    y0 = torch.randn(rows, width, generator=gen(3), device=DEV).to(dtype)
+    weight = torch.rand(rows, generator=gen(4), device=DEV) if dtype == torch.float32 else None
+
+    def run(blocks, index=row_index, unit_rows=32):
+        y = y0.clone()
+        e, r, n = step(index)
+        kernels.lora_expand(*tabs[:1], 0, 8, tabs[1], 0, 1, e, n, r, u, y, blocks, weight, unit_rows)
+        torch.cuda.synchronize()
+        return y
+
+    y = run(5)
+    ref = y0.double().clone()
+    for (b, (uc, yc, s)), owner in zip(zip(bs, spec), [0] * 3 + [1] * 4):
+        idx = torch.tensor(list(range(owner, rows, 2)), device=DEV)
+        delta = s * (u[idx, uc:uc + b.shape[0]].double() @ b.double())
+        if weight is not None:
+            delta = delta * weight[idx].double()[:, None]
+        ref[idx, yc:yc + b.shape[1]] += delta
+    tol = 2e-3 if dtype == torch.float16 else 1e-5
+    if dtype == torch.float32:
+        for r in range(rows):
+            scale = ref[r].abs().max().item() or 1.0
+            assert torch.allclose(y[r].double(), ref[r], rtol=tol, atol=tol * scale), r
+    else:
+        keep = torch.ones(rows, dtype=torch.bool, device=DEV)
+        keep[3] = False
+        assert torch.allclose(y[keep].double(), ref[keep], rtol=tol, atol=tol * ref[keep].abs().max().item())
+    assert torch.equal(run(1), y) and torch.equal(run(0), y) and torch.equal(run(0, unit_rows=8), y)
+    alone = [-1] * rows
+    alone[9] = row_index[9]
+    assert torch.equal(run(2, alone)[9], y[9])
+
+
+def test_gather_takes_the_token_columns():
+    vocab, rank, rows = 1000, 12, 9
+    a = half(rank, vocab, seed=5)
+    tokens = torch.tensor([3, 999, 0, 17, 3, -1, 1000, 42, 7], dtype=torch.int32, device=DEV)
+    parts, heads = tables({0: [(a, None, 1.0, rank, 4, 0, 2)]})
+    e, r, n = step([0] * rows)
+    u = torch.full((rows, 20), math.nan, device=DEV)
+    kernels.lora_gather(parts, 0, 8, heads, 0, 1, e, n, tokens, r, r, vocab, u, 3)
+    torch.cuda.synchronize()
+    for t in range(rows):
+        tok = int(tokens[t])
+        want = a[:, tok].float() if 0 <= tok < vocab else torch.zeros(rank, device=DEV)
+        assert torch.equal(u[t, 4:4 + rank], want)
+
+
+def test_routed_experts_through_row_maps():
+    """Pairs (token, expert): shrink reads the token's row (src) and writes the pair's row (dst); each expert is one
+    table index whose A and B are that expert's slices; expand adds the pair-weighted delta into FP32 rows."""
+    experts, rank, hidden, tokens, top = 6, 4, 128, 11, 2
+    a = half(experts, rank, hidden, seed=6, scale=0.05)
+    b = half(experts, hidden, rank, seed=7, scale=0.1)
+    b_rows = [kernels.lora_b_rows(b[e]) for e in range(experts)]
+    x = half(tokens, hidden, seed=8)
+    ids = torch.randint(0, experts, (tokens, top), generator=torch.Generator().manual_seed(9))
+    weight = torch.rand(tokens * top, generator=gen(10), device=DEV)
+    tabs = tables({e: [(a[e], b_rows[e], 0.5, rank, 0, 0, hidden)] for e in range(experts)})
+    pair_expert = ids.reshape(-1).tolist()
+    entries, dst, n = step(pair_expert)
+    src = (dst // top).to(torch.int32)
+    u = torch.full((tokens * top, U_LD), math.nan, device=DEV)
+    kernels.lora_shrink(*tabs[:1], 0, 8, tabs[1], 0, 1, entries, n, src, dst, x, u, 5)
+    y = torch.zeros(tokens * top, hidden, device=DEV)
+    kernels.lora_expand(*tabs[:1], 0, 8, tabs[1], 0, 1, entries, n, dst, u, y, 3, weight)
+    torch.cuda.synchronize()
+    for p, e in enumerate(pair_expert):
+        ref = 0.5 * weight[p].double() * ((x[p // top].double() @ a[e].double().T) @ b[e].double().T)
+        assert torch.allclose(y[p].double(), ref, rtol=1e-4, atol=1e-5), p
+
+
+def test_slot_tables_in_a_cuda_graph():
+    """Two projections (a fused q/k/v and an o) with slot tables from lora_mix.SlotLayout: one shrink and one expand
+    per projection captured in a CUDA graph with a step table of 8 entries for 16 rows. Replays with other rows,
+    other mixes and a slot written after the capture match the FP64 model of the tables (lora_mix.reference), and a
+    replay gives the bits of the same launches run without the graph."""
+    rows, hidden = 16, 256
+    lin1 = SimpleNamespace(row_map=[("m.layers.0.q", 0, 96, 0), ("m.layers.0.k", 0, 32, 96)])
+    lin2 = SimpleNamespace(row_map=[("m.layers.0.o", 0, 48, 0)])
+    layout = lora_mix.SlotLayout([lin1, lin2])
+    g = torch.Generator().manual_seed(1)
+    spec = {"A": [("q", 16, hidden, 96, 2.0), ("o", 8, 64, 48, 1.0)], "B": [("k", 33, hidden, 32, 0.5),
+                                                                          ("q", 1, hidden, 96, 1.0)]}
+    terms = {key: {f"layers.0.{m}": lora.Term(f"layers.0.{m}", "linear", "", torch.randn(r, kk, generator=g) * 0.05,
+                                              torch.randn(n, r, generator=g) * 0.1, s) for m, r, kk, n, s in sp}
+             for key, sp in spec.items()}
+    by_site = {key: {s.index: lora_mix.linear_parts(s.linear, t, "m.", DEV) for s in layout.sites} for key, t in
+               terms.items()}
+    tensors = {}
+    for parts in by_site.values():
+        for ps in parts.values():
+            for p in ps:
+                tensors[p.a.data_ptr()], tensors[p.b_rows.data_ptr()] = p.a, p.b_rows
+    slots, n_sites, stride = 4, len(layout.sites), layout.stride
+    host_parts = np.zeros(slots * stride, dtype=kernels.LORA_PART_DTYPE)
+    host_heads = np.zeros((slots * n_sites, 2), dtype=np.int32)
+    parts_dev = torch.zeros(slots * stride * kernels.LORA_PART_DTYPE.itemsize, dtype=torch.uint8, device=DEV)
+    heads_dev = torch.zeros(slots * n_sites * 2, dtype=torch.int32, device=DEV)
+
+    def write(slot, stack):
+        p, h, _ = layout.block([(by_site[k], w) for k, w in stack])
+        host_parts[slot * stride:(slot + 1) * stride], host_heads[slot * n_sites:(slot + 1) * n_sites] = p, h
+        parts_dev.copy_(torch.from_numpy(host_parts.view(np.uint8)))
+        heads_dev.copy_(torch.from_numpy(host_heads.reshape(-1)))
+
+    x1, x2 = half(rows, hidden, seed=11), half(rows, 64, seed=12)
+    base1, base2 = half(rows, 128, seed=13), half(rows, 48, seed=14)
+    y1, y2 = base1.clone(), base2.clone()
+    entries = torch.zeros(8, 4, dtype=torch.int32, device=DEV)
+    row_list = torch.zeros(rows, dtype=torch.int32, device=DEV)
+    u = torch.full((rows, U_LD), math.nan, device=DEV)
+    ws = torch.full((1, rows, U_LD), math.nan, device=DEV)
+    tickets = kernels.lora_tickets(DEV)
+
+    def launches():
+        for site, x, y in ((layout.sites[0], x1, y1), (layout.sites[1], x2, y2)):
+            kernels.lora_shrink(parts_dev, site.offset, stride, heads_dev, site.index, n_sites, entries, 8, row_list,
+                                row_list, x, u, 64, ws, tickets)
+            kernels.lora_expand(parts_dev, site.offset, stride, heads_dev, site.index, n_sites, entries, 8,
+                                row_list, u, y, 2)
+
+    def set_step(row_slots):
+        e, r = lora_mix.step_entries(row_slots, 8)
+        entries.copy_(torch.from_numpy(e))
+        row_list.copy_(torch.from_numpy(r[:rows]))
+        y1.copy_(base1)
+        y2.copy_(base2)
+        return e, r
+
+    write(0, [("A", 1.0)])
+    set_step([-1] * rows)
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        launches()
+    torch.cuda.current_stream().wait_stream(side)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        launches()
+    for row_slots, new in (([0 if t % 3 else -1 for t in range(rows)], None),
+                           ([t % 3 - 1 for t in range(rows)], (1, [("B", 1.0), ("A", 0.5)])),
+                           ([2 if t < 5 else 1 for t in range(rows)], (2, [("B", 2.0)]))):
+        if new is not None:
+            write(*new)
+        e, r = set_step(row_slots)
+        graph.replay()
+        torch.cuda.synchronize()
+        got = (y1.clone(), y2.clone())
+        for site, x, base, y in ((layout.sites[0], x1, base1, got[0]), (layout.sites[1], x2, base2, got[1])):
+            ref = lora_mix.reference(x, base, host_parts, host_heads, site, n_sites, stride, e, r, tensors)
+            tol = 2e-3 * max(1.0, ref.abs().max().item())
+            assert torch.allclose(y.double().cpu(), ref, rtol=2e-3, atol=tol), (row_slots, site.index)
+        set_step(row_slots)
+        launches()
+        torch.cuda.synchronize()
+        assert torch.equal(y1, got[0]) and torch.equal(y2, got[1]), row_slots
+
+
+def gemm_lora_case(m: int, k: int, n: int, seed: int, wide: bool = False):
+    """An NVFP4 weight [n, k], x [m, k] and three slots: one part over all columns (rank 16); a stack of two parts on
+    overlapping column ranges (ranks 5 and 24: 5 of the 8 padded ranks used); one part on 64 columns. Rows cycle
+    through slots 0, none, 1, 2. wide: also a stack of 5 parts on all columns and 6 slots of rank 64 on all columns,
+    rows cycling through 0, none, 1 .. 9 (many mixes in one step)."""
+    from seventy import nvfp4
+
+    torch.manual_seed(seed)
+    w = nvfp4.pack_for_gemm([nvfp4.quantize(torch.randn(n, k) * 0.02).to(DEV)])
+    x = half(m, k, seed=seed)
+    specs = {0: [(16, 0, n, 0.5)], 1: [(5, 0, 2048, 2.0), (24, 1024, n - 1024, 0.25)], 2: [(8, 4096, 64, 1.0)]}
+    if wide:
+        specs[3] = [(4, 0, n, 0.5 + 0.25 * j) for j in range(5)]
+        specs.update({s: [(64, 0, n, 0.125 * s)] for s in range(4, 10)})
+    keep, slots, terms = [], {}, {}
+    for s, ps in specs.items():
+        u_col = 0
+        for j, (r, y_col, cols, scale) in enumerate(ps):
+            a = half(r, k, seed=seed + 10 * s + j + 1, scale=0.05)
+            b = half(cols, r, seed=seed + 10 * s + j + 5, scale=0.05)
+            b_rows = kernels.lora_b_rows(b)
+            keep += [a, b_rows]
+            slots.setdefault(s, []).append((a, b_rows, scale, r, u_col, y_col, cols))
+            terms.setdefault(s, []).append((a, b, scale, y_col, cols))
+            u_col += (r + 7) // 8 * 8
+    cycle = (0, -1, 1, 2, 3, 4, 5, 6, 7, 8, 9) if wide else (0, -1, 1, 2)
+    row_slot = [cycle[t % len(cycle)] for t in range(m)]
+    return w, x, tables(slots), terms, row_slot, keep
+
+
+def gemm_lora(w, x, tabs, row_slot, blocks):
+    """The LoRA product of x through w on its fused path (nvfp4_gemm_lora: the shrink in front blocks of the GEMM
+    launch, then lora_expand) and on its separate path (lora_shrink, nvfp4_gemm, lora_expand), with NaN u and
+    workspaces (values that a launch must not read): (out, u) of each."""
+    parts, heads = tabs
+    entries, rows, n = step(row_slot)
+    m, k = x.shape
+    chunks = -(-k // kernels.LORA_CHUNK)
+    res = []
+    for fused in (True, False):
+        u = torch.full((m, U_LD), math.nan, device=DEV)
+        ws = torch.full((chunks, m, U_LD), math.nan, device=DEV)
+        tickets = kernels.lora_tickets(DEV)
+        if fused:
+            out = kernels.nvfp4_gemm_lora(x, w, kernels.lora_gemm(parts, 0, 8, heads, 0, 1, entries, n, rows, x, u, ws,
+                                                                  tickets, blocks))
+        else:
+            kernels.lora_shrink(parts, 0, 8, heads, 0, 1, entries, n, rows, rows, x, u, blocks, ws, tickets)
+            out = kernels.nvfp4_gemm(x, w)
+        kernels.lora_expand(parts, 0, 8, heads, 0, 1, entries, n, rows, u, out, unit_rows=8)
+        torch.cuda.synchronize()
+        assert not tickets.any()
+        res.append((out, u))
+    return res
+
+
+@pytest.mark.parametrize("row_invariant", [False, True])
+@pytest.mark.parametrize("m, k, wide", [(1, 1024, False), (8, 1024, False), (13, 1024, False), (40, 1024, False),
+                                        (1, 5120, False), (8, 5120, True), (13, 5120, True), (40, 1024, True)])
+def test_gemm_with_lora_shrink(m, k, wide, row_invariant, monkeypatch):
+    """The NVFP4 GEMM with the LoRA shrink in its launch, then the expand: the same u and the same output bits as the
+    separate shrink, GEMM and expand, for every front block count; rows without an adapter and columns that no part
+    holds keep the bits of nvfp4_gemm, the others change; in the row-invariant mode each row has the bits it gets
+    alone."""
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", row_invariant)
+    n = 6400
+    w, x, tabs, terms, row_slot, _keep = gemm_lora_case(m, k, n, seed=m + k, wide=wide)
+    plain = kernels.nvfp4_gemm(x, w)
+    got = None
+    for blocks in (40, 1, 3):
+        (out, u), (out_s, u_s) = gemm_lora(w, x, tabs, row_slot, blocks)
+        assert torch.equal(u.view(torch.int32), u_s.view(torch.int32))
+        assert torch.equal(out, out_s)
+        if got is None:
+            got = out
+        assert torch.equal(out, got)
+    covered = torch.zeros(m, n, dtype=torch.bool, device=DEV)
+    for t, s in enumerate(row_slot):
+        for _a, _b, _scale, y_col, cols in terms.get(s, []):
+            covered[t, y_col:y_col + cols] = True
+    assert torch.equal(got[~covered], plain[~covered])
+    assert bool((got[covered] != plain[covered]).any())
+    if row_invariant:
+        for t in range(m):
+            (alone, _), _ = gemm_lora(w, x[t:t + 1].contiguous(), tabs, [row_slot[t]], 40)
+            assert torch.equal(alone[0], got[t]), t
+
+
+def moe_case(tokens: int, k: int, n: int, seed: int):
+    """Routed experts 4 .. 11 of 16 local, top 4 picks per token, two mixes: slot 0 one adapter (gate and up parts of
+    rank 16 on the two halves of n), slot 1 a stack of two adapters (ranks 8 and 5, the second only on the up half);
+    tokens cycle through slots 0, none, 1. Returns the tables, the FP64 terms per (slot, part) and the inputs."""
+    torch.manual_seed(seed)
+    e0, e1, experts, top_k = 4, 12, 16, 4
+    half_n = n // 2
+    specs = {0: [(16, 0, half_n, 0.5), (16, half_n, half_n, 0.75)], 1: [(8, 0, n, 2.0), (5, half_n, half_n, 0.25)]}
+    keep, slots, terms = [], {}, {}
+    for s, ps in specs.items():
+        u_col = 0
+        for j, (r, y_col, cols, scale) in enumerate(ps):
+            a = torch.stack([half(r, k, seed=seed + 100 * s + 10 * j + e, scale=0.05) for e in range(e1 - e0)])
+            b = torch.stack([half(cols, r, seed=seed + 100 * s + 10 * j + 50 + e, scale=0.05) for e in range(e1 - e0)])
+            b_rows = torch.stack([kernels.lora_b_rows(b[e]) for e in range(e1 - e0)])
+            keep += [a, b_rows]
+            slots.setdefault(s, []).append((a, b_rows, scale, r, u_col, y_col, cols))
+            terms.setdefault(s, []).append((a, b, scale, y_col, cols))
+            u_col += r
+    ids = torch.randint(0, experts, (tokens * top_k,), generator=torch.Generator().manual_seed(seed)).int().to(DEV)
+    row_slot = [(0, -1, 1)[t % 3] for t in range(tokens)]
+    return tables(slots), terms, ids, row_slot, keep, (e0, e1, top_k)
+
+
+def moe_terms(x, terms, ids, row_slot, e0, e1, top_k, n, x_rows):
+    """FP64 terms d [pairs, n] and the sum of absolute products per value; x_rows(t, p): the x row of pair p."""
+    pairs = len(row_slot) * top_k
+    d = torch.zeros(pairs, n, dtype=torch.float64, device=DEV)
+    size = torch.zeros(pairs, n, dtype=torch.float64, device=DEV)
+    for t, s in enumerate(row_slot):
+        for j in range(top_k):
+            p = t * top_k + j
+            e = int(ids[p])
+            if s < 0 or not e0 <= e < e1:
+                continue
+            xr = x[x_rows(t, p)].double()
+            for a, b, scale, y_col, cols in terms.get(s, []):
+                u = xr @ a[e - e0].double().T
+                d[p, y_col:y_col + cols] += scale * (u @ b[e - e0].double().T)
+                size[p, y_col:y_col + cols] += abs(scale) * ((xr.abs() @ a[e - e0].double().abs().T)
+                                                             @ b[e - e0].double().abs().T)
+    return d, size
+
+
+@pytest.mark.parametrize("tokens", [1, 8, 23])
+def test_moe_terms_match_fp64_and_are_row_invariant(tokens):
+    """Routed-expert terms: gate/up into FP16 h rows of pairs (decode rows) and down into FP32 y with pair weights on
+    a permuted row map (prompt rows): the FP64 terms within the FP32 bound ((k + 64) 2^-24 of the absolute products)
+    and the FP16 rounding of the result; pairs of other experts and rows without an adapter keep their values; each
+    token alone gets the bits it gets in the batch."""
+    k, n = 512, 128
+    (parts, heads), terms, ids, row_slot, _keep, (e0, e1, top_k) = moe_case(tokens, k, n, seed=tokens)
+    entries, rows, n_entries = step(row_slot)
+    pairs = tokens * top_k
+    x = half(tokens, k, seed=7)
+    h0 = half(pairs, n, seed=8)
+
+    def gate_up(x_, ids_, h_init, entries_, rows_, n_):
+        u = torch.full((x_.shape[0] * top_k, U_LD), math.nan, device=DEV)
+        h = h_init.clone()
+        kernels.lora_moe_shrink(parts, 0, 8, heads, 0, 1, entries_, n_, rows_, ids_, top_k, e0, e1, None, x_, False, u)
+        kernels.lora_moe_expand(parts, 0, 8, heads, 0, 1, entries_, n_, rows_, ids_, top_k, e0, e1, None, u, h)
+        return h
+
+    h = gate_up(x, ids, h0, entries, rows, n_entries)
+    d, size = moe_terms(x, terms, ids, row_slot, e0, e1, top_k, n, lambda t, p: t)
+    covered = size > 0
+    assert torch.equal(h[~covered], h0[~covered])
+    want = h0.double() + d
+    bound = 2.0 ** -11 * want.abs() + (k + 64) * 2 ** -24 * size + 2 ** -24
+    assert bool(((h.double() - want).abs() <= bound)[covered].all())
+    for t in range(tokens):
+        span = slice(t * top_k, (t + 1) * top_k)
+        alone = gate_up(x[t:t + 1].contiguous(), ids[span].contiguous(), h0[span], *step([row_slot[t]]))
+        assert torch.equal(alone, h[span]), t
+    prow = torch.randperm(pairs, generator=torch.Generator().manual_seed(3)).int().to(DEV)
+    a = half(pairs, k, seed=9)
+    y0 = torch.randn(pairs, n, device=DEV)
+    w = torch.rand(pairs, device=DEV)
+    u = torch.full((pairs, U_LD), math.nan, device=DEV)
+    y = y0.clone()
+    kernels.lora_moe_shrink(parts, 0, 8, heads, 0, 1, entries, n_entries, rows, ids, top_k, e0, e1, prow, a, True, u)
+    kernels.lora_moe_expand(parts, 0, 8, heads, 0, 1, entries, n_entries, rows, ids, top_k, e0, e1, prow, u, y, w)
+    d, size = moe_terms(a, terms, ids, row_slot, e0, e1, top_k, n, lambda t, p: int(prow[p]))
+    order = prow.long()
+    want = y0[order].double() + w.double()[:, None] * d
+    got = y[order].double()
+    bound = (k + 64) * 2 ** -24 * w.double()[:, None] * size + 2 ** -23 * want.abs()
+    assert bool(((got - want).abs() <= bound).all())
+    assert torch.equal(y[order][size == 0], y0[order][size == 0])

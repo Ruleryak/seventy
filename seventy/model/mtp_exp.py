@@ -13,7 +13,7 @@ final mix (capture STREAMS).
 
 The engine uses the passes as for MtpDrafter (seventy/model/mtp.py): after a verify, a catch-up pass over all its
 rows, then one-row passes; after a prefill, one pass over the prompt rows. The drafts take the argmax of an NVFP4
-copy of the target's LM head shard (SEVENTY_MTP_HEAD=fp16 uses the head itself).
+copy of the target's LM head shard.
 
 Qwen replaced the MTP layer of Qwen4-35B-A3B on 2026-12-07 (all its tensors). The drafter recognizes the first layer
 (QWEN4_FIRST_MTP) and gives a notice: with it, the later drafts of a chain are accepted far less often."""
@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
-import os
 
 import torch
 
@@ -84,8 +83,7 @@ class ExpMtpDrafter(MtpDrafter):
         self.attn = attn
         self.head = None
         if (self.device.type == "cuda" and dtype == torch.float16 and target.lm_head_packed is not None
-                and not isinstance(target.lm_head_packed, Linear)
-                and os.environ.get("SEVENTY_MTP_HEAD", "nvfp4") != "fp16"):
+                and not isinstance(target.lm_head_packed, Linear)):
             from ..nvfp4 import GemmWeight
 
             packed = target.lm_head_packed

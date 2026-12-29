@@ -18,9 +18,9 @@ the first draft; else the first draft is one pass over the last prompt row with 
 passes.
 
 The MTP layer's dense weights are rounded to NVFP4 for the NVFP4 GEMM (a quarter of the FP16 weight traffic of each
-draft pass; SEVENTY_MTP_NVFP4=0 keeps them FP16), and the drafts take the argmax of an NVFP4 copy of the target's LM
-head shard (SEVENTY_MTP_HEAD=fp16 uses the head itself). Greedy on the release prompts, the NVFP4 head accepts as many
-drafts as an FP8 copy and as an NVFP4 head whose top 32 candidates are scored again in FP16, and it is the fastest.
+draft pass), and the drafts take the argmax of an NVFP4 copy of the target's LM head shard. Greedy on the release
+prompts, the NVFP4 head accepts as many drafts as an FP8 copy and as an NVFP4 head whose top 32 candidates are
+scored again in FP16, and it is the fastest.
 
 The drafts are greedy: the draft distribution is one-hot, so lossless rejection sampling accepts a draft with the
 target's probability of it, and the output distribution stays the target's.
@@ -98,15 +98,14 @@ class MtpDrafter:
         with Checkpoint(Path(path)) as ckpt:
             if "mtp.fc.weight" not in ckpt:
                 raise ValueError(f"{path} has no MTP layer (mtp.fc.weight)")
-            q = os.environ.get("SEVENTY_MTP_NVFP4", "1") != "0"
-            self.fc = Linear(ckpt, [Source("mtp.fc")], dtype, device, quantize=q)
-            self.attn = AttentionLayer(t, ckpt, "mtp.layers.0.self_attn", par, dtype, device, False, quantize=q)
+            self.fc = Linear(ckpt, [Source("mtp.fc")], dtype, device, quantize=True)
+            self.attn = AttentionLayer(t, ckpt, "mtp.layers.0.self_attn", par, dtype, device, False, quantize=True)
             if t.is_moe:
                 from .moe import MoE
 
                 self.mlp = MoE(t, ckpt, "mtp.layers.0.mlp", par, dtype, device, False)
             else:
-                self.mlp = MLP(t, ckpt, "mtp.layers.0.mlp", par, dtype, device, False, quantize=q)
+                self.mlp = MLP(t, ckpt, "mtp.layers.0.mlp", par, dtype, device, False, quantize=True)
             self.input_norm = _norm_weight(ckpt, "mtp.layers.0.input_layernorm.weight", device, 1.0)
             self.post_norm = _norm_weight(ckpt, "mtp.layers.0.post_attention_layernorm.weight", device, 1.0)
             self.pre_e = _norm_weight(ckpt, "mtp.pre_fc_norm_embedding.weight", device, 1.0)
@@ -116,8 +115,7 @@ class MtpDrafter:
         self.attn.rope_scale = getattr(target, "rope_scale", 1.0)
         self.head = None
         if (self.device.type == "cuda" and dtype == torch.float16 and target.lm_head_packed is not None
-                and not isinstance(target.lm_head_packed, Linear)
-                and os.environ.get("SEVENTY_MTP_HEAD", "nvfp4") != "fp16"):
+                and not isinstance(target.lm_head_packed, Linear)):
             from ..nvfp4 import GemmWeight
 
             packed = target.lm_head_packed
@@ -142,9 +140,17 @@ class MtpDrafter:
         return 0
 
     def table_margin(self, block_size: int) -> int:
-        """Block table columns past a sequence's blocks that the draft passes may reach (positions up to two
-        verify blocks past the anchor): they hold the scratch block."""
+        """Block table columns past the widest table that the draft passes may reach (positions up to two verify
+        blocks past the anchor). Below the context limit the scheduler gives a sequence its own blocks there
+        (draft_reach); the columns past them hold the scratch block."""
         return -(-2 * self.cfg.block // block_size) + 1
+
+    def draft_reach(self) -> int:
+        """Positions past the last row of a step whose MTP keys and values the draft passes write: the chain's
+        one-row passes (cfg.block - 2) after a verify or decode step and after the prefill of a prompt. The
+        scheduler gives each sequence blocks for them (Scheduler draft_reach), up to the context limit, so that a draft
+        pass reads only keys and values of its own sequence."""
+        return max(0, self.cfg.block - 2)
 
     def run(self, tokens: torch.Tensor, hidden: torch.Tensor, step: StepInput, cache) -> torch.Tensor:
         """One MTP pass over the rows of step: tokens are the tokens one position after each row, hidden the hidden
@@ -172,9 +178,10 @@ class MtpDrafter:
     @staticmethod
     def one_row_step(tables: torch.Tensor, positions: torch.Tensor, delta: torch.Tensor, cache,
                      slots: torch.Tensor) -> StepInput:
-        """A step of one row per sequence at positions (device tensors only, for CUDA graphs). A position past the
-        sequence's blocks (a draft past the verify block) writes to the scratch block: the next catch-up pass
-        writes it again in the sequence's own block before anything reads it."""
+        """A step of one row per sequence at positions (device tensors only, for CUDA graphs). The scheduler gives
+        each sequence blocks for the positions of its draft passes (draft_reach) below the context limit; a position
+        past a sequence's blocks (at or past the limit, a draft that the next step drops) writes to the scratch
+        block."""
         b, dev, bs = positions.shape[0], positions.device, cache.block_size
         if (STEP_ROWS_KERNEL and positions.is_cuda and positions.dtype == delta.dtype == slots.dtype == torch.int64
                 and tables.dtype == torch.int32 and positions.dim() == delta.dim() == slots.dim() == 1):

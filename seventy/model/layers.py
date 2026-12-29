@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 
 from dataclasses import dataclass
@@ -30,6 +31,16 @@ cuBLAS."""
 ACTIVE_LORA: dict = {}
 """The low-rank terms of the layer visit that runs now (a looped model, seventy/model/loop.py): id(Linear) ->
 LoraGroup. Linear.__call__ adds them to its output."""
+
+
+class LoraHook:
+    """The multi-adapter LoRA runtime of the step that runs now (seventy.lora_runtime.LoraRuntime), or None: then
+    Linear.__call__ adds no LoRA term and launches nothing (the plain CUDA graphs)."""
+
+    runtime = None
+
+
+LORA_HOOK = LoraHook()
 GGUF_INT8 = os.environ.get("SEVENTY_GGUF_INT8", "0") == "1"
 """With SEVENTY_GGUF_INT8=1 (engine option --gguf-int8), dense GGUF products of up to 8 rows of x take the int8 configs
 of kernels.GGUF_INT8_DENSE_TABLE where they measured faster (the plan of one slot, kernels.gguf_row_plan); the other
@@ -43,7 +54,6 @@ DENSE_Q8 = os.environ.get("SEVENTY_DENSE_Q8", "0") == "1"
 """With SEVENTY_DENSE_Q8=1 (engine option --dense-q8), the dense FP16 and BF16 projections on the GPU become Q8_0
 blocks when they load (one FP16 scale per 32 values, as GGUF's Q8_0), in the tiles of the Q8_0 kernel: half the
 memory and half the bytes that decoding reads; lossy (about as exact as a GGUF Q8_0 checkpoint)."""
-FP8_LINEAR = os.environ.get("SEVENTY_FP8_LINEAR", "1") != "0"
 MXFP8_ROWS = os.environ.get("SEVENTY_MXFP8_ROWS", "0") == "1"
 """MXFP8 modules (E4M3 values with a power-of-two scale per 32 inputs: Flash-Next's attention, Gated DeltaNet and
 shared experts) keep their block scales for the FP8 block GEMM (latent_moe.Fp8BlockWeight: exact). With
@@ -82,6 +92,54 @@ class Source:
     rows: tuple[tuple[int, int], ...] | None = None
 
 
+def source_rows(ckpt: Checkpoint, sources: list[Source]) -> tuple[list[tuple[str, int, int, int]], dict[str, int]]:
+    """(row_map, module_rows) of a product that stacks the row ranges of sources: per source range (module, first
+    row, end row, offset in the output); the rows of each source module's whole weight (the shape that a LoRA
+    adapter's B must have; a module whose rows the checkpoint does not give is left out when the source names its
+    rows)."""
+    row_map: list[tuple[str, int, int, int]] = []
+    module_rows: dict[str, int] = {}
+    off = 0
+    for s in sources:
+        if not s.rows:
+            module_rows[s.module] = ckpt.out_rows(s.module)
+        else:
+            with contextlib.suppress(KeyError, AttributeError, ValueError):
+                module_rows[s.module] = ckpt.out_rows(s.module)
+        for r0, r1 in s.rows or ((0, module_rows[s.module]),):
+            row_map.append((s.module, r0, r1, off))
+            off += r1 - r0
+    return row_map, module_rows
+
+
+class LoraSite:
+    """The checkpoint rows of a product that does not run through Linear (row_map, module_rows and cols as Linear
+    has them), so that LoRA adapters add terms to it (seventy.lora_runtime.LoraRuntime): the product's caller runs
+    LORA_HOOK.runtime.begin(site, x) and finish(token, y) around it, as Linear.__call__ does. An empty row_map takes
+    no term. side: the product can run on a side stream beside other hooked products (the runtime then keeps side
+    workspaces, LoraRuntime.side)."""
+
+    def __init__(self, ckpt: Checkpoint | None = None, sources: list[Source] | None = None,
+                 cols: tuple[int, int] | None = None, side: bool = False):
+        self.cols = cols
+        self.side = side
+        self.row_map, self.module_rows = source_rows(ckpt, sources) if sources else ([], {})
+
+    def takes_terms(self) -> bool:
+        """Whether the step that runs now has adapter rows (LORA_HOOK) and a loaded adapter has terms on this site."""
+        runtime = LORA_HOOK.runtime
+        return runtime is not None and bool(self.row_map) and runtime.takes(self)
+
+    def add_terms(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        """y (the product of the input x) plus the LoRA terms of the step's adapters on this site (LORA_HOOK); y as it
+        is without them. Returns y."""
+        runtime = LORA_HOOK.runtime
+        token = runtime.begin(self, x) if runtime is not None and self.row_map else None
+        if token is not None:
+            runtime.finish(token, y)
+        return y
+
+
 class HadamardInput:
     """The rotation of the input of GGUF weights that hold a Hadamard rotation (gguf.Rotation, prism.hadamard), on the
     device of the weights: x -> H (D x) (kernels.hadamard_rows); with after, D (H x), the latent rows of a token
@@ -99,7 +157,9 @@ class HadamardInput:
 
 
 class Linear:
-    """y = x W^T, where W stacks the row ranges of all sources (so fused projections are one product).
+    """y = x W^T, where W stacks the row ranges of all sources (so fused projections are one product). row_map: per
+    source range (module, first row, end row, offset in y); module_rows: the rows of each source module's whole weight
+    (the shape that a LoRA adapter's B must have).
 
     cols restricts W to an input column range (the shard of a row-parallel layer). NVFP4 weights stay packed;
     on the GPU, batches of up to SMALL_BATCH rows use the fused NVFP4 GEMM kernel, and larger batches (prefill)
@@ -128,12 +188,7 @@ class Linear:
     ):
         self.dtype = dtype
         self.cols = cols
-        self.row_map: list[tuple[str, int, int, int]] = []
-        off = 0
-        for s in sources:
-            for r0, r1 in s.rows or ((0, ckpt.out_rows(s.module)),):
-                self.row_map.append((s.module, r0, r1, off))
-                off += r1 - r0
+        self.row_map, self.module_rows = source_rows(ckpt, sources)
         self.parts: list[Nvfp4Weight] = []
         self.dense: torch.Tensor | None = None
         self.packed = None
@@ -149,7 +204,7 @@ class Linear:
             self.out_features = (self.gemm.n if self.gguf is None
                                  else sum(_part_rows(w) for w, _, _ in self.gguf))
             return
-        if (not quantized[0] and on_gpu and FP8_LINEAR and self._fp8(ckpt, sources, device, cols)):
+        if (not quantized[0] and on_gpu and self._fp8(ckpt, sources, device, cols)):
             head = self.fp8.n if self.fp8 is not None else self.block.n
             self.out_features = head + (self.fp8_tail.n if self.fp8_tail is not None else 0)
             return
@@ -455,11 +510,21 @@ class Linear:
 
     def __call__(self, x: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
         """x W^T, written to out when given (a contiguous [rows, out_features] tensor), plus the low-rank terms that
-        ACTIVE_LORA holds for this layer."""
-        y = self._product(x, out)
+        ACTIVE_LORA holds for this layer and the adapters' terms of the step's rows (LORA_HOOK): their first product
+        in the product's own launch where the runtime can (LoraRuntime.product), else before it (LoraRuntime.begin);
+        their second product after it (LoraRuntime.finish)."""
+        runtime = LORA_HOOK.runtime
+        fused = runtime.product(self, x, out) if runtime is not None else None
+        if fused is not None:
+            y, site = fused
+        else:
+            site = runtime.begin(self, x) if runtime is not None else None
+            y = self._product(x, out)
         group = ACTIVE_LORA.get(id(self)) if ACTIVE_LORA else None
         if group is not None:
             group.apply(x, y)
+        if site is not None:
+            runtime.finish(site, y)
         return y
 
     def _gguf_rows(self) -> int:

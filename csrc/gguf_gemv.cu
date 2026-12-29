@@ -259,7 +259,7 @@ struct GQ6_K {
 };
 
 /*
- * Q6_KP: Q6_K rows repacked at load into planes (seventy_gguf_q6k_planar): the ql bytes of the row's blocks (128 each),
+ * Q6_KP: Q6_K rows repacked at load into planes (kernels.gguf_planar): the ql bytes of the row's blocks (128 each),
  * then their qh bytes (64 each), their scales (16 each) and their d (2 each), the row padded to 16 bytes. Same values;
  * unit p of a block reads its 32 ql and 32 qh bytes with 16-byte loads. Decoded as Q6_K.
  */

@@ -186,11 +186,14 @@ class Request:
 
     @property
     def key_tokens(self) -> list[int]:
-        """The prefix-cache key of the request's tokens: images by their content (cache_key); with a cache_salt, the
-        first token replaced by a negative number from the salt and that token (salt_tag), so that only requests of
-        the same salt share entries."""
+        """The prefix-cache key of the request's tokens: images by their content (cache_key); with a cache_salt or a
+        LoRA adapter stack (lora_key), the first token replaced by a negative number from both and that token
+        (salt_tag), so that only requests of the same salt and the same adapter stack share entries. Requests without
+        adapters keep the keys of the salt alone."""
         key = self.tokens if self.cache_key is None else self.cache_key + self.output
         salt = self.params.cache_salt
+        if self.params.lora_key:
+            salt = f"{salt}\0{self.params.lora_key}"
         if salt and key:
             key = [salt_tag(salt, key[0]), *key[1:]]
         return key
@@ -1167,7 +1170,7 @@ class Scheduler:
                  prefill_budget: int = 4096, max_running: int | None = None, cache_entries: int = 0,
                  host_blocks: int = 0, host_slots: int = 0, single_prefill: bool = False,
                  exact_reuse: bool = False, max_step_rows: int = 0, checkpoint_tokens: int = 0,
-                 checkpoint_slots: int = 0, checkpoint_tail: int = 0):
+                 checkpoint_slots: int = 0, checkpoint_tail: int = 0, draft_reach: int = 0):
         """single_prefill: a prefill step takes the prompt chunk of one request only (the row-invariant mode,
         kernels.ROW_INVARIANT): the bits of a prompt's prefill then do not depend on the other requests.
 
@@ -1189,13 +1192,24 @@ class Scheduler:
         checkpoint_tokens (a multiple of prefill_budget; 0: none) with checkpoint_slots state slots of their own (of
         num_slots, besides those of the running requests and the cache_entries; 0: no checkpoints): the prefill of a
         prompt keeps a checkpoint at each multiple of it and at its last multiple of prefill_budget when that is at
-        least checkpoint_tail (0: checkpoint_tokens; see the module docstring, Checkpoints)."""
+        least checkpoint_tail (0: checkpoint_tokens; see the module docstring, Checkpoints).
+
+        draft_reach (the MTP drafters, MtpDrafter.draft_reach): positions past the last row of a decode step, and of
+        a prompt chunk that the first drafts follow (the last chunk, or the chunk that ends at the prompt snapshot),
+        whose keys and values the drafter's passes write. The sequence gets blocks for them too (up to the context
+        limit and the KV cache), so that a draft pass never reads the scratch block that every sequence shares.
+
+        admit (set by the engine with LoRA adapters): admit(running, request) tells whether request may start beside
+        the running requests (its adapters fit the GPU budget and the mix slots); a waiting request that may not start
+        stays in its place and the requests behind it may start."""
+        self.admit = None
         self.blocks = BlockAllocator(num_blocks)
         self.single_prefill = single_prefill
         self.exact_reuse = exact_reuse
         self.max_step_rows = max_step_rows
         self.checkpoint_tokens = checkpoint_tokens if checkpoint_slots and cache_entries else 0
         self.checkpoint_tail = checkpoint_tail or self.checkpoint_tokens
+        self.draft_reach = draft_reach
         self.slots = SlotAllocator(num_slots)
         self.block_size = block_size
         self.max_model_len = max_model_len
@@ -1274,6 +1288,11 @@ class Scheduler:
         while slot is None and (self.cache.release() or self.cache.evict()):
             slot = self.slots.take()
         return slot
+
+    def _reach(self, tokens: int) -> int:
+        """The tokens to hold blocks for when a step's rows end at tokens: draft_reach more for the drafter's
+        passes, at most the context limit and the KV cache (never fewer than tokens)."""
+        return max(tokens, min(tokens + self.draft_reach, self.max_model_len, self.capacity))
 
     def _grow(self, r: Request, tokens: int) -> bool:
         need = -(-tokens // self.block_size) - len(r.blocks)
@@ -1382,7 +1401,7 @@ class Scheduler:
             if r.draft and r.computed + 1 + len(r.draft) > min(self.max_model_len, self.capacity):
                 r.draft, r.draft_q, r.draft_cand = [], None, None
             count = 1 + len(r.draft)
-            while not self._grow(r, r.computed + count):
+            while not self._grow(r, self._reach(r.computed + count)):
                 victim = max((x for x in self.running if x is not r), key=lambda x: x.arrival, default=None)
                 if victim is None or victim.arrival < r.arrival:
                     victim = r
@@ -1399,13 +1418,19 @@ class Scheduler:
             if self.single_prefill and plan.prefill:
                 break
             budget = self._plan_prefill(plan, r, budget)
+        skipped: list[Request] = []
         while self.waiting and budget > 0 and len(self.running) < self.max_running:
             if self.single_prefill and plan.prefill:
                 break
-            left = self._admit(plan, self.waiting[0], budget)
+            r = self.waiting[0]
+            if self.admit is not None and not self.admit(self.running, r):
+                skipped.append(self.waiting.popleft())
+                continue
+            left = self._admit(plan, r, budget)
             if left is None:
                 break
             budget = left
+        self.waiting.extendleft(reversed(skipped))
         if self.running and plan.empty():
             self._unblock(plan, budget)
         if self.cache.host is not None:
@@ -1611,7 +1636,8 @@ class Scheduler:
         if r.params.prompt_logprobs is not None:
             count = min(count, PROMPT_LOGPROBS_CHUNK - sum(w.count for w in plan.prefill if w.logits == "all"))
         count = self._image_cut(r, count)
-        if count <= 0 or not self._grow(r, r.computed + count):
+        end = r.computed + count
+        if count <= 0 or not self._grow(r, self._reach(end) if end >= r.length - 1 else end):
             return budget
         r.image_held = self._held_image(r, r.computed + count) is not None
         last = r.computed + count == r.length

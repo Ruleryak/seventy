@@ -1161,7 +1161,7 @@ __global__ void __launch_bounds__(kPoolThreads) pool_rows_kernel(
 #undef SEVENTY_POOL_SLOT
 }
 
-/* The arguments of the pool kernels' launch for one projection (seventy_expert_pool_rows2). */
+/* The arguments of the pool kernels' launch for one projection (seventy_expert_pool_rows). */
 struct RowsArgs {
   void *out;
   const half *x;
@@ -1530,7 +1530,6 @@ struct Filler {
   int max_inflight = 4;
   bool started = false;
   std::atomic<bool> stop{false};
-  std::atomic<long> copies{0};
 };
 
 Filler g_filler;
@@ -1616,7 +1615,6 @@ void filler_main() {
         cudaMemcpyAsync(valid, one, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
         cudaEventRecord(ev, stream);
         ++issued;
-        f.copies.fetch_add(1, std::memory_order_relaxed);
       }
       ++tail;
       *reinterpret_cast<volatile int64_t *>(f.tail) = tail;
@@ -1892,5 +1890,3 @@ SEVENTY_API int seventy_expert_pool_add_layer(int layer, int64_t up_base, int64_
   return 0;
 }
 
-/* Fills the filler has issued so far. */
-SEVENTY_API int64_t seventy_expert_pool_fills() { return seventy::g_filler.copies.load(); }

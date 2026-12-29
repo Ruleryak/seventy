@@ -1367,8 +1367,7 @@ int qsa_attention_launch(float *partial_o, float *partial_ml, const void *q, con
       partial_o, partial_ml, static_cast<const half *>(q), static_cast<const int8_t *>(k_cache),                    \
       static_cast<const int8_t *>(v_cache), k_scale, v_scale, sel, width, block_tables, table_width, query_start,   \
       num_seqs, block_size, hq, hkv, splits, scale, row0, kv_split, kv_part)
-  static const bool mma = getenv("SEVENTY_QSA_MMA") == nullptr || strcmp(getenv("SEVENTY_QSA_MMA"), "0") != 0;
-  if (kv != 0 && mma && rows <= 16) {
+  if (kv != 0 && rows <= 16) {
     if (kv == 2) {
       if (rows <= 8)
         SEVENTY_QSA_MMA(1, true);

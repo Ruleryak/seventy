@@ -95,9 +95,6 @@ input.port { width: 120px; }
 .profile-box .row.overrides { flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; }
 .profile-box .overrides > * { flex: none; }
 .field-head .tag, .field-head .tag-over { margin-left: auto; }
-.note-stack { display: grid; }
-.note-stack > * { grid-area: 1 / 1; }
-.note-stack > .ghost { visibility: hidden; }
 .col-main.stack.tight { gap: 10px; }
 .msg.notice { margin-bottom: var(--sp-4); }
 .confirm-box .strong.ink { color: var(--ink); }

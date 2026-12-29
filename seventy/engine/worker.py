@@ -130,7 +130,8 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
                 expert_profile: str | None = None, vision: bool = True, loop: tuple[str, int] | None = None, *,
                 vision_precision: str = "fp16", expert_compute: str | None = None, expert_disk: float = 0.0,
                 memory_limit: int | None = None, ngram_mode: str | None = None,
-                row_invariant: bool | None = None) -> None:
+                row_invariant: bool | None = None, lora_modules: tuple | None = None,
+                lora_budget: int | None = None) -> None:
     """A tensor-parallel worker: rank of size, on device_name. utilization and memory_limit
     (--gpu-memory-utilization, --gpu-memory) set the memory cap of its GPU (distributed.memory_cap), which it holds
     from the start (distributed.hold_cap) and again before the KV cache and after the CUDA graphs (the "budget" and
@@ -138,12 +139,14 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
     the row-invariant mode of rank 0 (kernels.ROW_INVARIANT, which an engine in the same process as its caller can
     get without SEVENTY_ROW_INVARIANT); every rank takes it, so the ranks run the same kernels and collectives (a
     rank without it skipped the start's all-to-all of load_shard, and rank 0 waited for it forever). None: the
-    worker's own setting (SEVENTY_ROW_INVARIANT)."""
+    worker's own setting (SEVENTY_ROW_INVARIANT). lora_modules: the LoRA adapters of the engine (EngineConfig), which
+    every rank reads and places itself (seventy.lora_runtime.start) within lora_budget GPU bytes (its KV budget leaves
+    out the budget's spare, LoraRuntime.spare)."""
     faulthandler.register(signal.SIGUSR1, all_threads=True)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     _watch_parent()
     distributed.share_cpus(size)
-    model = drafter = cache = runner = graphs = None
+    model = drafter = cache = runner = graphs = lora = None
     failed = False
     try:
         os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
@@ -171,6 +174,11 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
 
             drafter = make_drafter(draft_path, model_path, model, device, dtype, model.par)
         mtp = bool(draft_path) and draft_path.startswith("mtp:")
+        if lora_modules is not None:
+            from .. import lora_runtime
+
+            lora = lora_runtime.start(model, model_path, list(lora_modules), cfg.text.hidden_size, device,
+                                      lora_budget)
         upload.release()
         conn.send(("loaded", None))
         cache = runner = graphs = None
@@ -180,7 +188,8 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
             if msg[0] == "budget":
                 if device.type == "cuda":
                     distributed.hold_cap(device, cap)
-                conn.send(("budget", distributed.memory_budget(device, utilization, msg[1], memory_limit)
+                spare = lora.spare() if lora is not None else 0
+                conn.send(("budget", distributed.memory_budget(device, utilization, msg[1] + spare, memory_limit)
                            if device.type == "cuda" else (1 << 40, 1 << 40)))
                 continue
             if msg[0] == "cap":
@@ -216,7 +225,7 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
                     cache.slot_peers.append(drafter)
                 if host[0]:
                     cache.allocate_host(*host)
-                runner = ModelRunner(model, cache, device, (), drafter)
+                runner = ModelRunner(model, cache, device, (), drafter, lora)
                 conn.send(("ok", None))
                 continue
             if msg[0] == "peak_reset":
@@ -238,9 +247,9 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
                     moe.save_profile(expert_profile, cfg.text, [layer.mlp for layer in model.layers])
                 break
             if msg[0] == "step":
-                runner.run_payload(msg[1], msg[2])
+                runner.run_payload(*msg[1:])
             elif msg[0] == "verify":
-                runner.verify_payload(msg[1])
+                runner.verify_payload(*msg[1:])
             elif msg[0] == "accept":
                 runner.accept(*msg[1:])
             elif msg[0] == "context":
@@ -255,6 +264,8 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
                 runner.mtp_verify(*msg[1:], send=False)
             elif msg[0] == "decode":
                 graphs.run(*msg[1:])
+            elif msg[0] == "lora_ops":
+                runner.apply_lora(msg[1])
             elif msg[0] == "copy":
                 cache.apply(msg[1])
             elif msg[0] == "encode_bcast":
@@ -267,11 +278,11 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
                 from .spec_graphs import SpecGraphs
 
                 runner.spec_graphs = SpecGraphs(model, drafter, cache, device, msg[1], tuple(msg[2]), tuple(msg[3]),
-                                                msg[4])
+                                                msg[4], lora)
                 runner.spec_graphs.capture()
                 conn.send(("captured", None))
             elif msg[0] == "capture":
-                graphs = DecodeGraphs(model, cache, device, msg[1], tuple(msg[2]))
+                graphs = DecodeGraphs(model, cache, device, msg[1], tuple(msg[2]), lora)
                 graphs.capture()
                 conn.send(("captured", None))
     except Exception as e:
@@ -286,7 +297,7 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
         except (BrokenPipeError, EOFError, OSError):
             pass
     finally:
-        graphs = cache = drafter = None
+        graphs = cache = drafter = lora = None
         if runner is not None:
             runner.spec_graphs = runner.graphs = None
         runner = model = None

@@ -16,7 +16,7 @@
  *                    position % ring.
  *   drafter_attention the block attention: each block row (token t of sequence b, at position start + t) sees the
  *                    keys at positions [max(0, start + row_step * t - window + 1), start + block) of its ring, so a
- *                    block of queries reads at most window + block - 1 keys. row_step 1 (seventy_drafter_attention):
+ *                    block of queries reads at most window + block - 1 keys. row_step 1:
  *                    each row its own sliding window; row_step 0 (seventy_drafter_attention_step, window W + 1):
  *                    every row of the block sees the W positions before the block and the block (the DSpark
  *                    drafter of Inkling 2, as the block decode attention of Mistral's vLLM fork). Splits of 64
@@ -464,15 +464,6 @@ SEVENTY_API int seventy_drafter_attention_splits(int seqs, int kv_heads, int blo
 SEVENTY_API int64_t seventy_drafter_attention_workspace(int seqs, int kv_heads, int splits) {
   using namespace seventy;
   return static_cast<int64_t>(seqs) * kv_heads * splits * kRows * (kD + 2) * static_cast<int64_t>(sizeof(float));
-}
-
-SEVENTY_API int seventy_drafter_attention(void *out, const void *q, const void *k_ring, const void *v_ring,
-                                          const int64_t *slots, const int64_t *starts, int seqs, int heads,
-                                          int kv_heads, int head_dim, int block, int window, int ring, float scale,
-                                          void *workspace, int64_t workspace_bytes, cudaStream_t stream) {
-  if (window + block > ring) return SEVENTY_ERR_INVALID_ARGUMENT;
-  return seventy_drafter_attention_step(out, q, k_ring, v_ring, slots, starts, seqs, heads, kv_heads, head_dim, block,
-                                        window, ring, scale, 1, workspace, workspace_bytes, stream);
 }
 
 SEVENTY_API int seventy_drafter_attention_step(void *out, const void *q, const void *k_ring, const void *v_ring,

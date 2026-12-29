@@ -127,17 +127,9 @@ SEVENTY_API int seventy_gdn_commit_layers(void *conv_state, float *state, const 
  * qkv: FP16 [T, ld] = [q_proj (per head: query 256 | gate 256) | k_proj | v_proj]. positions: int64 [3, T]
  * (row stride pos_stride). inv_freq: FP32 [rotary_dim / 2]. rope_scale multiplies cos and sin (YaRN's attention
  * factor; 1 otherwise). section1, section2: the height and width sections of the interleaved multimodal rotary.
- */
-SEVENTY_API int seventy_attn_prep(void *q_out, void *k_cache, void *v_cache, float *k_scale, float *v_scale,
-                                  int kv_type, const void *qkv, int ld, const float *q_norm, const float *k_norm,
-                                  const int64_t *positions, int64_t pos_stride, const float *inv_freq,
-                                  float rope_scale, int section1, int section2, int rotary_dim, const int *slots,
-                                  int tokens, int hq, int hkv, int head_dim, float eps, cudaStream_t stream);
-
-/*
- * seventy_attn_prep with a split KV cache: the rank keeps the keys and values of the slots s with
- * s % kv_split == kv_part, at row s / kv_split of caches [blocks, block_size / kv_split, hkv, 256] (the ranks that
- * share a KV head each keep one share of its tokens). kv_split 1: seventy_attn_prep.
+ * A split KV cache (kv_split > 1): the rank keeps the keys and values of the slots s with s % kv_split == kv_part,
+ * at row s / kv_split of caches [blocks, block_size / kv_split, hkv, 256] (the ranks that share a KV head each keep
+ * one share of its tokens). kv_split 1: every slot, at row s.
  */
 SEVENTY_API int seventy_attn_prep_split(void *q_out, void *k_cache, void *v_cache, float *k_scale, float *v_scale,
                                         int kv_type, const void *qkv, int ld, const float *q_norm,
@@ -176,7 +168,7 @@ SEVENTY_API int64_t seventy_decode_attention_workspace(int tokens, int hq, int s
 
 /*
  * Causal attention for steps with few new tokens per sequence ((hq / hkv) * max_query_len <= 64), over the paged
- * caches (kv_type as in seventy_attn_prep), each sequence's cache split into `splits` equal ranges of blocks (so
+ * caches (kv_type as in seventy_attn_prep_split), each sequence's cache split into `splits` equal ranges of blocks (so
  * the launch does not depend on context lengths and can be captured in a CUDA graph), then merged and
  * multiplied by sigmoid(gate) (the gate half of each query head in qkv). out: FP16 [T, hq * 256]. block_tables:
  * int32 [num_seqs, table_width].
@@ -193,9 +185,9 @@ SEVENTY_API int seventy_decode_attention(void *out, const void *q, const void *k
  * sequence's chunks of 64 tokens with the FP32 state, from inputs prepared per chunk by seventy.ops.gdn_prefill.
  * out: FP16 [T, hv, 128]. state: FP32 [slots, hv, 128, 128]. w, u, gq: FP16 [hv, total_chunks, 64, 128];
  * p: FP16 [hv, total_chunks, 64, 64]; klt: FP16 [hv, total_chunks, 128, 64]; eg: FP32 [hv, total_chunks].
- * chunk_start: int32 [num_seqs], the index of each sequence's first chunk. With the workspaces hs FP16
- * [hv, total_chunks, 128, 128] and vt FP16 [hv, total_chunks, 128, 64], the state recurrence runs alone (4 blocks per
- * value head) and the outputs of all chunks follow in parallel; with null workspaces, one kernel does both.
+ * chunk_start: int32 [num_seqs], the index of each sequence's first chunk. Workspaces hs FP16
+ * [hv, total_chunks, 128, 128] and vt FP16 [hv, total_chunks, 128, 64] (required): the state recurrence runs alone (4
+ * blocks per value head) and the outputs of all chunks follow in parallel.
  */
 SEVENTY_API int seventy_gdn_chunk_scan(void *out, float *state, const void *w, const void *u, const void *gq,
                                        const void *p, const void *klt, const float *eg, const int *chunk_start,
@@ -305,7 +297,7 @@ SEVENTY_API int seventy_gdp_finish(void *out, void *conv_state, const void *y, i
                                    int num_seqs, int tokens, int heads, int taps, cudaStream_t stream);
 
 /*
- * Prefill attention (head size 256) over the paged caches (kv_type as in seventy_attn_prep), causal, with the
+ * Prefill attention (head size 256) over the paged caches (kv_type as in seventy_attn_prep_split), causal, with the
  * output gate (see csrc/flash_attention.cu). tiles: int32 [num_tiles, 2] = (sequence, first new token of a
  * 64-token query tile). out: FP16 [T, hq * 256].
  */
@@ -679,15 +671,14 @@ SEVENTY_API int seventy_dspark_walk(int64_t *tokens, float *probs, const int64_t
 
 /*
  * Small-batch tensor-parallel all-reduce over peer GPU memory, fused with the residual add and RMS norm
- * (see csrc/allreduce.cu). seventy_ar_alloc allocates this rank's buffer of seventy_ar_buffer_bytes(world,
- * slot_bytes) bytes (slot_bytes a multiple of 32), prepares it, and returns its 64-byte CUDA IPC handle;
+ * (see csrc/allreduce.cu). seventy_ar_alloc allocates this rank's buffer for slots of slot_bytes bytes (a multiple
+ * of 32), prepares it, and returns its 64-byte CUDA IPC handle;
  * seventy_ar_open maps a peer's handle; seventy_ar_context builds the per-rank context from all ranks' buffer pointers
  * (in rank order).
  * seventy_ar_norm: s = all-reduce of x [rows, dim] (FP16, FP32 sum rounded once). With weight: residual += s
  * (FP16), out = rms_norm(residual) * weight (residual may be null: out = rms_norm(s) * weight). Without weight:
  * out = s. rows * dim * 2 must fit in slot_bytes. Every rank must make the same calls in the same order.
  */
-SEVENTY_API int64_t seventy_ar_buffer_bytes(int world, int64_t slot_bytes);
 SEVENTY_API int seventy_ar_alloc(int world, int64_t slot_bytes, void **ptr, void *handle);
 SEVENTY_API int seventy_ar_open(const void *handle, void **ptr);
 SEVENTY_API int seventy_ar_context(int rank, int world, void *const *buffers, int64_t slot_bytes, void **ctx_out);
@@ -707,10 +698,7 @@ SEVENTY_API int seventy_ar_norm(void *ctx, void *out, void *residual, const void
  * into world contiguous shards; the home rank of each row reduces it and sends the sum to every rank, and every rank
  * adds its residual and norms (up to 8 rows every rank instead sums all ranks' rows itself, in the same order: one
  * NVLink write per call, bitwise the same output). out and residual are complete on every rank (gather_residual is
- * ignored). Without
- * weight (may be null), out is the plain sum. SEVENTY_AR=home selects the previous kernel, where the home rank also
- * norms and the residual is updated only there unless gather_residual is set (weight then required). Same context
- * and limits as seventy_ar_norm.
+ * ignored). Without weight (may be null), out is the plain sum. Same context and limits as seventy_ar_norm.
  */
 SEVENTY_API int seventy_ar_norm_2shot(void *ctx_ptr, void *out, void *residual, const void *x, const float *weight,
                                       int rows, int dim, float eps, int gather_residual, cudaStream_t stream);
@@ -865,10 +853,6 @@ SEVENTY_API int seventy_drafter_qk(void *q_out, void *k_ring, void *v_ring, cons
 SEVENTY_API int seventy_drafter_attention_groups(int heads, int kv_heads, int block);
 SEVENTY_API int seventy_drafter_attention_splits(int seqs, int kv_heads, int block, int window);
 SEVENTY_API int64_t seventy_drafter_attention_workspace(int seqs, int kv_heads, int splits);
-SEVENTY_API int seventy_drafter_attention(void *out, const void *q, const void *k_ring, const void *v_ring,
-                                          const int64_t *slots, const int64_t *starts, int seqs, int heads,
-                                          int kv_heads, int head_dim, int block, int window, int ring, float scale,
-                                          void *workspace, int64_t workspace_bytes, cudaStream_t stream);
 SEVENTY_API int seventy_drafter_attention_step(void *out, const void *q, const void *k_ring, const void *v_ring,
                                                const int64_t *slots, const int64_t *starts, int seqs, int heads,
                                                int kv_heads, int head_dim, int block, int window, int ring,
@@ -900,6 +884,117 @@ SEVENTY_API int seventy_lora_slices(const int *rs, int parts);
 SEVENTY_API int seventy_lora_add_lanes(void *y, int64_t y_ld, const void *u, int64_t u_ld, const void *const *b,
                                        const int *cols, const int *ns, const int *r0s, const int *rs, int parts,
                                        int rows, cudaStream_t stream);
+
+/*
+ * A part of the multi-adapter LoRA products (csrc/lora.cu), in device memory, 40 bytes: a FP16 [rank, k] (k: the
+ * launch's input width; for gather: the vocabulary; 8-byte aligned), b FP16 [n, ld] with ld = rank rounded up to a
+ * multiple of 4 (the extra ranks zero), rank 1 to 256, scale; the shrink writes u columns u_col .., the expand adds
+ * scale times the sums into y columns y_col .. y_col + n - 1 (y_col and n even).
+ * Tables of a launch: parts[index * parts_stride + p] for p < heads[index * heads_stride].x, heads int2 {parts, rank
+ * groups (the sum of ceil(rank / 8) over the parts, at most 256)}; the step table steps (int4 per entry, 16-byte
+ * aligned, at most 64: table index, first, end, unused) gives each mix its rows first .. end - 1 of the row lists src
+ * (rows of x) and dst (rows of u and y). blocks: the one-dimensional grid is the blocks that fit on the device at once,
+ * at most blocks when blocks > 0 (an upper bound of the step's items); each block takes every grid-th item.
+ */
+typedef struct SeventyLoraPart {
+  const void *a;
+  const void *b;
+  float scale;
+  int32_t rank;
+  int32_t u_col;
+  int32_t y_col;
+  int32_t n;
+  int32_t reserved;
+} SeventyLoraPart;
+
+/*
+ * u[dst[t], u_col + j] = sum_k x[src[t], k] a[j, k] in FP32 for the parts of each step entry (csrc/lora.cu): x FP16
+ * [.., x_ld] (x_ld and k multiples of 4), FP32 u [.., u_ld]. Sums over k in chunks of 1024 values, added in chunk
+ * order: bit-identical for each row whatever the other rows, the grid and the form. ws: NULL (one block per unit), or
+ * FP32 [ceil(k / 1024)][ws_rows][u_ld] for the split form (a block per unit and chunk; at most 64 rows per entry) with
+ * tickets: int32 [64][8][256], zero before the first launch (the last block of each unit adds the chunk sums and sets
+ * its ticket back to 0). The parts of an entry must not share u columns.
+ */
+SEVENTY_API int seventy_lora_shrink(const void *parts, int64_t parts_stride, const void *heads, int64_t heads_stride,
+                                    const void *steps, int n_steps, const int *src, const int *dst, const void *x,
+                                    int64_t x_ld, int k, void *u, int64_t u_ld, void *ws, int64_t ws_rows,
+                                    int *tickets, int blocks, cudaStream_t stream);
+
+/*
+ * y[dst[t], y_col + c] += w * sum_p scale_p sum_j u[dst[t], u_col_p + j] b_p[c, j] for the parts of each step entry
+ * (csrc/lora.cu): tensor cores with u split into two FP16 halves per row (FP32-level accuracy), FP32 sums, one rounding
+ * into FP16 y or one add into FP32 y (y_fp32 1); y row stride y_ld even; w is row_weight[dst row], or 1 when
+ * row_weight is NULL. cols: the width of y that parts reach (items: units x column tiles of 128); unit_rows: the rows
+ * of a unit, 8 (less shared memory: more blocks at once, for steps of few rows) or 32 (B read once per 32 rows). Every
+ * grid and both unit sizes give the same bits.
+ */
+SEVENTY_API int seventy_lora_expand(const void *parts, int64_t parts_stride, const void *heads, int64_t heads_stride,
+                                    const void *steps, int n_steps, const int *dst, const void *u, int64_t u_ld,
+                                    void *y, int64_t y_ld, int y_fp32, const float *row_weight, int cols,
+                                    int unit_rows, int blocks, cudaStream_t stream);
+
+/*
+ * u[dst[t], u_col + j] = a[j, tokens[src[t]]] for the parts of each step entry of an embedding adapter (a FP16 [rank,
+ * vocab]; csrc/lora.cu); a token outside 0 .. vocab - 1 gives 0.
+ */
+SEVENTY_API int seventy_lora_gather(const void *parts, int64_t parts_stride, const void *heads, int64_t heads_stride,
+                                    const void *steps, int n_steps, const int *tokens, const int *src, const int *dst,
+                                    int vocab, void *u, int64_t u_ld, int blocks, cudaStream_t stream);
+
+/*
+ * The terms of adapters on routed experts (csrc/lora.cu), on the step table of the step's token rows (rows: the token
+ * row of each position). Entry s, position i and pick j < top_k give the pair p = t top_k + j of token t, its expert
+ * ids[p] (pairs whose expert is outside [e0, e1) are skipped) and its output row prow[p] (p when prow is NULL; prow -1
+ * skips the pair). The parts of an expert site hold every local expert: expert e uses a + (e - e0) rank k and
+ * b + (e - e0) n ld. seventy_lora_moe_shrink: u[out row, u_col + j] = sum_k x[row, k] a_e[j, k] (FP32; row = t, or
+ * the output row when x_pairs), the chunks of 1024 in the order of seventy_lora_shrink. seventy_lora_moe_expand: for
+ * the parts of the pair's mix that hold column c, in table order, d = fma(scale, dot, d) from 0 with dot = fma(u_j,
+ * b_e[c, j], dot) over j < rank in order (FP32); FP16 y: y = round(y + d); FP32 y: y + pair_weight[p] d (1 when
+ * pair_weight is NULL). cols: the width of y.
+ */
+SEVENTY_API int seventy_lora_moe_shrink(const void *parts, int64_t parts_stride, const void *heads,
+                                        int64_t heads_stride, const void *steps, int n_steps, const int *rows,
+                                        const int *ids, int top_k, int e0, int e1, const int *prow, const void *x,
+                                        int64_t x_ld, int x_pairs, int k, void *u, int64_t u_ld, int blocks,
+                                        cudaStream_t stream);
+SEVENTY_API int seventy_lora_moe_expand(const void *parts, int64_t parts_stride, const void *heads,
+                                        int64_t heads_stride, const void *steps, int n_steps, const int *rows,
+                                        const int *ids, int top_k, int e0, int e1, const int *prow, const void *u,
+                                        int64_t u_ld, void *y, int64_t y_ld, int y_fp32, const float *pair_weight,
+                                        int cols, int blocks, cudaStream_t stream);
+
+/*
+ * The LoRA shrink in an NVFP4 GEMM's own launch (seventy_nvfp4_gemm_lora; csrc/lora.cuh, csrc/nvfp4_gemm.cu), for steps
+ * of up to 64 rows: the first shrink_blocks blocks (front blocks) run the split shrink of seventy_lora_shrink (the same
+ * tables: parts, heads, steps, src, dst; x FP16 [.., x_ld] the LoRA input of k values, u, ws [ceil(k / 1024)][ws_rows]
+ * [u_ld] with ws_rows at least m, tickets) and write the same u; the other blocks compute the product of
+ * seventy_nvfp4_gemm (share 0) or seventy_nvfp4_gemm_rows (share 1, 2 or 4) with the same bits. seventy_lora_expand
+ * after the launch adds the terms. Any shrink_blocks gives the same bits.
+ */
+typedef struct SeventyLoraGemm {
+  const void *parts;
+  int64_t parts_stride;
+  const void *heads;
+  int64_t heads_stride;
+  const void *steps;
+  const int *src;
+  const int *dst;
+  const void *x;
+  int64_t x_ld;
+  void *u;
+  int64_t u_ld;
+  void *ws;
+  int64_t ws_rows;
+  int *tickets;
+  int32_t n_steps;
+  int32_t k;
+  int32_t shrink_blocks;
+  int32_t reserved;
+} SeventyLoraGemm;
+
+SEVENTY_API int seventy_nvfp4_gemm_lora(void *out, const void *x, const void *wpk, const void *wsc, const float *alpha,
+                                        int m, int n, int n_padded, int k, int share, const SeventyLoraGemm *lora,
+                                        cudaStream_t stream);
 
 /*
  * Routed experts in GGUF block formats (csrc/gguf.cu; type: the GGML type id: Q4_0 2, Q4_1 3, Q5_0 6, Q5_1 7,
@@ -1320,7 +1415,7 @@ SEVENTY_API int seventy_dense_attention(void *out, const void *q, const void *k,
 
 /*
  * seventy_moe_mma_wide (csrc/moe_wide.cu): seventy_moe_mma_act for slots of up to 64 rows (prefill plans) with two
- * 32-column tiles per warp; bitwise equal to it. seventy_moe_mma_act takes it for rows 64 unless SEVENTY_MOE_WIDE=0.
+ * 32-column tiles per warp; bitwise equal to it. seventy_moe_mma_act takes it for rows 64.
  * out needs 8-byte alignment.
  */
 SEVENTY_API int seventy_moe_mma_wide(void *out, const void *x, int row_div, const void *wpk, const void *wsc,

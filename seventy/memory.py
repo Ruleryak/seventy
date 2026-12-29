@@ -22,7 +22,7 @@ from .config import ModelConfig
 from .families import KV_FORMATS
 from .folder_cache import kept_once, per_folder_state
 
-from .split import MLP_ALIGN, VOCAB_ALIGN, balanced, kv_groups, max_head_split
+from .split import MLP_ALIGN, VOCAB_ALIGN, balanced, max_head_split
 
 KV_DTYPES = KV_FORMATS
 UNEVEN_MAX_GPUS = 4
@@ -1219,6 +1219,63 @@ def _loop_visit_bytes(cfg: ModelConfig) -> int:
     return visits * (t.conv_dim * t.conv_kernel + 2 * t.gdn_v_heads + t.gdn_v_dim) * 4 if t.linear_layers else 0
 
 
+LORA_TABLE_BYTES = 22 * 2**20
+"""GPU bytes of the LoRA runtime beside its adapters on each GPU (its slot tables and workspaces,
+lora_runtime.LoraRuntime.nbytes): 21.2 MiB measured on Qwen3.8-27B NVFP4 (256 hooked projections) and 17.7 MiB on
+Qwen4-35B-A3B NVFP4 (492), on one GPU."""
+
+
+def lora_problems(model: str | Path, adapters: list[str]) -> list[str]:
+    """Why the start would refuse the LoRA adapters at the paths adapters (--lora-modules) for the model folder model,
+    from their headers as the start checks them (seventy.lora.plan): one line per adapter that cannot run."""
+    from . import families, lora
+
+    raw = families.folder_config(Path(model)) or {}
+    problem = lora.runtime_problem(families.for_raw(raw))
+    if problem:
+        return [problem]
+    out = []
+    for path in adapters:
+        try:
+            lora.plan(path, families.for_raw(raw), raw)
+        except (lora.AdapterRefused, OSError, ValueError, KeyError) as e:
+            out.append(f"the adapter {Path(path).name} cannot run with this model: {e}")
+    return out
+
+
+def lora_sizes(model: str | Path, adapters: list[str]) -> list[int]:
+    """GPU bytes of each LoRA adapter at the paths adapters (--lora-modules) on a GPU that holds all of it, as the
+    start places it (seventy.lora.gpu_bytes); 0 for an adapter that cannot run (lora_problems names it)."""
+    from . import families, lora
+
+    raw = families.folder_config(Path(model)) or {}
+    out = []
+    for path in adapters:
+        try:
+            out.append(lora.gpu_bytes(path, families.for_raw(raw), raw))
+        except (lora.AdapterRefused, OSError, ValueError, KeyError):
+            out.append(0)
+    return out
+
+
+def lora_adapter_bytes(model: str | Path, adapters: list[str], budget: int | None = None) -> int:
+    """GPU bytes that the LoRA adapters at the paths adapters (--lora-modules) take on each GPU (lora_sizes), counted
+    whole on every GPU, as loop_adapter_bytes counts (with tensor parallel a GPU holds a part of some of them), and
+    LORA_TABLE_BYTES; 0 without adapters. budget (--lora-memory in bytes): the GPU bytes that the start keeps for
+    the adapters, at most all of them (the others wait in host memory)."""
+    if not adapters:
+        return 0
+    total = sum(lora_sizes(model, adapters))
+    return LORA_TABLE_BYTES + (total if budget is None else min(budget, total))
+
+
+def lora_host_bytes(model: str | Path, adapters: list[str], budget: int | None, tp: int = 1) -> int:
+    """Pinned host bytes of the LoRA adapters at the paths adapters: with a budget (--lora-memory) every adapter keeps
+    a pinned copy on each GPU's process (lora_runtime.LoraRuntime: the start places them from there, and moves take
+    them again), counted whole for each of the tp GPUs as lora_adapter_bytes counts; 0 without a budget."""
+    return sum(lora_sizes(model, adapters)) * tp if adapters and budget is not None else 0
+
+
 def loop_adapter_bytes(cfg: ModelConfig) -> int:
     """GPU bytes that a model's loop adapter (config.LoopSpec) adds on each rank, as model/loop.py loads it from any of
     its forms (config.LOOP_ADAPTER_FILES): the adapter (_loopus_bytes for a LoopUS adapter, _peft_loop_bytes for a
@@ -1380,6 +1437,8 @@ class HostMemory(NamedTuple):
     """A GGUF model's embedding table (gguf_host_embedding_bytes)."""
     logits: int
     """Rank 0's buffer of the logits of every row (host_logits_bytes)."""
+    lora: int = 0
+    """The pinned copies of the LoRA adapters with --lora-memory (lora_host_bytes)."""
 
     @property
     def buffers(self) -> int:
@@ -1389,18 +1448,18 @@ class HostMemory(NamedTuple):
     @property
     def total(self) -> int:
         """All of it."""
-        return self.experts + self.embedding + self.logits
+        return self.experts + self.embedding + self.logits + self.lora
 
 
 def host_memory(path: str | Path | None, cfg: ModelConfig, experts: int, max_num_seqs: int = 8, drafts: int = 0,
-                embedding: int | None = None) -> HostMemory:
+                embedding: int | None = None, lora: int = 0) -> HostMemory:
     """The page-locked host memory of a start of the model in path with experts bytes of routed experts in host
     memory, max_num_seqs streams and drafts drafts per stream and step (draft_tokens): the one rule of the engine's
     host-memory check and of the panel's host-memory figures. embedding: the bytes of gguf_host_embedding_bytes when
-    the files are not there (the catalog fact host_embed)."""
+    the files are not there (the catalog fact host_embed). lora: lora_host_bytes."""
     if embedding is None:
         embedding = gguf_host_embedding_bytes(path) if path is not None else 0
-    return HostMemory(experts, embedding, host_logits_bytes(cfg, max_num_seqs, drafts))
+    return HostMemory(experts, embedding, host_logits_bytes(cfg, max_num_seqs, drafts), lora)
 
 
 def fp8_head_growth_of(meta: dict[str, tuple[str, tuple[int, ...], int]]) -> int:
@@ -3140,13 +3199,13 @@ def plan(cfg: ModelConfig, gpu_bytes: int, used: int, tp: int, slots: int, block
     """The KV blocks left on the tightest rank, as the engine computes them. gpu_bytes: the memory CUDA reports;
     used: what is in use after loading (weights, drafter, other); slots: state slots including prefix-cache
     entries (the scratch slot is added here); reserve: the activation reserve that the engine measures (None:
-    activation_estimate with the default settings); extra_layers: attention layers in the KV cache besides the
-    model's (1 for the MTP drafter); extra_slot_bytes: more bytes per state slot (the context of an MTP drafter in a
-    file of its own, families.Family.mtp_ring_bytes)."""
+    activation_estimate with the default settings); extra_layers: attention layers in the KV cache and the state
+    slots besides the model's (1 for the MTP drafter); extra_slot_bytes: more bytes per state slot (the context of
+    an MTP drafter in a file of its own, families.Family.mtp_ring_bytes)."""
     if reserve is None:
         reserve = activation_estimate(cfg, tp, dflash2=drafter is not None,
                                       drafter=drafter.method if drafter is not None else None)
-    per_slot = (state_bytes_per_slot(cfg, tp, kv_dtype=kv_dtype)
+    per_slot = (state_bytes_per_slot(cfg, tp, extra_layers, kv_dtype=kv_dtype)
                 + (drafter_bytes_per_slot(drafter, tp) if drafter else 0))
     per_slot += extra_slot_bytes
     state = (slots + 1) * per_slot

@@ -98,6 +98,8 @@ Tested on four Tesla V100-PCIE-16GB GPUs (no NVLink):
 | `--penalty-window` | `0` (the whole reply) | The penalties count only the last N tokens of the reply. |
 | `--thinking-budget` | `0` (off) | A chat reply's thinking ends at N tokens. |
 | `--loop-adapter`, `--loop-passes` | none | [Loop adapters](#loop-adapters). |
+| `--lora-modules` | none | [LoRA adapters](#lora-adapters). |
+| `--lora-memory` | room for every adapter | GPU memory for the adapters on each GPU, in GiB. [LoRA adapters](#lora-adapters). |
 | `--repeatable` | off | Repeatable mode: a seeded or greedy reply does not change with the batch, the step kind, CUDA graphs or the prefix cache. Slower. The engine refuses models that the mode does not cover. |
 
 - The KV cache holds the context of all running requests. The engine prints its size at start (`cache N KV tokens
@@ -156,7 +158,7 @@ Format fields: the engine enforces the format while it samples.
 
 Limits:
 
-- HTTP 400: beam search, `best_of`, `suffix`, LoRA, prompt embeddings, `chat_template`, schema keywords that the
+- HTTP 400: beam search, `best_of`, `suffix`, prompt embeddings, `chat_template`, schema keywords that the
   grammar cannot apply.
 - JSON strings take no `\/` escape (write `/`). Outside `structural_tag` formats, `\u` escapes are only for
   control characters (write the character).
@@ -201,6 +203,48 @@ smaller.
 - The adapters work with the NVFP4, BF16 and GGUF checkpoints of their model.
 - In the panel: download the adapter on **Models**, then set **Loop passes** in **Advanced**. The panel does not offer
   the Qwen4 adapters.
+
+## LoRA adapters
+
+The engine loads LoRA adapters at start. Each request picks its own adapters, and requests with other adapters or
+none run in the same steps.
+
+```bash
+~/seventy-env/bin/seventy engine --model QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4 --gpus 0 \
+  --lora-modules tenon=yanauto/Qwen3.8-27B-Tenon
+```
+
+- Each item of `--lora-modules` is `NAME=PATH`, `PATH`, or vLLM's JSON form `{"name": "tenon", "path": "PATH"}`.
+  PATH is a PEFT folder (`adapter_config.json` and `adapter_model.safetensors`), a GGUF LoRA file, or a model ID
+  (the engine downloads only the two PEFT files). Without `NAME=` the name is the folder, file or repository name.
+- vLLM's form: a request with `"model": "tenon"` applies the adapter. The reply's `model` names it. Another `model`
+  value runs the base model.
+- llama.cpp's form: `"lora": [{"id": 0, "scale": 0.5}, {"name": "tenon", "scale": 1.0}]` applies up to 8 adapters
+  with their scales. A missing `scale` is 0. `"lora": []` runs the base model.
+- `GET /v1/models` lists the adapters (`parent`: the served model, `root`: the path). `GET /lora-adapters` lists
+  their ids, names and paths.
+- `--lora-memory GIB` keeps GIB of GPU memory for the adapters on each GPU (default: room for every adapter). The
+  KV cache gets the rest. The adapters that do not fit wait in host memory and move to the GPU when a request uses
+  them. A request whose adapters do not fit together gets HTTP 400. In the panel: **Adapter memory** in
+  **Advanced** (**Set by hand**, then the size in MiB).
+- In the panel: on **Models**, **Check** the adapter's repository (`ORG/ADAPTER`) and click **Download** (only the
+  two PEFT files), then choose the adapter in **LoRA adapters** in **Advanced**. **Models** lists each adapter with
+  the models that it fits: PEFT folders and GGUF LoRA files in the Hugging Face cache and in added folders. A GGUF
+  LoRA file has the name of its file.
+
+Limits:
+
+- Qwen, Inkling 2 and Mistral 5 Nano models only. Tested with Qwen3.8-27B, Qwen4-35B-A3B NVFP4, Inkling 2 Mini NVFP4
+  and the Mistral 5 Nano checkpoint. Adapters on routed experts need NVFP4 experts on the GPU of a Qwen MoE model.
+- MiniCPM5 and Llama models (MiniCPM5-15B-A2.5B, MiniCPM5-2B, MiniCPM5-1B) do not take adapters: the start refuses
+  them.
+- HTTP 400: an unknown adapter id or name, an adapter in both `model` and `lora`, more than 8 adapters, and
+  `POST /lora-adapters` (seventy has no global scales). Adapters load only at start.
+- With `--lora-memory`, every adapter keeps a copy in host memory, and the size must hold the largest adapter. A
+  move between host and GPU memory delays the steps of that moment.
+- The start refuses, with the reason: DoRA and other PEFT types than LoRA, `modules_to_save`, pickle files
+  (`adapter_model.bin`), ranks above 256, terms on the router, the embedding or the output head, and an adapter for
+  another model.
 
 ## GGUF checkpoints
 

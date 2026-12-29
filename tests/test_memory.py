@@ -97,3 +97,29 @@ def test_checkpoint_slots_take_at_most_two_percent_of_the_kv_cache():
     assert memory.checkpoint_slots(edge + 2 * big, 8, 24, big, per_block, ctx, 16, 8192)[:2] == (ctx, 1)
     one = memory.checkpoint_slots(edge + 2 * big, 8, 24, big, per_block, ctx, 16, 8192)[2]
     assert memory.checkpoint_points(ctx - 1, ctx, 8192, False, one) == [1_040_384]
+
+
+def test_the_plan_counts_the_mtp_layers_state_slot_bytes_as_the_engine_does():
+    """With the MTP drafter, the engine sizes a state slot with the MTP layer (Engine.__init__: state_bytes_per_slot
+    with extra_layers=1); in a Qwen4-Exp model that attention layer has a ring of raw indexer keys in each slot. The
+    panel's plan (planner.kv_plan, memory.plan) and the Models page's host-tier floor count the same bytes: a start of
+    Qwen4-35B-A3B NVFP4 with the MTP drafter had 186,016 KV tokens while its measured plan showed 186,032 (17 slots
+    of 8,192 bytes more freed one block)."""
+    from seventy import families, memory
+    from seventy.config import parse_config
+    from seventy.panel import models, planner
+    from seventy.panel.supervisor import Settings
+    from test_families import qwen_exp
+
+    cfg = parse_config(qwen_exp())
+    per_slot = memory.state_bytes_per_slot(cfg, 1, extra_layers=1, kv_dtype="int8")
+    assert per_slot > memory.state_bytes_per_slot(cfg, 1, kv_dtype="int8")
+    p = memory.plan(cfg, 32 << 30, 8 << 30, 1, 9, 16, "int8", 1.0, 1 << 30, None, 4096, 1)
+    assert p.state == 10 * per_slot
+    s = Settings(model="unused", gpus=[0], draft_model="mtp", max_num_seqs=8, max_model_len=4096,
+                 kv_cache_dtype="int8")
+    assert planner.kv_plan(s, cfg, 1, 32 << 30, 8 << 30, 1 << 30, None, 0, True)[2] == per_slot
+    kv = families.of(cfg).kv_dtype_default(cfg)
+    block = memory.kv_bytes_per_block(cfg, 16, kv, 1, 1, memory.kv_split(cfg, 1, 16))
+    assert models.host_tier_floor(cfg, 1, True) == memory.host_tier_minimum(
+        memory.state_bytes_per_slot(cfg, 1, extra_layers=1, kv_dtype=kv), block, 1)

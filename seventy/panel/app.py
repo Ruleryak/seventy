@@ -425,11 +425,6 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         found = await asyncio.to_thread(scan_models)
         return [{**vars(m), "source": updates.source_repo(m.path)} for m in found]
 
-    @app.get("/api/recommended")
-    async def recommended():
-        found = await asyncio.to_thread(scan_models)
-        return models.recommended(found, downloads.gguf_dir)
-
     @app.get("/api/catalog")
     async def catalog(rows: bool = True):
         """The recommended builds (models.recommended) with their GPU columns from the shipped facts; rows false:
@@ -942,10 +937,6 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
     async def new_api_key():
         return {"api_key": "sk-" + secrets.token_urlsafe(24)}
 
-    @app.get("/api/live")
-    async def live():
-        return tele.latest() or {}
-
     @app.get("/api/totals")
     async def totals():
         return tele.totals()
@@ -980,6 +971,13 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
 
     @app.post("/api/downloads")
     async def download(body: dict):
+        if body.get("lora"):
+            endpoint, hf_token = hub_access(body)
+            try:
+                return downloads.start(str(body.get("repo", "")), body.get("revision") or None, endpoint, hf_token,
+                                       lora=True).to_dict()
+            except ValueError as e:
+                raise HTTPException(422, str(e))
         if body.get("adapter"):
             repo = str(body.get("repo", ""))
             if repo not in {r["repo"] for r in models.RECOMMENDED_ADAPTERS}:

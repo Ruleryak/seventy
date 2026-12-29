@@ -75,10 +75,6 @@ def convert(value: str, schema: dict | None) -> tuple[object, str]:
         return value, f"{value!r} is not JSON of type {'/'.join(sorted(kinds))}"
 
 
-def _convert(value: str, schema: dict | None):
-    return convert(value, schema)[0]
-
-
 def parse_tool_call(block: str, schemas: dict[str, dict]) -> ToolCall | None:
     m = _FUNCTION.search(block)
     if not m:

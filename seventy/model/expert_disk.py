@@ -18,7 +18,6 @@ Nothing is written to the disk.
 from __future__ import annotations
 
 import ctypes
-import os
 import weakref
 
 import numpy as np
@@ -42,8 +41,6 @@ AHEAD = memory.EXPERT_DISK_AHEAD
 cache, in the same parallel batch as this layer's reads (more reads in flight; the replies do not change). A layer
 then has at least top k host cache slots (slots), also with all of its offloaded experts on disk."""
 
-DIRECT = os.environ.get("SEVENTY_EXPERT_DISK_DIRECT", "1") != "0"
-"""Read the model files with O_DIRECT (no page cache); 0: buffered reads that drop their pages after each read."""
 
 
 def _iq_ranges(raw: str) -> tuple[int, list[int]]:
@@ -199,7 +196,7 @@ class ExpertDisk:
     banks. A failed read stops the engine before it uses the step (check() on rank 0; exit_on_failure on the ranks of
     tensor-parallel workers ends their process with the reason)."""
 
-    def __init__(self, share: float, device, threads: int = THREADS, direct: bool = DIRECT, pin: bool | None = None,
+    def __init__(self, share: float, device, threads: int = THREADS, direct: bool = True, pin: bool | None = None,
                  exit_on_failure: bool = False):
         from ..ops import kernels
 

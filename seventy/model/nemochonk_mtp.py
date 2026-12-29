@@ -28,9 +28,6 @@ from .mtp import MtpConfig, MtpDrafter
 from .nemochonk import DSAMixer, Projection, latent_moe_layer
 
 
-FUSED_NORMS = os.environ.get("SEVENTY_NANO_MTP_FUSED", "1") != "0"
-"""On the GPU the MTP layer takes the RMS norm kernel with FP16 residual sums (NanoMtpDrafter._run_fused);
-SEVENTY_NANO_MTP_FUSED=0: the FP32 PyTorch steps of run."""
 MOE_OVERLAP = os.environ.get("SEVENTY_NANO_MTP_OVERLAP", "1") != "0"
 """On the GPU the routed experts of the MTP layer (they read only the layer input x) run on a side stream beside the
 sparse attention (LatentMoE.begin and end, as the target's blocks do): the same launches and values in another order;
@@ -41,15 +38,14 @@ def draft_head(target, dtype, device: torch.device):
     """The drafts' copy of the target's LM head shard: NVFP4 (seventy.model.mtp._nvfp4_head, a quarter of the FP16
     head's bytes) when the head is an FP16 DenseWeight, 8-bit blocks (--dense-q8) or GGUF blocks on a GPU, the head
     itself when it is NVFP4 already (a GemmWeight: GGUF NVFP4 blocks), else None (the drafts use the target's head).
-    The drafts only propose tokens: the target's own head verifies them, so the output does not change.
-    SEVENTY_MTP_HEAD=fp16 keeps the FP16 head for the drafts."""
+    The drafts only propose tokens: the target's own head verifies them, so the output does not change."""
     from ..nvfp4 import GemmWeight
     from ..ops.kernels import DenseWeight
     from ..ops.latent_moe import Fp8BlockWeight
     from .mtp import _nvfp4_head
 
     packed = getattr(target, "lm_head_packed", None)
-    if device.type != "cuda" or dtype != torch.float16 or os.environ.get("SEVENTY_MTP_HEAD", "nvfp4") == "fp16":
+    if device.type != "cuda" or dtype != torch.float16:
         return None
     if isinstance(packed, GemmWeight):
         return packed
@@ -137,7 +133,7 @@ class NanoMtpDrafter(MtpDrafter):
         """One MTP pass over the rows of step (module docstring). Writes the MTP keys, values and indexer keys of the
         rows; returns the normed output of all rows."""
         dt, eps, n = self.dtype, self.eps, self.norms
-        if hidden.is_cuda and dt == torch.float16 and FUSED_NORMS:
+        if hidden.is_cuda and dt == torch.float16:
             return self._run_fused(tokens, hidden, step, cache)
         e = _rms(self.target.embed_tokens(tokens), n["e"], eps, dt)
         h = _rms(hidden, n["h"], eps, dt)

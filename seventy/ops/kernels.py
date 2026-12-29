@@ -7,6 +7,7 @@ import ctypes
 import math
 import os
 
+import numpy as np
 import torch
 
 from .. import fallbacks
@@ -114,6 +115,31 @@ def nvfp4_gemm_rows(x: torch.Tensor, w: GemmWeight, out: torch.Tensor | None = N
     check("nvfp4_gemm_rows", lib().seventy_nvfp4_gemm_rows(
         out.data_ptr(), x.data_ptr(), w.wpk.data_ptr(), w.wsc.data_ptr(), w.alpha.data_ptr(), m, w.n, w.n_padded, k,
         share, _stream(x)))
+    return out
+
+
+def nvfp4_lora_fits(w: GemmWeight, m: int) -> bool:
+    """Whether a product of m rows with the weight w can run the LoRA shrink in its own launch (nvfp4_gemm_lora): up
+    to 64 rows, and k of at least 512 outside the row-invariant mode (the kernels of nvfp4_gemm for those rows)."""
+    return 0 < m <= 64 and (ROW_INVARIANT or w.k // 64 >= 8)
+
+
+def nvfp4_gemm_lora(x: torch.Tensor, w: GemmWeight, lora: "LoraGemm", out: torch.Tensor | None = None
+                    ) -> torch.Tensor:
+    """x W^T with the shrink of lora (lora_gemm) in front blocks of the same launch (seventy_nvfp4_gemm_lora): FP16 x
+    [m, k] (nvfp4_lora_fits); the product has the kernels and bits of nvfp4_gemm (nvfp4_gemm_rows in the row-invariant
+    mode) for those rows, and u those of lora_shrink. lora_expand adds the terms after it."""
+    _expect(x, "x", torch.float16)
+    m, k = x.shape
+    if k != w.k:
+        raise ValueError(f"x has k = {k}, the weight has k = {w.k}")
+    if not nvfp4_lora_fits(w, m):
+        raise ValueError(f"nvfp4_gemm_lora: {m} rows and k = {k} take the GEMM and the LoRA kernels apart")
+    share = (NVFP4_ROWS_SHARE if m > 8 and w.n_padded // 32 >= 200 else 1) if ROW_INVARIANT else 0
+    out = torch.empty(m, w.n, dtype=torch.float16, device=x.device) if out is None else out
+    check("nvfp4_gemm_lora", lib().seventy_nvfp4_gemm_lora(
+        out.data_ptr(), x.data_ptr(), w.wpk.data_ptr(), w.wsc.data_ptr(), w.alpha.data_ptr(), m, w.n, w.n_padded, k,
+        share, ctypes.byref(lora), _stream(x)))
     return out
 
 
@@ -657,24 +683,13 @@ def apply_penalties(logits: torch.Tensor, counts: torch.Tensor, prompt: torch.Te
     check("apply_penalties", code)
 
 
-def apply_token_mask(logits: torch.Tensor, bits: torch.Tensor, mask_row: torch.Tensor) -> None:
-    """Grammar masks on FP32 logits [rows, width] of the whole vocabulary, in place: row r takes bits[mask_row[r]]
-    (int32 words; bit t % 32 of word t // 32 allows token t), its refused tokens get -inf; mask_row -1 leaves the row
-    (seventy.engine.constrain.apply_masks). bits and mask_row may be CPU tensors in pinned (mapped) host memory: the
-    kernel reads them there (constrain.MaskStage)."""
-    rows, width = logits.shape
-    if (logits.dtype != torch.float32 or logits.stride(1) != 1 or bits.dtype != torch.int32 or bits.stride(1) != 1
-            or mask_row.dtype != torch.int32 or not mask_row.is_contiguous() or mask_row.numel() != rows):
-        raise ValueError("apply_token_mask takes FP32 logits, int32 mask words and one int32 mask row per row")
-    code = lib().seventy_apply_token_mask(logits.data_ptr(), logits.stride(0), rows, width, bits.data_ptr(),
-                                          bits.stride(0), mask_row.data_ptr(), _stream(logits))
-    check("apply_token_mask", code)
-
-
 def apply_token_mask_host(logits: torch.Tensor, host: torch.Tensor, mask_rows: int, words: int) -> None:
-    """apply_token_mask with its inputs in one pinned host buffer, read where they are: host (int32, CPU, pinned) holds
-    mask_rows rows of `words` mask words and after them the mask row of each logits row (constrain.MaskStage). One
-    library call with the buffer's addresses: no tensor views of the buffer (each costs microseconds of host time)."""
+    """Grammar masks on FP32 logits [rows, width] of the whole vocabulary, in place (seventy_apply_token_mask): row r
+    takes the mask words of its mask row (int32; bit t % 32 of word t // 32 allows token t), its refused tokens get
+    -inf; mask row -1 leaves the row. The inputs stay in one pinned host buffer and the kernel reads them there: host
+    (int32, CPU, pinned) holds mask_rows rows of `words` mask words and after them the mask row of each logits row
+    (constrain.MaskStage). One library call with the buffer's addresses: no tensor views of the buffer (each costs
+    microseconds of host time)."""
     rows, width = logits.shape
     if (logits.dtype != torch.float32 or logits.stride(1) != 1 or not logits.is_cuda or host.dtype != torch.int32
             or host.is_cuda or host.numel() < mask_rows * words + rows or words < (width + 31) // 32):
@@ -929,7 +944,6 @@ def prefill_attention(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor,
     return out
 
 
-VERIFY_SPLITD = os.environ.get("SEVENTY_VERIFY_ATTN", "splitd") == "splitd"
 VERIFY_MIN_SPLIT_TILES = 4
 VERIFY_SPLITD_ROWS = 32
 _split_context = os.environ.get("SEVENTY_VERIFY_SPLITD_CONTEXT")
@@ -1025,15 +1039,13 @@ def flash_attention(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v
                     v_scale: torch.Tensor | None = None, context_lens: list[int] | None = None) -> torch.Tensor:
     """Gated causal attention output [T, hq * 256] for prefill steps. With INT8 caches and the host context lengths,
     it runs on the split-D kernel (prefill_attention), or on the verify kernel (grouped_attention) when no sequence
-    has more than PREFILL_GROUPED_MAX_TOKENS new tokens. SEVENTY_PREFILL_ATTN=grouped always takes the verify kernel,
-    SEVENTY_PREFILL_ATTN=tiles the per-head prefill kernel."""
+    has more than PREFILL_GROUPED_MAX_TOKENS new tokens."""
     t, hq, _ = q.shape
     hkv, block_size = k_cache.shape[2], k_cache.shape[1]
-    mode = os.environ.get("SEVENTY_PREFILL_ATTN")
     fast = (k_cache.dtype == torch.int8 and context_lens is not None and hq % hkv == 0
-            and block_size & (block_size - 1) == 0 and mode not in ("tiles", "wmma"))
+            and block_size & (block_size - 1) == 0)
     tiny = max(b - a for a, b in zip(query_start, query_start[1:])) <= PREFILL_GROUPED_MAX_TOKENS
-    if fast and mode != "grouped" and not (tiny and hq // hkv <= GROUPED_ROWS):
+    if fast and not (tiny and hq // hkv <= GROUPED_ROWS):
         out = prefill_attention(q, qkv, k_cache, v_cache, block_tables, query_start, query_start_t, context_lens_t,
                                 context_lens, scale, k_scale, v_scale)
         run_host_work()
@@ -1178,7 +1190,6 @@ class DenseWeightFP8:
         return q.view(torch.float8_e4m3fn).to(torch.float16) * (2.0 ** -8)
 
 
-FP8_WK = os.environ.get("SEVENTY_DRAFTER_FP8_WK", "1") != "0"
 _COUNTERS: dict = {}
 
 
@@ -1259,13 +1270,6 @@ def row_variant():
         ROW_INVARIANT = saved
 
 
-DENSE_WK_SPLIT = os.environ.get("SEVENTY_DENSE_WK_SPLIT", "1") == "1"
-"""FP16 weights of fewer than 100 column tiles (3200 columns) with at most 64 rows take seventy_dense_gemm_wk: 4 warps
-per 32-column tile and k split over about 80 / tiles blocks (at most k / 256), the last block of a tile adding the
-partials, no reduce kernel; the split follows the weight only, so each row's sums are the same for any number of
-rows. Other shapes take the other dense_gemm kernels. 0: the other kernels everywhere (SEVENTY_DENSE_WK_SPLIT)."""
-
-
 def fp8_wk_config(m: int, tiles: int, ksteps: int) -> tuple[int, int] | None:
     """(warps per block, k splits) for seventy_dense_gemm_fp8_wk, or None where the block-staged kernel
     (seventy_dense_gemm_fp8) is faster: from 32 rows up on wide weights, where the warp-split kernel reads the
@@ -1278,10 +1282,13 @@ def fp8_wk_config(m: int, tiles: int, ksteps: int) -> tuple[int, int] | None:
 
 
 def dense_wk_splits(m: int, w: "DenseWeight | DenseWeightFP8") -> int | None:
-    """The k splits of dense_gemm's warp-split path (seventy_dense_gemm_wk with 4 warps, DENSE_WK_SPLIT) for m rows
-    and the weight w, or None when dense_gemm takes another kernel."""
+    """The k splits of dense_gemm's warp-split path (seventy_dense_gemm_wk with 4 warps) for m rows and the weight w,
+    or None when dense_gemm takes another kernel. FP16 weights of fewer than 100 column tiles (3200 columns) with at
+    most 64 rows take it: 4 warps per 32-column tile and k split over about 80 / tiles blocks (at most k / 256), the
+    last block of a tile adding the partials, no reduce kernel; the split follows the weight only, so each row's sums
+    are the same for any number of rows."""
     tiles = w.n_padded // 32
-    if not (DENSE_WK_SPLIT and not isinstance(w, DenseWeightFP8) and 0 < m <= 64 and tiles < 100 and w.k // 64 >= 4
+    if not (not isinstance(w, DenseWeightFP8) and 0 < m <= 64 and tiles < 100 and w.k // 64 >= 4
             and getattr(w, "counters", None) is not None):
         return None
     return max(1, min(round(80 / tiles), (w.k // 64) // 4))
@@ -1377,7 +1384,7 @@ def dense_gemm(x: torch.Tensor, w: "DenseWeight | DenseWeightFP8", out_fp32: boo
     out = out if out is not None else torch.empty(m, w.n, dtype=torch.float32 if out_fp32 else torch.float16,
                                                   device=x.device)
     rs = row_scale.data_ptr() if row_scale is not None else None
-    wk = fp8_config or (fp8_wk_config(mc, tiles, k // 64) if isinstance(w, DenseWeightFP8) and FP8_WK else None)
+    wk = fp8_config or (fp8_wk_config(mc, tiles, k // 64) if isinstance(w, DenseWeightFP8) else None)
     if isinstance(w, DenseWeightFP8) and wk is not None:
         warps, splits = wk
         need = lib().seventy_dense_gemm_fp8_wk_workspace(m, w.n_padded, splits)
@@ -1752,6 +1759,220 @@ def lora_add(y: torch.Tensor, u: torch.Tensor, parts: LoraParts) -> None:
                                              ctypes.addressof(parts.rs), parts.count, y.shape[0], _stream(y)))
 
 
+LORA_CHUNK = 1024
+"""The values of k per chunk of seventy_lora_shrink (4 sub-chunks of 256): the sums of a row over k add per chunk,
+then in chunk order."""
+
+
+class LoraPart(ctypes.Structure):
+    """A part of the LoRA products (SeventyLoraPart, 40 bytes): a, the address of FP16 A [rank, k]; b, the address of
+    FP16 B [n, ld] with ld = rank rounded up to a multiple of 4 (lora_b_rows); scale; the shrink writes u columns
+    u_col .., the expand adds scale times the sums into y columns y_col .. y_col + n - 1 (y_col and n even)."""
+
+    _fields_ = [("a", ctypes.c_void_p), ("b", ctypes.c_void_p), ("scale", ctypes.c_float), ("rank", ctypes.c_int32),
+                ("u_col", ctypes.c_int32), ("y_col", ctypes.c_int32), ("n", ctypes.c_int32),
+                ("reserved", ctypes.c_int32)]
+
+
+LORA_PART_DTYPE = np.dtype([("a", "<u8"), ("b", "<u8"), ("scale", "<f4"), ("rank", "<i4"), ("u_col", "<i4"),
+                            ("y_col", "<i4"), ("n", "<i4"), ("reserved", "<i4")])
+"""LoraPart as a numpy record (host tables built without ctypes objects)."""
+
+LORA_STEPS = 64
+"""Most entries of a step table (mixes of one launch)."""
+
+LORA_TILE_ROWS = 64
+"""Most rows of one step entry in the split form of lora_shrink (8 tiles of 8 rows)."""
+
+LORA_GROUPS = 256
+"""Most rank groups (the sum of ceil(rank / 8) over the parts) of one mix on one projection."""
+
+
+def lora_b_rows(b: torch.Tensor) -> torch.Tensor:
+    """B [n, rank] as the FP16 [n, ld] rows that seventy_lora_expand reads: ld = rank rounded up to a multiple of 4, the
+    extra ranks zero, on b's device."""
+    n, rank = b.shape
+    out = torch.zeros(n, (rank + 3) // 4 * 4, dtype=torch.float16, device=b.device)
+    out[:, :rank] = b
+    return out
+
+
+def lora_tickets(device) -> torch.Tensor:
+    """The zero ticket counters of the split form of lora_shrink (int32 [64][8][256]; the kernel sets them back to
+    0)."""
+    return torch.zeros(LORA_STEPS, LORA_TILE_ROWS // 8, LORA_GROUPS, dtype=torch.int32, device=device)
+
+
+def _int32(t: torch.Tensor, name: str) -> None:
+    if not t.is_cuda or t.dtype != torch.int32 or not t.is_contiguous():
+        raise ValueError(f"lora: {name} must be a contiguous int32 CUDA tensor")
+
+
+def _tables(parts: torch.Tensor, heads: torch.Tensor, steps: torch.Tensor, n_steps: int) -> None:
+    if not parts.is_cuda or parts.dtype != torch.uint8:
+        raise ValueError("lora: parts must be a uint8 CUDA tensor of LoraPart entries")
+    _int32(heads, "heads")
+    _int32(steps, "steps")
+    if not 0 <= n_steps <= LORA_STEPS or steps.numel() < 4 * n_steps:
+        raise ValueError(f"lora: n_steps must be 0 to {LORA_STEPS} entries of steps (int32 x 4 each)")
+    if steps.data_ptr() % 16 or parts.data_ptr() % 8:
+        raise ValueError("lora: steps must be 16-byte aligned (int4 entries) and parts 8-byte aligned")
+
+
+def _u(u: torch.Tensor, name: str) -> None:
+    if not u.is_cuda or u.dtype != torch.float32 or u.dim() != 2 or u.stride(1) != 1:
+        raise ValueError(f"{name}: u must be an FP32 CUDA matrix with contiguous rows")
+
+
+def lora_shrink(parts: torch.Tensor, part0: int, parts_stride: int, heads: torch.Tensor, head0: int,
+                heads_stride: int, steps: torch.Tensor, n_steps: int, src: torch.Tensor, dst: torch.Tensor,
+                x: torch.Tensor, u: torch.Tensor, blocks: int = 0, ws: torch.Tensor | None = None,
+                tickets: torch.Tensor | None = None) -> None:
+    """u[dst[t], u_col + j] = sum_k x[src[t], k] A[j, k] in FP32 for the parts of each step entry (seventy_lora_shrink):
+    the parts of table index i are entries part0 + i * parts_stride + p of parts (p < heads[head0 + i *
+    heads_stride].x), steps int32 [.., 4] (index, first, end, 0) per entry, x FP16 rows. ws: None (a block per unit),
+    or FP32 [chunks, rows, u.stride(0)] (chunks = ceil(k / LORA_CHUNK)) with tickets (lora_tickets) for the split form
+    (a block per unit and chunk; at most LORA_TILE_ROWS rows per entry); both forms give the same bits. blocks: at
+    most this many blocks (0: the blocks that fit on the GPU at once); every grid gives the same bits."""
+    _tables(parts, heads, steps, n_steps)
+    for t, name in ((src, "src"), (dst, "dst")):
+        _int32(t, name)
+    _u(u, "lora_shrink")
+    if x.dtype != torch.float16 or not x.is_cuda or x.dim() != 2 or x.stride(1) != 1 or x.shape[1] % 4 or \
+            x.stride(0) % 4:
+        raise ValueError("lora_shrink: x must be FP16 CUDA rows with a width and row stride divisible by 4")
+    ws_ptr, ws_rows = None, 0
+    if ws is not None:
+        chunks = -(-x.shape[1] // LORA_CHUNK)
+        if ws.dtype != torch.float32 or ws.dim() != 3 or ws.shape[0] < chunks or ws.shape[2] != u.stride(0) or \
+                not ws.is_contiguous():
+            raise ValueError("lora_shrink: ws must be a contiguous FP32 [chunks, rows, u row stride] tensor")
+        if tickets is None or tickets.dtype != torch.int32 or tickets.numel() < LORA_STEPS * LORA_TILE_ROWS // 8 * \
+                LORA_GROUPS:
+            raise ValueError("lora_shrink: the split form needs int32 tickets (lora_tickets)")
+        ws_ptr, ws_rows = ws.data_ptr(), ws.shape[1]
+    check("lora_shrink", lib().seventy_lora_shrink(
+        parts.data_ptr() + 40 * part0, parts_stride, heads.data_ptr() + 8 * head0, heads_stride, steps.data_ptr(),
+        n_steps, src.data_ptr(), dst.data_ptr(), x.data_ptr(), x.stride(0), x.shape[1], u.data_ptr(), u.stride(0),
+        ws_ptr, ws_rows, None if tickets is None else tickets.data_ptr(), blocks, _stream(u)))
+
+
+class LoraGemm(ctypes.Structure):
+    """The shrink of a GEMM launch (SeventyLoraGemm, seventy.h): the tables and the split shrink of lora_shrink and
+    the launch's front blocks."""
+
+    _fields_ = [("parts", ctypes.c_void_p), ("parts_stride", ctypes.c_int64), ("heads", ctypes.c_void_p),
+                ("heads_stride", ctypes.c_int64), ("steps", ctypes.c_void_p), ("src", ctypes.c_void_p),
+                ("dst", ctypes.c_void_p), ("x", ctypes.c_void_p), ("x_ld", ctypes.c_int64), ("u", ctypes.c_void_p),
+                ("u_ld", ctypes.c_int64), ("ws", ctypes.c_void_p), ("ws_rows", ctypes.c_int64),
+                ("tickets", ctypes.c_void_p), ("n_steps", ctypes.c_int32), ("k", ctypes.c_int32),
+                ("shrink_blocks", ctypes.c_int32), ("reserved", ctypes.c_int32)]
+
+
+def lora_gemm(parts: torch.Tensor, part0: int, parts_stride: int, heads: torch.Tensor, head0: int, heads_stride: int,
+              steps: torch.Tensor, n_steps: int, rows: torch.Tensor, x: torch.Tensor, u: torch.Tensor,
+              ws: torch.Tensor, tickets: torch.Tensor, shrink_blocks: int) -> LoraGemm:
+    """The LoraGemm of one projection (tables as lora_shrink with src = dst = rows, the split form): x FP16 [m, k] the
+    LoRA input, shrink_blocks (front blocks) 1 to 4096 (every count gives the same bits)."""
+    _tables(parts, heads, steps, n_steps)
+    _int32(rows, "rows")
+    _u(u, "lora_gemm")
+    if x.dtype != torch.float16 or not x.is_cuda or x.dim() != 2 or x.stride(1) != 1 or x.shape[1] % 4 or \
+            x.stride(0) % 4:
+        raise ValueError("lora_gemm: x must be FP16 CUDA rows with a width and row stride divisible by 4")
+    chunks = -(-x.shape[1] // LORA_CHUNK)
+    if ws.dtype != torch.float32 or ws.dim() != 3 or ws.shape[0] < chunks or ws.shape[1] < x.shape[0] or \
+            ws.shape[2] != u.stride(0) or not ws.is_contiguous():
+        raise ValueError("lora_gemm: ws must be a contiguous FP32 [chunks, rows, u row stride] tensor")
+    if tickets.dtype != torch.int32 or tickets.numel() < LORA_STEPS * LORA_TILE_ROWS // 8 * LORA_GROUPS:
+        raise ValueError("lora_gemm: tickets must be lora_tickets")
+    if not 1 <= shrink_blocks <= 4096:
+        raise ValueError("lora_gemm: shrink_blocks must be 1 to 4096")
+    return LoraGemm(parts.data_ptr() + 40 * part0, parts_stride, heads.data_ptr() + 8 * head0, heads_stride,
+                    steps.data_ptr(), rows.data_ptr(), rows.data_ptr(), x.data_ptr(), x.stride(0), u.data_ptr(),
+                    u.stride(0), ws.data_ptr(), ws.shape[1], tickets.data_ptr(), n_steps, x.shape[1], shrink_blocks, 0)
+
+
+def lora_expand(parts: torch.Tensor, part0: int, parts_stride: int, heads: torch.Tensor, head0: int,
+                heads_stride: int, steps: torch.Tensor, n_steps: int, dst: torch.Tensor, u: torch.Tensor,
+                y: torch.Tensor, blocks: int = 0, row_weight: torch.Tensor | None = None, unit_rows: int = 32
+                ) -> None:
+    """y[dst[t], y_col + c] += w * sum_p scale_p (u[dst[t], u_col_p ..] B_p^T) for the parts of each step entry
+    (seventy_lora_expand; tables as lora_shrink), y FP16 or FP32 rows, w = row_weight[dst[t]] (FP32) or 1; blocks: at
+    most this many blocks (0: the blocks that fit on the GPU at once); unit_rows: rows per unit, 8 (more blocks at once,
+    for steps of few rows) or 32 (B read once per 32 rows). Every grid and both unit sizes give the same bits."""
+    _tables(parts, heads, steps, n_steps)
+    _int32(dst, "dst")
+    _u(u, "lora_expand")
+    if y.dtype not in (torch.float16, torch.float32) or not y.is_cuda or y.dim() != 2 or y.stride(1) != 1 or \
+            y.stride(0) % 2:
+        raise ValueError("lora_expand: y must be FP16 or FP32 CUDA rows with an even row stride")
+    if row_weight is not None and (row_weight.dtype != torch.float32 or not row_weight.is_cuda):
+        raise ValueError("lora_expand: row_weight must be an FP32 CUDA vector")
+    check("lora_expand", lib().seventy_lora_expand(
+        parts.data_ptr() + 40 * part0, parts_stride, heads.data_ptr() + 8 * head0, heads_stride, steps.data_ptr(),
+        n_steps, dst.data_ptr(), u.data_ptr(), u.stride(0), y.data_ptr(), y.stride(0), int(y.dtype == torch.float32),
+        None if row_weight is None else row_weight.data_ptr(), y.shape[1], unit_rows, blocks, _stream(u)))
+
+
+def lora_gather(parts: torch.Tensor, part0: int, parts_stride: int, heads: torch.Tensor, head0: int,
+                heads_stride: int, steps: torch.Tensor, n_steps: int, tokens: torch.Tensor, src: torch.Tensor,
+                dst: torch.Tensor, vocab: int, u: torch.Tensor, blocks: int = 0) -> None:
+    """u[dst[t], u_col + j] = A[j, tokens[src[t]]] for the parts of each step entry of an embedding adapter (A FP16
+    [rank, vocab]; seventy_lora_gather; tables as lora_shrink); then lora_expand adds B."""
+    _tables(parts, heads, steps, n_steps)
+    for t, name in ((tokens, "tokens"), (src, "src"), (dst, "dst")):
+        _int32(t, name)
+    _u(u, "lora_gather")
+    check("lora_gather", lib().seventy_lora_gather(
+        parts.data_ptr() + 40 * part0, parts_stride, heads.data_ptr() + 8 * head0, heads_stride, steps.data_ptr(),
+        n_steps, tokens.data_ptr(), src.data_ptr(), dst.data_ptr(), vocab, u.data_ptr(), u.stride(0), blocks,
+        _stream(u)))
+
+
+def lora_moe_shrink(parts: torch.Tensor, part0: int, parts_stride: int, heads: torch.Tensor, head0: int,
+                    heads_stride: int, steps: torch.Tensor, n_steps: int, rows: torch.Tensor, ids: torch.Tensor,
+                    top_k: int, e0: int, e1: int, prow: torch.Tensor | None, x: torch.Tensor, x_pairs: bool,
+                    u: torch.Tensor, blocks: int = 0) -> None:
+    """u[out row, u_col + j] = x[row] A_e[j]^T for the pairs of each step entry's token rows on an expert site
+    (seventy_lora_moe_shrink; tables as lora_shrink, rows the token row list of the step table): pair p = t top_k + j
+    of token t, expert ids[p] (int32, global; experts outside [e0, e1) skipped), out row prow[p] (int32, -1: none) or
+    p; x rows are tokens, or the out rows when x_pairs (FP16, width and row stride divisible by 4). blocks: at most
+    this many blocks (0: the blocks that fit at once)."""
+    _tables(parts, heads, steps, n_steps)
+    for t, name in ((rows, "rows"), (ids, "ids")) + (((prow, "prow"),) if prow is not None else ()):
+        _int32(t, name)
+    _u(u, "lora_moe_shrink")
+    if x.dtype != torch.float16 or not x.is_cuda or x.dim() != 2 or x.stride(1) != 1 or x.shape[1] % 4 or \
+            x.stride(0) % 4:
+        raise ValueError("lora_moe_shrink: x must be FP16 CUDA rows with a width and row stride divisible by 4")
+    check("lora_moe_shrink", lib().seventy_lora_moe_shrink(
+        parts.data_ptr() + 40 * part0, parts_stride, heads.data_ptr() + 8 * head0, heads_stride, steps.data_ptr(),
+        n_steps, rows.data_ptr(), ids.data_ptr(), top_k, e0, e1, None if prow is None else prow.data_ptr(),
+        x.data_ptr(), x.stride(0), int(x_pairs), x.shape[1], u.data_ptr(), u.stride(0), blocks, _stream(u)))
+
+
+def lora_moe_expand(parts: torch.Tensor, part0: int, parts_stride: int, heads: torch.Tensor, head0: int,
+                    heads_stride: int, steps: torch.Tensor, n_steps: int, rows: torch.Tensor, ids: torch.Tensor,
+                    top_k: int, e0: int, e1: int, prow: torch.Tensor | None, u: torch.Tensor, y: torch.Tensor,
+                    pair_weight: torch.Tensor | None = None, blocks: int = 0) -> None:
+    """The routed-expert terms of lora_moe_shrink's pairs into y (seventy_lora_moe_expand): FP16 y [out rows, n]:
+    y = round(y + d); FP32 y: y + pair_weight[p] d (FP32 [pairs], or 1). blocks as lora_moe_shrink."""
+    _tables(parts, heads, steps, n_steps)
+    for t, name in ((rows, "rows"), (ids, "ids")) + (((prow, "prow"),) if prow is not None else ()):
+        _int32(t, name)
+    _u(u, "lora_moe_expand")
+    if y.dtype not in (torch.float16, torch.float32) or not y.is_cuda or y.dim() != 2 or y.stride(1) != 1:
+        raise ValueError("lora_moe_expand: y must be FP16 or FP32 CUDA rows")
+    if pair_weight is not None and (pair_weight.dtype != torch.float32 or not pair_weight.is_cuda):
+        raise ValueError("lora_moe_expand: pair_weight must be an FP32 CUDA vector")
+    check("lora_moe_expand", lib().seventy_lora_moe_expand(
+        parts.data_ptr() + 40 * part0, parts_stride, heads.data_ptr() + 8 * head0, heads_stride, steps.data_ptr(),
+        n_steps, rows.data_ptr(), ids.data_ptr(), top_k, e0, e1, None if prow is None else prow.data_ptr(),
+        u.data_ptr(), u.stride(0), y.data_ptr(), y.stride(0), int(y.dtype == torch.float32),
+        None if pair_weight is None else pair_weight.data_ptr(), y.shape[1], blocks, _stream(u)))
+
+
 def silu_mul(gate_up: torch.Tensor) -> torch.Tensor:
     """silu(gate) * up of FP16 [rows, 2 * inter] = [gate | up] -> FP16 [rows, inter]."""
     _expect(gate_up, "gate_up", torch.float16)
@@ -1762,12 +1983,6 @@ def silu_mul(gate_up: torch.Tensor) -> torch.Tensor:
 
 
 MOE_ROWS_PER_SLOT = int(os.environ.get("SEVENTY_MOE_ROWS", "2"))
-
-
-def moe_max_slots(pairs: int, experts: int) -> int:
-    """Slots of a plan of `pairs` pairs over `experts` local experts: whole slots of MOE_ROWS_PER_SLOT pairs, plus
-    one partial slot per expert."""
-    return max(1, -(-pairs // MOE_ROWS_PER_SLOT) + min(experts, pairs))
 
 
 def moe_route(logits: torch.Tensor, k: int, renorm: bool,
@@ -2197,23 +2412,6 @@ GGUF_EXPERT_TILED = {**GGUF_TILED, **GGUF_IQ_TILED}
 """GGUF types of routed experts that load as tiles (gguf_tile_k), and the tiled type names."""
 
 
-GGUF_IQ_SWIGLU_GRID = {"IQ2_XXS": 512, "IQ2_XS": 1024, "IQ2_S": 2048, "IQ3_XXS": 256, "IQ3_S": 512, "IQ1_S": 2048}
-"""The i-quant types whose fused gate, up and SwiGLU over 8-row tiles can run on gguf_iq_kernel (csrc/gguf_gemv.cu,
-iq_dual_type), with the 32-bit codebook entries that a block stages (the traits' kGrid)."""
-
-
-def gguf_iq_swiglu_fused(kind: str, k: int) -> bool:
-    """Whether gguf_gemv_swiglu over the 8-row tiles of kind with rows of k values runs on gguf_iq_kernel (the rule of
-    iq_decode in csrc/gguf_gemv.cu): a type of GGUF_IQ_SWIGLU_GRID, more than 4 steps of 256 values, an even step
-    count, and the staged activation rows (8 rows of iq_pitch(steps) 16-byte units), the codebook and the partial sums
-    within 48 KiB. Otherwise the general kernel reads the tiles."""
-    steps = k // 256
-    if kind not in GGUF_IQ_SWIGLU_GRID or k % 256 or steps <= 4 or steps % 2:
-        return False
-    pitch = 36 * steps + (2 - 4 * steps) % 8
-    return 8 * pitch * 16 + 4 * GGUF_IQ_SWIGLU_GRID[kind] + 4 * 8 * 16 * 4 <= 48 * 1024
-
-
 def _iq_perm(kind: str, nb: int, device) -> torch.Tensor:
     """The byte order of an 8-row tile of kind with nb blocks per row (GGUF_IQ_PLANES): tile byte t is byte perm[t] of
     the 8 rows (row-major [8, nb * block bytes])."""
@@ -2335,29 +2533,6 @@ def gguf_untile_k_gpu(rows: torch.Tensor, kind: str, k: int) -> tuple[torch.Tens
     check("gguf_untile_k", lib().seventy_gguf_untile_k(out.data_ptr(), rows.data_ptr(), rows.shape[0], k,
                                                         GGUF_TYPE_IDS[kind], _stream(rows)))
     return out, next(b for b, t in GGUF_TILED.items() if t == kind)
-
-
-def gguf_select(rows: torch.Tensor, kind: str, k: int, index: torch.Tensor) -> torch.Tensor:
-    """The weight rows index (in that order) of GGUF rows of kind, in the same layout. Q8_0T tiles are taken apart
-    and tiled again GGUF_SELECT_ROWS rows at a time; K-quant tiles (GGUF_TILED) and i-quant tiles (GGUF_IQ_TILED)
-    are taken apart whole (index: a multiple of 32 or 8 rows)."""
-    if kind in GGUF_TILED.values() or kind in GGUF_IQ_TILED.values():
-        plain, base = gguf_untile_k_gpu(rows, kind, k)
-        out = plain.index_select(0, index)
-        del plain
-        for r in range(0, out.shape[0], GGUF_SELECT_ROWS):
-            out[r : r + GGUF_SELECT_ROWS] = gguf_tile_k(out[r : r + GGUF_SELECT_ROWS], base)
-        return out
-    if kind != "Q8_0T":
-        return rows.index_select(0, index).contiguous()
-    out = torch.empty(index.numel(), rows.shape[1], dtype=rows.dtype, device=rows.device)
-    for r in range(0, index.numel(), GGUF_SELECT_ROWS):
-        out[r : r + GGUF_SELECT_ROWS] = gguf_tile(gguf_untile(rows, k, index[r : r + GGUF_SELECT_ROWS]), k)
-    return out
-
-
-GGUF_SELECT_ROWS = 16384
-"""gguf_select of Q8_0T rows: rows per part (a multiple of 32)."""
 
 
 def gguf_unplanar(rows: torch.Tensor, kind: str, k: int) -> torch.Tensor:
@@ -2530,10 +2705,10 @@ def gguf_exact(kind: str, k: int, what: str, instead: str) -> bool:
     return False
 
 
-GGUF_SPLIT_ROWS = {"Q2_K": 16, "Q3_K": 16} if os.environ.get("SEVENTY_GGUF_SPLIT_ROWS", "1") != "0" else {}
+GGUF_SPLIT_ROWS = {"Q2_K": 16, "Q3_K": 16}
 """Dense products of these types with more activation rows than the value run in launches of that many rows: the
 kernel variants for 17 to 32 rows of these types spill registers (Q2_K at 32 rows: 196 us in one launch, 127 us in
-two). Each row keeps its bits. SEVENTY_GGUF_SPLIT_ROWS=0: one launch."""
+two). Each row keeps its bits."""
 
 
 GGUF_PAIR_STEPS = (2, 4, 8, 16, 32, 64, 128, 256, 512)
@@ -3248,6 +3423,13 @@ class PleStager:
                                                    paths, row_bytes)
         if not self.handle:
             raise RuntimeError(f"the n-gram table cannot be read from its files ({mode})")
+        _PLE_STAGERS.append(self)
+
+    def close(self) -> None:
+        """Free the stager and close its files (seventy_ple_stager_free), once; no staged read may be pending."""
+        if self.handle:
+            lib().seventy_ple_stager_free(self.handle)
+            self.handle = None
 
     def stage(self, ids: torch.Tensor, ids_host: torch.Tensor, h0: int, h1: int, staging: torch.Tensor,
               copy_ids: bool) -> None:
@@ -3268,6 +3450,16 @@ class PleStager:
         """End the process with code 70 and the reason on stderr at a failure, before a kernel reads the zeros
         (tensor-parallel workers: rank 0 then stops for the lost worker)."""
         lib().seventy_ple_stager_exit_on_failure(self.handle, 1)
+
+
+_PLE_STAGERS: list[PleStager] = []
+"""The PLE stagers of this process that are not closed yet (close_ple_stagers)."""
+
+
+def close_ple_stagers() -> None:
+    """Close every PLE stager of this process (engine shutdown, after its streams are synchronized)."""
+    while _PLE_STAGERS:
+        _PLE_STAGERS.pop().close()
 
 
 def ple_gate(key: torch.Tensor, value: torch.Tensor, h: torch.Tensor, norm_key: torch.Tensor,

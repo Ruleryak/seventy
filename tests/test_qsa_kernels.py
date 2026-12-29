@@ -333,8 +333,8 @@ def _block_selection(rows, width, total, gen):
 @pytest.mark.parametrize("fmt", FORMATS)
 @pytest.mark.parametrize("rows", [1, 3, 90])
 def test_split_kv_halves_merge_to_the_whole(fmt, rows):
-    """Two ranks that share a KV head, each with the keys and values of one parity of the slots (seventy_attn_prep
-    split rows), attend over their entries for all 12 query heads; their parts merge (seventy_attention_partial,
+    """Two ranks that share a KV head, each with the keys and values of one parity of the slots (seventy_attn_prep_split
+    rows), attend over their entries for all 12 query heads; their parts merge (seventy_attention_partial,
     seventy_attention_merge) to the attention over the whole cache for each rank's 6 own heads. Also: the split
     prep writes each slot of its parity at row slot // 2 with the whole prep's values."""
     from seventy.ops import kernels
