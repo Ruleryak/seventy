@@ -804,3 +804,47 @@ def test_planner_reads_safetensors_values_as_the_reader_does(tmp_path):
     fetch = lora._np_fetch(f, lora.Plan("peft", []), None)
     for key, t in (("f32", x), ("f16", x.half()), ("bf16", x.bfloat16())):
         assert np.array_equal(fetch(key), t.float().numpy()), key
+
+
+def test_side_workspaces_serve_products_on_a_side_stream():
+    """Products that run on a side stream beside other hooked products (LoraSite side, the latent MoE of Mistral 5
+    Nano) get their own u, split workspace and tickets in LoraRuntime.side(), sized for the widest side input; graph
+    steps and eager steps of up to 64 rows carry them, larger eager steps do not (their products with terms run on
+    one stream). A runtime without side sites keeps none."""
+    from seventy import lora_runtime
+    from seventy.model.layers import LoraSite, Source
+    from seventy.ops import kernels
+
+    rows = {"layers.0.attention.wq": 8, "layers.0.mlp.down": 4, "layers.0.mlp.w2": 16}
+    ckpt = SimpleNamespace(out_rows=rows.__getitem__)
+    main = LoraSite(ckpt, [Source("layers.0.attention.wq")])
+    down = LoraSite(ckpt, [Source("layers.0.mlp.down")], side=True)
+    w2 = LoraSite(ckpt, [Source("layers.0.mlp.w2")], cols=(0, 2560), side=True)
+    node = type("Node", (), {"__module__": "seventy.model.test"})
+    holder = node()
+    holder.layers = [{"mixer": main, "down": down, "w2": w2}]
+    rt = lora_runtime.LoraRuntime(holder, "", 1024, "cpu")
+    assert rt.side_chunks == -(-2560 // kernels.LORA_CHUNK) == 3
+    assert rt.side_ws.shape[0] == 3 and rt.side_u.shape == rt.u.shape
+    plain = lora_runtime.LoraRuntime(type("Node", (), {"__module__": "seventy.model.test"})(), "", 1024, "cpu")
+    assert plain.side_u is None and plain.side_ws is None
+    extra = sum(t.numel() * t.element_size() for t in (rt.side_u, rt.side_ws, rt.side_tickets))
+    assert rt.nbytes() == extra + sum(t.numel() * t.element_size() for t in (rt.parts, rt.heads, rt.u, rt.ws,
+                                                                               rt.tickets))
+    entries = torch.zeros(4, 4, dtype=torch.int32)
+    st = rt.graph_step(entries, torch.zeros(8, dtype=torch.int32), 4, 8)
+    assert st.side_u is rt.side_u and plain.graph_step(entries, torch.zeros(8, dtype=torch.int32), 4, 8).side_u is None
+    rt.step = st
+    assert rt.side_ready() and rt._work(st)[0] is rt.u
+    with rt.side():
+        u, ws, tickets = rt._work(st)
+        assert u is rt.side_u and ws is rt.side_ws and tickets is rt.side_tickets
+    assert not rt.on_side and rt._work(st)[1] is rt.ws
+    rt.slot_cols[0] = 16
+    big = rt.eager_step([0] * (kernels.LORA_TILE_ROWS + 1))
+    assert not big.split and big.side_u is None
+    rt.step = big
+    assert not rt.side_ready()
+    with rt.side(), pytest.raises(RuntimeError, match="side workspaces"):
+        rt._work(big)
+    assert rt.eager_step([0, -1, 0]).side_u is rt.side_u

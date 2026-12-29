@@ -32,6 +32,7 @@ vllm/models/mistral/mistral_large5/nvidia/moe.py, mlp.py and mxfp4_routed_expert
 
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 from dataclasses import dataclass
@@ -370,7 +371,7 @@ class LatentMoE(moe.MoE):
         self.route_counter = torch.zeros(1, dtype=torch.int32, device=device)
         down = ckpt.tensor(f"{p}.routed_expert_down_proj.weight")
         up = ckpt.tensor(f"{p}.routed_expert_up_proj.weight")[:, self.c0 : self.c1]
-        self.lora_down = LoraSite(ckpt, [Source(f"{p}.routed_expert_down_proj", ((0, down.shape[0]),))])
+        self.lora_down = LoraSite(ckpt, [Source(f"{p}.routed_expert_down_proj", ((0, down.shape[0]),))], side=True)
         self.lora_up = LoraSite(ckpt, [Source(f"{p}.routed_expert_up_proj", ((0, up.shape[0]),))],
                                 cols=(self.c0, self.c1)) if self.c1 > self.c0 else LoraSite()
         self.norm = to_device(ckpt.tensor(f"{p}.routed_expert_norm.weight").float(), device)
@@ -382,9 +383,10 @@ class LatentMoE(moe.MoE):
             self.down_proj_w, self.up_proj_w = down.float(), up.float()
         s0, s1 = par.span(spec.shared_hidden, MLP_ALIGN)
         self.shared_cols = s1 - s0
-        self.lora_w1 = LoraSite(ckpt, [Source(f"{p}.shared_experts.w1", ((s0, s1),))]) if s1 > s0 else LoraSite()
-        self.lora_w2 = LoraSite(ckpt, [Source(f"{p}.shared_experts.w2", ((0, spec.hidden),))], cols=(s0, s1)) \
-            if s1 > s0 else LoraSite()
+        self.lora_w1 = LoraSite(ckpt, [Source(f"{p}.shared_experts.w1", ((s0, s1),))], side=True) if s1 > s0 \
+            else LoraSite()
+        self.lora_w2 = LoraSite(ckpt, [Source(f"{p}.shared_experts.w2", ((0, spec.hidden),))], cols=(s0, s1),
+                                side=True) if s1 > s0 else LoraSite()
         fp8 = FP8_SHARED if fp8_shared is None else fp8_shared
         if cuda and s1 == s0:
             self.shared_w1 = self.shared_w2 = None
@@ -1096,14 +1098,16 @@ class LatentMoE(moe.MoE):
         block input r): on one GPU the normed latent z (routed_normed), on several this rank's FP32 sums
         (routed_sums; the caller all-reduces them, for example with the mixer's all-reduce, then calls normalize).
         The returned tensor is ready after end(). Works in CUDA graph capture. The CPU runs it at once, and so does
-        a step whose adapters have terms on the latent input (the LoRA workspaces serve one stream at a time)."""
-        if not r.is_cuda or self.lora_down.takes_terms():
+        a step whose adapters have terms on the latent input when the step has no side LoRA workspaces
+        (LoraRuntime.side_ready: eager steps of more than 64 rows)."""
+        runtime = LORA_HOOK.runtime
+        if not r.is_cuda or (self.lora_down.takes_terms() and not runtime.side_ready()):
             self._pending = None
             return self.routed_normed(r) if self.par.size == 1 else self.routed_sums(r)
         cur = torch.cuda.current_stream(r.device)
         side = side_stream(r.device, 4)
         side.wait_stream(cur)
-        with torch.cuda.stream(side):
+        with torch.cuda.stream(side), runtime.side() if runtime is not None else contextlib.nullcontext():
             out = self.routed_normed(r) if self.par.size == 1 else self.routed_sums(r)
         self._pending = out
         return out
@@ -1152,23 +1156,27 @@ class LatentMoE(moe.MoE):
         """This rank's partial output FP16 [T, H] from the normed latent z and the shared input f: up(z) + shared(f),
         with the shared expert on a side stream in steps of up to 64 tokens. Only its first
         projection runs there; its second one adds up(z) in its own launch (fp8_block_gemm addend, the same bits as
-        the FP16 sum). A step whose adapters have terms on these products runs them on the current stream (the LoRA
-        workspaces serve one stream at a time)."""
-        if not (f.is_cuda and f.shape[0] <= SMALL_TOKENS) or any(
-                site.takes_terms() for site in (self.lora_up, self.lora_w1, self.lora_w2)):
+        the FP16 sum). With LoRA terms the shared expert runs on the side stream in the side workspaces
+        (LoraRuntime.side), and terms on its second projection end the addend form: routed + (w2 h + terms), the bits
+        of the one-stream form up(z) + shared(f) that a step without side workspaces runs."""
+        runtime = LORA_HOOK.runtime
+        terms = any(site.takes_terms() for site in (self.lora_up, self.lora_w1, self.lora_w2))
+        if not (f.is_cuda and f.shape[0] <= SMALL_TOKENS) or (terms and not runtime.side_ready()):
             return self.up(z) + self.shared(f)
         cur = torch.cuda.current_stream(f.device)
         side = side_stream(f.device, 3)
         side.wait_stream(cur)
         fused = self.shared_w1 is not None and self.up_proj is not None
-        with torch.cuda.stream(side):
-            shared = self.shared_w1(f, act=1, clamp=self.spec.clamp) if fused else self.shared(f)
+        with torch.cuda.stream(side), runtime.side() if terms else contextlib.nullcontext():
+            shared = self.shared_first(f) if fused else self.shared(f)
         routed = self.up(z)
         cur.wait_stream(side)
         if not torch.cuda.is_current_stream_capturing():
             shared.record_stream(cur)
-        if fused:
+        if fused and not self.lora_w2.takes_terms():
             return self.shared_w2(shared, addend=routed)
+        if fused:
+            return routed + self.lora_w2.add_terms(shared, self.shared_w2(shared))
         return routed + shared
 
     def __call__(self, r: torch.Tensor, f: torch.Tensor):

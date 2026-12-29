@@ -495,9 +495,12 @@ The planner and the engine use one memory model. Per GPU:
 - Mistral 5 Nano: `nemochonk.Projection` and the latent MoE's products (latent down and up projections, shared
   expert) are `layers.LoraSite`s: products outside `Linear` with its row map. The terms go in before the clamped
   squared ReLU (FP32); rows without terms keep the bits of the fused FP8 epilogue. The fused FP8 launch of q, k, v
-  and the indexer query adds the terms of each product after it. A step whose adapters have terms on the latent MoE
-  runs its side-stream parts on the current stream, because the LoRA workspaces serve one stream. Routed experts take
-  no terms.
+  and the indexer query adds the terms of each product after it. The latent MoE's products on its side streams
+  (latent down projection, shared expert) take the side workspaces (`LoraSite.side`, `LoraRuntime.side`: the shrink
+  and the expand of one product share one u, so a second stream needs its own). CUDA graph steps and eager steps of
+  up to 64 rows keep the side streams with terms there; larger eager steps run them on the current stream. Terms on
+  the shared expert's second projection end its addend form (the bits of the one-stream sum). Routed experts take no
+  terms.
 
 ## Correctness
 

@@ -116,11 +116,13 @@ class LoraSite:
     """The checkpoint rows of a product that does not run through Linear (row_map, module_rows and cols as Linear
     has them), so that LoRA adapters add terms to it (seventy.lora_runtime.LoraRuntime): the product's caller runs
     LORA_HOOK.runtime.begin(site, x) and finish(token, y) around it, as Linear.__call__ does. An empty row_map takes
-    no term."""
+    no term. side: the product can run on a side stream beside other hooked products (the runtime then keeps side
+    workspaces, LoraRuntime.side)."""
 
     def __init__(self, ckpt: Checkpoint | None = None, sources: list[Source] | None = None,
-                 cols: tuple[int, int] | None = None):
+                 cols: tuple[int, int] | None = None, side: bool = False):
         self.cols = cols
+        self.side = side
         self.row_map, self.module_rows = source_rows(ckpt, sources) if sources else ([], {})
 
     def takes_terms(self) -> bool:

@@ -7,10 +7,14 @@ parts of every hooked Linear, seventy.lora_mix.SlotLayout) is written once, when
 before the step. Steps write only their step table (rows of each slot). CUDA graphs of the LoRA set read the slot
 tables, the step table and the workspaces at fixed addresses, so loads, new mixes and new row counts never need a new
 capture. Steps without adapter rows replay the plain graphs, which hold no LoRA launch.
+
+Products that run on a side stream beside other hooked products (LoraSite.side) take the side workspaces in
+LoraRuntime.side(): the shrink of one product and its expand use one u, so two streams need two.
 """
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -117,8 +121,9 @@ class Resident:
 class StepTables:
     """The LoRA inputs of one step: the step table (int32 [entries, 4]), its row list (int32), the entry count of
     the launches, whether every entry has at most kernels.LORA_TILE_ROWS rows (split shrink), u for its rows, the
-    rows of the step (a hooked Linear must take them all) and the expand's rows per unit (8 for steps of up to
-    SMALL_STEP rows: more blocks at once; else 32: B read once per 32 rows)."""
+    rows of the step (a hooked Linear must take them all), the expand's rows per unit (8 for steps of up to
+    SMALL_STEP rows: more blocks at once; else 32: B read once per 32 rows) and the u of the side workspaces (None:
+    the step has none, so hooked products with terms run on one stream)."""
 
     entries: torch.Tensor
     rows: torch.Tensor
@@ -127,6 +132,7 @@ class StepTables:
     u: torch.Tensor
     total: int
     unit_rows: int = 32
+    side_u: torch.Tensor | None = None
 
 
 class LoraRuntime:
@@ -163,11 +169,22 @@ class LoraRuntime:
         self.u = torch.zeros(rows, LORA_U_COLS, dtype=torch.float32, device=self.device)
         self.ws = torch.zeros(self.chunks, rows, LORA_U_COLS, dtype=torch.float32, device=self.device)
         self.tickets = kernels.lora_tickets(self.device)
+        side = [lin for lin in linears if getattr(lin, "side", False)]
+        self.side_chunks = -(-max([hidden if lin.cols is None else lin.cols[1] - lin.cols[0] for lin in side],
+                                  default=0) // kernels.LORA_CHUNK)
+        self.side_u = self.side_ws = self.side_tickets = None
+        if side:
+            self.side_u = torch.zeros(rows, LORA_U_COLS, dtype=torch.float32, device=self.device)
+            self.side_ws = torch.zeros(self.side_chunks, rows, LORA_U_COLS, dtype=torch.float32, device=self.device)
+            self.side_tickets = kernels.lora_tickets(self.device)
+        self.on_side = False
         self.step: StepTables | None = None
 
     def nbytes(self) -> int:
         """GPU bytes of the tables and workspaces (without the adapters)."""
-        return sum(t.numel() * t.element_size() for t in (self.parts, self.heads, self.u, self.ws, self.tickets))
+        return sum(t.numel() * t.element_size() for t in (self.parts, self.heads, self.u, self.ws, self.tickets,
+                                                          self.side_u, self.side_ws, self.side_tickets)
+                   if t is not None)
 
     def add(self, adapter: lora_io.Adapter, host: bool = False) -> Resident:
         """Place adapter's parts on this rank's Linears (FP16 A and B rows in GPU memory; host: in pinned host memory,
@@ -386,20 +403,49 @@ class LoraRuntime:
             cols = max(self.slot_cols[s] for s in used)
             u = torch.empty(len(row_slots), max(cols, 4), dtype=torch.float32, device=self.device)
         return StepTables(torch.from_numpy(entries).to(self.device), torch.from_numpy(rows).to(self.device),
-                          len(used), split, u, len(row_slots))
+                          len(used), split, u, len(row_slots), side_u=self.side_u if split else None)
 
     def graph_step(self, entries: torch.Tensor, rows: torch.Tensor, n: int, total: int | None = None) -> StepTables:
         """The step tables of a graph of up to n sequences and total rows (default n): entries and rows are its static
         device views (packed inputs); the split shrink with the shared u and workspace."""
         total = n if total is None else total
         self.reserve_rows(total)
-        return StepTables(entries, rows, n, True, self.u, total, 8 if total <= SMALL_STEP else 32)
+        return StepTables(entries, rows, n, True, self.u, total, 8 if total <= SMALL_STEP else 32, self.side_u)
 
     def reserve_rows(self, rows: int) -> None:
         """Hold u and the workspace for steps of up to rows rows (before any capture: graphs keep the addresses)."""
         if rows > self.u.shape[0]:
             self.u = torch.zeros(rows, LORA_U_COLS, dtype=torch.float32, device=self.device)
             self.ws = torch.zeros(self.chunks, rows, LORA_U_COLS, dtype=torch.float32, device=self.device)
+            if self.side_u is not None:
+                self.side_u = torch.zeros(rows, LORA_U_COLS, dtype=torch.float32, device=self.device)
+                self.side_ws = torch.zeros(self.side_chunks, rows, LORA_U_COLS, dtype=torch.float32,
+                                           device=self.device)
+
+    def side_ready(self) -> bool:
+        """Whether the step that runs now has the side workspaces, so that hooked products with terms can run on a
+        side stream in side()."""
+        return self.step is not None and self.step.side_u is not None
+
+    @contextlib.contextmanager
+    def side(self):
+        """A context in which hooked products take the side workspaces: for products on a side stream beside other
+        hooked products (side_ready() must hold when they have terms). The side stream must finish its products
+        before another side() block starts."""
+        self.on_side = True
+        try:
+            yield
+        finally:
+            self.on_side = False
+
+    def _work(self, st: StepTables) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """(u, split workspace, tickets) of the products that run now: the side workspaces in side(), else the
+        step's own."""
+        if not self.on_side:
+            return st.u, self.ws, self.tickets
+        if st.side_u is None:
+            raise RuntimeError("a LoRA product with terms ran in side() in a step without side workspaces")
+        return st.side_u, self.side_ws, self.side_tickets
 
     def takes(self, linear) -> bool:
         """Whether a loaded adapter has terms on linear (a hooked Linear or LoraSite)."""
@@ -420,9 +466,10 @@ class LoraRuntime:
         if x.stride(-1) != 1 or x.stride(0) % 4:
             x = x.contiguous()
         bound = self._shrink_bound(site, st, x.shape[1] if st.split else 1)
+        u, ws, tickets = self._work(st)
         kernels.lora_shrink(self.parts, site.offset, self.layout.stride, self.heads, site.index,
-                            len(self.layout.sites), st.entries, st.n, st.rows, st.rows, x, st.u, min(bound, 65535),
-                            self.ws if st.split else None, self.tickets if st.split else None)
+                            len(self.layout.sites), st.entries, st.n, st.rows, st.rows, x, u, min(bound, 65535),
+                            ws if st.split else None, tickets if st.split else None)
         return site
 
     def _shrink_bound(self, site, st: StepTables, k: int) -> int:
@@ -451,9 +498,9 @@ class LoraRuntime:
         if x.stride(-1) != 1 or x.stride(0) % 4:
             x = x.contiguous()
         blocks = min(-(-self._shrink_bound(site, st, x.shape[1]) // 2), GEMM_SHRINK_BLOCKS)
+        u, ws, tickets = self._work(st)
         lora = kernels.lora_gemm(self.parts, site.offset, self.layout.stride, self.heads, site.index,
-                                 len(self.layout.sites), st.entries, st.n, st.rows, x, st.u, self.ws, self.tickets,
-                                 blocks)
+                                 len(self.layout.sites), st.entries, st.n, st.rows, x, u, ws, tickets, blocks)
         return kernels.nvfp4_gemm_lora(xg, linear.gemm, lora, out), site
 
     def moe_terms(self, moe, proj: str, x: torch.Tensor, y: torch.Tensor, ids: torch.Tensor,
@@ -487,7 +534,7 @@ class LoraRuntime:
             raise RuntimeError(f"a LoRA projection gave {y.shape[0]} rows of a step of {st.total}")
         units = min(st.total, st.n + st.total // st.unit_rows)
         kernels.lora_expand(self.parts, site.offset, self.layout.stride, self.heads, site.index,
-                            len(self.layout.sites), st.entries, st.n, st.rows, st.u, y,
+                            len(self.layout.sites), st.entries, st.n, st.rows, self._work(st)[0], y,
                             min(units * -(-y.shape[1] // 128), 65535), unit_rows=st.unit_rows)
 
     def apply(self, linear, x: torch.Tensor, y: torch.Tensor) -> None:
