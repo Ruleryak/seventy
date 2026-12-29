@@ -400,6 +400,8 @@ The planner and the engine use one memory model. Per GPU:
 - Family `nemochonk`: Mistral's format (`params.json`, `consolidated-*.safetensors`, `tekken.json`) or GGUF. 40
   blocks of a mixer (`M` Gated DeltaProduct or `*` sparse attention) and mostly an FFN (`E` latent MoE or `-` dense).
 - Residual streams: 3 FP32 streams per token; `csrc/nano_streams.cu` writes one branch and reads the next in one launch.
+  A row gets the same bits in a step of any number of rows: the launch for up to 16 rows (one block per 256 columns)
+  adds a row's squares in the order of the launch for more rows (one block per row).
 - Gated DeltaProduct (`csrc/gdp.cu`, `csrc/gdp_chunk.cu`): 24 heads, 3 Householder updates per token, FP32 state;
   prefill runs a chunked scan.
 - Sparse attention (`csrc/dsa.cu`, `csrc/dsa_prefill.cu`): one KV head of 256; the indexer scores the cached tokens
