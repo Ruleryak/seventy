@@ -8,6 +8,7 @@ import torch
 
 from seventy import memory
 from seventy.engine import distributed
+from seventy.engine.scheduler import Plan
 
 GIB = 2**30
 TOTAL = 34089730048
@@ -138,11 +139,10 @@ def test_the_cap_is_held_again_while_the_engine_serves(gpu, capsys):
     e.device, e._cap, e._capped, e._keep = torch.device("cuda", 0), 12 * GIB, True, memory.SERVE_KEEP
     e._peers, e.workers = [mine], [SimpleNamespace(is_alive=lambda: True, name="worker-1")]
     e.memory, e.requests = {"cap": 12 * GIB, "in_use": 2 * GIB}, {}
-    e.stats = {"steps": 0, "cache_hits": 0, "cache_hit_tokens": 0, "preemptions": 0}
+    e.stats = {"steps": 0, "prompt_tokens": 0, "cache_hits": 0, "cache_hit_tokens": 0, "preemptions": 0}
     e.model, e.config = SimpleNamespace(par=SimpleNamespace(custom=None)), SimpleNamespace(expert_disk=0.0)
     e.runner = SimpleNamespace(graphs=None, spec_graphs=None)
-    e.scheduler = SimpleNamespace(schedule=lambda: SimpleNamespace(copies=[], decode=[], prefill=[], replay=[],
-                                                                   preempted=[]),
+    e.scheduler = SimpleNamespace(schedule=Plan,
                                   cache=SimpleNamespace(hits=0, hit_tokens=0, host=None), preempted=0)
 
     def step(worker_in_use: int, due: bool = True) -> None:
@@ -190,11 +190,10 @@ def test_the_pool_keeps_memory_free_outside_it_also_without_a_cap(gpu, monkeypat
     e.device, e._cap, e._capped, e._keep = dev, TOTAL, False, memory.SERVE_KEEP
     e._peers, e.workers, e.requests = [], [], {}
     e.memory = {"cap": TOTAL, "in_use": 2 * GIB}
-    e.stats = {"steps": 0, "cache_hits": 0, "cache_hit_tokens": 0, "preemptions": 0}
+    e.stats = {"steps": 0, "prompt_tokens": 0, "cache_hits": 0, "cache_hit_tokens": 0, "preemptions": 0}
     e.model, e.config = SimpleNamespace(par=SimpleNamespace(custom=None)), SimpleNamespace(expert_disk=0.0)
     e.runner = SimpleNamespace(graphs=None, spec_graphs=None)
-    e.scheduler = SimpleNamespace(schedule=lambda: SimpleNamespace(copies=[], decode=[], prefill=[], replay=[],
-                                                                   preempted=[]),
+    e.scheduler = SimpleNamespace(schedule=Plan,
                                   cache=SimpleNamespace(hits=0, hit_tokens=0, host=None), preempted=0)
     gpu["used"] = 5 * GIB
     e._cap_checked = time.monotonic() - eng.CAP_CHECK_SECONDS
@@ -214,11 +213,10 @@ def test_the_steps_of_the_start_check_no_cap(gpu):
     e = object.__new__(eng.Engine)
     e.device, e._cap, e._capped, e._keep = torch.device("cuda", 0), 12 * GIB, True, 0
     e._peers, e.workers, e.requests = [], [], {}
-    e.stats = {"steps": 0, "cache_hits": 0, "cache_hit_tokens": 0, "preemptions": 0}
+    e.stats = {"steps": 0, "prompt_tokens": 0, "cache_hits": 0, "cache_hit_tokens": 0, "preemptions": 0}
     e.model, e.config = SimpleNamespace(par=SimpleNamespace(custom=None)), SimpleNamespace(expert_disk=0.0)
     e.runner = SimpleNamespace(graphs=None, spec_graphs=None)
-    e.scheduler = SimpleNamespace(schedule=lambda: SimpleNamespace(copies=[], decode=[], prefill=[], replay=[],
-                                                                   preempted=[]),
+    e.scheduler = SimpleNamespace(schedule=Plan,
                                   cache=SimpleNamespace(hits=0, hit_tokens=0, host=None), preempted=0)
     e._cap_checked = time.monotonic() - 2 * eng.CAP_CHECK_SECONDS
     gpu["used"] = 3 * GIB

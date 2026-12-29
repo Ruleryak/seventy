@@ -1205,9 +1205,9 @@ class Engine:
             self.runner.run_decode(part)
             for w in part:
                 w.request.computed = w.start + w.count
+        self.stats["prompt_tokens"] += plan.prompt_tokens()
         self._decode_parts(step_parts(plan.decode, on_graphs), outputs)
         if plan.prefill:
-            self.stats["prompt_tokens"] += sum(w.count for w in plan.prefill)
             self._encode_images(plan.prefill)
             kernels.defer_host_work(plan.host_work)
             logits = self.runner.run(plan.prefill, capture=self.drafter is not None)

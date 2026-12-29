@@ -331,6 +331,37 @@ def test_a_cached_request_does_not_wait_for_a_long_cold_prefill():
     assert cold <= alone + 1, (cold, alone)
 
 
+def test_a_request_that_starts_beside_a_long_prefill_is_planned_once():
+    """A short request that starts beside the last chunk of a long prompt (Scheduler._admit_short) gets one prefill
+    work item in that step, not a second one from the loop over the running prompts: with two, its prompt was
+    computed twice, the engine's prompt-token count (Engine.stats, /metrics prompt_tokens_total) counted it twice,
+    and both items sampled a token from the same logits (the second token of the reply did not follow the first).
+    Over the run, the prompt tokens of the plans (Plan.prompt_tokens, the engine's count) add up to the prompts: also
+    the last token of the long prompt, which a decode row computes after the snapshot at the prompt's end."""
+    s = Scheduler(num_blocks=6000, block_size=16, num_slots=16, max_model_len=131072, prefill_budget=4096,
+                  max_running=8, cache_entries=8)
+    long = Request("long", list(range(100_000, 100_000 + 4096 + 1000)), SamplingParams(max_tokens=2))
+    short = Request("short", list(range(1, 301)), SamplingParams(max_tokens=4))
+    s.add(long)
+    computed = 0
+    plan = s.schedule()
+    computed += plan.prompt_tokens()
+    run_step(s, plan)
+    s.add(short)
+    plan = s.schedule()
+    assert sorted(w.request.id for w in plan.prefill) == ["long", "short"], [(w.request.id, w.start, w.count)
+                                                                             for w in plan.prefill]
+    computed += plan.prompt_tokens()
+    run_step(s, plan)
+    assert short.output == [7]
+    for _ in range(10):
+        plan = s.schedule()
+        computed += plan.prompt_tokens()
+        run_step(s, plan)
+    assert short.status is Status.FINISHED and long.status is Status.FINISHED
+    assert computed == len(long.prompt) + len(short.prompt), computed
+
+
 def test_a_new_conversation_after_a_shared_system_prompt_leaves_the_others_entries_as_they_are():
     """Conversations that start with the same system prompt share a branch snapshot at its end. A new conversation
     matches only that branch snapshot: the entries of the other conversations are other ways on from it, not

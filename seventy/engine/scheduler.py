@@ -1171,6 +1171,13 @@ class Plan:
     def empty(self) -> bool:
         return not self.decode and not self.prefill and not self.replay
 
+    def prompt_tokens(self) -> int:
+        """The prompt tokens that the step computes (Engine.stats prompt_tokens, /metrics prompt_tokens_total): the
+        positions inside its request's prompt of every work item. A prompt's chunks are prefill items; after a
+        snapshot at the end of a prompt, its last token is a decode row."""
+        return sum(max(0, min(w.start + w.count, len(w.request.prompt)) - w.start)
+                   for w in self.prefill + self.decode + self.replay)
+
 
 class Scheduler:
     def __init__(self, num_blocks: int, block_size: int, num_slots: int, max_model_len: int,
@@ -1420,8 +1427,9 @@ class Scheduler:
                     plan.decode.append(Work(r, r.computed, count, "all", tokens=[r.last_token] + r.draft))
                 else:
                     plan.decode.append(Work(r, r.computed, 1, "last"))
+        prefilling = [x for x in self.running if x.computed < x.length - 1]
         budget = self._admit_short(plan, self.prefill_budget)
-        for r in [x for x in self.running if x.computed < x.length - 1]:
+        for r in prefilling:
             if self.single_prefill and plan.prefill:
                 break
             budget = self._plan_prefill(plan, r, budget)
