@@ -1448,13 +1448,16 @@ class Scheduler:
         """While a prompt is prefilled in chunks (a running sequence inside its prompt), start first the waiting
         requests whose rest after their cache match fits in what is left of SHORT_SHARE of the budget, in the order
         of the queue: a request that finds its prompt in the cache (or a short prompt) does not wait for a long cold
-        prefill, which keeps the rest of every step. Not with single_prefill. Returns the budget left."""
+        prefill, which keeps the rest of every step. A request that the admission rule (admit) refuses stays in its
+        place. Not with single_prefill. Returns the budget left."""
         if self.single_prefill or not any(x.computed < x.length - 1 for x in self.running):
             return budget
         share = int(budget * SHORT_SHARE)
         for r in list(self.waiting):
             if share <= 0 or len(self.running) >= self.max_running:
                 break
+            if self.admit is not None and not self.admit(self.running, r):
+                continue
             key = self._key(r)
             entry = self.cache.lookup(key) if key is not None else None
             if r.length - (len(entry.tokens) if entry is not None else r.computed) > share:

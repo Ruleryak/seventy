@@ -795,6 +795,29 @@ def test_requests_whose_adapters_do_not_fit_wait_in_place():
     assert "b" in [w.request.id for w in plan.prefill]
 
 
+def test_short_requests_beside_a_long_prefill_keep_the_admission_rule():
+    """While a long prompt is prefilled in chunks, short waiting requests start first (Scheduler._admit_short). The
+    admission rule (the engine's LoRA budget) applies there too: a short request whose adapters do not fit stays
+    first in the queue, and the short request behind it starts."""
+    from seventy.engine.sampling import SamplingParams
+    from seventy.engine.scheduler import Request, Scheduler
+    from test_scheduler import run_step
+
+    s = Scheduler(num_blocks=256, block_size=16, num_slots=4, max_model_len=4096, prefill_budget=256)
+    s.admit = lambda running, r: not (r.params.lora and any(x.params.lora for x in running))
+    long = Request("a", list(range(2000)), SamplingParams(max_tokens=2, lora=(("x", 1.0),)))
+    s.add(long)
+    run_step(s, s.schedule())
+    assert long.computed < long.length - 1
+    blocked = Request("b", list(range(20)), SamplingParams(max_tokens=2, lora=(("y", 1.0),)))
+    plain = Request("c", list(range(20)), SamplingParams(max_tokens=2))
+    for r in (blocked, plain):
+        s.add(r)
+    plan = s.schedule()
+    started = [w.request.id for w in plan.prefill]
+    assert "c" in started and "b" not in started and [r.id for r in s.waiting] == ["b"]
+
+
 def test_planner_reads_safetensors_values_as_the_reader_does(tmp_path):
     """The planner's tensor reads without torch (lora._np_fetch) give the values that the reader takes from
     safetensors for F32, F16 and BF16 tensors."""
