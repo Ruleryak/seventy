@@ -76,12 +76,16 @@ def _hang_guard():
 
 def release_gpu_memory() -> None:
     """Give the GPU memory that the test process no longer uses back to the driver: collect unreachable objects, wait
-    for the GPU, empty PyTorch's cache of every device. Engines and rank processes that tests start then find the GPU
-    memory that the earlier tests of the session used."""
+    for the GPU, free the cuBLAS workspaces that PyTorch keeps for each stream, empty PyTorch's cache of every device.
+    Engines and rank processes that tests start then find the GPU memory that the earlier tests of the session used.
+    A workspace is a live block of the allocator: made after a large tensor was freed, it can sit in that tensor's
+    segment, and the cache then keeps the whole segment (1.7 GiB of GPU 0 after the Inkling 2 DSpark GGUF test, with
+    8 MiB in use: an Inkling engine started by a later test refused to start)."""
     if not torch.cuda.is_available() or not torch.cuda.is_initialized():
         return
     gc.collect()
     torch.cuda.synchronize()
+    torch._C._cuda_clearCublasWorkspaces()
     torch.cuda.empty_cache()
 
 
