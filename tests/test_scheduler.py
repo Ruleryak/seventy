@@ -992,12 +992,15 @@ def test_a_checkpoint_inside_an_image_moves_to_the_end_of_the_image():
 
 def test_a_key_range_is_the_start_of_the_key():
     """Request.key_range(n) (the key of a snapshot or entry, built without the whole key) equals key_tokens[:n] for a
-    plain prompt, a salted one, one with images (cache_key) and with output tokens, at every cut."""
+    plain prompt, a salted one, one with images (cache_key), one with a LoRA adapter stack (lora_key), with and
+    without a salt, and with output tokens, at every cut."""
     plain = Request("p", list(range(100, 140)), SamplingParams(max_tokens=4))
     salted = Request("s", list(range(100, 140)), SamplingParams(max_tokens=4, cache_salt="tenant"))
     imaged = Request("i", list(range(100, 140)), SamplingParams(max_tokens=4, cache_salt="tenant"))
     imaged.cache_key = [-7] * 10 + list(range(110, 140))
-    for r in (plain, salted, imaged):
+    adapted = Request("a", list(range(100, 140)), SamplingParams(max_tokens=4, lora_key="x:1.0"))
+    both = Request("b", list(range(100, 140)), SamplingParams(max_tokens=4, cache_salt="tenant", lora_key="x:1.0"))
+    for r in (plain, salted, imaged, adapted, both):
         r.output = [7, 8, 9]
         for n in (0, 1, 5, 39, 40, 41, 43, 50):
             assert r.key_range(n) == r.key_tokens[:n], (r.id, n)

@@ -191,12 +191,19 @@ class Request:
         (salt_tag), so that only requests of the same salt and the same adapter stack share entries. Requests without
         adapters keep the keys of the salt alone."""
         key = self.tokens if self.cache_key is None else self.cache_key + self.output
-        salt = self.params.cache_salt
-        if self.params.lora_key:
-            salt = f"{salt}\0{self.params.lora_key}"
+        salt = self.key_salt
         if salt and key:
             key = [salt_tag(salt, key[0]), *key[1:]]
         return key
+
+    @property
+    def key_salt(self) -> str:
+        """The salt of the prefix-cache keys (key_tokens, key_range): the cache_salt, and the LoRA adapter stack
+        (lora_key) when the request has one."""
+        salt = self.params.cache_salt
+        if self.params.lora_key:
+            salt = f"{salt}\0{self.params.lora_key}"
+        return salt
 
     def key_range(self, end: int) -> list[int]:
         """key_tokens[:end] in one new list, without building the whole key (a snapshot of a 1M-token prompt built
@@ -206,7 +213,7 @@ class Request:
         else:
             p = len(self.cache_key)
             key = self.cache_key[:end] if end <= p else self.cache_key + self.output[: end - p]
-        salt = self.params.cache_salt
+        salt = self.key_salt
         if salt and key:
             key[0] = salt_tag(salt, key[0])
         return key

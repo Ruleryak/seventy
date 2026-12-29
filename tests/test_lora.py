@@ -686,6 +686,32 @@ def test_prefix_cache_key_folds_the_adapter_stack():
     assert lora_mix.stack_key([]) == ""
 
 
+def test_prompt_snapshots_keep_the_adapter_stack_in_their_keys():
+    """The prompt snapshot of a request with adapters (its key from Request.key_range) holds states that the adapters
+    made: a request without them, or with other adapters, computes the prompt again, and the same stack computes one
+    token."""
+    from seventy.engine.sampling import SamplingParams
+    from seventy.engine.scheduler import Request, Scheduler
+    from test_scheduler import run_to_end
+
+    s = Scheduler(num_blocks=800, block_size=16, num_slots=10, max_model_len=8192, prefill_budget=4096,
+                  cache_entries=8)
+    prompt = list(range(1000, 1900))
+
+    def computed(rid: str, lora_key: str) -> int:
+        r = Request(rid, list(prompt), SamplingParams(max_tokens=1, lora_key=lora_key))
+        s.add(r)
+        s.schedule()
+        hit = r.computed
+        run_to_end(s, r)
+        return hit
+
+    assert computed("a", "x:1.0") == 0
+    assert computed("base", "") == 0
+    assert computed("other", "y:1.0") == 0
+    assert computed("again", "x:1.0") == 899
+
+
 def test_linear_parts_follow_tiled_columns_and_find_linears():
     """A GGUF Gated DeltaNet output projection with tile-major input columns (Linear.tiled) takes A's columns in that
     order, as the loop adapters do; find_linears reaches Linears through attributes and lists once each."""
