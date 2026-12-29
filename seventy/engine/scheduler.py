@@ -934,7 +934,7 @@ class Scheduler:
     def __init__(self, num_blocks: int, block_size: int, num_slots: int, max_model_len: int,
                  prefill_budget: int = 4096, max_running: int | None = None, cache_entries: int = 0,
                  host_blocks: int = 0, host_slots: int = 0, single_prefill: bool = False,
-                 exact_reuse: bool = False, max_step_rows: int = 0):
+                 exact_reuse: bool = False, max_step_rows: int = 0, draft_reach: int = 0):
         """single_prefill: a prefill step takes the prompt chunk of one request only (the row-invariant mode,
         kernels.ROW_INVARIANT): the bits of a prompt's prefill then do not depend on the other requests.
 
@@ -953,6 +953,11 @@ class Scheduler:
         tokens a step gives). The CUDA graphs of speculative steps stay within it by their buckets; this covers the
         host verify steps.
 
+        draft_reach (the MTP drafters, MtpDrafter.draft_reach): positions past the last row of a decode step, and of
+        a prompt chunk that the first drafts follow (the last chunk, or the chunk that ends at the prompt snapshot),
+        whose keys and values the drafter's passes write. The sequence gets blocks for them too (up to the context
+        limit and the KV cache), so that a draft pass never reads the scratch block that every sequence shares.
+
         admit (set by the engine with LoRA adapters): admit(running, request) tells whether request may start beside
         the running requests (its adapters fit the GPU budget and the mix slots); a waiting request that may not start
         stays in its place and the requests behind it may start."""
@@ -961,6 +966,7 @@ class Scheduler:
         self.single_prefill = single_prefill
         self.exact_reuse = exact_reuse
         self.max_step_rows = max_step_rows
+        self.draft_reach = draft_reach
         self.slots = SlotAllocator(num_slots)
         self.block_size = block_size
         self.max_model_len = max_model_len
@@ -1037,6 +1043,11 @@ class Scheduler:
         while slot is None and self.cache.evict():
             slot = self.slots.take()
         return slot
+
+    def _reach(self, tokens: int) -> int:
+        """The tokens to hold blocks for when a step's rows end at tokens: draft_reach more for the drafter's
+        passes, at most the context limit and the KV cache (never fewer than tokens)."""
+        return max(tokens, min(tokens + self.draft_reach, self.max_model_len, self.capacity))
 
     def _grow(self, r: Request, tokens: int) -> bool:
         need = -(-tokens // self.block_size) - len(r.blocks)
@@ -1144,7 +1155,7 @@ class Scheduler:
             if r.draft and r.computed + 1 + len(r.draft) > min(self.max_model_len, self.capacity):
                 r.draft, r.draft_q, r.draft_cand = [], None, None
             count = 1 + len(r.draft)
-            while not self._grow(r, r.computed + count):
+            while not self._grow(r, self._reach(r.computed + count)):
                 victim = max((x for x in self.running if x is not r), key=lambda x: x.arrival, default=None)
                 if victim is None or victim.arrival < r.arrival:
                     victim = r
@@ -1317,7 +1328,8 @@ class Scheduler:
         if r.params.prompt_logprobs is not None:
             count = min(count, PROMPT_LOGPROBS_CHUNK - sum(w.count for w in plan.prefill if w.logits == "all"))
         count = self._image_cut(r, count)
-        if count <= 0 or not self._grow(r, r.computed + count):
+        end = r.computed + count
+        if count <= 0 or not self._grow(r, self._reach(end) if end >= r.length - 1 else end):
             return budget
         r.image_held = self._held_image(r, r.computed + count) is not None
         last = r.computed + count == r.length

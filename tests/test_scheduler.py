@@ -682,3 +682,30 @@ def test_snapshots_and_preemptions_inside_an_image_keep_no_entry():
     assert p.computed == 0 and not s.cache.entries and not s.cache.host.entries
     finish_all(s, steps=20)
     assert p.status is Status.FINISHED
+
+
+def test_mtp_draft_passes_get_blocks_of_their_own():
+    """With an MTP drafter, whose passes write keys and values up to draft_reach positions past a step's rows, the
+    prefill that ends a prompt and every decode or verify step hold blocks for those positions too (up to the context
+    limit): no draft pass of a sequence uses the scratch block that every sequence shares."""
+    for reach, blocks in ((0, (2, 3, 3)), (2, (3, 4, 3))):
+        s = Scheduler(num_blocks=64, block_size=16, num_slots=4, max_model_len=4096, draft_reach=reach)
+        r = Request("a", list(range(32)), SamplingParams(max_tokens=100))
+        s.add(r)
+        plan = s.schedule()
+        assert [w.count for w in plan.prefill] == [32] and len(r.blocks) == blocks[0]
+        s.finish(r, "stop")
+        r = Request("b", list(range(44)), SamplingParams(max_tokens=100))
+        s.add(r)
+        run_step(s, s.schedule())
+        r.draft = [1, 2, 3]
+        plan = s.schedule()
+        assert [(w.start, w.count) for w in plan.decode] == [(44, 4)] and len(r.blocks) == blocks[1]
+        s.finish(r, "stop")
+        s.max_model_len = 48
+        r = Request("c", list(range(44)), SamplingParams(max_tokens=100))
+        s.add(r)
+        run_step(s, s.schedule())
+        r.draft = [1, 2, 3]
+        plan = s.schedule()
+        assert [(w.start, w.count) for w in plan.decode] == [(44, 4)] and len(r.blocks) == blocks[2]

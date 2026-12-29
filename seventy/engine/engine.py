@@ -694,7 +694,8 @@ class Engine:
                                    prefill_budget=config.prefill_budget, max_running=min(slots, total_slots),
                                    cache_entries=entries, host_blocks=host[0], host_slots=host[1],
                                    single_prefill=kernels.ROW_INVARIANT, exact_reuse=kernels.ROW_INVARIANT,
-                                   max_step_rows=ROW_INVARIANT_ROWS if kernels.ROW_INVARIANT or graphs else 0)
+                                   max_step_rows=ROW_INVARIANT_ROWS if kernels.ROW_INVARIANT or graphs else 0,
+                                   draft_reach=getattr(self.drafter, "draft_reach", lambda: 0)())
         if getattr(self, "lora", None) is not None:
             self.scheduler.admit = self._lora_admit
         self.eos = tuple(self.model_config.text.eos_token_ids)

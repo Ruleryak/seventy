@@ -140,9 +140,17 @@ class MtpDrafter:
         return 0
 
     def table_margin(self, block_size: int) -> int:
-        """Block table columns past a sequence's blocks that the draft passes may reach (positions up to two
-        verify blocks past the anchor): they hold the scratch block."""
+        """Block table columns past the widest table that the draft passes may reach (positions up to two verify
+        blocks past the anchor). Below the context limit the scheduler gives a sequence its own blocks there
+        (draft_reach); the columns past them hold the scratch block."""
         return -(-2 * self.cfg.block // block_size) + 1
+
+    def draft_reach(self) -> int:
+        """Positions past the last row of a step whose MTP keys and values the draft passes write: the chain's
+        one-row passes (cfg.block - 2) after a verify or decode step and after the prefill of a prompt. The
+        scheduler gives each sequence blocks for them (Scheduler draft_reach), up to the context limit, so that a draft
+        pass reads only keys and values of its own sequence."""
+        return max(0, self.cfg.block - 2)
 
     def run(self, tokens: torch.Tensor, hidden: torch.Tensor, step: StepInput, cache) -> torch.Tensor:
         """One MTP pass over the rows of step: tokens are the tokens one position after each row, hidden the hidden
@@ -170,9 +178,10 @@ class MtpDrafter:
     @staticmethod
     def one_row_step(tables: torch.Tensor, positions: torch.Tensor, delta: torch.Tensor, cache,
                      slots: torch.Tensor) -> StepInput:
-        """A step of one row per sequence at positions (device tensors only, for CUDA graphs). A position past the
-        sequence's blocks (a draft past the verify block) writes to the scratch block: the next catch-up pass
-        writes it again in the sequence's own block before anything reads it."""
+        """A step of one row per sequence at positions (device tensors only, for CUDA graphs). The scheduler gives
+        each sequence blocks for the positions of its draft passes (draft_reach) below the context limit; a position
+        past a sequence's blocks (at or past the limit, a draft that the next step drops) writes to the scratch
+        block."""
         b, dev, bs = positions.shape[0], positions.device, cache.block_size
         if (STEP_ROWS_KERNEL and positions.is_cuda and positions.dtype == delta.dtype == slots.dtype == torch.int64
                 and tables.dtype == torch.int32 and positions.dim() == delta.dim() == slots.dim() == 1):
