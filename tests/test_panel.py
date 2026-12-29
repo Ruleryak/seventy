@@ -164,9 +164,14 @@ def fake_inventory(n=4, mem=32 << 30, cc=(7, 0)):
     return hardware.Inventory("580", gpus, "cpu", 32, 128 << 30, 100 << 30, 1 << 40, "/")
 
 
-MEASURED_KV_4_GPUS = 3_048_240
+MEASURED_KV_4_GPUS = 3_001_808
 """KV tokens on each GPU of a real start of test_plan_for_the_real_checkpoint's settings (Qwen3.8-27B QUASAR NVFP4,
-four 32 GB V100s, max_model_len 262,144, no drafter, automatic streams: 8)."""
+four 32 GB V100s, max_model_len 262,144, no drafter, automatic streams: 8; 24 saved prompt states and 7 checkpoints of
+long prompts, which the first plan also counts)."""
+MEASURED_KV_MTP_4_GPUS = 2_757_376
+"""KV tokens on each GPU of a real start of test_plan_for_the_mtp_drafter's settings (the same checkpoint and GPUs, the
+MTP drafter, the default context 262,144, automatic streams: 8; 24 saved prompt states and 7 checkpoints). Its
+weights and drafter on GPU 0 (GET /info): 4,950,888,960 and 261,091,840 bytes."""
 
 
 @pytest.mark.model
@@ -192,9 +197,12 @@ def test_plan_for_the_real_checkpoint(model_path, tmp_path):
 
 @pytest.mark.model
 def test_plan_for_the_mtp_drafter(model_path, tmp_path):
-    """MTP: no drafter checkpoint, the MTP layer's weights on each GPU (a plan without the MTP drafter leaves them
-    out), one more attention layer in the KV cache, a profile of its own; a model without an MTP layer, or a draft
-    count out of range, cannot start."""
+    """MTP: no drafter checkpoint, the MTP layer's weights on each GPU with what the drafter keeps beyond them (a plan
+    without the MTP drafter leaves both out): the NVFP4 copies of its 16-bit projections (QwenFamily.mtp_drafter_
+    growth; 260,641,536 bytes on each of 4 GPUs for the 261,091,840 of the drafter of a real start), one more attention
+    layer in the KV cache, a profile of its own; the first plan never promises more KV cache than that start holds
+    (MEASURED_KV_MTP_4_GPUS); a model without an MTP layer, or a draft count out of range, cannot start."""
+    from seventy import families
     from seventy.panel import models
 
     inv = fake_inventory()
@@ -202,7 +210,10 @@ def test_plan_for_the_mtp_drafter(model_path, tmp_path):
     s = Settings(model=str(model_path), gpus=[0, 1, 2, 3], draft_model="mtp")
     p = planner.plan(s, inv)
     assert p["errors"] == [] and p["ok"]
-    assert p["weights"] - plain["weights"] == memory.mtp_layer_bytes(load_config(model_path), model_path) // 4
+    cfg = load_config(model_path)
+    assert p["weights"] - plain["weights"] == (memory.mtp_layer_bytes(cfg, model_path) // 4
+                                               + families.of(cfg).mtp_drafter_growth(cfg, model_path, 4))
+    assert p["kv_tokens"] <= MEASURED_KV_MTP_4_GPUS, p["kv_tokens"]
     t = load_config(model_path).text
     layers = len(t.attention_layers)
     assert p["kv"] / p["kv_tokens"] == pytest.approx(plain["kv"] / plain["kv_tokens"] * (layers + 1) / layers,
