@@ -565,11 +565,14 @@ class Family:
     """The CUDA graphs' memory in the reserve estimate before a start measures it (memory.activation_estimate):
     a quarter GiB by default, the most that starts of most families measured."""
 
-    def graph_bytes(self, cfg, tp: int = 1, captures: bool = False, drafter: str | None = None) -> int:
+    def graph_bytes(self, cfg, tp: int = 1, captures: bool = False, drafter: str | None = None, *,
+                    streams: int | None = None, least: bool = False) -> int:
         """The CUDA graphs' memory on each of tp GPUs in the reserve estimate (memory.activation_estimate); captures:
         the prompt steps capture features for a DFlash2 or DSpark drafter, drafter: its method (memory.drafter_method:
-        "DFlash2" or "DSpark"; "MTP": the model's MTP layer; None: no drafter or not known). graph_reserve by
-        default."""
+        "DFlash2" or "DSpark"; "MTP": the model's MTP layer; None: no drafter or not known); streams: --max-num-seqs
+        (None: the automatic count, memory.AUTO_STREAMS), which sets the buckets of the graphs; least: only the parts
+        that every start has, without the rest that the estimate takes at the most that starts measured (the high end
+        of a plan's range). graph_reserve by default, for every setting."""
         return self.graph_reserve
 
     def mtp_pass_bytes(self, cfg, rows: int, tp: int = 1, gguf: bool = False, scaled: bool = False) -> int:
@@ -578,11 +581,13 @@ class Family:
         return 0
 
     def layer_peak_bytes(self, cfg, rows: int, tp: int = 1, captures: bool = False, gguf: bool = False,
-                         scaled: bool = False) -> int:
+                         scaled: bool = False, *, tower: bool = False, least: bool = False) -> int:
         """The memory of the largest layer of a prompt step of rows tokens on one GPU of tp, all of its tensors
         together, where the family models it: memory.activation_estimate keeps the larger of it and the shared
         terms with Family.activation_bytes. captures: the prompt step captures features for a drafter; gguf: a GGUF
-        checkpoint; scaled: its experts have .scale factors (gguf_scaled_experts). 0 by default."""
+        checkpoint; scaled: its experts have .scale factors (gguf_scaled_experts); tower: the start runs the vision
+        tower's profile before the prompt step (it makes cuBLAS's workspace first); least: only the parts that every
+        start has (as graph_bytes). 0 by default."""
         return 0
 
     def vision_peak_bytes(self, cfg, max_image_pixels: int | None, tp: int = 1, row_invariant: bool | None = None

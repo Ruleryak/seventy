@@ -9,7 +9,8 @@ import types
 import pytest
 import torch
 
-from seventy.engine.graphs import decode_buckets, spec_buckets
+from seventy.engine.graphs import spec_buckets
+from seventy.memory import decode_buckets
 from seventy.engine.spec_graphs import MIN_ROWS, ROW_BUDGET, SpecGraphs, verify_rows
 
 

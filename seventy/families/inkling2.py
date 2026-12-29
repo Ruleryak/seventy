@@ -414,7 +414,8 @@ class Inkling2Family(Family):
         """seventy.ops.inkling's canon attention covers 32 rows per KV head."""
         return 32 // max(1, cfg.text.num_heads // cfg.text.num_kv_heads)
 
-    def graph_bytes(self, cfg, tp: int = 1, captures: bool = False, drafter: str | None = None) -> int:
+    def graph_bytes(self, cfg, tp: int = 1, captures: bool = False, drafter: str | None = None, *,
+                    streams: int | None = None, least: bool = False) -> int:
         """Family.graph_bytes: the most that Inkling 2 Mini's CUDA graphs took in starts with 8 streams of the
         official build and 21 GGUF builds: without a drafter 28 to 52 MiB on 1 to 4 GPUs (GRAPHS_PLAIN); with DFlash2
         (its blocks of verify rows and their logits, which split over the GPUs) GRAPHS_DRAFT plus GRAPHS_DRAFT_SPLIT
@@ -565,7 +566,7 @@ class Inkling2Family(Family):
                                  f"cannot be read ({type(e).__name__}: {e})") from e
 
     def layer_peak_bytes(self, cfg, rows: int, tp: int = 1, captures: bool = False, gguf: bool = False,
-                         scaled: bool = False) -> int:
+                         scaled: bool = False, *, tower: bool = False, least: bool = False) -> int:
         """Family.layer_peak_bytes: the larger of the two peaks of a prompt step, from the tensors that the engine's
         allocations showed alive there (rank 0, 8192 rows), plus the captured features of 5 layers for a drafter (FP16;
         DFlash2 on Inkling reads 4: 144 MiB measured, 180 counted). The loop core (message gates, mixes, short

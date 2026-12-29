@@ -667,7 +667,8 @@ class NemoChonkFamily(Family):
         pairs = rows * fc.experts_per_token * (2 * fc.expert_hidden + 4 * fc.latent_dim)
         return rows * cfg.text.hidden_size * 42 + max(0, dense - pairs) + CUBLAS_WORKSPACE
 
-    def graph_bytes(self, cfg, tp: int = 1, captures: bool = False, drafter: str | None = None) -> int:
+    def graph_bytes(self, cfg, tp: int = 1, captures: bool = False, drafter: str | None = None, *,
+                    streams: int | None = None, least: bool = False) -> int:
         """Family.graph_bytes: the most that the CUDA graphs of starts took with 8 streams (graphs_measured, less the
         sparse-attention selection workspace that their warm-up makes: workspace_bytes, which the plan counts in the
         overhead and the engine's reserve leaves out since it stays allocated): GRAPHS_MTP with the MTP layer

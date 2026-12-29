@@ -692,9 +692,7 @@ class Engine:
             self.runner.capture_spec(need + margin, *self._spec_buckets(slots), narrow)
             self._spec_driver = self.runner.spec_graphs.driver
         if graphs and self.drafter is None:
-            from .graphs import decode_buckets
-
-            self.runner.capture(need, decode_buckets(slots))
+            self.runner.capture(need, memory.decode_buckets(slots))
         torch.cuda.synchronize(self.device)
         graph_bytes = max(0, torch.cuda.memory_reserved(self.device) - before_graphs)
         self.scheduler = Scheduler(num_blocks, config.block_size, total_slots, config.max_model_len,
@@ -719,10 +717,10 @@ class Engine:
 
     def _spec_buckets(self, slots: int) -> tuple[tuple[int, ...], tuple[int, ...]]:
         """(speculative buckets, plain buckets) of the speculative graphs of slots streams."""
-        from .graphs import decode_buckets, spec_buckets
+        from .graphs import spec_buckets
 
         limit = max(1, min(slots, 64 // self.drafter.cfg.block))
-        return spec_buckets(limit), tuple(b for b in decode_buckets(slots) if b > limit)
+        return spec_buckets(limit), tuple(b for b in memory.decode_buckets(slots) if b > limit)
 
     def _narrow_set(self, budget: int, per_slot: int, per_block: int, host: bool) -> tuple[bool, int]:
         """(whether the start captures the speculative graphs' second set, the bytes of the KV budget that it

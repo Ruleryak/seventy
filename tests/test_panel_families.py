@@ -1332,21 +1332,64 @@ layer's on 1 to 3 GPUs and an MLP's on 4."""
 @pytest.mark.parametrize("tp, dflash2, measured", QWEN27_PROMPT_STEPS)
 def test_the_qwen27_prompt_step_is_counted_from_its_layers(tp, dflash2, measured):
     """Before a first start, the prompt step of Qwen3.8 27B (Gated DeltaNet layers without hyper-connections) is
-    QwenFamily.layer_peak_bytes (qwen.hybrid_layer_peak_bytes): at least the measured prompt step, and at most the
-    small buffers that it counts for the step (STEP_ROW_BYTES a row, 0.9 MB of them at the peaks) and cuBLAS's
-    workspace more. It sets the prompt term of memory.activation_estimate. Before, the estimate counted only the
+    QwenFamily.layer_peak_bytes (qwen.hybrid_layer_peak_bytes): with the vision tower, as the starts ran (its profile
+    makes cuBLAS's workspace before the step), at least the measured prompt step and at most the small buffers that
+    it counts more (HYBRID_ROW_BYTES a row: the most that a measured peak held); without the tower, cuBLAS's
+    workspace more; its least (the high end of a plan's range) at most the measured step. It sets the prompt term of
+    memory.activation_estimate. Before, the count also had 5 MiB of small buffers (STEP_ROW_BYTES a row) and the
+    workspace with the tower: 12.9 MB above the measured steps on every GPU count, which lowered the first plan of
+    test_panel.py::test_plan_for_the_real_checkpoint by 1,552 KV tokens. Before that, the estimate counted only the
     shared terms (1.05 GB with DFlash2 on every GPU count): 0.92 GB short on one GPU."""
     from seventy.families import CUBLAS_WORKSPACE, qwen
 
     facts = models.catalog_facts()
     cfg = models.parse_config(facts["configs"][facts["entries"]["27b"]["config"]])
-    peak = families.of(cfg).layer_peak_bytes(cfg, 8192, tp, dflash2)
-    assert measured <= peak <= measured + 8192 * qwen.STEP_ROW_BYTES + CUBLAS_WORKSPACE
+    family = families.of(cfg)
+    peak = family.layer_peak_bytes(cfg, 8192, tp, dflash2, tower=True)
+    assert measured <= peak <= measured + 8192 * qwen.HYBRID_ROW_BYTES
+    assert family.layer_peak_bytes(cfg, 8192, tp, dflash2, tower=True, least=True) <= measured
+    assert family.layer_peak_bytes(cfg, 8192, tp, dflash2) == peak + CUBLAS_WORKSPACE
     estimate = memory.activation_estimate(cfg, tp, 8192, dflash2=dflash2, drafter="DFlash2" if dflash2 else "MTP")
     graphs = families.of(cfg).graph_bytes(cfg, tp, dflash2, "DFlash2" if dflash2 else "MTP")
     image_rows = families.of(cfg).largest_image(cfg, None)[1]
     held = memory.pending_image_bytes(2 * cfg.text.hidden_size, image_rows, 8192)[0]
     assert estimate == peak + held + graphs + max(memory.RESERVE_MARGIN, (peak + held) // 10) + memory.SERVE_KEEP
+
+
+QWEN27_DECODE_GRAPHS = [(1, 42_807_296), (4, 42_844_160)]
+"""(GPUs, graphs_measured) of Qwen3.8 27B QUASAR NVFP4 starts without a drafter, 8 streams, context 262,144: seventy
+2.1.0 on one GPU (2026-12-24) and the code after 2.1.1 on four (2026-12-29)."""
+
+
+@pytest.mark.parametrize("tp, measured", QWEN27_DECODE_GRAPHS)
+def test_the_qwen27_decode_graphs_are_their_logits_and_block_tables(tp, measured):
+    """Without a drafter, the CUDA graphs of Qwen3.8 27B NVFP4 are those of plain decode steps
+    (QwenFamily.graph_bytes): the FP32 logits over the whole vocabulary of every bucket (1 to 8 streams: 36 rows,
+    gathered, so the same on every GPU count) with their block tables (memory.decode_graph_bytes), and
+    DECODE_GRAPH_REST: at least the measured graphs and at most 2 MiB (one allocator page) more; the least (the high
+    end of a plan's range) at most the measured graphs. More streams take more buckets. With the MTP layer (its
+    speculative graphs) the rule of the other drafters stays. Before, every start without a
+    capturing drafter took 64 MiB plus 64 MiB over the GPU count (fitted to the MTP layer's graphs): 80 MiB on four
+    GPUs, 37 MiB above the measured graphs. The catalog's configuration leaves out the checkpoint's
+    quantization_config (compressed-tensors NVFP4), which the rule reads (cfg.quant); with 16-bit weights the rule of
+    the other drafters stays."""
+    import dataclasses
+
+    from seventy.config import QuantConfig
+    from seventy.families import qwen
+
+    facts = models.catalog_facts()
+    bf16 = models.parse_config(facts["configs"][facts["entries"]["27b"]["config"]])
+    cfg = dataclasses.replace(bf16, quant=QuantConfig(method="nvfp4", group_size=16))
+    family = families.of(cfg)
+    assert family.graph_bytes(bf16, tp, False, None) == family.graph_bytes(cfg, tp, False, "MTP")
+    got = family.graph_bytes(cfg, tp, False, None)
+    assert measured <= got <= measured + (2 << 20)
+    assert family.graph_bytes(cfg, tp, False, None, least=True) <= measured
+    assert got == memory.decode_graph_bytes(cfg.text.vocab_size, None, 262_144) + qwen.DECODE_GRAPH_REST
+    assert memory.decode_graph_bytes(cfg.text.vocab_size, 8, 262_144) == 36 * (248_320 * 4 + 16_384 * 4)
+    assert family.graph_bytes(cfg, tp, False, None, streams=16) > got
+    assert family.graph_bytes(cfg, tp, False, "MTP") == qwen.QwenFamily.graph_reserve // 4 + (128 << 20) // (2 * tp)
 
 
 @pytest.mark.parametrize("key, slots", [("qwen4-35b-a3b-nvfp4", 16), ("qwen4-35b-a3b", 16),

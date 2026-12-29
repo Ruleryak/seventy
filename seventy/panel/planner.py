@@ -391,21 +391,28 @@ def reserve_for(s: Settings, cfg, tp: int, drafter, measured: dict | None) -> in
     used as it is."""
     if s.activation_reserve is not None:
         return int(s.activation_reserve * 2**30)
-    if measured and measured.get("reserve") and measured.get("reserve_for") == reserve_settings(s):
+    if reserve_measured(s, measured):
         return int(measured["reserve"])
     return estimated_reserve(s, cfg, tp, drafter)
 
 
-def estimated_reserve(s: Settings, cfg, tp: int, drafter) -> int:
+def reserve_measured(s: Settings, measured: dict | None) -> bool:
+    """Whether the profile entry measured (Profiles.get) has the reserve of a start with the reserve settings of s."""
+    return bool(measured and measured.get("reserve") and measured.get("reserve_for") == reserve_settings(s))
+
+
+def estimated_reserve(s: Settings, cfg, tp: int, drafter, least: bool = False) -> int:
     """memory.activation_estimate of settings s: a GGUF folder's experts with .scale factors
     (Family.gguf_scaled_experts) count their FP32 prefill buffers; the vision tower's all-reduce takes the
-    temporaries of the mode that Repeatable replies set (--repeatable)."""
+    temporaries of the mode that Repeatable replies set (--repeatable); the CUDA graphs take the buckets of
+    s.max_num_seqs (None: the automatic count, as the engine's profile). least: the reserve of the high end of the
+    plan's range (activation_estimate's least)."""
     gguf = is_gguf_folder(s.model)
     return memory.activation_estimate(cfg, tp, s.prefill_budget, s.max_image_pixels, s.vision,
                                       dflash2=captures(s, cfg, drafter), graphs=s.cuda_graphs, gguf=gguf,
                                       scaled=gguf and families.of(cfg).gguf_scaled_experts(s.model),
                                       vision_fp32=vision_fp32(s), drafter=drafter_kind(s, cfg, drafter),
-                                      repeatable=s.repeatable)
+                                      repeatable=s.repeatable, streams=s.max_num_seqs, least=least)
 
 
 def vision_fp32(s: Settings) -> bool:
@@ -630,6 +637,8 @@ def _plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes:
     if measured and measured.get("overhead_error"):
         warnings.append(measured["overhead_error"])
     reserve = reserve_for(s, cfg, tp, drafter, measured)
+    fixed = s.activation_reserve is not None or reserve_measured(s, measured)
+    asked = s
     guess = None
     if measured and "overhead" in measured:
         gpu_bytes = int(measured.get("gpu_total", gpu_cuda_memory(inv, s.gpus)))
@@ -672,8 +681,9 @@ def _plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes:
         s = dataclasses.replace(s, max_num_seqs=streams)
     slots = s.max_num_seqs + entries + checkpoints
     if guess is not None:
+        least = reserve if fixed else estimated_reserve(asked, cfg, tp, drafter, least=True)
         high = memory.plan(cfg, gpu_bytes, weights + guess.least + held, tp, slots, 16, s.kv_cache_dtype,
-                           s.gpu_memory_utilization, reserve, drafter, max_len, int(mtp), rings)
+                           s.gpu_memory_utilization, least, drafter, max_len, int(mtp), rings)
         out.update({"overhead_least": guess.least + held, "kv_tokens_high": high.kv_tokens,
                     "overhead_basis": guess.basis})
     out.update({
@@ -760,7 +770,7 @@ def _plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes:
         warnings.append("no GPU memory is left for saved prompt states, so the prefix cache is off; use fewer streams "
                         "or more GPUs to keep it")
     if s.activation_reserve is not None:
-        need = estimated_reserve(s, cfg, tp, drafter)
+        need = estimated_reserve(asked, cfg, tp, drafter)
         if reserve < need:
             warnings.append(f"the activation reserve set by hand ({reserve / 2**30:.2f} GiB) is less than the "
                             f"{need / 2**30:.2f} GiB that these settings need by estimate; a full prompt step or "

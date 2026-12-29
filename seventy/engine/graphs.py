@@ -13,11 +13,10 @@ import numpy as np
 import torch
 
 from ..lora_mix import step_entries
+from ..memory import BUCKETS
 from .cache import ModelCache
 from .penalties import CLOSE_MAX, NEUTRAL, NO_FORCE
 from .step import StepInput
-
-BUCKETS = (1, 2, 4, 8, 16, 32, 64)
 
 
 def spec_buckets(limit: int, mode: str | None = None) -> tuple[int, ...]:
@@ -29,24 +28,6 @@ def spec_buckets(limit: int, mode: str | None = None) -> tuple[int, ...]:
     if (mode or os.environ.get("SEVENTY_SPEC_BUCKETS", "all")) == "pow2":
         return tuple(b for b in BUCKETS if b <= limit) + (() if limit in BUCKETS else (limit,))
     return tuple(range(1, limit + 1))
-
-
-EVERY_SIZE = 16
-"""Decode steps without a drafter get a graph for every batch size up to this many sequences."""
-
-
-def decode_buckets(slots: int, mode: str | None = None) -> tuple[int, ...]:
-    """Batch sizes that get a graph of a decode step without a drafter, for up to slots sequences: every size up to
-    EVERY_SIZE, then the powers of two (mode "all", the default), or only the powers of two (mode "pow2";
-    SEVENTY_DECODE_BUCKETS sets the mode); slots itself too when it is at most 64. A batch replays the smallest graph
-    that holds it. With powers of two only, Qwen4-35B-A3B on one GPU took the step time of 4 sequences for 3 and of 8
-    for 5 to 7."""
-    slots = max(1, slots)
-    if (mode or os.environ.get("SEVENTY_DECODE_BUCKETS", "all")) == "pow2":
-        out = tuple(b for b in BUCKETS if b <= slots)
-    else:
-        out = tuple(range(1, min(slots, EVERY_SIZE) + 1)) + tuple(b for b in BUCKETS if EVERY_SIZE < b <= slots)
-    return out + ((slots,) if slots not in out and slots <= 64 else ())
 
 
 class PinnedInputs:

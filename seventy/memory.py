@@ -884,7 +884,7 @@ def _shard_sizes(path: str, size: int, mtime: int) -> tuple[tuple[str, int], ...
 def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, max_image_pixels: int | None = None,
                         vision: bool = True, dflash2: bool = False, graphs: bool = True, gguf: bool = False,
                         scaled: bool = False, vision_fp32: bool = False, drafter: str | None = None,
-                        repeatable: bool | None = None) -> int:
+                        repeatable: bool | None = None, streams: int | None = None, least: bool = False) -> int:
     """An estimate, before a first start, of the memory the engine keeps free on each GPU (the engine measures it
     when it starts: Engine._measure_reserve). Fitted to measured starts with a margin: the prompt step holds the
     logits of LOGIT_ROWS rows over the whole vocabulary (FP32, twice, on rank 0; prompt logprobs take them
@@ -901,8 +901,12 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
     wait meanwhile, or the prompt step with the embeddings that it can hold (pending_image_bytes), when that is
     more (repeatable: the engine's mode, which sets the tower's all-reduce temporaries; None: the mode of this
     process); the CUDA graphs take the family's Family.graph_bytes (drafter: the method of the drafter,
-    drafter_method); a tenth (at least 512 MiB) is kept for the allocator; and SERVE_KEEP stays free outside
-    PyTorch's pool."""
+    drafter_method; streams: --max-num-seqs, None for the automatic count); a tenth (at least 512 MiB) is kept for
+    the allocator; and SERVE_KEEP stays free outside PyTorch's pool. A start with the vision tower runs the tower's
+    profile before its prompt step (the family's layer peak then has no cuBLAS workspace: Family.layer_peak_bytes'
+    tower). least: the reserve of the high end of a plan's range, with only the parts of the family's counts that
+    every start has (Family.graph_bytes, Family.layer_peak_bytes: without the rest that the estimate takes at the
+    most that starts measured)."""
     t = cfg.text
     from .model.qwen3_5 import LOGIT_ROWS
 
@@ -914,12 +918,14 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
     from . import families
 
     base = prompt + families.of(cfg).activation_bytes(cfg, prefill_budget, tp, gguf)
-    prompt = max(base, families.of(cfg).layer_peak_bytes(cfg, prefill_budget, tp, dflash2, gguf, scaled))
+    tower = vision and cfg.vision is not None
+    prompt = max(base, families.of(cfg).layer_peak_bytes(cfg, prefill_budget, tp, dflash2, gguf, scaled, tower=tower,
+                                                         least=least))
     if drafter == "MTP":
         prompt = max(prompt, families.of(cfg).mtp_pass_bytes(cfg, prefill_budget, tp, gguf, scaled))
     prompt = max(prompt + loop_activation_bytes(cfg, prefill_budget), base + loop_gate_bytes(cfg, prefill_budget))
     image = 0
-    if vision and cfg.vision is not None:
+    if tower:
         pixels, tokens = families.of(cfg).largest_image(cfg, max_image_pixels)
         held, waiting = pending_image_bytes(2 * t.hidden_size, tokens, prefill_budget)
         image = families.of(cfg).vision_peak_bytes(cfg, max_image_pixels, tp, repeatable) + waiting
@@ -927,7 +933,7 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
             image += families.of(cfg).vision_fp32_activation(cfg, pixels, tp)
         image = max(image, prompt + held)
     activations = max(prompt, image)
-    graph = families.of(cfg).graph_bytes(cfg, tp, dflash2, drafter) if graphs else 0
+    graph = families.of(cfg).graph_bytes(cfg, tp, dflash2, drafter, streams=streams, least=least) if graphs else 0
     return activations + graph + max(RESERVE_MARGIN, activations // 10) + SERVE_KEEP
 
 
@@ -3080,6 +3086,39 @@ AUTO_STREAMS = 8
 """The most streams of a start without --max-num-seqs (auto_streams)."""
 AUTO_FULL_STREAMS = 2
 """The fewest streams that auto_streams takes to keep one request at the full context in the KV cache."""
+
+
+BUCKETS = (1, 2, 4, 8, 16, 32, 64)
+"""The batch sizes of the CUDA graphs beyond EVERY_SIZE (decode_buckets) and of the speculative graphs in
+mode pow2 (engine.graphs.spec_buckets)."""
+
+
+EVERY_SIZE = 16
+"""Decode steps without a drafter get a graph for every batch size up to this many sequences."""
+
+
+def decode_buckets(slots: int, mode: str | None = None) -> tuple[int, ...]:
+    """Batch sizes that get a graph of a decode step without a drafter, for up to slots sequences: every size up to
+    EVERY_SIZE, then the powers of two (mode "all", the default), or only the powers of two (mode "pow2";
+    SEVENTY_DECODE_BUCKETS sets the mode); slots itself too when it is at most 64. A batch replays the smallest graph
+    that holds it. With powers of two only, Qwen4-35B-A3B on one GPU took the step time of 4 sequences for 3 and of 8
+    for 5 to 7."""
+    slots = max(1, slots)
+    if (mode or os.environ.get("SEVENTY_DECODE_BUCKETS", "all")) == "pow2":
+        out = tuple(b for b in BUCKETS if b <= slots)
+    else:
+        out = tuple(range(1, min(slots, EVERY_SIZE) + 1)) + tuple(b for b in BUCKETS if EVERY_SIZE < b <= slots)
+    return out + ((slots,) if slots not in out and slots <= 64 else ())
+
+
+def decode_graph_bytes(vocab_size: int, streams: int | None, max_model_len: int, block_size: int = 16) -> int:
+    """The tensors that the CUDA graphs of decode steps without a drafter keep for their buckets (decode_buckets of
+    the streams that a start plans for: streams, else AUTO_STREAMS): the logits of each bucket, FP32 over the whole
+    vocabulary (the graph's output, gathered from the GPUs' shards: every GPU holds all of it), and its block tables
+    (int32 at max_model_len: table_bytes). Qwen3.8 27B QUASAR NVFP4 with 8 streams at 262,144 tokens: 36 rows,
+    38,117,376 bytes of the 42,807,296 and 42,844,160 bytes of CUDA graphs that starts measured on 1 and 4 GPUs."""
+    rows = sum(decode_buckets(AUTO_STREAMS if streams is None else streams))
+    return rows * vocab_size * 4 + table_bytes(rows, max_model_len, block_size)
 
 
 def auto_streams(budget: int, per_slot: int, per_block: int, max_model_len: int, block_size: int,

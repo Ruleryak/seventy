@@ -27,7 +27,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "tight",
-"tokens": 32880
+"tokens": 33648
 },
 {
 "drafter": "incoai/Qwen3.8-27B-DFlash2",
@@ -59,7 +59,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 705200
+"tokens": 706752
 },
 {
 "drafter": "incoai/Qwen3.8-27B-DFlash2",
@@ -1958,7 +1958,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "tight",
-"tokens": 91616
+"tokens": 92000
 },
 {
 "drafter": "incoai/Qwen3.8-27B-DFlash2",
@@ -1974,7 +1974,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 926704
+"tokens": 927488
 },
 {
 "drafter": "incoai/Qwen3.8-27B-DFlash2",
@@ -1990,7 +1990,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1159504
+"tokens": 1160272
 },
 {
 "drafter": "incoai/Qwen3.8-27B-DFlash2",
@@ -2006,7 +2006,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2682752
+"tokens": 2684288
 },
 {
 "drafter": "incoai/Qwen3.8-27B-DFlash2",

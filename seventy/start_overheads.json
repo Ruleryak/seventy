@@ -1,5 +1,5 @@
 {
- "about": "Memory outside the weights, the drafter, the KV cache and the activation reserve on the tightest GPU of engine starts (CUDA context, libraries, NCCL buffers, allocator blocks and kept buffers), less the family's workspace (Family.workspace_bytes) and less memory that other programs held: the least and the most of the starts of each family, GPU count and drafter class (none, mtp, draft: a DFlash2 or DSpark checkpoint), and the value of each start (overheads, bytes). Starts of the seventy 2.1.0 code on V100s (2026-12-24 to 2026-12-26) and of the code after seventy 2.1.1 (2026-12-28) with their settings (default settings, shares of experts in host memory, 2 to 8 streams, CPU expert computation, Nano's 16-bit weights in FP8).",
+ "about": "Memory outside the weights, the drafter, the KV cache and the activation reserve on the tightest GPU of engine starts (CUDA context, libraries, NCCL buffers, allocator blocks and kept buffers), less the family's workspace (Family.workspace_bytes) and less memory that other programs held: the least and the most of the starts of each family, GPU count and drafter class (none, mtp, draft: a DFlash2 or DSpark checkpoint), and the value of each start (overheads, bytes). Starts of the seventy 2.1.0 code on V100s (2026-12-24 to 2026-12-26) and of the code after seventy 2.1.1 (2026-12-28 and 2026-12-29) with their settings (default settings, shares of experts in host memory, 2 to 8 streams, CPU expert computation, Nano's 16-bit weights in FP8).",
  "entries": [
   {
    "family": "inkling2",
@@ -1064,10 +1064,11 @@
    "drafter": "mtp",
    "least": 1248689152,
    "most": 1773019648,
-   "starts": 18,
+   "starts": 19,
    "overheads": [
     1248689152,
     1248689152,
+    1252883456,
     1426856448,
     1466046976,
     1519837184,
@@ -1108,10 +1109,11 @@
    "family": "qwen",
    "gpus": 4,
    "drafter": "none",
-   "least": 985362944,
+   "least": 920481280,
    "most": 1019510272,
-   "starts": 4,
+   "starts": 5,
    "overheads": [
+    920481280,
     985362944,
     1017413120,
     1019510272,
@@ -1125,7 +1127,8 @@
     "V100-SXM2-32GB"
    ],
    "code": [
-    "2.1.0"
+    "2.1.0",
+    "2.1.1+"
    ]
   }
  ]
