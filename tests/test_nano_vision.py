@@ -285,7 +285,8 @@ def test_fp32_tower_matches_reference():
 @pytest.mark.gpu
 @pytest.mark.model
 def test_gguf_projector_follows_the_checkpoint(tmp_path):
-    """ggml-org's Q8_0 projector file (mmproj-*.gguf) in a Nano GGUF folder: the vision_encoder settings of its metadata
+    """ggml-org's Q8_0 projector file (mmproj-*.gguf) in a Nano GGUF folder (with a model file: seventy.gguf.model_files;
+    a folder of the projector and the MTP file only is no model folder): the vision_encoder settings of its metadata
     equal params.json's, every tower tensor is there under the checkpoint's name, each within Q8_0 rounding of the
     checkpoint's (half a step of 1/127 of its block's largest value, plus the FP16 rounding of the step: at most
     4.4e-3 of the tensor's largest value; 6e-3 is checked), and the [IMG_BREAK] row is the checkpoint's embedding
@@ -293,17 +294,19 @@ def test_gguf_projector_follows_the_checkpoint(tmp_path):
     from test_nemochonk_gguf import gguf_dir
 
     from seventy.checkpoint import Checkpoint
+    from seventy.gguf import model_files
     from seventy.gguf_nemochonk import IMG_BREAK_ROW, NemoChonkGGUF, vision_params
 
     path = checkpoint_path()
     source = gguf_dir()
     files = sorted(source.glob("*.gguf")) if source.is_dir() else []
-    if path is None or not any(f.name.startswith("mmproj") for f in files):
-        pytest.skip("needs the Nano checkpoint and ggml-org's GGUF folder with its projector file")
+    main = model_files(source)[0] if files else []
+    if path is None or not main or not any(f.name.startswith("mmproj") for f in files):
+        pytest.skip("needs the Nano checkpoint and ggml-org's GGUF folder with its model file and its projector file")
     for f in files:
         (tmp_path / f.name).symlink_to(f)
     params = json.loads((path / "params.json").read_text())
-    ours = vision_params(tmp_path, sorted(f for f in files if not f.name.startswith("mmproj"))[0])
+    ours = vision_params(tmp_path, tmp_path / main[0].name)
     for key, value in params["vision_encoder"].items():
         assert ours.get(key, value) == value, key
     with NemoChonkGGUF(tmp_path) as g, Checkpoint(path) as ckpt:

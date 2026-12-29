@@ -124,9 +124,11 @@ def _gguf_folder(tmp_path) -> Path:
     """A GGUF folder of ggml-org's files (gguf_dir) with the checkpoint's params.json and tekken.json."""
     from huggingface_hub import snapshot_download
 
+    from seventy.gguf import model_files
+
     source = gguf_dir()
     files = sorted(source.glob("*.gguf")) if source.is_dir() else []
-    if not any(not f.name.startswith("mtp") for f in files):
+    if not files or not model_files(source)[0]:
         pytest.skip(f"no Nano GGUF model file in {source} (set SEVENTY_TEST_NANO_GGUF_DIR)")
     try:
         snap = Path(snapshot_download(NANO_REPO, local_files_only=True))
