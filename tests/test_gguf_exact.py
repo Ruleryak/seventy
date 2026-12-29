@@ -577,3 +577,51 @@ def test_iq_tiles_round_trip_and_dequant():
         back, base = kernels.gguf_untile_k_gpu(tw[1], tk, k)
         assert base == kind and torch.equal(back, w[1])
         assert torch.equal(kernels.gguf_dequant(tw[1], tk, k), kernels.gguf_dequant(w[1], kind, k))
+
+
+def _q2_0_pair(n: int, k: int, seed: int):
+    """Random Q2_0 rows [n, k] on the GPU as GGUF rows and repacked (Q2_0P), and the FP64 dequantized weights."""
+    w, _, dense = weights("Q2_0", False, 1, n, k, seed)
+    from seventy.ops import kernels
+
+    return w[0], kernels.gguf_planar(w[0], "Q2_0"), dense[0]
+
+
+@pytest.mark.parametrize("n,k", [(96, 2048), (2056, 2048), (2048, 3072)])
+@pytest.mark.parametrize("fp32", [False, True])
+def test_q2_0_planar_dense_rows_keep_the_bits_of_the_gguf_rows(n, k, fp32):
+    """Dense Q2_0P products of 1 to 32 activation rows (gguf_q2p_kernel from 2048 weight rows, the general kernel with
+    2 row tiles per warp below that, the general kernel itself) give each output bit for bit what the general kernel
+    gives the same weights as GGUF rows (Q2_0), and match FP64; weight rows past the last block of 32 included."""
+    from seventy.ops import kernels
+
+    rows, planar, dense = _q2_0_pair(n, k, n + k)
+    g = torch.Generator().manual_seed(k)
+    x = (torch.randn(32, k, generator=g) * 0.3).half()
+    dtype = torch.float32 if fp32 else torch.float16
+    for m in range(1, 33):
+        want = torch.full((m, n), float("nan"), dtype=dtype, device="cuda")
+        kernels.gguf_gemv(x[:m].cuda(), rows, "Q2_0", k, want)
+        got = torch.full((m, n), float("nan"), dtype=dtype, device="cuda")
+        kernels.gguf_gemv(x[:m].cuda(), planar, "Q2_0P", k, got)
+        assert torch.equal(got, want), (n, k, m)
+        if fp32:
+            close(got, x[:m].double() @ dense.T)
+
+
+@pytest.mark.parametrize("m", [1, 3, 9, 20, 32])
+def test_q2_0_planar_dense_rows_run_on_the_q2_0_kernel(m):
+    """Dense Q2_0P products with 2048 weight rows or more and k a multiple of 1024 run on gguf_q2p_kernel at every
+    step size up to 32 rows."""
+    from torch.profiler import ProfilerActivity, profile
+
+    from seventy.ops import kernels
+
+    _, planar, _ = _q2_0_pair(2048, 2048, m)
+    x = torch.randn(m, 2048, device="cuda").half()
+    out = torch.empty(m, 2048, dtype=torch.float16, device="cuda")
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        kernels.gguf_gemv(x, planar, "Q2_0P", 2048, out)
+        torch.cuda.synchronize()
+    names = [e.name for e in prof.events() if e.device_type == torch.autograd.DeviceType.CUDA]
+    assert any("gguf_q2p_kernel" in name for name in names), names

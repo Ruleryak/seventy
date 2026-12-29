@@ -44,6 +44,9 @@
  * per plane and warp), and the products of their decode steps (a plan, slots of up to 8 pairs), also the fused gate,
  * up and SwiGLU, run on gguf_iq_kernel (iq_decode): the sums of gguf_gemv_kernel, with the next weight step in flight
  * during the products of the current one and the activations staged in shared memory or read before that prefetch.
+ *
+ * Dense Q2_0P products of up to 32 activation rows (k a multiple of 1024) run on gguf_q2p_kernel (q2p_dense): the
+ * sums of gguf_gemv_kernel bit for bit, with the 4 quad-pairs of a warp on 4 weight tiles that share the activations.
  */
 
 namespace seventy {
@@ -4292,6 +4295,285 @@ bool i8_products(int cfg, void *out, int out_ld, const half *x, int row_div, int
   return true;
 }
 
+/* 16 bytes from global memory, not reordered by the compiler (a plain load can move to its first use). */
+__device__ __forceinline__ uint4 q2p_ld16(const uint8_t *p) {
+  uint4 v;
+  asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];\n" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+  return v;
+}
+__device__ __forceinline__ uint32_t q2p_ld2(const uint8_t *p) {
+  uint16_t v;
+  asm volatile("ld.global.nc.u16 %0, [%1];\n" : "=h"(v) : "l"(p));
+  return v;
+}
+__device__ __forceinline__ uint2 q2p_ld8(const uint8_t *p) {
+  uint2 v;
+  asm volatile("ld.global.nc.v2.u32 {%0,%1}, [%2];\n" : "=r"(v.x), "=r"(v.y) : "l"(p));
+  return v;
+}
+__device__ __forceinline__ uint32_t q2p_ld4(const uint8_t *p) {
+  uint32_t v;
+  asm volatile("ld.global.nc.u32 %0, [%1];\n" : "=r"(v) : "l"(p));
+  return v;
+}
+__device__ __forceinline__ uint4 q2p_lds16(uint32_t a) {
+  uint4 v;
+  asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];\n" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(a));
+  return v;
+}
+__device__ __forceinline__ void q2p_sts16(uint32_t a, uint4 v) {
+  asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};\n" ::"r"(a), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+}
+
+/* Values 4 q .. 4 q + 3 of a Q2_0 run (32 values in the words w0 = values 0 .. 15, w1 = 16 .. 31) as the A fragment
+   of GQ2_0::decode (exact FP16 q - 1): the byte at positions 0 and 2, each field ORed into an FP16 whose unit is the
+   field's lowest bit, less that FP16 + 1. */
+__device__ __forceinline__ void q2p_decode(uint32_t word, int b, uint32_t &a0, uint32_t &a1) {
+  const uint32_t x = __byte_perm(word, 0, 0x4040 | (b * 0x0101));
+  a0 = hsub2_bits((x & 0x000C0003u) | 0x5C006400u, 0x5C046401u);
+  a1 = hsub2_bits((x & 0x00C00030u) | 0x4C005400u, 0x4C405410u);
+}
+
+
+/*
+ * Q2_0P dense product: the sums of gguf_gemv_kernel<GQ2_0P, NT, 1, .., 4, ..> bit for bit (16 FP32 chains per output:
+ * chain c adds the 64-value blocks j = c mod 16 in order, each run of 32 values as 8 chained mma.m8n8k4 from zero
+ * times d with fmaf; the chains of one warp of that kernel added in quad-pair order, the 4 warps in order), in a
+ * shape for many activation rows: 16 / CW warps, warp v holds chains CW v .. CW v + CW - 1, quad-pair p weight rows
+ * 8 p .. 8 p + 7 of the block's 32, so the 4 quad-pairs of a warp share the activations (shared-memory broadcast).
+ * The activation rows are staged in chunks of CR runs (u = 2 s + r: run r of step s, the 16 blocks 16 s .. 16 s + 15),
+ * double buffered; the weights of the next chunk load at the top of each chunk. At the end the chains go to shared
+ * memory ([chain][activation row][weight row], pitch 33) and add in the order of gguf_gemv_kernel: per warp of that
+ * kernel (t0 + t1) + (t2 + t3), its 4 warps in order. k: a multiple of 1024; m: 1 .. MR rows (MR <= 8 NT).
+ */
+template <int NT, int CR, int MR, int CW, int MINB>
+__global__ void __launch_bounds__(512 / CW, MINB) gguf_q2p_kernel(void *out, int out_ld, const half *x, int k, int n,
+                                                               int m, const uint8_t *w, int fp32) {
+  extern __shared__ __align__(16) uint4 q2p_sm[];
+  constexpr int kThreads = 512 / CW;
+  constexpr int kSteps = CR >= 2 ? CR / 2 : 1;
+  constexpr int kPitch = CR * 1024 + 16;
+  constexpr int kPieces = 64 * CR;
+  constexpr int kStage = (MR * kPieces + kThreads - 1) / kThreads;
+  const int lane = threadIdx.x & 31, v = threadIdx.x >> 5;
+  const int p = (lane >> 2) & 3, i = (lane & 3) + 4 * (lane >> 4);
+  const int ra = (i & 1) + 4 * (i >> 2);
+  const int src0 = (ra & 3) + 4 * p + 16 * (ra >> 2), src1 = ((ra + 2) & 3) + 4 * p + 16 * ((ra + 2) >> 2);
+  const int nb = k / 64, steps = k / 1024, runs = 2 * steps;
+  const int chunks = (runs + CR - 1) / CR;
+  const int row0 = blockIdx.x * 32;
+  const uint8_t *wrow = w + static_cast<int64_t>(min(row0 + 8 * p + i, n - 1)) * GQ2_0P::row_bytes(k) + 16 * CW * v;
+  const uint8_t *drow = w + static_cast<int64_t>(min(row0 + 8 * p + i, n - 1)) * GQ2_0P::row_bytes(k) + nb * 16 +
+                        2 * CW * v;
+  const uint32_t sbase = static_cast<uint32_t>(__cvta_generic_to_shared(q2p_sm));
+  const uint32_t buf_bytes = m * kPitch;
+  uint32_t xrow[NT];
+#pragma unroll
+  for (int t = 0; t < NT; ++t) xrow[t] = sbase + ((8 * t + i) % m) * kPitch;
+
+  static_assert(kThreads % kPieces == 0 || kPieces % kThreads == 0, "staging split");
+  constexpr int kRowStep = kThreads % kPieces == 0 ? kThreads / kPieces : 0;
+  constexpr int kPerRow = kPieces % kThreads == 0 ? kPieces / kThreads : 1;
+  const int srow = kRowStep ? static_cast<int>(threadIdx.x) / kPieces : 0;
+  const int spc = kRowStep ? static_cast<int>(threadIdx.x) % kPieces : static_cast<int>(threadIdx.x);
+  const half *sg0 = x + static_cast<int64_t>(srow) * k;
+  const uint32_t ss0 = srow * kPitch;
+  auto piece_row = [&](int e) { return kRowStep ? srow + kRowStep * e : e / kPerRow; };
+  auto piece_pc = [&](int e) { return kRowStep ? spc : spc + kThreads * (e % kPerRow); };
+  auto piece_vo = [&](int pc) { return CR >= 2 ? 8 * pc : 64 * (pc >> 2) + 8 * (pc & 3); };
+  uint4 stage[kStage];
+  auto stage_load = [&](int g) {
+    const int delta = CR >= 2 ? 512 * CR * g : 1024 * (g >> 1) + 32 * (g & 1);
+    const int lim = k - delta;
+#pragma unroll
+    for (int e = 0; e < kStage; ++e) {
+      const int row = piece_row(e), vo = piece_vo(piece_pc(e));
+      if (row < m && (CR < 2 || vo < lim))
+        stage[e] = q2p_ld16(reinterpret_cast<const uint8_t *>(
+            (kRowStep ? sg0 + static_cast<int64_t>(kRowStep * e) * k : x + static_cast<int64_t>(row) * k) + vo +
+            delta));
+    }
+  };
+  auto stage_store = [&](uint32_t off) {
+#pragma unroll
+    for (int e = 0; e < kStage; ++e) {
+      const int row = piece_row(e);
+      if (row < m) q2p_sts16(sbase + off + (kRowStep ? ss0 + kRowStep * e * kPitch : row * kPitch) + 16 * piece_pc(e),
+                             stage[e]);
+    }
+  };
+
+  uint4 wq[kSteps][CW], wqn[kSteps][CW];
+  uint32_t wd[kSteps][CW], wdn[kSteps][CW];
+  auto weights_load = [&](int g, uint4 (&q)[kSteps][CW], uint32_t (&d)[kSteps][CW]) {
+#pragma unroll
+    for (int e = 0; e < kSteps; ++e) {
+      const int s = CR >= 2 ? kSteps * g + e : g >> 1;
+      if (s < steps) {
+#pragma unroll
+        for (int h = 0; h < CW; ++h) q[e][h] = q2p_ld16(wrow + 256 * s + 16 * h);
+        if (CW == 4) {
+          const uint2 dd = q2p_ld8(drow + 32 * s);
+          d[e][0] = dd.x;
+          d[e][CW / 2] = dd.y;
+        } else if (CW == 2) {
+          d[e][0] = q2p_ld4(drow + 32 * s);
+        } else {
+          d[e][0] = q2p_ld2(drow + 32 * s);
+        }
+      }
+    }
+  };
+
+  float tot[CW][NT][8];
+#pragma unroll
+  for (int h = 0; h < CW; ++h)
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+#pragma unroll
+      for (int j = 0; j < 8; ++j) tot[h][t][j] = 0.0f;
+
+  weights_load(0, wq, wd);
+  stage_load(0);
+  stage_store(0);
+  __syncthreads();
+  for (int g = 0; g < chunks; ++g) {
+    const uint32_t boff = (g & 1) * buf_bytes;
+    const bool more = g + 1 < chunks;
+    const bool new_w = CR >= 2 || (g & 1);
+    if (more) {
+      stage_load(g + 1);
+      if (new_w) weights_load(g + 1, wqn, wdn);
+    }
+#pragma unroll
+    for (int uu = 0; uu < CR; ++uu) {
+      const int u = CR * g + uu;
+      if (u < runs) {
+        const int r = u & 1, e = CR >= 2 ? uu >> 1 : 0;
+#pragma unroll
+        for (int h = 0; h < CW; ++h) {
+          const int c = CW * v + h;
+          const float sc = h2f(CW == 1 ? wd[e][0] : (wd[e][h & ~1] >> (16 * (h & 1))));
+          const float s0 = __shfl_sync(0xffffffffu, sc, src0), s1 = __shfl_sync(0xffffffffu, sc, src1);
+          const uint32_t off = boff + (CR >= 2 ? 2048 * (uu >> 1) + 128 * c + 64 * r : 64 * c);
+          const uint32_t wlo = r ? wq[e][h].z : wq[e][h].x, whi = r ? wq[e][h].w : wq[e][h].y;
+          float cc[NT][8];
+#pragma unroll
+          for (int q2 = 0; q2 < 4; ++q2) {
+            uint32_t a0, a1, a2, a3;
+            q2p_decode(q2 < 2 ? wlo : whi, (2 * q2) & 3, a0, a1);
+            q2p_decode(q2 < 2 ? wlo : whi, (2 * q2 + 1) & 3, a2, a3);
+            uint4 b[NT];
+#pragma unroll
+            for (int t = 0; t < NT; ++t) b[t] = q2p_lds16(off + xrow[t] + 16 * q2);
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+              if (q2 == 0)
+                mma_zero(cc[t], a0, a1, b[t].x, b[t].y);
+              else
+                mma_m8n8k4(cc[t], a0, a1, b[t].x, b[t].y);
+            }
+#pragma unroll
+            for (int t = 0; t < NT; ++t) mma_m8n8k4(cc[t], a2, a3, b[t].z, b[t].w);
+          }
+#pragma unroll
+          for (int t = 0; t < NT; ++t)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) tot[h][t][j] = fmaf((j & 2) ? s1 : s0, cc[t][j], tot[h][t][j]);
+        }
+      }
+    }
+    if (more) {
+      stage_store((g & 1) ? 0u : buf_bytes);
+      if (new_w) {
+#pragma unroll
+        for (int e = 0; e < kSteps; ++e)
+#pragma unroll
+          for (int h = 0; h < CW; ++h) {
+            wq[e][h] = wqn[e][h];
+            if (h % 2 == 0) wd[e][h] = wdn[e][h];
+          }
+      }
+    }
+    __syncthreads();
+  }
+
+  float *red = reinterpret_cast<float *>(q2p_sm);
+  constexpr int kCols = 8 * NT;
+#pragma unroll
+  for (int h = 0; h < CW; ++h)
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const int wr = 8 * p + ra + 2 * ((j >> 1) & 1);
+        const int col = 8 * t + (j & 1) + 2 * ((i >> 1) & 1) + 4 * (j >> 2);
+        red[((CW * v + h) * kCols + col) * 33 + wr] = tot[h][t][j];
+      }
+  __syncthreads();
+  for (int o = threadIdx.x; o < 32 * kCols; o += kThreads) {
+    const int wr = o / kCols, col = o % kCols;
+    if (row0 + wr >= n || col >= m) continue;
+    float acc = 0.0f;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const float *t4 = red + (4 * q * kCols + col) * 33 + wr;
+      const float tw = (t4[0] + t4[33 * kCols]) + (t4[66 * kCols] + t4[99 * kCols]);
+      acc = q == 0 ? tw : acc + tw;
+    }
+    if (fp32)
+      static_cast<float *>(out)[static_cast<int64_t>(col) * out_ld + row0 + wr] = acc;
+    else
+      static_cast<half *>(out)[static_cast<int64_t>(col) * out_ld + row0 + wr] = __float2half_rn(acc);
+  }
+}
+
+/* Launches gguf_q2p_kernel<NT, CR, MR, CW> on the rows of w (32 per block). */
+template <int NT, int CR, int MR, int CW>
+void q2p_launch(void *out, int out_ld, const half *x, int k, int n, int m, const uint8_t *w, int fp32,
+                cudaStream_t stream) {
+  const size_t stage = 2 * static_cast<size_t>(m) * (CR * 1024 + 16);
+  const size_t red = static_cast<size_t>(16) * 33 * 8 * NT * 4;
+  static const cudaError_t attr = cudaFuncSetAttribute(gguf_q2p_kernel<NT, CR, MR, CW, 1>,
+                                                       cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024);
+  (void)attr;
+  gguf_q2p_kernel<NT, CR, MR, CW, 1><<<(n + 31) / 32, 512 / CW, stage > red ? stage : red, stream>>>(
+      out, out_ld, x, k, n, m, w, fp32);
+}
+
+/*
+ * The dense Q2_0P products of 1 to 32 activation rows with k a multiple of 1024 (and at least 2048): the bits of the
+ * general kernel's launch, in the shape measured fastest for the step size on the shapes of a 27B model (n 1024 to
+ * 248320, k 5120 to 17408; V100): fewer than 2048 weight rows (fewer than 64 blocks of the new kernel) keep the general
+ * kernel up to 2 rows and take it with 2 row tiles per warp up to 8 rows. Returns false when the general kernel takes
+ * the product.
+ */
+bool q2p_dense(void *out, int out_ld, const half *x, int k, int n, int m, const uint8_t *w, int fp32,
+               cudaStream_t stream) {
+  if (k % 1024 || k < 2048 || m < 1 || m > 32) return false;
+  if (n < 2048 && m <= 2) return false;
+  if (n < 2048 && m <= 8) {
+    gguf_gemv_kernel<GQ2_0P, 1, 2, false, false, 4, false><<<(n + 15) / 16, 128, 0, stream>>>(
+        out, out_ld, x, 1, k, n, m, nullptr, w, 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, fp32 ? 4 : 0);
+    return true;
+  }
+  if (m <= 1)
+    q2p_launch<1, 2, 1, 2>(out, out_ld, x, k, n, m, w, fp32, stream);
+  else if (m <= 2)
+    q2p_launch<1, 2, 2, 2>(out, out_ld, x, k, n, m, w, fp32, stream);
+  else if (m <= 4)
+    q2p_launch<1, 2, 4, 2>(out, out_ld, x, k, n, m, w, fp32, stream);
+  else if (m <= 8)
+    q2p_launch<1, 2, 8, 2>(out, out_ld, x, k, n, m, w, fp32, stream);
+  else if (m <= 16)
+    q2p_launch<2, 1, 16, 1>(out, out_ld, x, k, n, m, w, fp32, stream);
+  else if (m <= 24)
+    q2p_launch<3, 1, 24, 2>(out, out_ld, x, k, n, m, w, fp32, stream);
+  else
+    q2p_launch<4, 1, 32, 2>(out, out_ld, x, k, n, m, w, fp32, stream);
+  return true;
+}
+
 /* The layouts of the int8 products: Q5_0 rows, Q8_0P, the K-quant tiles, the i-quant tiles. */
 template <class Fn>
 bool i8_dispatch(int type, Fn &&f) {
@@ -4496,6 +4778,9 @@ SEVENTY_API int seventy_gguf_gemv(void *out, int out_ld, const void *x, int row_
           iq_decode<F>(false, out, out_ld, xh, row_div, k, n, wp, wb, nullptr, nullptr, w_stride, order, slot_expert,
                        slot_start, slot_count, num_slots, max_slots, pair_weight, compact, stream))
         return;
+    }
+    if constexpr (std::is_same<F, GQ2_0P>::value) {
+      if (!planned && q2p_dense(out, out_ld, xh, k, n, cols, wb, compact & 4, stream)) return;
     }
     const int c = planned ? ((compact & 8) ? 32 : 8) : cols;
     const size_t stage_bytes = static_cast<size_t>(cols) * (k + 8) * 2;
