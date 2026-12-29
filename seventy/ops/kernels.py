@@ -854,6 +854,24 @@ def prefill_splits(tiles: int, keys: int, device) -> int:
 
 _last_prefill_tiles: tuple = (None, None)
 
+_host_work: list = []
+
+
+def defer_host_work(work) -> None:
+    """Keep host work (callables without arguments) for run_host_work, in order. The engine gives it the host work
+    of a prefill step (scheduler.Plan.host_work) before the step's forward pass."""
+    _host_work.extend(work)
+
+
+def run_host_work() -> None:
+    """Do the kept host work now. The prefill attention (flash_attention, and qsa_attention after the selection of
+    Qwen4-35B-A3B) calls this right after its launch: the attention of a long context (or its selection) keeps the
+    GPU busy while the host works, so work that would else come between two steps (where the host waits for the GPU
+    when a model synchronizes inside its forward pass, as the MoE prefill does once per layer) leaves the GPU no
+    idle time. The engine calls it after the forward pass too, for models without attention layers."""
+    while _host_work:
+        _host_work.pop(0)()
+
 
 def prefill_attention_tiles(query_start: list[int], hq: int, hkv: int, device) -> torch.Tensor:
     """The tiles of seventy_prefill_attention, int32 [tiles, 4] {sequence, first token, first head, heads << 8 |
@@ -1016,11 +1034,15 @@ def flash_attention(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v
             and block_size & (block_size - 1) == 0 and mode not in ("tiles", "wmma"))
     tiny = max(b - a for a, b in zip(query_start, query_start[1:])) <= PREFILL_GROUPED_MAX_TOKENS
     if fast and mode != "grouped" and not (tiny and hq // hkv <= GROUPED_ROWS):
-        return prefill_attention(q, qkv, k_cache, v_cache, block_tables, query_start, query_start_t, context_lens_t,
-                                 context_lens, scale, k_scale, v_scale)
+        out = prefill_attention(q, qkv, k_cache, v_cache, block_tables, query_start, query_start_t, context_lens_t,
+                                context_lens, scale, k_scale, v_scale)
+        run_host_work()
+        return out
     if fast and hq // hkv <= GROUPED_ROWS:
-        return grouped_attention(q, qkv, k_cache, v_cache, block_tables, query_start, context_lens, scale, k_scale,
-                                 v_scale)
+        out = grouped_attention(q, qkv, k_cache, v_cache, block_tables, query_start, context_lens, scale, k_scale,
+                                v_scale)
+        run_host_work()
+        return out
     tiles = prefill_tiles(query_start, q.device)
     out = torch.empty(t, hq * 256, dtype=torch.float16, device=q.device)
     ks, vs, kind = _kv_args(k_cache, v_cache, k_scale, v_scale)
@@ -1030,6 +1052,7 @@ def flash_attention(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v
         query_start_t.data_ptr(), context_lens_t.data_ptr(), block_size, hq, hkv, 256, scale, _stream(q),
     )
     check("flash_attention", code)
+    run_host_work()
     return out
 
 
@@ -3155,6 +3178,7 @@ def qsa_attention(q: torch.Tensor, qkv: torch.Tensor, k_cache, v_cache, k_scale,
         ks, vs, _ = _kv_args(k_cache, v_cache, k_scale, v_scale) if int8 else (None, None, 0)
         code = lib().seventy_qsa_attention(*head, ks, vs, *common)
     check("qsa_attention", code)
+    run_host_work()
     if merge is not None:
         return merge(ws, qkv, rows, hq, splits)
     out = torch.empty(rows, hq * d, dtype=torch.float16, device=q.device)

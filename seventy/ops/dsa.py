@@ -29,6 +29,7 @@ import os
 import torch
 import torch.nn.functional as F
 
+from . import kernels
 from ._lib import check, lib
 
 TOP = 2048
@@ -428,6 +429,7 @@ def attention(q: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, k_s
             out.data_ptr(), ws.data_ptr(), q.data_ptr(), k_cache.data_ptr(), v_cache.data_ptr(), k_scale.data_ptr(),
             v_scale.data_ptr(), sel.data_ptr(), width, bt.data_ptr(), bt.shape[1], query_start_t.data_ptr(),
             query_start_t.numel() - 1, row0, rows, k_cache.shape[1], hq, splits, per, scale, _stream(q)))
+        kernels.run_host_work()
         return out
     splits = -(-width // SPLIT_POSITIONS)
     ws = torch.empty(rows * hq * splits * (d + 2), dtype=torch.float32, device=q.device)

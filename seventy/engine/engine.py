@@ -94,12 +94,12 @@ class RequestOutput:
 
 
 def context_positions(start: int, count: int, marks: list[int], window: int) -> list[int]:
-    """The positions of a prefill step's rows [start, start + count) whose drafter context the step writes. The
-    drafter reads the window of positions before a mark: the end of the sequence, its branch point and its grid point
-    (the snapshots that the prefix cache keeps). A mark at or past the step's end takes the step's last window rows,
-    not only the rows within the window of the mark: so the rows that a step writes do not depend on where the
-    sequence ends, and two requests whose prefill steps end at the same token give their rows to the same products and
-    get the same bits (the drafter's product kernels and the tensor-parallel sums take their order from the rows of
+    """The positions of a prefill step's rows [start, start + count) whose drafter context the step writes. The drafter
+    reads the window of positions before a mark: the end of the sequence, its branch point, its grid point and its next
+    checkpoint (the snapshots that the prefix cache keeps). A mark at or past the step's end takes the step's last
+    window rows, not only the rows within the window of the mark: so the rows that a step writes do not depend on where
+    the sequence ends, and two requests whose prefill steps end at the same token give their rows to the same products
+    and get the same bits (the drafter's product kernels and the tensor-parallel sums take their order from the rows of
     the call). A mark inside the step (not made by the scheduler, which ends a prefill step at each snapshot point)
     takes the rows within its window."""
     end = start + count
@@ -574,7 +574,11 @@ class Engine:
                                                     config.cache_entries, has_host)
         num_blocks, entries = memory.kv_blocks(budget_min, config.max_num_seqs, per_slot, per_block,
                                                config.max_model_len, config.block_size, config.prefix_cache,
-                                               config.cache_entries, has_host)
+                                               config.cache_entries, has_host, config.prefill_budget,
+                                               kernels.ROW_INVARIANT)
+        self._checkpoint, checkpoints, self._checkpoint_tail = memory.checkpoint_slots(
+            budget_min, config.max_num_seqs, entries, per_slot, per_block, config.max_model_len, config.block_size,
+            config.prefill_budget, kernels.ROW_INVARIANT)
         if auto:
             whole = (num_blocks * config.block_size >= config.max_model_len
                      and config.max_num_seqs >= memory.AUTO_FULL_STREAMS)
@@ -584,7 +588,7 @@ class Engine:
                             f"(--max-num-seqs sets them)")
         slots = config.max_num_seqs
         need = -(-config.max_model_len // config.block_size)
-        total_slots = slots + entries
+        total_slots = slots + entries + checkpoints
         state = (total_slots + 1) * per_slot
         if num_blocks < min(need, 64):
             offload = getattr(config, "expert_offload", 0.0) < 1.0 and memory.can_offload(self.model_config,
@@ -595,7 +599,9 @@ class Engine:
         if small:
             print(f"seventy: {small}", flush=True)
         if entries:
-            _stage("cache", f"{entries} saved prompt states on each GPU")
+            more = (f" and {checkpoints} checkpoints of long prompts (one every {self._checkpoint:,} tokens)"
+                    if checkpoints else "")
+            _stage("cache", f"{entries} saved prompt states{more} on each GPU")
         elif config.prefix_cache:
             _stage("cache", "no GPU memory is left for saved prompt states: the prefix cache is off")
         host = memory.host_tier(config.host_cache_gib, config.prefix_cache, tp, per_block, per_slot,
@@ -603,7 +609,7 @@ class Engine:
         if host[0]:
             _stage("cache", f"{host[0] * config.block_size} KV tokens and {host[1]} states in host memory "
                             f"({(host[0] * per_block + host[1] * per_slot) * tp / 2**30:.1f} GiB, all GPUs)")
-        graphs = self._build(num_blocks, total_slots, entries, config.cuda_graphs, host, narrow)
+        graphs = self._build(num_blocks, total_slots, entries, config.cuda_graphs, host, narrow, checkpoints)
         self.fallbacks = self._fallbacks()
         self._keep = memory.SERVE_KEEP if self.device.type == "cuda" else 0
         in_use = self._hold_cap()
@@ -615,9 +621,10 @@ class Engine:
                        **measured}
 
     def _build(self, num_blocks: int, total_slots: int, entries: int, graphs: bool,
-               host: tuple[int, int] = (0, 0), narrow: bool = False) -> int:
+               host: tuple[int, int] = (0, 0), narrow: bool = False, checkpoints: int = 0) -> int:
         """The KV cache, state slots, runner, CUDA graphs and scheduler on every rank, for num_blocks blocks and
-        total_slots slots (entries of them prefix-cache entries). The graphs have the buckets of the configured
+        total_slots slots (entries of them prefix-cache entries, checkpoints of them the checkpoints of long prompts:
+        memory.checkpoint_slots). The graphs have the buckets of the configured
         streams (start_streams of max_num_seqs: the profile run's small cache comes before the automatic count),
         also on a small cache; narrow: the speculative graphs' second set too (_narrow_set). Returns the memory the
         graphs took on this GPU: the allocator gives its cached free blocks back first, because the capture gives them
@@ -664,7 +671,10 @@ class Engine:
                                    prefill_budget=config.prefill_budget, max_running=min(slots, total_slots),
                                    cache_entries=entries, host_blocks=host[0], host_slots=host[1],
                                    single_prefill=kernels.ROW_INVARIANT, exact_reuse=kernels.ROW_INVARIANT,
-                                   max_step_rows=ROW_INVARIANT_ROWS if kernels.ROW_INVARIANT or graphs else 0)
+                                   max_step_rows=ROW_INVARIANT_ROWS if kernels.ROW_INVARIANT or graphs else 0,
+                                   checkpoint_tokens=getattr(self, "_checkpoint", 0) if entries else 0,
+                                   checkpoint_slots=checkpoints,
+                                   checkpoint_tail=getattr(self, "_checkpoint_tail", 0))
         self.eos = tuple(self.model_config.text.eos_token_ids)
         self._ids = itertools.count()
         self.requests: dict[str, Request] = {}
@@ -1132,9 +1142,11 @@ class Engine:
         if plan.prefill:
             self.stats["prompt_tokens"] += sum(w.count for w in plan.prefill)
             self._encode_images(plan.prefill)
+            kernels.defer_host_work(plan.host_work)
             logits = self.runner.run(plan.prefill, capture=self.drafter is not None)
             if self.drafter is not None:
                 self._prefill_context(plan.prefill)
+            kernels.run_host_work()
             self._sample(plan.prefill, logits, outputs)
             for w in plan.prefill:
                 self._release_images(w.request)
@@ -1227,11 +1239,12 @@ class Engine:
         self.stats["drafted_tokens"] += sum(len(t) for t in tokens)
 
     def _prefill_context(self, work: list[Work]) -> None:
-        """Drafter context for the prefill rows within the drafter's window of the sequence end, of the request's
-        branch point (scheduler.Request.branch) and of its grid point (Request.grid_point), whose snapshots keep the
-        drafter's ring; a step takes its last window rows for a point at or past its end (context_positions). With
-        the MTP drafter: its keys and values of every prefill row (the token after each row; the last prompt row waits
-        for the first draft, unless the prefill stops before the prompt's last token: then this pass takes it)."""
+        """Drafter context for the prefill rows within the drafter's window of the sequence end, of the request's branch
+        point (scheduler.Request.branch), of its grid point (Request.grid_point) and of its next checkpoint
+        (Request.checkpoint), whose snapshots keep the drafter's ring; a step takes its last window rows for a point at
+        or past its end (context_positions). With the MTP drafter: its keys and values of every prefill row (the token
+        after each row; the last prompt row waits for the first draft, unless the prefill stops before the prompt's last
+        token: then this pass takes it)."""
         if self.runner.mtp:
             tokens, self._mtp_ready = [], {}
             for w in work:
@@ -1246,7 +1259,7 @@ class Engine:
         rows, positions, slots, row = [], [], [], 0
         for w in work:
             r = w.request
-            marks = [m for m in (r.length, r.branch, r.grid_point) if m is not None]
+            marks = [m for m in (r.length, r.branch, r.grid_point, r.checkpoint) if m is not None]
             mine = context_positions(w.start, w.count, marks, window)
             rows += [row + p - w.start for p in mine]
             positions += mine

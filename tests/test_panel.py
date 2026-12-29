@@ -304,7 +304,57 @@ def test_plan_counts_the_state_slots_the_engine_allocates(model_path):
     per_slot = memory.state_bytes_per_slot(cfg, 4)
     for prefix_cache, slots in ((True, 8 + 24), (False, 8)):
         s = Settings(model=str(model_path), gpus=[0, 1, 2, 3], max_num_seqs=8, prefix_cache=prefix_cache)
-        assert planner.plan(s, fake_inventory())["state"] == (slots + 1) * per_slot
+        p = planner.plan(s, fake_inventory())
+        assert p["state"] == (slots + p["checkpoints"] + 1) * per_slot
+        assert p["checkpoints"] > 0 if prefix_cache else p["checkpoints"] == 0
+
+
+def test_the_plan_keeps_the_checkpoint_slots_of_the_engine(tmp_path):
+    """The plan counts the state slots of the checkpoints of long prompts as the engine sizes them
+    (memory.checkpoint_slots with the prefill budget and the mode): its KV tokens are those of memory.kv_blocks of the
+    engine, and its state holds the slots of the streams, the entries and the checkpoints. Without the prefix cache
+    there are none."""
+    (tmp_path / "config.json").write_text(json.dumps(hub_config(max_position_embeddings=1_048_576)))
+    cfg = load_config(tmp_path)
+    for repeatable in (False, True):
+        s = Settings(model=str(tmp_path), gpus=[0, 1, 2, 3], max_num_seqs=8, repeatable=repeatable,
+                     kv_cache_dtype="int8")
+        p, entries, per_slot, per_block, streams, checkpoints = planner.kv_plan(s, cfg, 4, 32 << 30, 8 << 30,
+                                                                                2 << 30, None, 0, False)
+        room = (32 << 30) - (8 << 30) - (2 << 30)
+        engine = memory.kv_blocks(room, 8, per_slot, per_block, 1_048_576, 16, True, 0, True, s.prefill_budget,
+                                  repeatable)
+        assert checkpoints == memory.checkpoint_slots(room, 8, entries, per_slot, per_block, 1_048_576, 16,
+                                                      s.prefill_budget, repeatable)[1] > 0
+        assert (p.blocks, entries) == engine and p.state == (8 + entries + checkpoints + 1) * per_slot
+    off = Settings(model=str(tmp_path), gpus=[0, 1, 2, 3], max_num_seqs=8, prefix_cache=False, kv_cache_dtype="int8")
+    assert planner.kv_plan(off, cfg, 4, 32 << 30, 8 << 30, 2 << 30, None, 0, False)[5] == 0
+
+
+def test_a_plan_never_promises_more_kv_cache_than_a_start_with_more_memory(tmp_path):
+    """Past one request at the full context, more memory gives the checkpoints more slots, not the KV cache more
+    tokens, until they have all of theirs: the engine's KV tokens (memory.kv_blocks) fall by a slot's worth each time
+    one more slot fits. There the plan promises one request at the full context (memory.checkpoint_pinned), so no plan
+    promises more than the engine keeps with as much memory or more: Mistral 5 Nano MXFP4 on 2 GPUs was planned at
+    1,049,968 KV tokens without a slot, and its start kept 7 slots and 1,049,840 tokens."""
+    (tmp_path / "config.json").write_text(json.dumps(hub_config(max_position_embeddings=1_048_576)))
+    cfg = load_config(tmp_path)
+    s = Settings(model=str(tmp_path), gpus=[0, 1, 2, 3], max_num_seqs=8, kv_cache_dtype="int8")
+    gpu, reserve = 32 << 30, 2 << 30
+    top = int(gpu * s.gpu_memory_utilization) - reserve
+    per_slot, per_block = planner.kv_plan(s, cfg, 4, gpu, 8 << 30, reserve, None, 0, False)[2:4]
+    engine = lambda room: memory.kv_blocks(room, 8, per_slot, per_block, 1_048_576, 16, True, 0, True,
+                                           s.prefill_budget)[0] * 16
+    low, high = 0, top
+    while high - low > per_block:
+        mid = (low + high) // 2
+        low, high = (low, mid) if engine(mid) >= 1_048_576 else (mid, high)
+    rooms = list(range(high - 2 * per_slot, high + 30 * per_slot, per_slot // 3))
+    promised = [planner.kv_plan(s, cfg, 4, gpu, top - r, reserve, None, 0, False)[0].kv_tokens for r in rooms]
+    kept = [engine(r) for r in rooms]
+    assert any(a > b for a, b in zip(kept, kept[1:]))
+    for j in range(len(rooms)):
+        assert max(promised[: j + 1]) <= kept[j], (rooms[j] - high, max(promised[: j + 1]), kept[j])
 
 
 @pytest.mark.model

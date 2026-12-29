@@ -396,13 +396,16 @@ def drafter_kind(s: Settings, cfg, drafter) -> str | None:
 
 
 def kv_plan(s: Settings, cfg, tp: int, gpu_bytes: int, used: int, reserve: int, drafter, rings: int,
-            mtp: bool) -> tuple[memory.Plan, int, int, int, int]:
-    """(memory.plan of the KV cache, prefix cache entries, bytes per state slot, bytes per KV block, streams) of
-    settings s on tp GPUs of gpu_bytes (as CUDA reports) whose memory before the KV cache holds used bytes (weights,
-    drafter and the memory outside them) and keeps reserve free: drafter, the memory.DrafterShape of a DFlash2 or
-    DSpark drafter; rings, the context of an MTP drafter in a file of its own per state slot; mtp, the MTP drafter
+            mtp: bool) -> tuple[memory.Plan, int, int, int, int, int]:
+    """(memory.plan of the KV cache, prefix cache entries, bytes per state slot, bytes per KV block, streams, checkpoint
+    slots) of settings s on tp GPUs of gpu_bytes (as CUDA reports) whose memory before the KV cache holds used bytes
+    (weights, drafter and the memory outside them) and keeps reserve free: drafter, the memory.DrafterShape of a DFlash2
+    or DSpark drafter; rings, the context of an MTP drafter in a file of its own per state slot; mtp, the MTP drafter
     (its attention layer in the KV cache). Streams: s.max_num_seqs, or with None (no --max-num-seqs) the engine's
-    automatic count (memory.auto_streams of the room left). The rule of plan, which the Models page's estimates share
+    automatic count (memory.auto_streams of the room left). The state slots are those of the streams, the prefix-cache
+    entries and the checkpoints of long prompts (memory.checkpoint_slots), as the engine keeps them; where more memory
+    would give the entries or the checkpoints more slots (memory.kv_pinned), the KV cache of one request at the full
+    context, the least that the engine keeps there. The rule of plan, which the Models page's estimates share
     (models.fit_tokens)."""
     max_len = s.max_model_len or cfg.text.max_context
     per_slot = memory.state_bytes_per_slot(cfg, tp, kv_dtype=s.kv_cache_dtype) + \
@@ -415,9 +418,14 @@ def kv_plan(s: Settings, cfg, tp: int, gpu_bytes: int, used: int, reserve: int, 
                                       s.host_cache_gib != 0)
     _, entries = memory.kv_blocks(room, streams, per_slot, per_block, max_len, 16, s.prefix_cache, s.cache_entries,
                                   s.host_cache_gib != 0)
-    p = memory.plan(cfg, gpu_bytes, used, tp, streams + entries, 16, s.kv_cache_dtype,
+    checkpoints = memory.checkpoint_slots(room, streams, entries, per_slot, per_block, max_len, 16, s.prefill_budget,
+                                          s.repeatable)[1]
+    p = memory.plan(cfg, gpu_bytes, used, tp, streams + entries + checkpoints, 16, s.kv_cache_dtype,
                     s.gpu_memory_utilization, reserve, drafter, max_len, int(mtp), rings)
-    return p, entries, per_slot, per_block, streams
+    if memory.kv_pinned(room, streams, per_slot, per_block, max_len, 16, s.prefix_cache, s.cache_entries,
+                        s.host_cache_gib != 0, s.prefill_budget, s.repeatable):
+        p = dataclasses.replace(p, blocks=min(p.blocks, -(-max_len // 16)))
+    return p, entries, per_slot, per_block, streams, checkpoints
 
 
 def most_streams(s: Settings, room: int, per_slot: int, per_block: int, max_len: int) -> int:
@@ -614,13 +622,13 @@ def _plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes:
         graphs = None
     rings = families.of(cfg).mtp_ring_bytes(s.model, tp) if mtp else 0
     auto = s.max_num_seqs is None
-    p, entries, per_slot, per_block, streams = kv_plan(s, cfg, tp, gpu_bytes, weights + overhead, reserve, drafter,
-                                                       rings, mtp)
+    p, entries, per_slot, per_block, streams, checkpoints = kv_plan(s, cfg, tp, gpu_bytes, weights + overhead,
+                                                                    reserve, drafter, rings, mtp)
     room = int(gpu_bytes * s.gpu_memory_utilization) - weights - overhead - reserve
     out["streams_max"] = most_streams(s, room, per_slot, per_block, max_len)
     if auto:
         s = dataclasses.replace(s, max_num_seqs=streams)
-    slots = s.max_num_seqs + entries
+    slots = s.max_num_seqs + entries + checkpoints
     if guess is not None:
         high = memory.plan(cfg, gpu_bytes, weights + guess.least + held, tp, slots, 16, s.kv_cache_dtype,
                            s.gpu_memory_utilization, reserve, drafter, max_len, int(mtp), rings)
@@ -641,6 +649,7 @@ def _plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes:
         "reserve_measured": bool(measured and measured.get("reserve_for") == reserve_settings(s)),
         "state": p.state,
         "cache_entries": entries,
+        "checkpoints": checkpoints,
         "streams": s.max_num_seqs,
         "streams_auto": auto,
         "kv": p.blocks * p.kv_per_block,

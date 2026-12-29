@@ -324,6 +324,17 @@ The planner and the engine use one memory model. Per GPU:
   `memory.activation_estimate` gives it from shared terms and the family's model of its largest layer.
 - Prefix-cache entries (`memory.prefix_entries`): 3 states per stream, fewer when memory is tight, never so many
   that one request at the full context does not fit (`memory.entry_floor`).
+- Checkpoints (`Scheduler` `checkpoint_tokens`, `checkpoint_tail`; `memory.checkpoint_slots`): the prefill of a long
+  prompt keeps its state every N tokens and at the start of its last prefill step. The checkpoints have state slots of
+  their own: as many as a prompt of the full context keeps at the spacing T (the smallest multiple of the prefill
+  budget whose KV bytes are 8 times a state slot, `memory.checkpoint_tokens`), at most half the entries, only from
+  memory past one request at the full context, and at most 2 % of the KV cache's memory (at least one slot when one
+  fits). N is the context over the slots (at least T); the last checkpoint needs a prompt of T tokens. Qwen4-35B-A3B
+  on 4 GPUs: 12 slots every 90,112 tokens, 1.2 % of the KV cache; Inkling 2 Mini: 7 every 155,648, 2 %. A checkpoint
+  replaces only another checkpoint, so a cache full of other entries still gives a new document its checkpoints.
+  Another question after a cached document computes at most the prefill budget and 512 tokens of it again, a prompt
+  that leaves it earlier at most N. The host tier keeps one copy of the blocks that its entries have in common
+  (`HostTier.shared`).
 - Host tier: `--host-cache-gib` of page-locked memory; each rank keeps its share in its GPU layout.
 - KV pressure (`Scheduler`): a step with no work while requests run (every prompt inside its chunk, the KV cache full
   of partial prompts) preempts the newest request; a request stops with `length` before it outgrows the whole KV
@@ -389,6 +400,9 @@ The planner and the engine use one memory model. Per GPU:
   hyper-connection streams by rows (`_forward_sp`, `splits`: the step's rows and the settings decide) and
   reduce-scatters with NCCL (`parallel.reduce_scatter_sum`); its streams differ from the replicated path's by sum
   order. The DFlash2 drafter reads layers 19, 23, 27, 31 and 35.
+  The block selection (`qsa_select_kernel`) is an exact top-k of the FP32 block scores in one pass over each
+  row: a lower bound from 4096 sampled scores keeps the candidates in shared memory; histogram passes take over
+  when the bound misses or many scores are equal.
 - GGUF `qwen4exp`: the loader undoes llama.cpp's converter; the n-gram table stays in its blocks in host memory. An
   F8_E4M3 table (GGML type 43) keeps its FP8 bytes; its one F32 scale multiplies the gathered rows. NVFP4 routed
   experts become NVFP4 stacks (as stored, the factor per expert as alpha); their input scales are not read.
