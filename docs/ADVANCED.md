@@ -117,7 +117,9 @@ Tested on four Tesla V100-PCIE-16GB GPUs (no NVLink):
 - MiniCPM5's DSpark drafters verify 2 to 8 rows by their confidences (`SEVENTY_SPEC_ADAPTIVE=0`: always 8).
 - Both choose by measured step times: to compare drafter counters of two runs, set both to `0`.
 - A plain step and a verify step can give a row other bits, so a token can change where two candidates are almost
-  equal. `--repeatable` gives the same tokens from any steps.
+  equal. In a MoE model, the change can also come from two experts that are almost equal inside the model, so a
+  later token can change where its two best candidates are not close. `--repeatable` gives the same tokens from any
+  steps.
 - Requests with more than 32 `logit_bias` entries, more than 32 stop tokens, `min_tokens` with more than 32 end
   and stop tokens, or host-sampled fields step outside the CUDA graphs, which is slower
   (`seventy:spec_host_steps_total`).
