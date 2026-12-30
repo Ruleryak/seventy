@@ -20,7 +20,6 @@ from __future__ import annotations
 import json
 import math
 import os
-import re
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -479,26 +478,8 @@ class NemoChonkReference:
         return self.head(out, logits), out
 
 
-def pattern_blocks(params: dict) -> list[Block]:
-    """The blocks of a params.json dictionary."""
-    return parse_blocks(params["hybrid_layer_pattern"])
-
-
 def snapshot(repo: str = "mistralai/NemoChonk-Nano-95B-A7B-Preview") -> Path:
     """The local snapshot folder of the checkpoint in the Hugging Face cache."""
     from huggingface_hub import snapshot_download
 
     return Path(snapshot_download(repo, local_files_only=True))
-
-
-def name_kind(name: str) -> str:
-    """A short class of a checkpoint tensor name (for loader checks): mtp, vision, expert, layer or top."""
-    if name.startswith("mtp_"):
-        return "mtp"
-    if name.startswith("mm_embeddings.") and name != "mm_embeddings.tok_embeddings.weight":
-        return "vision"
-    if re.match(r"layers\.\d+\.experts\.\d+\.", name):
-        return "expert"
-    if name.startswith("layers."):
-        return "layer"
-    return "top"

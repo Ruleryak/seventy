@@ -229,11 +229,6 @@ class LoraRuntime:
             self.site_groups[i] = max(self.site_groups.get(i, 0), sum((p.rank + 7) // 8 for p in parts))
         return res
 
-    def remove(self, name: str) -> None:
-        """Drop an adapter and every slot whose mix holds it (the caller refuses the unload while requests use it)."""
-        self._drop_slots(name)
-        self.adapters.pop(name)
-
     def gpu_bytes(self) -> int:
         """Bytes of the adapters whose parts are in GPU memory."""
         return sum(a.nbytes for a in self.adapters.values() if a.on_gpu)
@@ -536,12 +531,6 @@ class LoraRuntime:
         kernels.lora_expand(self.parts, site.offset, self.layout.stride, self.heads, site.index,
                             len(self.layout.sites), st.entries, st.n, st.rows, self._work(st)[0], y,
                             min(units * -(-y.shape[1] // 128), 65535), unit_rows=st.unit_rows)
-
-    def apply(self, linear, x: torch.Tensor, y: torch.Tensor) -> None:
-        """Add the step's LoRA terms of linear to y (begin and finish in one call, after the base product)."""
-        site = self.begin(linear, x)
-        if site is not None:
-            self.finish(site, y)
 
     def run(self, step: StepTables | None):
         """A context in which hooked Linears add the LoRA terms of step (None: no LoRA)."""

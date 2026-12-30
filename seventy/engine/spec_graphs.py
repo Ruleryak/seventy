@@ -786,16 +786,8 @@ class SpecGraphs:
         e = views["lora_entries"]
         return bool((e[:, 2] > e[:, 1]).any())
 
-    def to_host(self, out: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        """The outputs of a step in pinned host memory: one asynchronous copy for each and one wait for all (not one
-        wait for each). The host tensors are reused by the next step: copy what must outlive it."""
-        host, copied = self.to_host_start(out)
-        if copied is not None:
-            copied.synchronize()
-        return host
-
     def to_host_start(self, out: dict[str, torch.Tensor], part: int = 0) -> tuple[dict, torch.cuda.Event | None]:
-        """(the host tensors of to_host, an event after their copies; None on the CPU), without the wait: work queued
+        """(the outputs of a step in pinned host memory, an event after their copies; None on the CPU), without the wait: work queued
         after this call (the next part of a decode step, which writes the same output buffers) runs while the host
         waits for the event. Each part of a step has its own host tensors; the same part of the next step reuses
         them."""

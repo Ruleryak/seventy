@@ -443,17 +443,10 @@ def attention(q: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, k_s
     return out
 
 
-def dense_causal(context_len: int, new_rows: int, top: int = TOP) -> bool:
-    """Whether every row of a sequence with context_len cached tokens and new_rows new ones sees at most top keys,
-    so that its sparse attention is dense causal attention."""
-    return context_len + new_rows <= top
-
-
 __all__ = [
     "SelectWorkspace",
     "TOP",
     "attention",
-    "dense_causal",
     "index_prep",
     "index_key_reference",
     "index_keys",

@@ -45,10 +45,6 @@ PICKLE = "adapter_model.bin"
 PEFT_ROOT = "base_model.model."
 SAFETENSORS_TYPES = ("F32", "F16", "BF16")
 GGUF_TYPES = ("F32", "F16", "BF16", "Q8_0")
-KINDS = ("linear", "router", "experts", "embedding", "head")
-"""linear: a projection of the base model; router: an FP32 projection outside the Linear products (MoE routers and
-gates); experts: the routed experts of a MoE layer, one term per projection (part); embedding: the token embedding;
-head: the output head."""
 SAFE_INITS = ("gaussian", "eva", "orthogonal", "mica", "lora_ga")
 """String values of init_lora_weights that only set the start values of A and B (as vLLM accepts them). The others
 (PiSSA, OLoRA, CorDA, LoftQ) change the base weights."""
@@ -226,7 +222,9 @@ def gguf_pairs(tensors: dict[str, tuple[tuple[int, ...], str]]) -> list[Pair]:
 @dataclass(frozen=True)
 class Place:
     """Where a pair goes: the base module (its checkpoint name without the text model's prefix and .weight), the kind
-    (KINDS), the expert projection (part, for experts), and for pairs that a converter merged or split, the B rows of
+    (linear: a projection of the base model; router: an FP32 projection outside the Linear products, MoE routers and
+    gates; experts: the routed experts of a MoE layer, one term per projection; embedding: the token embedding;
+    head: the output head), the expert projection (part, for experts), and for pairs that a converter merged or split, the B rows of
     the pair that belong to this module (rows) or the position of this pair among the pairs that make the module up
     (slot of slots). order names the family's GGUF order of the module (NameMap.order). expert is the expert of a
     PEFT per-expert module; fused marks a PEFT fused-expert parameter (its part comes from its shape)."""
@@ -290,10 +288,6 @@ class Plan:
     items: list[Planned]
     base: str = ""
 
-    def nbytes(self) -> int:
-        """Bytes of the adapter's A and B as FP16."""
-        return sum(2 * (math.prod(i.pair.a_shape) + math.prod(i.pair.b_shape)) for i in self.items)
-
     def groups(self) -> dict[tuple[str, str], list[tuple[Planned, Place]]]:
         """The pieces of each module (and expert projection) as load() puts them together: (module, part) to
         [(item, place)]."""
@@ -307,9 +301,6 @@ class Plan:
         """The highest rank of the adapter's pairs."""
         return max((i.rank for i in self.items), default=0)
 
-    def modules(self) -> list[str]:
-        """The base modules that the adapter changes, in order, each once."""
-        return list(dict.fromkeys(p.module for i in self.items for p in i.places))
 
 
 def pair_rank(pair: Pair) -> int:
@@ -557,10 +548,6 @@ class Adapter:
     base: str
     terms: list[Term]
     sha256: str
-
-    def term(self, module: str, part: str = "") -> Term | None:
-        """The Term of a module (and expert projection), or None."""
-        return next((t for t in self.terms if t.module == module and t.part == part), None)
 
     def nbytes(self) -> int:
         """Bytes of the Terms' A and B as FP16."""

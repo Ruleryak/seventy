@@ -58,8 +58,6 @@ from .vision import CHUNK, _f16, _f32, block_major
 
 MEAN = (0.48145466, 0.4578275, 0.40821073)
 STD = (0.26862954, 0.26130258, 0.27577711)
-PREFIXES = ("vision_encoder.", "patch_merger.", "pre_mm_projector_norm.", "vision_language_adapter.")
-"""The name starts of the tower's tensors in the consolidated checkpoint."""
 SWIGLU_LIMIT = 2.0 ** 14
 """Rows of the SwiGLU product with values above this are scaled down by a power of two before the FP16 GEMM."""
 

@@ -938,9 +938,8 @@ async function measureWeights() {
   schedulePlan();
 }
 
-/* The most streams of an automatic count, and the KV tokens per GPU that it leaves at least (the engine's
-   memory.AUTO_STREAMS and memory.SMALL_KV_TOKENS). */
-const AUTO_STREAMS = 8, AUTO_KV_TOKENS = 32768;
+/* The most streams of an automatic count (the engine's memory.AUTO_STREAMS). */
+const AUTO_STREAMS = 8;
 /* The streams of the settings: the count set by hand, else the plan's automatic count (the engine's rule), else the
    most of an automatic count. */
 function streamsOf(s, p = START.plan) { return s.max_num_seqs || (p && p.streams) || AUTO_STREAMS; }

@@ -1764,19 +1764,12 @@ LORA_CHUNK = 1024
 then in chunk order."""
 
 
-class LoraPart(ctypes.Structure):
-    """A part of the LoRA products (SeventyLoraPart, 40 bytes): a, the address of FP16 A [rank, k]; b, the address of
-    FP16 B [n, ld] with ld = rank rounded up to a multiple of 4 (lora_b_rows); scale; the shrink writes u columns
-    u_col .., the expand adds scale times the sums into y columns y_col .. y_col + n - 1 (y_col and n even)."""
-
-    _fields_ = [("a", ctypes.c_void_p), ("b", ctypes.c_void_p), ("scale", ctypes.c_float), ("rank", ctypes.c_int32),
-                ("u_col", ctypes.c_int32), ("y_col", ctypes.c_int32), ("n", ctypes.c_int32),
-                ("reserved", ctypes.c_int32)]
-
-
 LORA_PART_DTYPE = np.dtype([("a", "<u8"), ("b", "<u8"), ("scale", "<f4"), ("rank", "<i4"), ("u_col", "<i4"),
                             ("y_col", "<i4"), ("n", "<i4"), ("reserved", "<i4")])
-"""LoraPart as a numpy record (host tables built without ctypes objects)."""
+"""A part of the LoRA products as a numpy record (SeventyLoraPart of csrc/seventy.h, 40 bytes): a, the address of
+FP16 A [rank, k]; b, the address of FP16 B [n, ld] with ld = rank rounded up to a multiple of 4 (lora_b_rows);
+scale; the shrink writes u columns u_col .., the expand adds scale times the sums into y columns y_col ..
+y_col + n - 1 (y_col and n even)."""
 
 LORA_STEPS = 64
 """Most entries of a step table (mixes of one launch)."""

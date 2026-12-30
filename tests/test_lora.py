@@ -509,21 +509,21 @@ def test_real_peft_and_gguf_copies_match():
 
 
 def test_kernel_tables_follow_the_header():
-    """The LoRA part of the kernels (seventy.ops.kernels LoraPart and its numpy record LORA_PART_DTYPE) has the fields
-    of the C typedef SeventyLoraPart of csrc/seventy.h in their order, with C's sizes (8-byte pointers, 4-byte
-    numbers): 40 bytes."""
-    import ctypes
+    """The LoRA part record of the kernels (seventy.ops.kernels LORA_PART_DTYPE) has the fields of the C typedef
+    SeventyLoraPart of csrc/seventy.h in their order, at C's offsets (8-byte pointers, 4-byte numbers): 40 bytes."""
     import re
 
     from seventy.ops import kernels
 
     header = (Path(__file__).resolve().parents[1] / "csrc" / "seventy.h").read_text()
     body = re.search(r"typedef struct SeventyLoraPart {(.*?)}", header, re.S).group(1)
-    fields = re.findall(r"(\w+);", body)
-    assert fields == [f[0] for f in kernels.LoraPart._fields_] == list(kernels.LORA_PART_DTYPE.names)
-    assert ctypes.sizeof(kernels.LoraPart) == kernels.LORA_PART_DTYPE.itemsize == 40
-    for name, _ in kernels.LoraPart._fields_:
-        assert getattr(kernels.LoraPart, name).offset == kernels.LORA_PART_DTYPE.fields[name][1], name
+    decls = re.findall(r"([^;{}]+?)(\w+);", body)
+    assert [name for _, name in decls] == list(kernels.LORA_PART_DTYPE.names)
+    offset = 0
+    for ctype, name in decls:
+        assert kernels.LORA_PART_DTYPE.fields[name][1] == offset, name
+        offset += 8 if "*" in ctype else 4
+    assert offset == kernels.LORA_PART_DTYPE.itemsize == 40
 
 
 def test_gemm_lora_table_follows_the_header():

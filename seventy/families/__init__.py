@@ -83,17 +83,6 @@ def all_reduce_bytes(values: int, world: int, row_invariant: bool | None = None)
 
 DTYPE_BYTES = {"act": 2, "float16": 2, "bfloat16": 2, "float32": 4, "int32": 4, "int64": 8, "int8": 1, "uint8": 1}
 
-COMMITS = ("recurrent", "window", "positional")
-"""How the state of a sequence follows the accepted tokens of a speculative verify step:
-
-- recurrent: the state after a token depends on all earlier tokens. The verify step keeps the state after each row,
-  and the model's commit (model.commit) keeps the one at the accepted length.
-- window: the state holds the last inputs of a short convolution. The model's commit rebuilds it at the accepted
-  length from the rows of the step.
-- positional: one entry per position (a ring of keys). Entries of rejected rows are written again later; the
-  commit does nothing."""
-
-
 @dataclass(frozen=True)
 class KVSpec:
     """One cache of per-token vectors of a layer.
@@ -147,7 +136,11 @@ class KVSpec:
 class StateSpec:
     """One per-sequence state (of a layer, or of the whole model in CacheLayout.slot). name: the group, as for
     KVSpec. shape: the state of one sequence on this rank. dtype: ACTIVATION or a name of DTYPE_BYTES. commit: how
-    the state follows a speculative verify step (COMMITS)."""
+    the state follows the accepted tokens of a speculative verify step. recurrent: the state after a token depends on
+    all earlier tokens; the verify step keeps the state after each row, and the model's commit (model.commit) keeps
+    the one at the accepted length. window: the state holds the last inputs of a short convolution; the model's
+    commit rebuilds it at the accepted length from the rows of the step. positional: one entry per position (a ring
+    of keys); entries of rejected rows are written again later, and the commit does nothing."""
 
     name: str
     shape: tuple[int, ...]

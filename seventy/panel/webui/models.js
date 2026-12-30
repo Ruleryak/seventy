@@ -12,7 +12,6 @@ const MODELS = {
   find: { view: null, check: null, checkRepo: "", folder: null, folderPath: "", search: null, query: "", busy: null, error: null },
 };
 
-const FIT_LABEL = { yes: "Fits", tight: "Fits", ram: "Fits", no: "No", split: "–", na: "–" };
 const cap = (s) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : "");
 const sentence = (s) => (s ? cap(s).replace(/\.?$/, ".") : "");
 

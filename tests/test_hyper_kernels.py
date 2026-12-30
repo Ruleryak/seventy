@@ -110,18 +110,6 @@ def _q8_rows(n, k, g):
     return raw, (q.double() * d.double()).reshape(n, k)
 
 
-class _Exp:
-    hc_count = HC
-
-
-class _Cfg:
-    exp = _Exp()
-    rms_norm_eps = 1e-6
-
-    def __init__(self, hidden):
-        self.hidden_size = hidden
-
-
 class _Q8Checkpoint:
     """The tensors of one hyper-connection as a GGUF checkpoint gives them: Q8_0 rows (gguf_part) and the norm."""
 
