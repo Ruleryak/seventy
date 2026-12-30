@@ -609,10 +609,51 @@ def test_q2_0_planar_dense_rows_keep_the_bits_of_the_gguf_rows(n, k, fp32):
             close(got, x[:m].double() @ dense.T)
 
 
+@pytest.mark.parametrize("n,k", [(1028, 4096), (2052, 5120), (2048, 17408)])
+@pytest.mark.parametrize("fp32", [False, True])
+def test_q2_0_planar_short_rows_keep_the_bits_of_the_gguf_rows(n, k, fp32):
+    """Dense Q2_0P products of 1 to 8 activation rows with k from 4096 (gguf_q2r_kernel up to 3 rows: 1 chain per
+    quad-pair below 2048 weight rows, 2 from there; at k 17408 2 rows without the row of zeros, 3 rows on
+    gguf_q2p_kernel) give each output bit for bit what the general kernel gives the same weights as GGUF rows (Q2_0),
+    and match FP64; weight counts that are not a multiple of 8 included."""
+    from seventy.ops import kernels
+
+    rows, planar, dense = _q2_0_pair(n, k, n + k)
+    g = torch.Generator().manual_seed(k + 1)
+    x = (torch.randn(8, k, generator=g) * 0.3).half()
+    dtype = torch.float32 if fp32 else torch.float16
+    for m in range(1, 9):
+        want = torch.full((m, n), float("nan"), dtype=dtype, device="cuda")
+        kernels.gguf_gemv(x[:m].cuda(), rows, "Q2_0", k, want)
+        got = torch.full((m, n), float("nan"), dtype=dtype, device="cuda")
+        kernels.gguf_gemv(x[:m].cuda(), planar, "Q2_0P", k, got)
+        assert torch.equal(got, want), (n, k, m)
+        if fp32:
+            close(got, x[:m].double() @ dense.T)
+
+
+@pytest.mark.parametrize("n,m", [(1024, 1), (1024, 3), (2048, 1), (2048, 2), (2048, 3)])
+def test_q2_0_planar_dense_short_rows_run_on_the_row_block_kernel(n, m):
+    """Dense Q2_0P products of 1 to 3 activation rows with 1024 weight rows or more and k from 4096 run on
+    gguf_q2r_kernel."""
+    from torch.profiler import ProfilerActivity, profile
+
+    from seventy.ops import kernels
+
+    _, planar, _ = _q2_0_pair(n, 4096, m)
+    x = torch.randn(m, 4096, device="cuda").half()
+    out = torch.empty(m, n, dtype=torch.float16, device="cuda")
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        kernels.gguf_gemv(x, planar, "Q2_0P", 4096, out)
+        torch.cuda.synchronize()
+    names = [e.name for e in prof.events() if e.device_type == torch.autograd.DeviceType.CUDA]
+    assert any("gguf_q2r_kernel" in name for name in names), names
+
+
 @pytest.mark.parametrize("m", [1, 3, 9, 20, 32])
 def test_q2_0_planar_dense_rows_run_on_the_q2_0_kernel(m):
-    """Dense Q2_0P products with 2048 weight rows or more and k a multiple of 1024 run on gguf_q2p_kernel at every
-    step size up to 32 rows."""
+    """Dense Q2_0P products with 2048 weight rows or more and k 2048 run on gguf_q2p_kernel at every step size up to
+    32 rows."""
     from torch.profiler import ProfilerActivity, profile
 
     from seventy.ops import kernels

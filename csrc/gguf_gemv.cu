@@ -47,6 +47,8 @@
  *
  * Dense Q2_0P products of up to 32 activation rows (k a multiple of 1024) run on gguf_q2p_kernel (q2p_dense): the
  * sums of gguf_gemv_kernel bit for bit, with the 4 quad-pairs of a warp on 4 weight tiles that share the activations.
+ * Products of 1 to 3 rows run on gguf_q2r_kernel (q2r_dense) when it applies: the same bits, a warp group per 8 weight
+ * rows and all 16 chains, the activations staged once per block (the step size of a plain decode).
  */
 
 namespace seventy {
@@ -4528,6 +4530,261 @@ __global__ void __launch_bounds__(512 / CW, MINB) gguf_q2p_kernel(void *out, int
   }
 }
 
+/* (x & m) | c in one LOP3, with both constants in registers. */
+__device__ __forceinline__ uint32_t q2r_andor(uint32_t x, uint32_t m, uint32_t c) {
+  uint32_t r;
+  asm("lop3.b32 %0, %1, %2, %3, 0xEA;\n" : "=r"(r) : "r"(x), "r"(m), "r"(c));
+  return r;
+}
+
+/* q2p_decode with its masks and FP16 bases in registers kc = {0x000C0003, 0x00C00030, 0x5C006400, 0x4C005400}: the
+   same halves with one LOP3 per half pair. */
+__device__ __forceinline__ void q2r_decode(uint32_t word, int b, const uint32_t (&kc)[4], uint32_t &a0, uint32_t &a1) {
+  const uint32_t x = __byte_perm(word, 0, 0x4040 | (b * 0x0101));
+  a0 = hsub2_bits(q2r_andor(x, kc[0], kc[2]), 0x5C046401u);
+  a1 = hsub2_bits(q2r_andor(x, kc[1], kc[3]), 0x4C405410u);
+}
+
+/*
+ * Q2_0P dense product of 1 to MR <= 4 activation rows: the sums of gguf_gemv_kernel<GQ2_0P, 1, ..> bit for bit (16
+ * FP32 chains per output, as gguf_q2p_kernel), in a shape for the bandwidth of few rows. A group of G = 4 / CPQ warps
+ * takes 8 weight rows (row i of the block in lane (p, i): the A rows of mma.m8n8k4) and all 16 chains: quad-pair p of
+ * warp u of the group holds chains 4 p + CPQ u .. 4 p + CPQ u + CPQ - 1. Per 1024-value step a lane loads 16 CPQ
+ * contiguous bytes of its row and the CPQ d of its 2 accumulator rows. The m activation rows are staged once per block
+ * in shared memory (144 bytes per 64-value block and a row pitch of 16 mod 128: no bank conflicts between the
+ * quad-pairs); a row of zeros follows when it fits (xrows = m + 1), and the B columns past m read it. Persistent blocks
+ * of 16 warps: group g of block b takes the row blocks b + gridDim.x (g + 16 t / G), and each warp loads its next step
+ * (or the first step of its next row block) while it computes the current one; the 2 runs of a block go through the
+ * tensor cores interleaved. End of a row block: (t_4p + t_4p+1) + (t_4p+2 + t_4p+3) per quad-pair (the warps of a
+ * group meet in shared memory), then ((T0 + T1) + T2) + T3 over the quad-pairs (shuffles). k: a multiple of 1024.
+ */
+template <int MR, int CPQ>
+__global__ void __launch_bounds__(512, 1) gguf_q2r_kernel(void *out, int out_ld, const half *x, int k, int n, int m,
+                                                       const uint8_t *w, int fp32, int xpitch, int xrows) {
+  extern __shared__ __align__(16) uint4 q2r_sm[];
+  constexpr int G = 4 / CPQ, kGroups = 16 / G, kD = (CPQ + 1) / 2;
+  constexpr int kJ = MR == 1 ? 2 : 4;
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int grp = warp / G, sub = warp % G;
+  const int p = (lane >> 2) & 3, i = (lane & 3) + 4 * (lane >> 4);
+  const int ra = (i & 1) + 4 * (i >> 2);
+  const int nb = k / 64, steps = k / 1024;
+  const int64_t rbytes = GQ2_0P::row_bytes(k);
+  const int nrb = (n + 7) / 8;
+  const int rstride = gridDim.x * kGroups;
+  int rb = blockIdx.x + gridDim.x * grp;
+  const uint32_t sbase = static_cast<uint32_t>(__cvta_generic_to_shared(q2r_sm));
+  const int c0 = 4 * p + CPQ * sub;
+
+  uint4 wc[CPQ], wn[CPQ];
+  uint32_t dc[2][kD], dn[2][kD];
+  auto load = [&](int rbl, int s, uint4 (&q)[CPQ], uint32_t (&d)[2][kD]) {
+    const uint8_t *pw = w + static_cast<int64_t>(min(8 * rbl + i, n - 1)) * rbytes + 16 * c0 + 256 * s;
+#pragma unroll
+    for (int h = 0; h < CPQ; ++h) q[h] = q2p_ld16(pw + 16 * h);
+#pragma unroll
+    for (int e = 0; e < 2; ++e) {
+      const uint8_t *pd =
+          w + static_cast<int64_t>(min(8 * rbl + ra + 2 * e, n - 1)) * rbytes + nb * 16 + 2 * c0 + 32 * s;
+      if (CPQ == 4) {
+        const uint2 v = q2p_ld8(pd);
+        d[e][0] = v.x;
+        d[e][1] = v.y;
+      } else if (CPQ == 2) {
+        d[e][0] = q2p_ld4(pd);
+      } else {
+        d[e][0] = q2p_ld2(pd);
+      }
+    }
+  };
+
+  {
+    const int kp = k / 8, pieces = m * kp;
+    const int stagers = min(16, (pieces + 255) / 256) * 32;
+    const bool stager = static_cast<int>(threadIdx.x) < stagers;
+    if (!stager && rb < nrb) load(rb, 0, wc, dc);
+    for (int e0 = threadIdx.x; stager && e0 < pieces; e0 += stagers * 8) {
+      uint4 v[8];
+#pragma unroll
+      for (int u = 0; u < 8; ++u) {
+        const int e = e0 + stagers * u;
+        if (e < pieces) v[u] = q2p_ld16(reinterpret_cast<const uint8_t *>(x) + 16 * static_cast<int64_t>(e));
+      }
+#pragma unroll
+      for (int u = 0; u < 8; ++u) {
+        const int e = e0 + stagers * u;
+        if (e < pieces) {
+          const int row = e / kp, pc = e - row * kp;
+          q2p_sts16(sbase + row * xpitch + 144 * (pc >> 3) + 16 * (pc & 7), v[u]);
+        }
+      }
+    }
+    if (xrows > m)
+      for (int e = threadIdx.x; e < xpitch / 16; e += 512)
+        q2p_sts16(sbase + m * xpitch + 16 * e, make_uint4(0, 0, 0, 0));
+    if (stager && rb < nrb) load(rb, 0, wc, dc);
+  }
+  __syncthreads();
+  if (rb >= nrb) return;
+
+  uint32_t kc[4];
+  asm volatile("mov.b32 %0, 0x000C0003;\n" : "=r"(kc[0]));
+  asm volatile("mov.b32 %0, 0x00C00030;\n" : "=r"(kc[1]));
+  asm volatile("mov.b32 %0, 0x5C006400;\n" : "=r"(kc[2]));
+  asm volatile("mov.b32 %0, 0x4C005400;\n" : "=r"(kc[3]));
+  const uint32_t xb = sbase + (xrows > m ? min(i, m) : i % m) * xpitch + 144 * c0;
+  float *red = reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(q2r_sm) + xrows * xpitch) +
+               grp * 2 * (G - 1) * 32 * kJ;
+  auto jof = [](int jj) { return kJ == 2 ? 2 * jj : jj; };
+  float tot[CPQ][kJ];
+#pragma unroll
+  for (int h = 0; h < CPQ; ++h)
+#pragma unroll
+    for (int jj = 0; jj < kJ; ++jj) tot[h][jj] = 0.0f;
+
+  int s = 0, par = 0;
+#pragma unroll 1
+  while (true) {
+    int s1 = s + 1, rb1 = rb;
+    if (s1 == steps) {
+      s1 = 0;
+      rb1 = rb + rstride;
+    }
+    const bool more = rb1 < nrb;
+    if (more) load(rb1, s1, wn, dn);
+    const uint32_t xs = xb + 2304 * s;
+#pragma unroll
+    for (int h = 0; h < CPQ; ++h) {
+      const float d0 = h2f(dc[0][h >> 1] >> (16 * (h & 1))), d1 = h2f(dc[1][h >> 1] >> (16 * (h & 1)));
+      float cc[2][8];
+#pragma unroll
+      for (int q2 = 0; q2 < 4; ++q2) {
+        uint32_t a[2][4];
+        uint4 b[2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+          const uint32_t word = q2 < 2 ? (r ? wc[h].z : wc[h].x) : (r ? wc[h].w : wc[h].y);
+          q2r_decode(word, (2 * q2) & 3, kc, a[r][0], a[r][1]);
+          q2r_decode(word, (2 * q2 + 1) & 3, kc, a[r][2], a[r][3]);
+          b[r] = q2p_lds16(xs + 144 * h + 64 * r + 16 * q2);
+        }
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+          if (q2 == 0)
+            mma_zero(cc[r], a[r][0], a[r][1], b[r].x, b[r].y);
+          else
+            mma_m8n8k4(cc[r], a[r][0], a[r][1], b[r].x, b[r].y);
+        }
+#pragma unroll
+        for (int r = 0; r < 2; ++r) mma_m8n8k4(cc[r], a[r][2], a[r][3], b[r].z, b[r].w);
+      }
+#pragma unroll
+      for (int r = 0; r < 2; ++r)
+#pragma unroll
+        for (int jj = 0; jj < kJ; ++jj) {
+          const int j = jof(jj);
+          tot[h][jj] = fmaf((j & 2) ? d1 : d0, cc[r][j], tot[h][jj]);
+        }
+    }
+    if (s == steps - 1) {
+      float t[kJ];
+#pragma unroll
+      for (int jj = 0; jj < kJ; ++jj) {
+        t[jj] = CPQ == 4 ? (tot[0][jj] + tot[1][jj]) + (tot[2][jj] + tot[3][jj])
+                         : CPQ == 2 ? tot[0][jj] + tot[CPQ - 1][jj] : tot[0][jj];
+#pragma unroll
+        for (int h = 0; h < CPQ; ++h) tot[h][jj] = 0.0f;
+      }
+      if (G > 1) {
+        float *rp = red + par * (G - 1) * 32 * kJ;
+        if (sub)
+#pragma unroll
+          for (int jj = 0; jj < kJ; ++jj) rp[((sub - 1) * kJ + jj) * 32 + lane] = t[jj];
+        asm volatile("bar.sync %0, %1;\n" ::"r"(1 + grp), "n"(32 * G) : "memory");
+        if (sub == 0) {
+#pragma unroll
+          for (int jj = 0; jj < kJ; ++jj) {
+            if (G == 2)
+              t[jj] = t[jj] + rp[jj * 32 + lane];
+            else
+              t[jj] = (t[jj] + rp[jj * 32 + lane]) + (rp[(kJ + jj) * 32 + lane] + rp[(2 * kJ + jj) * 32 + lane]);
+          }
+        }
+        par ^= 1;
+      }
+      if (sub == 0) {
+#pragma unroll
+        for (int jj = 0; jj < kJ; ++jj) {
+          const int j = jof(jj);
+          const float t1 = __shfl_down_sync(0xffffffffu, t[jj], 4), t2 = __shfl_down_sync(0xffffffffu, t[jj], 8),
+                      t3 = __shfl_down_sync(0xffffffffu, t[jj], 12);
+          const float acc = ((t[jj] + t1) + t2) + t3;
+          const int row = 8 * rb + ra + 2 * ((j >> 1) & 1), col = (j & 1) + 2 * ((i >> 1) & 1) + 4 * (j >> 2);
+          if (p == 0 && row < n && col < m) {
+            if (fp32)
+              static_cast<float *>(out)[static_cast<int64_t>(col) * out_ld + row] = acc;
+            else
+              static_cast<half *>(out)[static_cast<int64_t>(col) * out_ld + row] = __float2half_rn(acc);
+          }
+        }
+      }
+    }
+    if (!more) break;
+#pragma unroll
+    for (int h = 0; h < CPQ; ++h) wc[h] = wn[h];
+#pragma unroll
+    for (int e = 0; e < 2; ++e)
+#pragma unroll
+      for (int h = 0; h < kD; ++h) dc[e][h] = dn[e][h];
+    s = s1;
+    rb = rb1;
+  }
+}
+
+/* Launches gguf_q2r_kernel<MR, CPQ> on one block per multiprocessor; false when the activations do not fit. */
+template <int MR, int CPQ>
+bool q2r_launch(void *out, int out_ld, const half *x, int k, int n, int m, const uint8_t *w, int fp32,
+                cudaStream_t stream) {
+  constexpr int G = 4 / CPQ, kJ = MR == 1 ? 2 : 4;
+  constexpr size_t kMax = 96 * 1024;
+  const int pitch = (k / 64 * 144 - 16 + 127) / 128 * 128 + 16;
+  const size_t red = G > 1 ? static_cast<size_t>(16 / G) * 2 * (G - 1) * 32 * kJ * 4 : 0;
+  const int xrows = static_cast<size_t>(m + 1) * pitch + red <= kMax ? m + 1 : m;
+  const size_t smem = static_cast<size_t>(xrows) * pitch + red;
+  if (smem > kMax) return false;
+  constexpr int kDevices = 64;
+  static int sms[kDevices] = {0};
+  int dev = 0;
+  cudaGetDevice(&dev);
+  if (dev < 0 || dev >= kDevices) return false;
+  if (!sms[dev]) {
+    cudaDeviceGetAttribute(&sms[dev], cudaDevAttrMultiProcessorCount, dev);
+    cudaFuncSetAttribute(gguf_q2r_kernel<MR, CPQ>, cudaFuncAttributeMaxDynamicSharedMemorySize, kMax);
+  }
+  gguf_q2r_kernel<MR, CPQ><<<sms[dev], 512, smem, stream>>>(out, out_ld, x, k, n, m, w, fp32, pitch, xrows);
+  return true;
+}
+
+/*
+ * The dense Q2_0P products of 1 to 3 activation rows on gguf_q2r_kernel where it was measured faster than
+ * gguf_q2p_kernel and the general kernel (V100, the shapes of a 27B model): at least 1024 weight rows, k at least
+ * 4096, the activations in shared memory. 2 chains per quad-pair from 2048 weight rows, 1 below. 4 rows stay on
+ * gguf_q2p_kernel: the kernel is faster there too, but a faster 4-row plain step moves the 4-stream mode choice of
+ * a 27B model with MTP from verify steps to plain steps at no gain. Returns false otherwise.
+ */
+bool q2r_dense(void *out, int out_ld, const half *x, int k, int n, int m, const uint8_t *w, int fp32,
+               cudaStream_t stream) {
+  if (m < 1 || m > 3 || n < 1024 || k < 4096 || k % 1024) return false;
+  if (n < 2048) {
+    if (m == 1) return q2r_launch<1, 1>(out, out_ld, x, k, n, m, w, fp32, stream);
+    if (m == 2) return q2r_launch<2, 1>(out, out_ld, x, k, n, m, w, fp32, stream);
+    return q2r_launch<4, 1>(out, out_ld, x, k, n, m, w, fp32, stream);
+  }
+  if (m == 1) return q2r_launch<1, 2>(out, out_ld, x, k, n, m, w, fp32, stream);
+  if (m == 2) return q2r_launch<2, 2>(out, out_ld, x, k, n, m, w, fp32, stream);
+  return q2r_launch<4, 2>(out, out_ld, x, k, n, m, w, fp32, stream);
+}
+
 /* Launches gguf_q2p_kernel<NT, CR, MR, CW> on the rows of w (32 per block). */
 template <int NT, int CR, int MR, int CW>
 void q2p_launch(void *out, int out_ld, const half *x, int k, int n, int m, const uint8_t *w, int fp32,
@@ -4545,12 +4802,13 @@ void q2p_launch(void *out, int out_ld, const half *x, int k, int n, int m, const
  * The dense Q2_0P products of 1 to 32 activation rows with k a multiple of 1024 (and at least 2048): the bits of the
  * general kernel's launch, in the shape measured fastest for the step size on the shapes of a 27B model (n 1024 to
  * 248320, k 5120 to 17408; V100): fewer than 2048 weight rows (fewer than 64 blocks of the new kernel) keep the general
- * kernel up to 2 rows and take it with 2 row tiles per warp up to 8 rows. Returns false when the general kernel takes
- * the product.
+ * kernel up to 2 rows and take it with 2 row tiles per warp up to 8 rows. Products of 1 to 3 rows go to q2r_dense
+ * first. Returns false when the general kernel takes the product.
  */
 bool q2p_dense(void *out, int out_ld, const half *x, int k, int n, int m, const uint8_t *w, int fp32,
                cudaStream_t stream) {
   if (k % 1024 || k < 2048 || m < 1 || m > 32) return false;
+  if (q2r_dense(out, out_ld, x, k, n, m, w, fp32, stream)) return true;
   if (n < 2048 && m <= 2) return false;
   if (n < 2048 && m <= 8) {
     gguf_gemv_kernel<GQ2_0P, 1, 2, false, false, 4, false><<<(n + 15) / 16, 128, 0, stream>>>(
