@@ -167,6 +167,7 @@ def test_layout_groups_shared_and_windowed_caches():
         def cache_layout(self, text, tp=1, rank=None, extra_attention_layers=(), kv_split=1, device_type="cuda"):
             return layout
 
+    families.families()
     families._FAMILIES.append(Toy())
     try:
         text = dataclasses.replace(parse_config(qwen_dense()).text, family="toy")
@@ -206,6 +207,7 @@ def test_folder_config_of_a_family_without_config_json(tmp_path):
             return dataclasses.replace(parse_config(qwen_dense()), path=path, architecture="ParamsModel")
 
     (tmp_path / "params.json").write_text(json.dumps({"dim": 64}))
+    families.families()
     families._FAMILIES.append(Params())
     try:
         assert load_config(tmp_path).architecture == "ParamsModel"
