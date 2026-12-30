@@ -2704,6 +2704,12 @@ kernel variants for 17 to 32 rows of these types spill registers (Q2_K at 32 row
 two). Each row keeps its bits."""
 
 
+def gguf_dense_rows(kind: str, k: int) -> int:
+    """The most rows of x of one unplanned gguf_gemv call on layout kind with rows of k values: 64 for Q2_0P with k a
+    multiple of 1024 from 2048 (csrc q2p_dense), 32 for the other layouts (Q8_0T: layers.GGUF_Q8_ROWS)."""
+    return 64 if kind == "Q2_0P" and k % 1024 == 0 and k >= 2048 else 32
+
+
 GGUF_PAIR_STEPS = (2, 4, 8, 16, 32, 64, 128, 256, 512)
 """Local pairs of a decode step (local_pairs: tokens x experts per token x the rank's share of the experts) of the
 entries of GGUF_INT8_TABLE, GGUF_INT8_SWIGLU_TABLE and GGUF_SWIGLU_TABLE: a step takes the entry of the least of these

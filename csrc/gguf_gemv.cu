@@ -48,7 +48,8 @@
  * Dense Q2_0P products of up to 32 activation rows (k a multiple of 1024) run on gguf_q2p_kernel (q2p_dense): the
  * sums of gguf_gemv_kernel bit for bit, with the 4 quad-pairs of a warp on 4 weight tiles that share the activations.
  * Products of 1 to 3 rows run on gguf_q2r_kernel (q2r_dense) when it applies: the same bits, a warp group per 8 weight
- * rows and all 16 chains, the activations staged once per block (the step size of a plain decode).
+ * rows and all 16 chains, the activations staged once per block (the step size of a plain decode). Products of 33 to
+ * 64 rows run in one launch of gguf_q2w_kernel (q2w_dense) where it is faster than 2 launches: the same bits.
  */
 
 namespace seventy {
@@ -4785,6 +4786,220 @@ bool q2r_dense(void *out, int out_ld, const half *x, int k, int n, int m, const 
   return q2r_launch<4, 2>(out, out_ld, x, k, n, m, w, fp32, stream);
 }
 
+/*
+ * Q2_0P dense product of 33 to 8 NT activation rows (NT 5 .. 8) in one launch: the sums of gguf_q2p_kernel bit for bit
+ * (16 FP32 chains per output, each run of 32 values as 8 chained mma.m8n8k4 from zero times d with fmaf, the chains
+ * added in the order of gguf_gemv_kernel). 16 / CW warps, warp v holds chains CW v .. CW v + CW - 1, quad-pair p weight
+ * rows 8 p .. 8 p + 7 of the block's 32. Per run a warp decodes its weights once and then takes the activation tiles
+ * one by one (8 chained mma into one accumulator, then fmaf into the tile's sums), so few registers hold the
+ * products of up to 64 rows. The activations of a run are staged in 3 shared-memory regions of 32 rows (1024 bytes
+ * per row, the 16-byte pieces of row r at piece index ^ (r & 7): no bank conflicts): tiles 0 .. 3 read region A,
+ * tiles 4 .. NT - 1 region B; the next run's rows 0 .. 31 go to the free region while tiles 0 .. 3 run, its rows from
+ * 32 to region A after a barrier, in groups of 4 pieces per thread. The B columns of rows from m read stale values;
+ * those columns are not stored. The sums go through shared memory in 2 parts (tiles 0 .. 3, then the rest).
+ * k: a multiple of 1024.
+ */
+template <int NT, int CW>
+__global__ void __launch_bounds__(512 / CW, 1) gguf_q2w_kernel(void *out, int out_ld, const half *x, int k, int n,
+                                                               int m, const uint8_t *w, int fp32) {
+  extern __shared__ __align__(16) uint4 q2w_sm[];
+  constexpr int kThreads = 512 / CW;
+  constexpr int kH2 = NT - 4;
+  constexpr int kRowsPer = kThreads / 64;
+  constexpr int kP1 = 32 / kRowsPer, kP2 = 8 * kH2 / kRowsPer;
+  constexpr uint32_t kRegion = 32 * 1024;
+  const int lane = threadIdx.x & 31, v = threadIdx.x >> 5;
+  const int p = (lane >> 2) & 3, i = (lane & 3) + 4 * (lane >> 4);
+  const int ra = (i & 1) + 4 * (i >> 2);
+  const int src0 = (ra & 3) + 4 * p + 16 * (ra >> 2), src1 = ((ra + 2) & 3) + 4 * p + 16 * ((ra + 2) >> 2);
+  const int nb = k / 64, steps = k / 1024, runs = 2 * steps;
+  const int row0 = blockIdx.x * 32;
+  const int64_t rb = GQ2_0P::row_bytes(k);
+  const uint8_t *wrow = w + static_cast<int64_t>(min(row0 + 8 * p + i, n - 1)) * rb + 16 * CW * v;
+  const uint8_t *drow = w + static_cast<int64_t>(min(row0 + 8 * p + i, n - 1)) * rb + nb * 16 + 2 * CW * v;
+  const uint32_t sbase = static_cast<uint32_t>(__cvta_generic_to_shared(q2w_sm));
+
+  const int srow = threadIdx.x >> 6, spc = threadIdx.x & 63;
+  const half *sg = x + static_cast<int64_t>(srow) * k + 64 * (spc >> 2) + 8 * (spc & 3);
+  uint4 st[4];
+  auto prow = [&](int e) { return srow + kRowsPer * e; };
+  auto load = [&](int g, int e0, int e1) {
+    const half *src = sg + 1024 * (g >> 1) + 32 * (g & 1);
+#pragma unroll
+    for (int e = e0; e < e1; ++e)
+      if (prow(e) < m)
+        st[e - e0] = q2p_ld16(reinterpret_cast<const uint8_t *>(src + static_cast<int64_t>(kRowsPer * e) * k));
+  };
+  auto store = [&](uint32_t region, int e0, int e1) {
+#pragma unroll
+    for (int e = e0; e < e1; ++e) {
+      const int row = prow(e);
+      if (row < m)
+        q2p_sts16(sbase + region * kRegion + 1024 * (row & 31) + 16 * (spc ^ (row & 7)), st[e - e0]);
+    }
+  };
+
+  float tot[CW][NT][8];
+#pragma unroll
+  for (int h = 0; h < CW; ++h)
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+#pragma unroll
+      for (int j = 0; j < 8; ++j) tot[h][t][j] = 0.0f;
+
+  uint4 wq[CW];
+  uint32_t wd;
+#pragma unroll
+  for (int h = 0; h < CW; ++h) wq[h] = q2p_ld16(wrow + 16 * h);
+  wd = CW == 2 ? q2p_ld4(drow) : q2p_ld2(drow);
+  for (int e0 = 0; e0 < kP1 + kP2; e0 += 4) {
+    load(0, e0, min(e0 + 4, kP1 + kP2));
+    store(e0 < kP1 ? 0 : 1, e0, min(e0 + 4, kP1 + kP2));
+  }
+  __syncthreads();
+  uint32_t rA = 0, rB = 1, rN = 2;
+  for (int g = 0; g < runs; ++g) {
+    const bool more = g + 1 < runs;
+    const int r = g & 1;
+    float s0[CW], s1[CW];
+    uint32_t a[CW][4][4];
+#pragma unroll
+    for (int h = 0; h < CW; ++h) {
+      const float sc = h2f(wd >> (16 * h));
+      s0[h] = __shfl_sync(0xffffffffu, sc, src0);
+      s1[h] = __shfl_sync(0xffffffffu, sc, src1);
+      const uint32_t wlo = r ? wq[h].z : wq[h].x, whi = r ? wq[h].w : wq[h].y;
+#pragma unroll
+      for (int q2 = 0; q2 < 4; ++q2) {
+        q2p_decode(q2 < 2 ? wlo : whi, (2 * q2) & 3, a[h][q2][0], a[h][q2][1]);
+        q2p_decode(q2 < 2 ? wlo : whi, (2 * q2 + 1) & 3, a[h][q2][2], a[h][q2][3]);
+      }
+    }
+    if (more && r) {
+#pragma unroll
+      for (int h = 0; h < CW; ++h) wq[h] = q2p_ld16(wrow + 256 * ((g + 1) >> 1) + 16 * h);
+      wd = CW == 2 ? q2p_ld4(drow + 32 * ((g + 1) >> 1)) : q2p_ld2(drow + 32 * ((g + 1) >> 1));
+    }
+    auto tile = [&](int t, uint32_t base) {
+#pragma unroll
+      for (int h = 0; h < CW; ++h) {
+        const int c = CW * v + h;
+        float cc[8];
+#pragma unroll
+        for (int q2 = 0; q2 < 4; ++q2) {
+          const uint4 b = q2p_lds16(base + 1024 * i + 16 * ((4 * c + q2) ^ i) + 8192 * (t & 3));
+          if (q2 == 0)
+            mma_zero(cc, a[h][q2][0], a[h][q2][1], b.x, b.y);
+          else
+            mma_m8n8k4(cc, a[h][q2][0], a[h][q2][1], b.x, b.y);
+          mma_m8n8k4(cc, a[h][q2][2], a[h][q2][3], b.z, b.w);
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) tot[h][t][j] = fmaf((j & 2) ? s1[h] : s0[h], cc[j], tot[h][t][j]);
+      }
+    };
+    const uint32_t baseA = sbase + rA * kRegion, baseB = sbase + rB * kRegion;
+    constexpr int kG1 = (kP1 + 3) / 4;
+#pragma unroll
+    for (int q = 0; q < 4; q += 4 / kG1) {
+      const int e0 = 4 * (q / (4 / kG1));
+      if (more) load(g + 1, e0, min(e0 + 4, kP1));
+#pragma unroll
+      for (int t = q; t < q + 4 / kG1; ++t) tile(t, baseA);
+      if (more) store(rN, e0, min(e0 + 4, kP1));
+    }
+    constexpr int kG2 = (kP2 + 3) / 4;
+    if (more) load(g + 1, kP1, min(kP1 + 4, kP1 + kP2));
+    __syncthreads();
+    if (kG2 <= 1) {
+#pragma unroll
+      for (int t = 4; t < NT; ++t) tile(t, baseB);
+      if (more) store(rA, kP1, kP1 + kP2);
+    } else {
+      constexpr int kHalf = 4 + (kH2 + 1) / 2;
+#pragma unroll
+      for (int t = 4; t < kHalf; ++t) tile(t, baseB);
+      if (more) {
+        store(rA, kP1, kP1 + 4);
+        load(g + 1, kP1 + 4, kP1 + kP2);
+      }
+#pragma unroll
+      for (int t = kHalf; t < NT; ++t) tile(t, baseB);
+      if (more) store(rA, kP1 + 4, kP1 + kP2);
+    }
+    __syncthreads();
+    const uint32_t f = rB;
+    rB = rA;
+    rA = rN;
+    rN = f;
+  }
+
+  float *red = reinterpret_cast<float *>(q2w_sm);
+#pragma unroll
+  for (int ph = 0; ph < 2; ++ph) {
+    const int pc = ph == 0 ? 32 : 8 * kH2;
+    if (ph) __syncthreads();
+#pragma unroll
+    for (int h = 0; h < CW; ++h)
+#pragma unroll
+      for (int t = 0; t < NT; ++t) {
+        if ((t < 4) != (ph == 0)) continue;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const int wr = 8 * p + ra + 2 * ((j >> 1) & 1);
+          const int col = 8 * (t & 3) + (j & 1) + 2 * ((i >> 1) & 1) + 4 * (j >> 2);
+          red[((CW * v + h) * pc + col) * 33 + wr] = tot[h][t][j];
+        }
+      }
+    __syncthreads();
+    for (int o = threadIdx.x; o < 32 * pc; o += kThreads) {
+      const int wr = o / pc, cl = o % pc, col = 32 * ph + cl;
+      if (row0 + wr >= n || col >= m) continue;
+      float acc = 0.0f;
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        const float *t4 = red + (4 * q * pc + cl) * 33 + wr;
+        const float tw = (t4[0] + t4[33 * pc]) + (t4[66 * pc] + t4[99 * pc]);
+        acc = q == 0 ? tw : acc + tw;
+      }
+      if (fp32)
+        static_cast<float *>(out)[static_cast<int64_t>(col) * out_ld + row0 + wr] = acc;
+      else
+        static_cast<half *>(out)[static_cast<int64_t>(col) * out_ld + row0 + wr] = __float2half_rn(acc);
+    }
+  }
+}
+
+/* Launches gguf_q2w_kernel<NT, CW> on the rows of w (32 per block, 96 KiB of shared memory). */
+template <int NT, int CW>
+void q2w_launch(void *out, int out_ld, const half *x, int k, int n, int m, const uint8_t *w, int fp32,
+                cudaStream_t stream) {
+  static const cudaError_t attr = cudaFuncSetAttribute(gguf_q2w_kernel<NT, CW>,
+                                                       cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024);
+  (void)attr;
+  gguf_q2w_kernel<NT, CW><<<(n + 31) / 32, 512 / CW, 96 * 1024, stream>>>(out, out_ld, x, k, n, m, w, fp32);
+}
+
+
+/*
+ * The dense Q2_0P products of 33 to 64 activation rows that one launch of gguf_q2w_kernel takes faster than launches of
+ * 32 rows (V100, the shapes of a 27B model): 33 to 40 rows with 1 chain per warp, 41 to 48 and 57 to 64 rows with 2.
+ * Returns false otherwise (49 to 56 rows).
+ */
+bool q2w_dense(void *out, int out_ld, const half *x, int k, int n, int m, const uint8_t *w, int fp32,
+               cudaStream_t stream) {
+  const int nt = (m + 7) / 8;
+  if (nt == 5)
+    q2w_launch<5, 1>(out, out_ld, x, k, n, m, w, fp32, stream);
+  else if (nt == 6)
+    q2w_launch<6, 2>(out, out_ld, x, k, n, m, w, fp32, stream);
+  else if (nt == 8)
+    q2w_launch<8, 2>(out, out_ld, x, k, n, m, w, fp32, stream);
+  else
+    return false;
+  return true;
+}
+
 /* Launches gguf_q2p_kernel<NT, CR, MR, CW> on the rows of w (32 per block). */
 template <int NT, int CR, int MR, int CW>
 void q2p_launch(void *out, int out_ld, const half *x, int k, int n, int m, const uint8_t *w, int fp32,
@@ -4799,15 +5014,23 @@ void q2p_launch(void *out, int out_ld, const half *x, int k, int n, int m, const
 }
 
 /*
- * The dense Q2_0P products of 1 to 32 activation rows with k a multiple of 1024 (and at least 2048): the bits of the
+ * The dense Q2_0P products of 1 to 64 activation rows with k a multiple of 1024 (and at least 2048): the bits of the
  * general kernel's launch, in the shape measured fastest for the step size on the shapes of a 27B model (n 1024 to
  * 248320, k 5120 to 17408; V100): fewer than 2048 weight rows (fewer than 64 blocks of the new kernel) keep the general
  * kernel up to 2 rows and take it with 2 row tiles per warp up to 8 rows. Products of 1 to 3 rows go to q2r_dense
- * first. Returns false when the general kernel takes the product.
+ * first, of 33 to 64 rows to q2w_dense, else to a launch of 32 rows and one of the rest. Returns false when the
+ * general kernel takes the product.
  */
 bool q2p_dense(void *out, int out_ld, const half *x, int k, int n, int m, const uint8_t *w, int fp32,
                cudaStream_t stream) {
-  if (k % 1024 || k < 2048 || m < 1 || m > 32) return false;
+  if (k % 1024 || k < 2048 || m < 1 || m > 64) return false;
+  if (m > 32) {
+    if (q2w_dense(out, out_ld, x, k, n, m, w, fp32, stream)) return true;
+    void *rest = fp32 ? static_cast<void *>(static_cast<float *>(out) + static_cast<int64_t>(32) * out_ld)
+                      : static_cast<void *>(static_cast<half *>(out) + static_cast<int64_t>(32) * out_ld);
+    return q2p_dense(out, out_ld, x, k, n, 32, w, fp32, stream) &&
+           q2p_dense(rest, out_ld, x + static_cast<int64_t>(32) * k, k, n, m - 32, w, fp32, stream);
+  }
   if (q2r_dense(out, out_ld, x, k, n, m, w, fp32, stream)) return true;
   if (n < 2048 && m <= 2) return false;
   if (n < 2048 && m <= 8) {
@@ -4936,6 +5159,17 @@ SEVENTY_API int seventy_gguf_gemv_type(int type, int k) {
   return ok;
 }
 
+namespace seventy {
+namespace {
+/* The most activation rows of an unplanned seventy_gguf_gemv call: kQ8tMaxRows for Q8_0T, 64 for Q2_0P with k a
+   multiple of 1024 from 2048 (q2p_dense), else 32. */
+int dense_max_cols(int type, int k) {
+  if (type == 208) return kQ8tMaxRows;
+  return type == 142 && k % 1024 == 0 && k >= 2048 ? 64 : 32;
+}
+}  // namespace
+}  // namespace seventy
+
 SEVENTY_API int seventy_gguf_gemv(void *out, int out_ld, const void *x, int row_div, int k, int n, int cols, int type,
                                   const void *wptrs, const void *wbase, int64_t w_stride, const int32_t *order,
                                   const int32_t *slot_expert, const int32_t *slot_start, const int32_t *slot_count,
@@ -4945,7 +5179,7 @@ SEVENTY_API int seventy_gguf_gemv(void *out, int out_ld, const void *x, int row_
   const bool planned = order != nullptr;
   if (out == nullptr || x == nullptr || (wptrs == nullptr && wbase == nullptr) || k <= 0 || n <= 0 || row_div < 1 ||
       (pair_weight == nullptr && out_ld < n) || (planned && max_slots < 1) ||
-      (!planned && (cols < 1 || cols > (type == 208 ? kQ8tMaxRows : 32) || wbase == nullptr ||
+      (!planned && (cols < 1 || cols > dense_max_cols(type, k) || wbase == nullptr ||
                     pair_weight != nullptr)))
     return SEVENTY_ERR_INVALID_ARGUMENT;
   if (!aligned(x, 16) || (k % 8)) return SEVENTY_ERR_MISALIGNED;

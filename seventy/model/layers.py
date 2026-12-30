@@ -26,8 +26,8 @@ GGUF_STEP_ROWS = 128
 part; rows that kernel does not take (reported, INT8_PATH) on llama.cpp's int8 product (csrc/gguf_mmvq.cu: the
 activations in Q8_1 blocks, GGUF_COLS rows per launch). Up to GGUF_STEP_ROWS rows (a verify step of several
 sequences) take the same kernels GGUF_ROWS rows at a time (GGUF_Q8_ROWS when every part of the projection is Q8_0 in
-tiles: one launch reads the weight once for up to 64 rows); more rows (prefill) dequantize the weight to FP16 for
-cuBLAS."""
+tiles, and 64 when every part is Q2_0P (kernels.gguf_dense_rows): one launch reads the weight once for up to 64 rows);
+more rows (prefill) dequantize the weight to FP16 for cuBLAS."""
 ACTIVE_LORA: dict = {}
 """The low-rank terms of the layer visit that runs now (a looped model, seventy/model/loop.py): id(Linear) ->
 LoraGroup. Linear.__call__ adds them to its output."""
@@ -411,22 +411,23 @@ class Linear:
         return lin if lin._q8(w) else None
 
     def gguf_logits(self, x: torch.Tensor) -> torch.Tensor:
-        """FP32 x W^T of a GGUF weight on the exact kernel, GGUF_ROWS rows per launch (the LM head: its weight is
+        """FP32 x W^T of a GGUF weight on the exact kernel, _gguf_rows() rows per launch (the LM head: its weight is
         never dequantized)."""
         x = x.contiguous() if self.rot_input is None else self.rot_input(x.contiguous())
         y = torch.empty(x.shape[0], self.out_features, dtype=torch.float32, device=x.device)
-        for r in range(0, x.shape[0], GGUF_ROWS):
+        step = self._gguf_rows()
+        for r in range(0, x.shape[0], step):
             col = 0
             for w, kind, k in self.gguf:
                 rows = _part_rows(w)
-                part = y[r : r + GGUF_ROWS, col : col + rows]
+                part = y[r : r + step, col : col + rows]
                 if kind == "F16":
                     dense = kernels.dense_unpack(w) if isinstance(w, kernels.DenseWeight) else w
-                    part.copy_(x[r : r + GGUF_ROWS].float() @ dense.float().T)
+                    part.copy_(x[r : r + step].float() @ dense.float().T)
                 elif kind == "NVFP4":
-                    part.copy_(kernels.nvfp4_gemm(x[r : r + GGUF_ROWS], w))
+                    part.copy_(kernels.nvfp4_gemm(x[r : r + step], w))
                 else:
-                    kernels.gguf_gemv(x[r : r + GGUF_ROWS], w, kind, k, part)
+                    kernels.gguf_gemv(x[r : r + step], w, kind, k, part)
                 col += rows
         return y
 
@@ -524,9 +525,13 @@ class Linear:
 
     def _gguf_rows(self) -> int:
         """Rows of x per launch of the exact GGUF kernels: GGUF_Q8_ROWS when every part is Q8_0 in tiles on the exact
-        kernel, else GGUF_ROWS."""
-        q8 = all(kind == "Q8_0T" for _, kind, _ in self.gguf) and all(self.gguf_exact)
-        return GGUF_Q8_ROWS if q8 else GGUF_ROWS
+        kernel, the least kernels.gguf_dense_rows of the parts when every part is on the exact kernel (64 for Q2_0P
+        parts), else GGUF_ROWS."""
+        if not all(self.gguf_exact):
+            return GGUF_ROWS
+        if all(kind == "Q8_0T" for _, kind, _ in self.gguf):
+            return GGUF_Q8_ROWS
+        return min(kernels.gguf_dense_rows(kind, k) for _, kind, k in self.gguf)
 
     def _product(self, x: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
         """x W^T, written to out when given (weights with a Hadamard rotation: of the rotated x, rot_input)."""
