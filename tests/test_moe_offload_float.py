@@ -56,6 +56,9 @@ class _Checkpoint:
     def tensor(self, name):
         return self.t[name]
 
+    def _slice(self, name):
+        return self.t[name]
+
     def out_rows(self, module):
         return self.t[f"{module}.weight"].shape[0]
 
