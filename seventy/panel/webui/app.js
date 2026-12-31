@@ -52,6 +52,8 @@ async function api(path, opts = {}) {
   return type.includes("json") ? r.json() : r.text();
 }
 
+/* The names of the KV cache formats (--kv-cache-dtype) on the Start page and in the engine tiles. */
+const KV_LABELS = { int8: "INT8", int8g32: "INT8 per 32", fp16: "FP16" };
 const fmt = {
   num(v, d = 0) {
     if (v === null || v === undefined || Number.isNaN(v)) return "–";

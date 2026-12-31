@@ -159,8 +159,6 @@ const NANO_FP8_NA = "Only Mistral's checkpoint of Mistral 5 Nano has 16-bit weig
 function nanoFp8Block(s, d) { return d.fp8_masters ? null : NANO_FP8_NA; }
 const MXFP8_NA = "Only checkpoints with MXFP8 weights have this option.";
 function mxfp8Block(s, d) { return d.mxfp8_values ? null : MXFP8_NA; }
-/* The pill labels of the KV cache formats. */
-const KV_LABELS = { int8: "INT8", int8g32: "INT8 per 32", fp16: "FP16" };
 /* The KV cache format that the model keeps while LoRA adapters are loaded (details.lora_kv: Family.lora_kv) when s
    picks adapters for it, else null: the start then takes only this format. */
 function loraKv(s, d) { return d.lora_kv && pickedAdapters(s).length ? d.lora_kv : null; }

@@ -4,6 +4,10 @@ calls that module, and a start with adapters keeps the KV cache in FP16 (Family.
 panel's plan, its model details and its checks; the other families keep their formats."""
 
 import json
+import re
+import shutil
+import subprocess
+from pathlib import Path
 
 import pytest
 import torch
@@ -160,3 +164,23 @@ def test_a_llama_config_without_head_dim_or_kv_heads_gets_the_parsers_values():
     assert (cfg.text.head_dim, cfg.text.num_kv_heads) == (128, 4)
     order, _ = nm.order(lora.Place("layers.0.self_attn.k_proj", order="rope_k"))
     assert sorted(order.tolist()) == list(range(cfg.text.num_kv_heads * cfg.text.head_dim))
+
+
+def test_the_start_page_takes_the_adapter_kv_format_while_adapters_are_picked():
+    """start.js: loraKv gives details.lora_kv while the settings pick an adapter of the model (pickedAdapters), else
+    null; the KV pill shows it and blocks the others, and the start body sends it (body: kv_cache_dtype)."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("no node to run the page's rule")
+    js = (Path(planner.__file__).parent / "webui" / "start.js").read_text()
+    rule = re.search(r"\nfunction loraKv\(s, d\) \{.*?\}\n", js).group(0)
+    stub = "function pickedAdapters(s) { return s.lora_modules || []; }\n"
+    cases = [({"lora_modules": ["/a"]}, {"lora_kv": "fp16"}), ({"lora_modules": []}, {"lora_kv": "fp16"}),
+             ({"lora_modules": ["/a"]}, {"lora_kv": None}), ({"lora_modules": ["/a"]}, {})]
+    calls = "".join(f"out.push(loraKv({json.dumps(s)}, {json.dumps(d)}));\n" for s, d in cases)
+    script = stub + rule + "const out = [];\n" + calls + "console.log(JSON.stringify(out));\n"
+    got = json.loads(subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout)
+    assert got == ["fp16", None, None, None]
+    pill = re.search(r'\{ id: "kv_cache_dtype".*?\n  \} \},', js, re.S).group(0)
+    assert "const lk = loraKv(s, d), ok = lk ? [lk] : d.kv_dtypes" in pill and "lk || s.kv_cache_dtype" in pill
+    assert "if (loraKv(out, d)) out.kv_cache_dtype = d.lora_kv;" in js
