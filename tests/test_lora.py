@@ -819,7 +819,8 @@ def test_expert_sites_follow_the_layer_geometry():
 def test_runtime_places_expert_terms_and_reports_them_per_layer():
     """The runtime holds an expert site per product of each layer, places an adapter's expert terms there, and
     expert_terms(layer) holds only while a step runs and only for layers with terms (the paths that split a fused
-    launch decide on it, also in a CUDA graph capture)."""
+    launch decide on it, also in a CUDA graph capture); expert_addend gives no addend where no term is (the plain
+    launch runs)."""
     from seventy import lora_runtime
 
     node = type("Node", (), {"__module__": "seventy.model.test"})
@@ -833,9 +834,11 @@ def test_runtime_places_expert_terms_and_reports_them_per_layer():
     res = rt.add(lora.Adapter("x", Path("x"), "peft", "", terms, "0"))
     assert sorted(len(p) for p in res.parts.values()) == [1, 2]
     assert rt.expert_site(with_terms, "gate_up").module == module and rt.expert_site(object(), "down") is None
-    assert not rt.expert_terms(with_terms)
+    x, ids = torch.zeros(2, 16, dtype=torch.half), torch.zeros(4, dtype=torch.int32)
+    assert not rt.expert_terms(with_terms) and rt.expert_addend(with_terms, x, ids) is None
     rt.step = object()
     assert rt.expert_terms(with_terms) and not rt.expert_terms(without)
+    assert rt.expert_addend(without, x, ids) is None
     rt.step = None
     late = lora.Term("layers.2.mlp.experts", "experts", "down", rnd(4, 2, 8), rnd(4, 16, 2), 1.0)
     with pytest.raises(lora.AdapterRefused, match="layers.2.mlp.experts.down: no projection"):

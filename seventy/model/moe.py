@@ -1065,16 +1065,6 @@ def expert_lora(layer):
     return lora if lora is not None and lora.expert_terms(layer) else None
 
 
-def gate_up_terms(layer, lora, x: torch.Tensor, h: torch.Tensor, ids: torch.Tensor,
-                  prow: torch.Tensor | None = None) -> torch.Tensor:
-    """Add the step's adapter terms to the gate/up product h of a path whose own launch applies the activation in its
-    epilogue (lora.moe_terms) and return which rows of h they changed (bool [rows]): those rows take the activation
-    of h, the others keep the fused launch's output, so a row without terms keeps its bits beside rows with terms."""
-    before = h.clone()
-    lora.moe_terms(layer, "gate_up", x, h, ids, prow=prow)
-    return (h != before).any(dim=1)
-
-
 def loop_terms(layer, lora, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, up, act, down
                ) -> tuple[torch.Tensor, torch.Tensor, list[int]]:
     """The products of the one-expert-at-a-time paths (prefill on cuBLAS, GPU) with the step's adapter terms on the
@@ -2157,11 +2147,10 @@ class MoE:
             lora = expert_lora(self)
             if self.gguf_int8:
                 gp = self.gguf_ptrs
+                addend = lora.expert_addend(self, x, ids) if lora is not None else None
+                a = torch.empty(t * k, gw.shape[1], dtype=torch.float16, device=x.device) if lora is not None else None
                 aq = kernels.gguf_gate_up(kernels.gguf_q8_1(x), gw, uw, gkind, hidden, plan, t * k, k,
-                                          gate_ptrs=gp.get("gate"), up_ptrs=gp.get("up"))
-                a = None
-                if lora is not None:
-                    aq, a = self._int8_terms(lora, x, aq, ids, plan)
+                                          gate_ptrs=gp.get("gate"), up_ptrs=gp.get("up"), addend=addend, act=a)
                 kernels.gguf_mmvq_rows(aq, dw, dkind, width, y, plan, pair_weight=weights.reshape(-1),
                                        ptrs=gp.get("down"))
                 if lora is not None:
@@ -2177,12 +2166,8 @@ class MoE:
                 a = torch.empty(t * k, gw.shape[1], dtype=torch.float16, device=x.device)
                 kernels.gguf_gemv_swiglu(x, gw, uw, gkind, hidden, a, plan, row_div=k, gate_ptrs=gp.get("gate"),
                                          up_ptrs=gp.get("up"),
-                                         variant=kernels.gguf_swiglu_variant(gkind, gw.shape[-2], hidden, pairs))
-                if lora is not None:
-                    h = torch.empty(t * k, 2 * gw.shape[1], dtype=torch.float16, device=x.device)
-                    kernels.gguf_gemv(x, gw, gkind, hidden, h[:, : gw.shape[1]], plan, row_div=k, ptrs=gp.get("gate"))
-                    kernels.gguf_gemv(x, uw, ukind, hidden, h[:, gw.shape[1] :], plan, row_div=k, ptrs=gp.get("up"))
-                    a = torch.where(gate_up_terms(self, lora, x, h, ids)[:, None], ops.silu_mul(h), a)
+                                         variant=kernels.gguf_swiglu_variant(gkind, gw.shape[-2], hidden, pairs),
+                                         addend=lora.expert_addend(self, x, ids) if lora is not None else None)
                 kernels.gguf_gemv(a, dw, dkind, width, y, plan, pair_weight=weights.reshape(-1), ptrs=gp.get("down"),
                                   int8=c.get("down", 0))
                 if lora is not None:
@@ -2288,24 +2273,6 @@ class MoE:
         if bank is not None:
             self.stage.release(self, bank)
         return out.to(x.dtype)
-
-    def _int8_terms(self, lora, x: torch.Tensor, aq: torch.Tensor, ids: torch.Tensor, plan: tuple
-                    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """The decode step of --gguf-int8 experts (gguf_int8: gate, up and SwiGLU in one launch, kernels.gguf_gate_up,
-        whose output aq is the Q8_1 blocks of the activated rows) with the step's adapter terms on the experts: gate
-        and up on the int8 products into the halves of h, the terms, SwiGLU; the rows that the terms changed take the
-        Q8_1 blocks of their activated row, the others keep aq. Returns (the Q8_1 rows for the down product, the
-        activated FP16 rows for the down terms)."""
-        from ..ops import kernels
-
-        (gw, gkind, hidden), (uw, ukind, _) = self.gguf["gate"], self.gguf["up"]
-        gp, inter = self.gguf_ptrs, gw.shape[1]
-        h = torch.empty(aq.shape[0], 2 * inter, dtype=torch.float16, device=x.device)
-        gguf_int8_products(x, gw, gkind, hidden, h[:, :inter], plan, row_div=self.top_k, ptrs=gp.get("gate"))
-        gguf_int8_products(x, uw, ukind, hidden, h[:, inter:], plan, row_div=self.top_k, ptrs=gp.get("up"))
-        changed = gate_up_terms(self, lora, x, h, ids)
-        a = ops.silu_mul(h)
-        return torch.where(changed[:, None], kernels.gguf_q8_1(a), aq), a
 
     def _gguf_blocks(self, name: str, e: int, arrays: list | None = None) -> torch.Tensor:
         """Local expert e's GGUF blocks [rows, bytes per row] of projection name: of the GPU stack, or with expert

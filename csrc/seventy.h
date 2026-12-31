@@ -1057,6 +1057,18 @@ SEVENTY_API int seventy_gguf_gate_up(void *hq, const void *xq, int row_div, int 
                                      int max_slots, cudaStream_t stream);
 
 /*
+ * seventy_gguf_gate_up with the LoRA terms of the gate and up products (add: FP32 [pairs, 2 inter], gate columns
+ * then up columns; a term that is not zero goes into the FP16 product with one rounding before SwiGLU) and the FP16
+ * SwiGLU rows before their Q8_1 rounding (act: FP16 [pairs, inter], or null), for the terms of the down product.
+ */
+SEVENTY_API int seventy_gguf_gate_up_lora(void *hq, const void *xq, int row_div, int k, int inter, int type,
+                                          const void *gptrs, const void *gbase, const void *uptrs, const void *ubase,
+                                          int64_t w_stride, const int32_t *order, const int32_t *slot_expert,
+                                          const int32_t *slot_start, const int32_t *slot_count,
+                                          const int32_t *num_slots, int max_slots, const float *add, void *act,
+                                          cudaStream_t stream);
+
+/*
  * Exact GGUF products at memory speed (csrc/gguf_gemv.cu): the arguments of seventy_gguf_mmvq with FP16 activations x
  * [*, k] instead of Q8_1 blocks (FP32 sums of the decoded weights). seventy_gguf_gemv_type: 1 when the kernel takes
  * the type and k. compact >> 16 (with a plan of slots of up to 8 pairs): an int8 config, the products of the layouts

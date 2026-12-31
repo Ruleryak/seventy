@@ -207,31 +207,36 @@ def test_qwen_fp16_experts_take_expert_terms(tokens, monkeypatch):
     _qwen_case(layer, weight, 31, tokens)
 
 
-@pytest.mark.parametrize("kinds, int8", [(("Q4_K", "Q4_K", "Q6_K"), False), (("IQ2_XXS", "IQ3_S", "Q4_K"), False),
-                                         (("Q4_0", "Q4_0", "Q4_0"), True)])
+@pytest.mark.parametrize("kinds, int8, hidden", [(("Q4_K", "Q4_K", "Q6_K"), False, 512),
+                                                 (("Q8_0", "Q8_0", "Q8_0"), False, 512),
+                                                 (("IQ2_XXS", "IQ2_XXS", "Q4_K"), False, 2048),
+                                                 (("IQ2_XXS", "IQ3_S", "Q4_K"), False, 512),
+                                                 (("Q4_0", "Q4_0", "Q4_0"), True, 512)])
 @pytest.mark.parametrize("tokens", [3, 150])
-def test_qwen_gguf_experts_take_expert_terms(kinds, int8, tokens, monkeypatch):
-    """GGUF experts: gate and up of one type on the fused SwiGLU launch in decode steps (split with the terms, rows
-    without terms keep the fused launch's output), of two types apart, llama.cpp's int8 products (gate, up and SwiGLU
-    in one launch: split, the rows with terms take the Q8_1 blocks of their own activated rows); prompt steps on the
-    exact tiled kernel, or one expert at a time dequantized (the int8 layer)."""
+def test_qwen_gguf_experts_take_expert_terms(kinds, int8, hidden, tokens, monkeypatch):
+    """GGUF experts: gate and up of one type on the fused SwiGLU launch in decode steps, which adds the terms in its
+    epilogue (seventy_gguf_gemv_swiglu_lora on the 32-row tiles, the planar rows and the i-quant kernel of k 2048), of
+    two types apart, llama.cpp's int8 products (gate, up and SwiGLU in one launch, seventy_gguf_gate_up_lora, which
+    also gives the FP16 SwiGLU rows for the down terms); prompt steps on the exact tiled kernel, or one expert at a time
+    dequantized (the int8 layer)."""
     from seventy.ops import kernels
     from test_moe_host_tiles import CFG, PREFIX, _Checkpoint
 
-    ckpt = _Checkpoint(dict(zip(("gate", "up", "down"), kinds)), 5)
+    ckpt = _Checkpoint(dict(zip(("gate", "up", "down"), kinds)), 5, hidden=hidden)
+    cfg = SimpleNamespace(**{**vars(CFG), "hidden_size": hidden})
     monkeypatch.setattr(cpu_experts, "COMPUTE", "gpu")
     monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.0)
     if int8:
         fits = kernels.gguf_gemv_fits
         monkeypatch.setattr(kernels, "gguf_gemv_fits", lambda kind, k: kind != "Q4_0" and fits(kind, k))
         monkeypatch.setattr(moe, "GGUF_INT8", True)
-    layer = moe.MoE(CFG, ckpt, PREFIX, Parallel(), torch.float16, "cuda", False)
+    layer = moe.MoE(cfg, ckpt, PREFIX, Parallel(), torch.float16, "cuda", False)
     assert bool(layer.gguf_int8) == int8 and bool(layer.gguf_exact) == (not int8)
 
     def weight(e, p):
         t = ckpt.blocks[p]
         k, n, _ = t.dims
-        raw = np.asarray(t.data).reshape(CFG.num_experts, n, -1)[e]
+        raw = np.asarray(t.data).reshape(cfg.num_experts, n, -1)[e]
         return torch.from_numpy(gguf.dequantize(raw, t.type).reshape(n, k))
 
     _qwen_case(layer, weight, 41, tokens)

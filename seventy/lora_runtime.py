@@ -515,6 +515,20 @@ class LoraRuntime:
         return any(self.site_groups.get(site.index, 0) > 0 for site in
                    (self.expert_sites.get((id(moe), proj)) for proj in ("gate_up", "down")) if site is not None)
 
+    def expert_addend(self, moe, x: torch.Tensor, ids: torch.Tensor, rows: int | None = None,
+                      prow: torch.Tensor | None = None) -> torch.Tensor | None:
+        """The step's adapter terms on the gate/up product of moe's routed experts alone, for a launch that applies
+        the activation in its epilogue and adds them there (kernels.gguf_gemv_swiglu, kernels.gguf_gate_up): FP32
+        [rows (default: the pairs), gate/up columns] in [gate | up] order, zero where a pair has no term; None when no
+        loaded adapter has terms on that product (then the plain launch runs). x, ids and prow as moe_terms."""
+        site = self.expert_sites.get((id(moe), "gate_up"))
+        if site is None or self.step is None or not self.site_groups.get(site.index):
+            return None
+        cols = sum(n for *_, n in site.linear.geometry)
+        out = torch.zeros(ids.numel() if rows is None else rows, cols, dtype=torch.float32, device=x.device)
+        self.moe_terms(moe, "gate_up", x, out, ids, prow=prow)
+        return out
+
     def moe_terms(self, moe, proj: str, x: torch.Tensor, y: torch.Tensor, ids: torch.Tensor,
                   prow: torch.Tensor | None = None, pair_weight: torch.Tensor | None = None) -> None:
         """Add the step's terms of adapters on the routed experts of moe to y, the API of every expert format: proj

@@ -486,6 +486,21 @@ The planner and the engine use one memory model. Per GPU:
   c u B to y. In NVFP4 GEMM launches the shrink runs in front blocks of the same launch (the same bits as its own
   launch); decode-size steps expand with `seventy_lora_expand_rows`. Routed experts: `seventy_lora_moe_shrink` and
   `seventy_lora_moe_expand` on the plan's pairs (gate_up before the activation, down with the pair weights).
+- Routed experts of every format (NVFP4, MXFP4, FP8, FP16/BF16, GGUF; resident, offloaded or staged on the GPU) take
+  the same parts: each MoE class gives its experts' geometry (`lora_experts`: the parts of the gate/up product in
+  [gate | up] order, or `w1` alone for Nano, and of the down product), and every GPU path calls
+  `LoraRuntime.moe_terms` after its gate/up product and after its down product. A path takes terms only when a loaded
+  adapter has terms on that layer (`LoraRuntime.expert_terms`); the plain graphs run the plain kernels.
+- Launches that apply the activation in their epilogue keep the plain bits of rows without terms: `moe_mma_situ`
+  (Inkling 2) and `moe_mma_act` (Nano) run as the same launch with FP32 output and unit pair weights, then
+  `seventy_lora_act`, the epilogue's activation in the same FP32 math; the GGUF SwiGLU launches
+  (`seventy_gguf_gemv_swiglu_lora`, and `seventy_gguf_gate_up_lora` for `--gguf-int8`) add the terms
+  (`LoraRuntime.expert_addend`) to the FP16 products in their own epilogue, in a template variant of the kernel, so
+  the plain variant is unchanged. A row without terms adds nothing there.
+- GGUF experts with a `.scale` factor per expert (Inkling 2) take the gate/up terms after the factor and the down
+  terms with the routing weight alone: the adapter changes the true weights.
+- The cuBLAS paths of prompt steps (one expert at a time) gather the gate/up rows of all local pairs in plan order
+  for the terms (`moe.loop_terms`) and add each expert's rows in expert order, as the plain loop does.
 - A row's terms do not depend on the other rows of the step, so a request gets the same bits beside other adapters.
 - Memory: the planner counts each adapter as the start places it (`lora.gpu_bytes`: the header gives most terms;
   joined and split parts take the tensor values, read with numpy) and `memory.LORA_TABLE_BYTES` (22 MiB of tables).
@@ -515,8 +530,8 @@ The planner and the engine use one memory model. Per GPU:
   (latent down projection, shared expert) take the side workspaces (`LoraSite.side`, `LoraRuntime.side`: the shrink
   and the expand of one product share one u, so a second stream needs its own). CUDA graph steps and eager steps of
   up to 64 rows keep the side streams with terms there; larger eager steps run them on the current stream. Terms on
-  the shared expert's second projection end its addend form (the bits of the one-stream sum). Routed experts take no
-  terms.
+  the shared expert's second projection end its addend form (the bits of the one-stream sum). Routed experts take
+  terms on `w1` (before the clamped squared ReLU) and on `w2`.
 
 ## Correctness
 

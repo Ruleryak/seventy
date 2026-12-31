@@ -237,7 +237,7 @@ none run in the same steps.
 Limits:
 
 - Qwen, Inkling 2 and Mistral 5 Nano models only. Tested with Qwen3.8-27B, Qwen4-35B-A3B NVFP4, Inkling 2 Mini NVFP4
-  and the Mistral 5 Nano checkpoint. Adapters on routed experts need NVFP4 experts on the GPU of a Qwen MoE model.
+  and the Mistral 5 Nano checkpoint.
 - MiniCPM5 and Llama models (MiniCPM5-15B-A2.5B, MiniCPM5-2B, MiniCPM5-1B) do not take adapters: the start refuses
   them.
 - HTTP 400: an unknown adapter id or name, an adapter in both `model` and `lora`, more than 8 adapters, and
