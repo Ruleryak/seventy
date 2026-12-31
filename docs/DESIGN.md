@@ -677,20 +677,35 @@ The planner and the engine use one memory model. Per GPU:
   `lora_load` message; `Engine.load_lora` refuses a name that is loaded, an engine without a LoRA runtime and the
   family's KV rule, then `ModelRunner.lora_load` places it on every rank (`lora_runtime.load`: pinned host memory
   first, then the GPU when the budget has room; refused when it is larger than the budget; a refusal on one rank
-  unloads it on all). The start's profile run measured the steps without the adapters that load later, so
-  `LoraRuntime.step_bytes` bounds their work in a step of the most rows (the prefill budget or the largest graph
-  step): the shrink's u, and the largest temporaries of one site (copies, added values, norm and expert copies); a
-  load whose adapters loaded later need more together than the reserve's room for them (`memory.lora_later_bytes`:
-  the shrink's u at its widest, so adapters without whole copies) is unloaded again and
-  refused. The adapter graphs are captured again on every rank (`capture_lora`, in the start's memory
-  pool; the plain graphs stay) when `LoraRuntime.graph_key` is not covered by the key of the capture
-  (`graphs_cover`: the same slot tables, no new site with terms, the same adapters with copies, no new expert site
-  with copies, no norm copies that the capture left out): the LoRA graphs launch only on the sites that had terms
-  at their capture, and the copy graphs read the copies' tensors. `unload_lora` takes the adapter out of the names
-  that requests may use at once; `lora_unloads` (each pass of the engine loop) unloads it on every rank
-  (`LoraRuntime.remove`) once no request holds it. The API keeps the ids of the `lora` field: an unloaded adapter's
-  id stays free, a load takes the next one. The engine starts a LoRA runtime also with `--lora-memory` alone, and the
-  KV cache leaves out the whole budget less the adapters in GPU memory (`LoraRuntime.spare`), so loads find room.
+  unloads it on all). The start's profile run measured the steps without the adapters that load later, and the
+  reserve keeps `memory.lora_later_bytes` for their work (the shrink's u at its widest for the most rows of a step:
+  the prefill budget or the largest graph step). `Engine._lora_room` gives every rank the names of those adapters
+  with that room (`lora_room` message, `LoraRuntime.plan_room`) after each load and unload: the CUDA graph captures
+  get half of it (their memory pool keeps what a capture takes), eager steps the rest, each less the work that cannot
+  run in parts (`fixed_bytes`: the FP32 addend that a fused expert launch takes whole, the pool's FP32 products of
+  expert copies, the FP32 form of one expert copy). Each launch group then runs in row ranges that fit its room
+  (`LoraRuntime.spans`, `graph_room` in graph steps, `eager_room` in eager steps): the whole copies and added values
+  of a site (`CopyStep.part`; `_copy_row_bytes` counts the temporaries from their operations: 42 bytes per column of
+  an FP16 product against 32 to 34 measured), embedding and norm copies, the groups and lanes of `norm_groups`
+  (except the sites whose launch covers the whole step for each group: `whole`), the per-pick expert copies (token
+  ranges) and the per-expert products (pick ranges), the terms of eager steps without the split shrink
+  (`StepTables.ranged`: the shrink moves to `finish`, each range with its own step tables, `_range_tables`, and a u of
+  its rows; the ranges are powers of two, so sites share their tables) and the terms of routed experts and of the
+  GPU expert pool (ranges of out rows: the picks outside the range become -1, and the kernels take u from the range's
+  first row, `row0`). The launches are row-wise, so in the row-invariant mode every row gets the bits of the whole
+  step; otherwise the cuBLAS products of whole copies can sum a range in another order, as they do for steps of other
+  row counts. Without adapters loaded later both rooms are None and every launch group runs on all rows. The cost
+  is one read of a copy's values per range: a Qwen3.8-27B `q_proj` copy (12,288 columns) in a 2,048-row step on one
+  V100 took 19.6 ms in 33 ranges against 9.7 ms. The adapter graphs are captured again on every rank
+  (`capture_lora`, in the start's memory pool; the plain graphs stay) when `LoraRuntime.graph_key` is not covered
+  by the key of the capture (`graphs_cover`: the same slot tables, no new site with terms, the same adapters with
+  copies, no new expert site with copies, no norm copies that the capture left out): the LoRA graphs launch only on
+  the sites that had terms at their capture, and the copy graphs read the copies' tensors. `unload_lora` takes the
+  adapter out of the names that requests may use at once; `lora_unloads` (each pass of the engine loop) unloads it
+  on every rank (`LoraRuntime.remove`) once no request holds it. The API keeps the ids of the `lora` field: an
+  unloaded adapter's id stays free, a load takes the next one. The engine starts a LoRA runtime also with
+  `--lora-memory` alone, and the KV cache leaves out the whole budget less the adapters in GPU memory
+  (`LoraRuntime.spare`), so loads find room.
 - `--lora-memory`: the adapters go to pinned host memory first, then the largest to the GPU while they fit (so the
   profile run gets the largest stack that fits). Each step moves idle adapters out, least recently used first, and
   its own adapters in. The pinned copies stay (the parts do not change): a move out copies and allocates nothing.

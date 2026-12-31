@@ -266,9 +266,12 @@ other adapters or none run in the same steps.
   ```
 
   `lora_path` takes the same forms as `--lora-modules`; `"load_inplace": true` replaces a loaded adapter of that
-  name. A loaded adapter gets the next id of the `lora` field. A load that does not fit the adapter memory, whose
-  step work (large whole copies) does not fit beside the steps that the start measured, or that the start would
-  refuse, gets HTTP 400 with the reason, and the engine stays as it was. An unload waits for the
+  name. A loaded adapter gets the next id of the `lora` field. A load that does not fit the adapter memory, or that
+  the start would refuse, gets HTTP 400 with the reason, and the engine stays as it was. The LoRA work of adapters
+  loaded this way runs in row ranges that fit the GPU memory that the engine keeps for it, so whole copies
+  (`modules_to_save`, embeddings, the output head) take more launches in long steps: on one V100, a whole copy of a
+  Qwen3.8-27B `q_proj` took 19.6 ms for a 2,048-token prompt step (9.7 ms on all rows at once) and 1.0 ms for a
+  64-row decode step (0.71 ms); LoRA terms keep their time (within 2 %). An unload waits for the
   requests that use the adapter; new requests that name it run the base model (`model`) or get HTTP 400 (`lora`).
   Room for loads: the adapter memory less the adapters in it, so start with `--lora-memory GIB` (also without
   `--lora-modules`) to load adapters later. A load or unload that changes which layers take adapters captures the
