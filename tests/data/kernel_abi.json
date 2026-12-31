@@ -1,5 +1,5 @@
 {
-"abi": 4,
+"abi": 5,
 "functions": {
 "seventy_abi_version": "",
 "seventy_apply_penalties": "float *, int64_t, int, int, const int *, const uint8_t *, int64_t, const int *, const int64_t *, int, int64_t, const float *, const float *, const float *, const int64_t *, const int *, const int64_t *, int, const int *, const int64_t *, const int *, int64_t, const int *, const int64_t *, const float *, int, const int64_t *, int, const int *, cudaStream_t",
@@ -78,9 +78,9 @@
 "seventy_expert_pool_add_layer": "int, int64_t, int64_t, int64_t, int64_t, int32_t *, int, const int32_t *, const int64_t *, const int64_t *, const int64_t *, int, const int64_t *",
 "seventy_expert_pool_bytes": "",
 "seventy_expert_pool_classify": "const int32_t *, int, int, int, const int8_t *, const void *, int32_t *, int32_t *, int32_t *, int, int, int32_t *, int32_t *, int32_t *, int32_t *, int32_t *, cudaStream_t",
-"seventy_expert_pool_gated": "void *, const float *, const float *, int, int, int, const float *, const int32_t *, int, int, int, float, float, cudaStream_t",
+"seventy_expert_pool_gated": "void *, const float *, const float *, int, int, int, const float *, const int32_t *, int, int, int, float, float, const float *, cudaStream_t",
 "seventy_expert_pool_merge": "float *, const float *, const int32_t *, int, int, cudaStream_t",
-"seventy_expert_pool_relu2": "void *, const float *, int, int, const int32_t *, int, float, float, int, cudaStream_t",
+"seventy_expert_pool_relu2": "void *, const float *, int, int, const int32_t *, int, float, float, int, const float *, cudaStream_t",
 "seventy_expert_pool_rows": "int, void *, const void *, int, int, int, int64_t, int, const int64_t *, int64_t, int64_t, int, const int32_t *, const int32_t *, const int32_t *, const int32_t *, const int32_t *, int, const uint16_t *, const float *, const float *, int, cudaStream_t",
 "seventy_expert_pool_start": "int, int32_t *, int, int64_t *, int64_t *, int",
 "seventy_expert_prefetch": "const float *, int64_t, int, int, int, int, int, int, const void *, cudaStream_t",
@@ -158,6 +158,8 @@
 "seventy_lora_gather": "const void *, int64_t, const void *, int64_t, const void *, int, const int *, const int *, const int *, int, void *, int64_t, int, cudaStream_t",
 "seventy_lora_moe_expand": "const void *, int64_t, const void *, int64_t, const void *, int, const int *, const int *, int, int, int, const int *, const void *, int64_t, void *, int64_t, int, const float *, int, int, cudaStream_t",
 "seventy_lora_moe_shrink": "const void *, int64_t, const void *, int64_t, const void *, int, const int *, const int *, int, int, int, const int *, const void *, int64_t, int, int, void *, int64_t, int, cudaStream_t",
+"seventy_lora_pool_expand": "const void *, int64_t, const void *, int64_t, const void *, int, const int *, const int *, int, int, int, const void *, int64_t, void *, int64_t, int, int, const float *, int, cudaStream_t",
+"seventy_lora_pool_shrink": "const void *, int64_t, const void *, int64_t, const void *, int, const int *, const int *, int, int, int, const void *, int64_t, int, int, void *, int64_t, int, cudaStream_t",
 "seventy_lora_shrink": "const void *, int64_t, const void *, int64_t, const void *, int, const int *, const int *, const void *, int64_t, int, void *, int64_t, void *, int64_t, int *, int, cudaStream_t",
 "seventy_lora_slices": "const int *, int",
 "seventy_moe_finish": "void *, const float *, const int32_t *, const int32_t *, int, int, int, int, const void *, const float *, int64_t, int, cudaStream_t",

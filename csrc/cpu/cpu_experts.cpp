@@ -42,6 +42,18 @@
  *
  * Threads: one worker per given CPU, pinned, in two node groups. Work items (expert row chunks) are taken from atomic
  * counters per node and phase, so that a slow thread delays only its own item.
+ *
+ * LoRA adapters (seventy_cpu_experts_lora_slot, seventy_cpu_experts_run3): each of the 64 mix slots of a layer holds
+ * the parts of one adapter stack (FP16 A [experts][rank][k] and B transposed [experts][rank][n], the GPU's values),
+ * and a call gets the step table of its rows (the mix slot of each row). A call with adapter rows has two more
+ * phases: before the up items, u = x A of each pick's W1 parts; between the up and the down items, u = h A of its
+ * down parts. The sums are FP32 in one order on the host and on the GPU expert pool (csrc/lora_pool.cu): 16 lanes,
+ * lane l adds x_i a_i for i = l mod 16 in the order of i with fused multiply-adds, then the lanes in the order of
+ * seventy_act::lane_sum16; each output adds dot = fma(u_j, b_j, dot) over j in order, and the parts of the slot in
+ * table order: d = fma(scale, dot, d). The W1 terms join the products before the activation (mode 0: the FP16
+ * product plus d, rounded to FP16 again; mode 1: the FP32 product plus d), the down terms join each pick's weighted
+ * product: fma(w, d, product * pick weight), with w the routing weight of the pick. A call without adapter rows runs
+ * no LoRA phase.
  */
 #include "act_math.h"
 #include "cpu_quants.h"
@@ -76,6 +88,7 @@ constexpr int kActRelu2 = 0, kActSwiglu = 1, kActSitu = 2;
 constexpr int kLayoutRows = 0, kLayoutPlanar = 1, kLayoutTiled = 2;
 constexpr int kRegions = 5;
 constexpr int kFusedRows = 1, kInterleaved = 2;
+constexpr int kLoraSlots = 64;
 
 typedef void (*DotFn)(const uint8_t *row, int k, const float *const *x, int tokens, float *out);
 typedef void (*UnpackFn)(const uint8_t *src, int rows, int blocks, size_t stored_row, size_t row_bytes,
@@ -283,6 +296,32 @@ struct Proj {
     std::vector<float> alpha;
 };
 
+/* A LoRA part of a mix slot of a layer (Python: seventy/ops/cpu_experts.py LORA_PART). down 0: a W1 part on the
+   W1 columns [col, col + n) (gated forms: the gate rows 0 .. width - 1, then the up rows width .. 2 width - 1; the
+   squared ReLU: the up rows); down 1: a down part on the output rows [col, col + n). a: FP16 [experts][rank][k] (k:
+   dim for W1, width for down), bt: FP16 [experts][rank][n] (B transposed); scale: the part's factor times the
+   adapter's weight in the stack; u_col: the part's first column of u among the parts of its target. */
+struct LoraPart {
+    const uint16_t *a;
+    const uint16_t *bt;
+    float scale;
+    int down;
+    int col;
+    int n;
+    int rank;
+    int u_col;
+};
+
+/* The LoRA inputs of a layer call: the step table of the call's rows (entries int32 [n][4] of (slot, first, end, 0),
+   rows int32: the token rows of each entry from first to end) and each pick's weight of its down term (FP32 [tokens *
+   k], or nullptr: the pick weights of the call). */
+struct LoraStep {
+    const int32_t *entries;
+    const int32_t *rows;
+    const float *weights;
+    int n;
+};
+
 struct Layer {
     int act = kActRelu2, mode = 0, pairs = 0, interleaved = 0;
     Proj gate, up, down;
@@ -293,6 +332,8 @@ struct Layer {
     std::vector<int> slot_of;
     bool external = false;
     const uint16_t *relu2_table = nullptr;
+    std::vector<LoraPart> lora[kLoraSlots];
+    int lora_cols[kLoraSlots][2] = {};
 
     bool gated() const { return act != kActRelu2; }
     bool has_gate() const { return gated() && !interleaved; }
@@ -302,12 +343,22 @@ std::vector<Layer *> g_layers;
 
 struct Group {
     int slot;
+    int expert;
     int count;
     int offset;
+    int mixed;
     int tokens[kMaxTokens];
     int pairs[kMaxTokens];
     float weights[kMaxTokens];
     float scales[kMaxTokens];
+    int mixes[kMaxTokens];
+    float term_weights[kMaxTokens];
+};
+
+/* A LoRA shrink item: the pick (group offset + place) and the index of the part in its mix slot. */
+struct LoraItem {
+    int pick;
+    int part;
 };
 
 /* A layer call. pick [tokens, k]: the pick index (group offset + place in the group) of each pick, or -1 for a pick
@@ -324,6 +375,11 @@ struct Job {
     std::vector<float> x;
     std::vector<float> h;
     std::vector<float> d;
+    bool lora = false;
+    std::vector<int> pick_mix, pick_expert, pick_token, token_mix, group_of;
+    std::vector<LoraItem> lora_items[2];
+    std::vector<float> u;
+    int u_ld = 0, u_down = 0;
 };
 
 Job g_job;
@@ -335,6 +391,8 @@ struct alignas(64) NodeState {
 };
 
 NodeState g_node[kNodes];
+std::atomic<int> g_lora_next[2];
+std::atomic<int> g_lora_done[2];
 std::atomic<int> g_generation{0};
 std::atomic<int> g_finished{0};
 std::atomic<bool> g_stop{false};
@@ -411,6 +469,95 @@ void wait_count(std::atomic<int> &counter, int target) {
     while (counter.load(std::memory_order_acquire) < target) _mm_pause();
 }
 
+/* gated_value with the LoRA terms dg and du of the gate and the up product, where a part covers them (cg, cu): the
+   FP16 product (mode 0) or the FP32 product (mode 1) plus the term, rounded to FP16 again in mode 0. */
+float gated_value_lora(float g, float u, float scale, float dg, float du, bool cg, bool cu, const Layer &L) {
+    float gs = seventy_act::mul(g, scale), us = seventy_act::mul(u, scale);
+    if (!L.mode) {
+        gs = round_half(gs);
+        us = round_half(us);
+    }
+    if (cg) gs = L.mode ? seventy_act::add(gs, dg) : round_half(seventy_act::add(gs, dg));
+    if (cu) us = L.mode ? seventy_act::add(us, du) : round_half(seventy_act::add(us, du));
+    if (L.act == kActSwiglu) return round_half(seventy_act::swiglu(gs, us));
+    return round_half(seventy_act::situ(gs, us, L.gate_cap, L.up_cap));
+}
+
+/* hidden_value with the LoRA term d of the up product where a part covers it (covered), as gated_value_lora. */
+float hidden_value_lora(float v, float d, bool covered, const Layer &L) {
+    if (L.mode == 0) v = round_half(v);
+    if (covered) v = L.mode ? seventy_act::add(v, d) : round_half(seventy_act::add(v, d));
+    return round_half(seventy_act::relu2_clamp(v, L.clamp, L.inv_clamp));
+}
+
+/* x a over k values (a FP16, x FP32) in the LoRA order: 16 lanes, lane l adds x_i a_i for i = l mod 16 with fused
+   multiply-adds in the order of i, then seventy_act::lane_sum16. */
+float lora_dot(const uint16_t *a, const float *x, int k) {
+    V16 acc = v16_zero();
+    int i = 0;
+    for (; i + 16 <= k; i += 16) acc = v16_fmadd(v16_half(a + i), v16_load(x + i), acc);
+    float lanes[16];
+    v16_store(lanes, acc);
+    for (; i < k; i++) lanes[i & 15] = seventy_act::fma(_cvtsh_ss(a[i]), x[i], lanes[i & 15]);
+    return seventy_act::lane_sum16(lanes);
+}
+
+/* The LoRA terms d [n] (n <= 32) of outputs c0 .. c0 + n - 1 of target `down` (0: W1 columns, 1: down rows) of a
+   pick, from its u (the parts of its mix slot in table order: d = fma(scale, dot, d), dot = fma(u_j, b_j, dot) over j
+   in order). Returns the bits of the outputs that a part covers (bit i: output c0 + i). */
+uint32_t lora_terms(const Job &job, const Layer &L, int pick, int down, int c0, int n, float *d) {
+    uint32_t cover = 0;
+    for (int i = 0; i < n; i++) d[i] = 0.0f;
+    const int e = job.pick_expert[pick];
+    const float *u = job.u.data() + static_cast<size_t>(pick) * job.u_ld + (down ? job.u_down : 0);
+    for (const LoraPart &P : L.lora[job.pick_mix[pick]]) {
+        const int lo = c0 > P.col ? c0 : P.col, hi = c0 + n < P.col + P.n ? c0 + n : P.col + P.n;
+        if (P.down != down || P.rank <= 0 || lo >= hi) continue;
+        const uint16_t *bt = P.bt + static_cast<size_t>(e) * P.rank * P.n;
+        const float *up = u + P.u_col;
+        int c = lo;
+        for (; c + 16 <= hi; c += 16) {
+            V16 dot = v16_zero();
+            for (int j = 0; j < P.rank; j++)
+                dot = v16_fmadd(v16_set1(up[j]), v16_half(bt + static_cast<size_t>(j) * P.n + (c - P.col)), dot);
+            float lanes[16];
+            v16_store(lanes, dot);
+            for (int i = 0; i < 16; i++) d[c - c0 + i] = seventy_act::fma(P.scale, lanes[i], d[c - c0 + i]);
+        }
+        for (; c < hi; c++) {
+            float dot = 0.0f;
+            for (int j = 0; j < P.rank; j++)
+                dot = seventy_act::fma(up[j], _cvtsh_ss(bt[static_cast<size_t>(j) * P.n + (c - P.col)]), dot);
+            d[c - c0] = seventy_act::fma(P.scale, dot, d[c - c0]);
+        }
+        for (c = lo; c < hi; c++) cover |= 1u << (c - c0);
+    }
+    return cover;
+}
+
+/* A LoRA shrink item of phase 0 (u of a W1 part from the pick's input row) or 1 (u of a down part from the pick's
+   hidden values). */
+void lora_shrink_item(Job &job, const Layer &L, int phase, LoraItem item) {
+    const LoraPart &P = L.lora[job.pick_mix[item.pick]][item.part];
+    const int k = phase ? L.width : L.dim;
+    const float *x = phase ? job.h.data() + static_cast<size_t>(item.pick) * L.width
+                           : job.x.data() + static_cast<size_t>(job.pick_token[item.pick]) * L.dim;
+    const uint16_t *a = P.a + static_cast<size_t>(job.pick_expert[item.pick]) * P.rank * k;
+    float *u = job.u.data() + static_cast<size_t>(item.pick) * job.u_ld + (phase ? job.u_down : 0) + P.u_col;
+    for (int j = 0; j < P.rank; j++) u[j] = lora_dot(a + static_cast<size_t>(j) * k, x, k);
+}
+
+/* The LoRA shrink items of phase 0 or 1 of a call, taken from one counter by every worker, then a wait for all of
+   them. */
+void lora_phase(Job &job, const Layer &L, int phase) {
+    const int count = static_cast<int>(job.lora_items[phase].size());
+    for (int item = g_lora_next[phase].fetch_add(1); item < count; item = g_lora_next[phase].fetch_add(1)) {
+        lora_shrink_item(job, L, phase, job.lora_items[phase][item]);
+        g_lora_done[phase].fetch_add(1, std::memory_order_release);
+    }
+    wait_count(g_lora_done[phase], count);
+}
+
 /* The products of rows [r0, r0 + n) of projection P of the expert in slot with the activation vectors xs: out
    [n][tokens]. GPU forms (n = 32) on dot32 with buf, GGUF rows one row at a time. */
 void proj_rows(const Layer &L, const Proj &P, int slot, int r0, int n, const float *const *xs, int tokens, float *out,
@@ -432,6 +579,47 @@ void proj_rows(const Layer &L, const Proj &P, int slot, int r0, int n, const flo
         for (int t = 0; t < tokens; t++) out[r * tokens + t] *= alpha[r];
 }
 
+/* up_item of a group with adapter rows: the products of the 32-row tiles, then each pick's LoRA terms of those W1
+   columns before the activation (gated_value_lora, hidden_value_lora). */
+void up_item_lora(const Job &job, const Layer &L, const Group &g, int r0, const float *const *xs, float *out,
+                  float *gv, float *h, std::vector<uint8_t> &buf) {
+    float dg[kTileRows], du[kTileRows];
+    for (int a = r0; a < r0 + kUpChunk; a += kTileRows) {
+        if (L.interleaved) {
+            proj_rows(L, L.up, g.slot, 2 * a, kTileRows, xs, g.count, gv, buf);
+            proj_rows(L, L.up, g.slot, 2 * a + kTileRows, kTileRows, xs, g.count, gv + kTileRows * g.count, buf);
+        } else {
+            proj_rows(L, L.up, g.slot, a, kTileRows, xs, g.count, out, buf);
+            if (L.gated()) proj_rows(L, L.gate, g.slot, a, kTileRows, xs, g.count, gv, buf);
+        }
+        for (int t = 0; t < g.count; t++) {
+            uint32_t cg = 0, cu = 0;
+            if (g.mixes[t] >= 0) {
+                const int pick = g.offset + t;
+                if (L.gated()) {
+                    cg = lora_terms(job, L, pick, 0, a, kTileRows, dg);
+                    cu = lora_terms(job, L, pick, 0, L.width + a, kTileRows, du);
+                } else {
+                    cu = lora_terms(job, L, pick, 0, a, kTileRows, du);
+                }
+            }
+            float *ht = h + static_cast<size_t>(t) * L.width + a;
+            for (int r = 0; r < kTileRows; r++) {
+                const bool bg = (cg >> r) & 1u, bu = (cu >> r) & 1u;
+                if (!L.gated()) {
+                    ht[r] = hidden_value_lora(out[r * g.count + t], du[r], bu, L);
+                } else if (L.interleaved) {
+                    ht[r] = gated_value_lora(gv[2 * r * g.count + t], gv[(2 * r + 1) * g.count + t], g.scales[t],
+                                             dg[r], du[r], bg, bu, L);
+                } else {
+                    ht[r] = gated_value_lora(gv[r * g.count + t], out[r * g.count + t], g.scales[t], dg[r], du[r], bg,
+                                             bu, L);
+                }
+            }
+        }
+    }
+}
+
 void up_item(const Job &job, const Layer &L, int node, int item, const float **xs, float *out,
              std::vector<uint8_t> &buf) {
     const int up_chunks = L.half / kUpChunk;
@@ -440,6 +628,10 @@ void up_item(const Job &job, const Layer &L, int node, int item, const float **x
     float *h = const_cast<float *>(job.h.data()) + static_cast<size_t>(g.offset) * L.width;
     for (int t = 0; t < g.count; t++) xs[t] = job.x.data() + static_cast<size_t>(g.tokens[t]) * L.dim;
     float gv[2 * kTileRows * kMaxTokens];
+    if (g.mixed) {
+        up_item_lora(job, L, g, r0, xs, out, gv, h, buf);
+        return;
+    }
     if (L.interleaved) {
         for (int a = r0; a < r0 + kUpChunk; a += kTileRows) {
             proj_rows(L, L.up, g.slot, 2 * a, kTileRows, xs, g.count, gv, buf);
@@ -490,11 +682,29 @@ void down_item(const Job &job, const Layer &L, int node, int item, const float *
     float *y = g_y;
     const size_t block = static_cast<size_t>(node * down_items(L) + item) * job.picks * L.down_chunk;
     float *d = L.pairs ? nullptr : const_cast<float *>(job.d.data()) + block;
+    float terms[kMaxTokens][kTileRows];
+    uint32_t cover[kMaxTokens];
     for (int gi = 0; gi < job.groups; gi++) {
         const Group &g = job.group[gi];
         const float *h = job.h.data() + static_cast<size_t>(g.offset) * L.width;
         for (int t = 0; t < g.count; t++) xs[t] = h + static_cast<size_t>(t) * L.width;
         proj_rows(L, L.down, g.slot, r0, n, xs, g.count, out, buf);
+        if (g.mixed) {
+            for (int t = 0; t < g.count; t++)
+                cover[t] = g.mixes[t] >= 0 ? lora_terms(job, L, g.offset + t, 1, r0, n, terms[t]) : 0u;
+            for (int r = r0; r < r1; r++) {
+                const float *o = out + (r - r0) * g.count;
+                for (int t = 0; t < g.count; t++) {
+                    float v = seventy_act::mul(o[t], g.weights[t]);
+                    if ((cover[t] >> (r - r0)) & 1u) v = seventy_act::fma(g.term_weights[t], terms[t][r - r0], v);
+                    if (L.pairs)
+                        y[static_cast<size_t>(g.pairs[t]) * L.dim + r] = v;
+                    else
+                        d[static_cast<size_t>(g.offset + t) * L.down_chunk + (r - r0)] = v;
+                }
+            }
+            continue;
+        }
         for (int r = r0; r < r1; r++) {
             const float *o = out + (r - r0) * g.count;
             if (L.pairs) {
@@ -530,6 +740,7 @@ void run_node_part(int node) {
     const int up_items = job.groups * (L.half / kUpChunk);
     const int downs = down_items(L);
     const float *xs[kMaxTokens];
+    if (job.lora) lora_phase(job, L, 0);
     for (int k = 0; k < kNodes; k++) {
         const int n = (node + k) % kNodes;
         NodeState &st = g_node[n];
@@ -539,6 +750,7 @@ void run_node_part(int node) {
         }
     }
     for (int n = 0; n < kNodes; n++) wait_count(g_node[n].up_done, up_items);
+    if (job.lora) lora_phase(job, L, 1);
     for (int k = 0; k < kNodes; k++) {
         const int n = (node + k) % kNodes;
         NodeState &st = g_node[n];
@@ -589,11 +801,61 @@ struct Stats {
 
 Stats g_stats;
 
+/* The LoRA part of a call's job (job.lora: whether a pick has adapter terms): the mix slot of each token from the
+   step table, each pick's mix, expert, token and down-term weight, the shrink items of both phases and u. */
+void lora_job(Job &job, const Layer &L, const LoraStep *lora, const int32_t *ids, const float *weights) {
+    job.lora = false;
+    for (int gi = 0; gi < job.groups; gi++) job.group[gi].mixed = 0;
+    if (lora == nullptr || lora->entries == nullptr || lora->rows == nullptr) return;
+    job.token_mix.assign(job.tokens, -1);
+    for (int s = 0; s < lora->n; s++) {
+        const int32_t *ent = lora->entries + 4 * s;
+        if (ent[0] < 0 || ent[0] >= kLoraSlots || L.lora[ent[0]].empty()) continue;
+        for (int i = ent[1]; i < ent[2]; i++)
+            if (lora->rows[i] >= 0 && lora->rows[i] < job.tokens) job.token_mix[lora->rows[i]] = ent[0];
+    }
+    job.pick_mix.assign(job.picks, -1);
+    job.pick_expert.assign(job.picks, 0);
+    job.pick_token.assign(job.picks, 0);
+    job.lora_items[0].clear();
+    job.lora_items[1].clear();
+    job.group_of.assign(L.experts, -1);
+    for (int gi = 0; gi < job.groups; gi++) job.group_of[job.group[gi].expert] = gi;
+    int cols[2] = {0, 0};
+    for (int i = 0; i < job.tokens * job.k; i++) {
+        const int at = job.pick[i];
+        if (at < 0) continue;
+        const int mix = job.token_mix[i / job.k];
+        Group *g = &job.group[job.group_of[ids[i]]];
+        const int place = at - g->offset;
+        g->mixes[place] = mix;
+        g->term_weights[place] = lora->weights ? lora->weights[i] : weights[i];
+        job.pick_expert[at] = ids[i];
+        job.pick_token[at] = i / job.k;
+        if (mix < 0) continue;
+        g->mixed = 1;
+        job.lora = true;
+        job.pick_mix[at] = mix;
+        const std::vector<LoraPart> &parts = L.lora[mix];
+        for (int q = 0; q < static_cast<int>(parts.size()); q++)
+            if (parts[q].rank > 0) job.lora_items[parts[q].down].push_back({at, q});
+        for (int t = 0; t < 2; t++) cols[t] = cols[t] > L.lora_cols[mix][t] ? cols[t] : L.lora_cols[mix][t];
+    }
+    if (!job.lora) return;
+    job.u_down = cols[0];
+    job.u_ld = cols[0] + cols[1];
+    job.u.resize(static_cast<size_t>(job.picks) * job.u_ld);
+    for (int p = 0; p < 2; p++) {
+        g_lora_next[p].store(0);
+        g_lora_done[p].store(0);
+    }
+}
+
 /* A layer call on the workers. The picks of held experts make one group per expert (in the order in which the
    tokens bring up the experts), each with its tokens in token order; job.pick keeps the place of each pick, so that
-   down_item sums each token's picks in their own order. */
+   down_item sums each token's picks in their own order. lora: the call's LoRA inputs, or nullptr. */
 int compute(int layer, int tokens, int k, const uint16_t *x, const int32_t *ids, const float *weights,
-            const float *scales, float *y) {
+            const float *scales, float *y, const LoraStep *lora = nullptr) {
     Layer &L = *g_layers[layer];
     Job &job = g_job;
     job.layer = &L;
@@ -610,6 +872,7 @@ int compute(int layer, int tokens, int k, const uint16_t *x, const int32_t *ids,
         if (slot[e] < 0) {
             slot[e] = job.groups;
             job.group[job.groups].slot = L.slot_of[e];
+            job.group[job.groups].expert = e;
             job.group[job.groups].count = 0;
             job.groups++;
         }
@@ -617,6 +880,7 @@ int compute(int layer, int tokens, int k, const uint16_t *x, const int32_t *ids,
         picks++;
     }
     if (!L.pairs) memset(y, 0, sizeof(float) * tokens * L.dim);
+    job.lora = false;
     if (!picks) return 0;
     for (int gi = 0, offset = 0; gi < job.groups; gi++) {
         job.group[gi].offset = offset;
@@ -635,6 +899,7 @@ int compute(int layer, int tokens, int k, const uint16_t *x, const int32_t *ids,
         g.count++;
     }
     job.picks = picks;
+    lora_job(job, L, lora, ids, weights);
     job.x.resize(static_cast<size_t>(tokens) * L.dim);
     for (size_t i = 0; i < job.x.size(); i++) job.x[i] = _cvtsh_ss(x[i]);
     job.h.resize(static_cast<size_t>(picks) * L.width);
@@ -895,15 +1160,40 @@ __attribute__((visibility("default"))) void seventy_cpu_experts_region(int layer
     *bytes = L.region_expert[region] * L.slots;
 }
 
+/* Set the LoRA parts of mix slot `slot` of a layer: count parts (LoraPart, in table order; 0 clears the slot). The
+   parts' A and B stay where the caller keeps them. Call it only when no layer call runs or is queued. Returns 0, or
+   -1 for a slot out of range or a part outside the layer's sizes. */
+__attribute__((visibility("default"))) int seventy_cpu_experts_lora_slot(int layer, int slot, int count,
+                                                                          const LoraPart *parts) {
+    Layer &L = *g_layers[layer];
+    if (slot < 0 || slot >= kLoraSlots || count < 0) return -1;
+    const int w1 = L.gated() ? 2 * L.width : L.width;
+    int cols[2] = {0, 0};
+    for (int i = 0; i < count; i++) {
+        const LoraPart &P = parts[i];
+        const int limit = P.down ? L.dim : w1;
+        if (P.down < 0 || P.down > 1 || P.rank < 0 || P.col < 0 || P.n < 1 || P.col + P.n > limit || P.u_col < 0 ||
+            (P.rank > 0 && (P.a == nullptr || P.bt == nullptr)))
+            return -1;
+        cols[P.down] = cols[P.down] > P.u_col + P.rank ? cols[P.down] : P.u_col + P.rank;
+    }
+    L.lora[slot].assign(parts, parts + count);
+    L.lora_cols[slot][0] = cols[0];
+    L.lora_cols[slot][1] = cols[1];
+    return 0;
+}
+
 /* The routed experts in host memory for `tokens` tokens: x FP16 [tokens, dim], ids int32, weights FP32 and scales
    FP32 (each pick's expert scale factor on the gate and up products of gated forms; nullptr: 1) [tokens, k]. Picks
    of experts that the layer does not hold are skipped. Writes y FP32: [tokens, dim] (sums per token) or [tokens * k,
-   dim] (rows of the host picks only). Returns the number of host picks. */
-__attribute__((visibility("default"))) int seventy_cpu_experts_run2(int layer, int tokens, int k, const uint16_t *x,
+   dim] (rows of the host picks only). lora: the LoRA inputs of the call (the step table of its rows), or nullptr.
+   Returns the number of host picks. */
+__attribute__((visibility("default"))) int seventy_cpu_experts_run3(int layer, int tokens, int k, const uint16_t *x,
                                                                      const int32_t *ids, const float *weights,
-                                                                     const float *scales, float *y) {
+                                                                     const float *scales, float *y,
+                                                                     const LoraStep *lora) {
     double started = g_stats.on ? now_seconds() : 0.0;
-    int done = compute(layer, tokens, k, x, ids, weights, scales, y);
+    int done = compute(layer, tokens, k, x, ids, weights, scales, y, lora);
     if (g_stats.on) {
         double ended = now_seconds();
         if (g_stats.last_end > 0.0 && started - g_stats.last_end < 0.5) g_stats.gaps += started - g_stats.last_end;
@@ -920,6 +1210,13 @@ __attribute__((visibility("default"))) int seventy_cpu_experts_run2(int layer, i
         }
     }
     return done;
+}
+
+/* seventy_cpu_experts_run3 without LoRA inputs. */
+__attribute__((visibility("default"))) int seventy_cpu_experts_run2(int layer, int tokens, int k, const uint16_t *x,
+                                                                     const int32_t *ids, const float *weights,
+                                                                     const float *scales, float *y) {
+    return seventy_cpu_experts_run3(layer, tokens, k, x, ids, weights, scales, y, nullptr);
 }
 
 /* The FP16 bits of the hidden values of a gated layer (act, mode, gate_cap, up_cap) for n gate and up products g, u
@@ -1004,8 +1301,9 @@ __attribute__((visibility("default"))) int seventy_cpu_unpack(int type_id, const
     return 0;
 }
 
-/* The CUDA host-function form of seventy_cpu_experts_run2 (cudaLaunchHostFunc): args points to {int layer, int
-   tokens, int k, const uint16_t *x, const int32_t *ids, const float *weights, float *y, const float *scales}. */
+/* The CUDA host-function form of seventy_cpu_experts_run3 (cudaLaunchHostFunc): args points to {int layer, int
+   tokens, int k, const uint16_t *x, const int32_t *ids, const float *weights, float *y, const float *scales, const
+   LoraStep *lora}. */
 struct HostJob {
     int layer, tokens, k;
     const uint16_t *x;
@@ -1013,11 +1311,12 @@ struct HostJob {
     const float *weights;
     float *y;
     const float *scales;
+    const LoraStep *lora;
 };
 
 __attribute__((visibility("default"))) void seventy_cpu_experts_host_fn(void *args) {
     auto *a = static_cast<HostJob *>(args);
-    seventy_cpu_experts_run2(a->layer, a->tokens, a->k, a->x, a->ids, a->weights, a->scales, a->y);
+    seventy_cpu_experts_run3(a->layer, a->tokens, a->k, a->x, a->ids, a->weights, a->scales, a->y, a->lora);
 }
 
 /* Stop the workers and wait until they have left their loop (they are detached, so that a process that ends

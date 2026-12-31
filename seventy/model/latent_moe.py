@@ -720,10 +720,12 @@ class LatentMoE(moe.MoE):
         (the GPU's own kernels), ones in a valid slot (the pool kernels, the CPU's numerics) and misses (the CPU, on
         side stream 5, at the same time; the pool requests fills for some of them). At one pool setting the same bits
         whatever the pool holds (not across settings: resident experts compute with the GPU's own kernels, and a
-        layer without a pool takes _cpu_sums). Rows of other ranks' picks are not written."""
+        layer without a pool takes _cpu_sums). Rows of other ranks' picks are not written. LoRA terms on the routed
+        experts (seventy.lora_host): the CPU and the pool add them in one order, the resident rows on the GPU path."""
         t, k, s = r.shape[0], self.top_k, self.spec
         ids, weights = self.route(r)
         lat = self.latent(r)
+        lora = moe.MoE._expert_terms(self)
         if self.cache is not None and self.cache.uses is not None:
             local = ids.reshape(-1).long() - self.e0
             inside = (local >= 0) & (local < self.cache.uses.numel())
@@ -736,23 +738,15 @@ class LatentMoE(moe.MoE):
         side = side_stream(r.device, 5)
         side.wait_stream(cur)
         with torch.cuda.stream(side):
-            y_cpu = self.cpu.step_picks(lat, weights)
+            y_cpu = self.cpu.step_picks(lat, weights, lora=lora.host.step_buffers(self) if lora is not None else None)
         y = torch.empty(t * k, s.latent, dtype=torch.float32, device=r.device)
         if self.gpu_resident:
-            plan = kernels.moe_plan(gids, self.e0, self.e1, 8)
-            if self.gguf is not None:
-                (w1, kind1, k1), (w2, kind2, k2) = self.gguf["w1"], self.gguf["w2"]
-                gp = self.gguf_ptrs
-                a = torch.empty(t * k, s.expert_hidden, dtype=torch.float16, device=r.device)
-                kernels.gguf_gemv(lat, w1, kind1, k1, a, plan, row_div=k, ptrs=gp.get("w1"))
-                latent_moe.relu2_clamp(a, s.clamp, out=a)
-                kernels.gguf_gemv(a, w2, kind2, k2, y, plan, pair_weight=gw, ptrs=gp.get("w2"))
-            else:
-                a = torch.empty(t * k, self.gate_up.n, dtype=torch.float16, device=r.device)
-                latent_moe.moe_mma_act(lat, k, self.gate_up, plan, a, 8, s.clamp)
-                latent_moe.moe_mma_act(a, 1, self.down, plan, y, 8, 0.0, pair_weight=gw, act=0)
+            self._gpu_rows(lat, gids, gw, y, lora)
+        terms = lora.host.pool(self, gw.float().contiguous()) if lora is not None else None
         if self.pool.gated is not None:
-            self.pool.gated_rows(lat, pplan, pool_ids, y, k, gw.float(), None, tokens=t)
+            self.pool.gated_rows(lat, pplan, pool_ids, y, k, gw.float(), None, tokens=t, lora=terms)
+        elif terms is not None:
+            self.pool.relu2_rows(lat, pplan, pool_ids, y, k, gw, t, terms)
         else:
             h = torch.empty(t * k, s.expert_hidden, dtype=torch.float16, device=r.device)
             self.pool.rows(True, lat, pplan, h, row_div=k, tokens=t)
@@ -760,6 +754,29 @@ class LatentMoE(moe.MoE):
         cur.wait_stream(side)
         self.pool.merge(y, y_cpu, cpu_ids)
         return y, flat
+
+    def _gpu_rows(self, lat: torch.Tensor, gids: torch.Tensor, gw: torch.Tensor, y: torch.Tensor, lora) -> None:
+        """The weighted rows y (FP32 [T * k, latent]) of the picks gids (int32 [T * k], global expert ids, -1: a pick
+        of the CPU or the pool) that the GPU's own kernels compute in a decode step with experts on the CPU
+        (_cpu_sums, _pool_rows), with the LoRA terms of the step (lora: the runtime when the step adds terms on the
+        layer's experts, else None) before the activation and after the down product."""
+        t, k, s = lat.shape[0], self.top_k, self.spec
+        plan = kernels.moe_plan(gids, self.e0, self.e1, 8)
+        if self.gguf is not None:
+            (w1, kind1, k1), (w2, kind2, k2) = self.gguf["w1"], self.gguf["w2"]
+            gp = self.gguf_ptrs
+            a = torch.empty(t * k, s.expert_hidden, dtype=torch.float16, device=lat.device)
+            kernels.gguf_gemv(lat, w1, kind1, k1, a, plan, row_div=k, ptrs=gp.get("w1"))
+            if lora is not None:
+                lora.moe_terms(self, "gate_up", lat, a, gids)
+            latent_moe.relu2_clamp(a, s.clamp, out=a)
+            kernels.gguf_gemv(a, w2, kind2, k2, y, plan, pair_weight=gw, ptrs=gp.get("w2"))
+        else:
+            a = torch.empty(t * k, self.gate_up.n, dtype=torch.float16, device=lat.device)
+            latent_moe.moe_mma_act(lat, k, self.gate_up, plan, a, 8, s.clamp)
+            latent_moe.moe_mma_act(a, 1, self.down, plan, y, 8, 0.0, pair_weight=gw, act=0)
+        if lora is not None:
+            lora.moe_terms(self, "down", a, y, gids, pair_weight=gw.float().contiguous())
 
     def _cpu_sums(self, r: torch.Tensor) -> torch.Tensor:
         """The FP32 latent sums [T, latent] of a decode step with experts on the CPU: the picks of cpu_mask run on the
@@ -783,29 +800,20 @@ class LatentMoE(moe.MoE):
             host, cpu_ids = self._host_picks(ids)
         else:
             cpu_ids = ids if self.e0 == 0 else ids - self.e0
+        lora = moe.MoE._expert_terms(self)
+        buffers = lora.host.step_buffers(self) if lora is not None else None
         cur = torch.cuda.current_stream(r.device)
         side = side_stream(r.device, 5)
         side.wait_stream(cur)
         with torch.cuda.stream(side):
-            y_cpu = self.cpu.step(lat, cpu_ids, weights)
+            y_cpu = self.cpu.step(lat, cpu_ids, weights, lora=buffers)
         if not self.gpu_any:
             cur.wait_stream(side)
             return y_cpu
         gids = torch.where(host, -1, ids).int().reshape(-1)
         gw = weights.reshape(-1)
-        plan = kernels.moe_plan(gids, self.e0, self.e1, 8)
         y = torch.empty(t * k, s.latent, dtype=torch.float32, device=r.device)
-        if self.gguf is not None:
-            (w1, kind1, k1), (w2, kind2, k2) = self.gguf["w1"], self.gguf["w2"]
-            gp = self.gguf_ptrs
-            a = torch.empty(t * k, s.expert_hidden, dtype=torch.float16, device=r.device)
-            kernels.gguf_gemv(lat, w1, kind1, k1, a, plan, row_div=k, ptrs=gp.get("w1"))
-            latent_moe.relu2_clamp(a, s.clamp, out=a)
-            kernels.gguf_gemv(a, w2, kind2, k2, y, plan, pair_weight=gw, ptrs=gp.get("w2"))
-        else:
-            a = torch.empty(t * k, self.gate_up.n, dtype=torch.float16, device=r.device)
-            latent_moe.moe_mma_act(lat, k, self.gate_up, plan, a, 8, s.clamp)
-            latent_moe.moe_mma_act(a, 1, self.down, plan, y, 8, 0.0, pair_weight=gw, act=0)
+        self._gpu_rows(lat, gids, gw, y, lora)
         sums = latent_moe.moe_latent_sum(y, gids, k, self.e0, self.e1)
         cur.wait_stream(side)
         if not torch.cuda.is_current_stream_capturing():

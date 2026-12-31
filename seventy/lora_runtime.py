@@ -21,6 +21,7 @@ import numpy as np
 import torch
 
 from . import lora as lora_io
+from .lora_host import HostExperts
 from .lora_mix import LORA_U_COLS, LinearPart, SlotLayout, find_linears, linear_parts, stack_key, step_entries
 from .model import layers
 from .ops import kernels
@@ -83,8 +84,7 @@ def expert_parts(site: ExpertSite, terms: dict, device) -> list[LinearPart]:
         term = terms.get((site.module, part))
         if term is None:
             continue
-        if type(moe) is not MoE or moe.gate_up.gemm is None or moe.down.gemm is None or moe.cpu is not None or \
-                moe.gguf is not None:
+        if type(moe) is not MoE or moe.gate_up.gemm is None or moe.down.gemm is None or moe.gguf is not None:
             raise lora_io.AdapterRefused(f"{site.module}: adapters on routed experts run with the NVFP4 experts on the "
                                          "GPU of the Qwen MoE layers, and this layer computes its experts another way")
         inter = moe.gate_up.n // 2
@@ -179,6 +179,7 @@ class LoraRuntime:
             self.side_tickets = kernels.lora_tickets(self.device)
         self.on_side = False
         self.step: StepTables | None = None
+        self.host: HostExperts = HostExperts(self)
 
     def nbytes(self) -> int:
         """GPU bytes of the tables and workspaces (without the adapters)."""
@@ -225,6 +226,7 @@ class LoraRuntime:
                 part.a, part.b_rows = a, b_rows
             res.on_gpu = False
         self.adapters[adapter.name] = res
+        self.host.add(res)
         for i, parts in res.parts.items():
             self.site_groups[i] = max(self.site_groups.get(i, 0), sum((p.rank + 7) // 8 for p in parts))
         return res
@@ -369,6 +371,7 @@ class LoraRuntime:
                 self.slot_of.pop(mix, None)
                 self.slot_mix[s] = None
                 self.heads[s * n * 2:(s + 1) * n * 2].zero_()
+                self.host.drop(s)
 
     def write(self, slot: int, mix: tuple) -> None:
         """Write the slot block of mix (adapter names and weights in stack order) into slot on this rank (one copy of
@@ -382,6 +385,7 @@ class LoraRuntime:
         self.parts[slot * size:(slot + 1) * size].copy_(torch.from_numpy(parts.view(np.uint8)), non_blocking=False)
         n = len(self.layout.sites)
         self.heads[slot * n * 2:(slot + 1) * n * 2].copy_(torch.from_numpy(heads.reshape(-1)))
+        self.host.write(slot, mix)
 
     def eager_step(self, row_slots: list[int]) -> StepTables | None:
         """The step tables of an eager step (prefill, steps without a graph) whose row t uses slot row_slots[t]
@@ -539,11 +543,13 @@ class LoraRuntime:
 
 class _Active:
     def __init__(self, runtime: LoraRuntime, step: StepTables | None):
-        self.runtime, self.step = runtime, step
+        self.runtime: LoraRuntime = runtime
+        self.step = step
 
     def __enter__(self):
         if self.step is not None:
             self.runtime.step = self.step
+            self.runtime.host.begin(self.step)
             layers.LORA_HOOK.runtime = self.runtime
         return self
 
@@ -551,6 +557,7 @@ class _Active:
         if self.step is not None:
             layers.LORA_HOOK.runtime = None
             self.runtime.step = None
+            self.runtime.host.begin(None)
         return False
 
 
