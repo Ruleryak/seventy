@@ -241,8 +241,8 @@ class DecodeGraphs:
                 self._body(*args)
             torch.cuda.current_stream(self.device).wait_stream(side)
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=pool), self.lora.run(tables):
-                shared.copy_(self._body(*args))
+            with torch.cuda.graph(graph, pool=pool), self.lora.run(tables), torch.inference_mode():
+                shared.copy_(self._body(*args))  # shared: the copy graph's logits, an inference tensor of the model
             self.lane_graphs[(b, g)] = graph
 
     def capture(self) -> None:

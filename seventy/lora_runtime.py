@@ -1897,8 +1897,8 @@ class LoraRuntime:
     def head_terms(self, linear, x: torch.Tensor, y: torch.Tensor, row0: int) -> None:
         """Add the step's LoRA terms on the output head (linear: its LoraSite, this rank's span of the vocabulary) to
         y, this rank's FP32 logits of x, the step's logit rows row0 .. row0 + rows - 1 (the head's input, FP16).
-        A graph step's logit rows are its rows; an eager step's are its head_slots. Nothing when no loaded adapter
-        has such terms or no row of x has an adapter."""
+        A graph step's logit rows are its rows; an eager step's are its head_slots, or its rows (slots) when it has
+        none, also in parts (host logits). Nothing when no loaded adapter has such terms or no row of x has one."""
         site = self.layout.by_id.get(id(linear))
         st = self.step
         if site is None or st is None or not x.is_cuda or not (self.site_groups.get(site.index) or
@@ -1907,6 +1907,10 @@ class LoraRuntime:
         if st.head_slots is not None:
             whole = row0 == 0 and x.shape[0] == len(st.head_slots)
             st = st.head if whole else self._tables(st.head_slots[row0:row0 + x.shape[0]], pinned=True)
+            if st is None:
+                return
+        elif st.slots is not None and (row0 or x.shape[0] != st.total):
+            st = self._tables(st.slots[row0:row0 + x.shape[0]], pinned=True)
             if st is None:
                 return
         elif row0 or x.shape[0] != st.total:

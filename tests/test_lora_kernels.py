@@ -1976,3 +1976,57 @@ def test_adapters_load_and_unload_with_the_decode_graphs(monkeypatch):
     assert not graphs.copies and not graphs.copy_graphs and not rt.adapters
     got, _, plain = step([(), ()])
     assert torch.equal(got, plain)
+
+
+def test_head_terms_of_an_eager_step_in_parts_without_head_slots():
+    """The host logits of a prompt (logits(host=True), LOGIT_ROWS rows at a time) give head_terms an eager step's rows
+    in parts also when its logit rows are all its rows (no head_slots): each part takes the terms of its own rows, as
+    one call on all rows does; rows without an adapter keep their bits."""
+    from seventy import lora_runtime
+
+    hidden, vocab, experts, span = 64, 96, 10, (32, 96)
+    model, _ = _term_model(hidden, vocab, span, experts)
+    g = torch.Generator().manual_seed(7)
+    terms = [lora.Term("lm_head", "head", "", torch.randn(8, hidden, generator=g) * 0.2,
+                       torch.randn(vocab, 8, generator=g) * 0.2, 0.75)]
+    rt = lora_runtime.LoraRuntime(model, "model.", hidden, DEV)
+    rt.add(lora.Adapter("t", Path("t"), "peft", "", terms, "0"))
+    rt.write(0, (("t", 1.0),))
+    slots = [0, -1, 0, 0, -1, 0]
+    st = rt.eager_step(slots)
+    x = half(6, hidden, seed=60)
+    base = torch.randn(6, span[1] - span[0], generator=gen(61), device=DEV)
+    whole, parts = base.clone(), base.clone()
+    with rt.run(st):
+        rt.head_terms(model.lora_head, x, whole, 0)
+        rt.head_terms(model.lora_head, x[:4], parts[:4], 0)
+        rt.head_terms(model.lora_head, x[4:], parts[4:], 4)
+    torch.cuda.synchronize()
+    assert not torch.equal(whole, base)
+    assert torch.allclose(parts, whole, rtol=1e-6, atol=1e-6)
+    off = [t for t in range(6) if slots[t] < 0]
+    assert torch.equal(parts[off], base[off])
+
+
+def test_norm_lane_graphs_of_a_model_that_runs_in_inference_mode(monkeypatch):
+    """The models' forward runs under torch.inference_mode, so the copy graph's logits are an inference tensor: the
+    norm-lane graphs copy their logits into it inside inference mode (DecodeGraphs._capture_lora)."""
+    from seventy import families, lora_runtime
+    from seventy.engine.graphs import DecodeGraphs
+    from test_penalties import _StubCache
+
+    monkeypatch.setattr(_NormGraphStub, "forward", torch.inference_mode()(_NormGraphStub.forward))
+    stub = _NormGraphStub()
+    copy = stub.norm.cpu() + torch.randn(64, generator=torch.Generator().manual_seed(95)) * 0.3
+    adapters = {"n": lora.Adapter("n", Path("n"), "peft", "", [], "0",
+                                  [lora.SavedWeight("layers.0.norm", "norm", copy, None, "n")])}
+    monkeypatch.setattr(lora, "read", lambda path, family, raw, name=None: adapters[name])
+    monkeypatch.setattr(families, "folder_config", lambda path: {})
+    monkeypatch.setattr(families, "for_raw", lambda raw: None)
+    rt = lora_runtime.LoraRuntime(stub, "model.", 64, DEV)
+    rt.budget = 1 << 20
+    graphs = DecodeGraphs(stub, _StubCache(), torch.device(DEV), 4, buckets=(1, 2), lora=rt)
+    graphs.capture()
+    lora_runtime.load(rt, "/path/to/model", "n", "/path/to/n")
+    graphs.capture_lora()
+    assert set(graphs.lane_graphs) == {(1, 1), (2, 1), (2, 2)}
