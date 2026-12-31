@@ -353,9 +353,10 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> str | N
     take about the size of the checkpoint files, less the experts kept in host memory (--expert-offload) and the
     tensors that the start does not load (the MTP layer without the MTP drafter, the vision tower with --no-vision),
     plus the copy of the output head of a model with tied embeddings and the parts that every GPU holds
-    (memory.start_weights, the rule of the panel's first plan) and a loop adapter (memory.loop_adapter_bytes); a
-    DFlash2 or DSpark drafter takes memory.drafter_gpu_bytes on each GPU. With
-    offload, host memory holds the offloaded experts and the ones that take turns in the GPU slots
+    (memory.start_weights, the rule of the panel's first plan), a loop adapter (memory.loop_adapter_bytes) and the
+    LoRA adapters (memory.lora_adapter_bytes: the --lora-memory room, or the adapters of --lora-modules, and the
+    runtime's tables, as the plan counts them); a DFlash2 or DSpark drafter takes memory.drafter_gpu_bytes on each
+    GPU. With offload, host memory holds the offloaded experts and the ones that take turns in the GPU slots
     (memory.expert_host_share; in the layers that the CPU computes, memory.cpu_expert_layers, those of their GPU
     expert pool, which keeps a second copy of the row factors of NVFP4 experts on the GPU: memory.pool_factor_bytes),
     and each GPU keeps two banks of its host experts for prefill (moe.PrefillStage). The host-memory
@@ -454,7 +455,9 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> str | N
     mtp = config.draft_model == "mtp"
     drafter = drafter or (mtp and families.of(cfg).gguf_mtp_bytes(config.model) > 0)
     per_gpu = (memory.start_weights(cfg, need, len(devices), config.model, mtp, vision, offload)
-               + memory.loop_adapter_bytes(cfg) + own)
+               + memory.loop_adapter_bytes(cfg) + own
+               + memory.lora_adapter_bytes(config.model, [p for _, p in getattr(config, "lora_modules", None) or ()],
+                                           None if lora_gib is None else int(lora_gib * 2**30)))
     if os.environ.get("SEVENTY_DENSE_Q8") == "1":
         per_gpu += memory.dense_q8_change(config.model, cfg, len(devices), mtp)
     utilization = getattr(config, "gpu_memory_utilization", 1.0)
@@ -1301,6 +1304,14 @@ class Engine:
     def has_work(self) -> bool:
         return self.scheduler.has_work()
 
+    @property
+    def vocab_parts(self) -> list[tuple[int, int]] | None:
+        """The vocabulary parts of the LM head on the tensor parallel ranks in rank order (Qwen35TextModel.
+        vocab_parts), for the log probabilities of the gathered logits (sampling.exp_sums: the bits of the
+        speculative graph steps), or None on one GPU."""
+        parts = getattr(getattr(self, "model", None), "vocab_parts", None)
+        return parts if parts is not None and len(parts) > 1 else None
+
     def _stop_reason(self, r: Request, token: int) -> str | None:
         p = r.params
         if len(r.output) >= p.min_tokens:
@@ -1336,7 +1347,7 @@ class Engine:
                 k = len(targets)
                 if k:
                     lps = logprobs_of(logits[row : row + k], torch.tensor(targets, device=self.device),
-                                      r.params.prompt_logprobs)
+                                      r.params.prompt_logprobs, parts=self.vocab_parts)
                     if not r.prompt_logprobs:
                         r.prompt_logprobs = [None]
                     r.prompt_logprobs += lps[: max(0, len(r.prompt) - len(r.prompt_logprobs))]
@@ -1359,7 +1370,7 @@ class Engine:
             if any(owners[i].params.logprobs is not None for i in bound):
                 raw = picked.clone()
             self._masks(picked, bound, [owners[i] for i in bound])
-        return owners, sample_start(picked, states, self.eos, raw=raw, keep=keep)
+        return owners, sample_start(picked, states, self.eos, raw=raw, keep=keep, parts=self.vocab_parts)
 
     def _sample_finish(self, started: tuple | None, outputs: dict[str, RequestOutput]) -> None:
         """The second part of _sample: the tokens of _sample_start into their requests and outputs."""
@@ -1820,14 +1831,14 @@ class Engine:
             r.computed = w.start + n + 1
             r.draft, r.draft_q, r.draft_cand = [], None, None
             out = outputs.setdefault(r.id, RequestOutput(r.id, [], False, None))
-            lp_rows = logprobs_of(L[: len(new)], torch.tensor(new, device=L.device), r.params.logprobs or 0) \
-                if r.params.logprobs is not None else [None] * len(new)
+            lp_rows = logprobs_of(L[: len(new)], torch.tensor(new, device=L.device), r.params.logprobs or 0,
+                                  parts=self.vocab_parts) if r.params.logprobs is not None else [None] * len(new)
             reason, before = None, len(r.output)
             for i, (t, lp) in enumerate(zip(new, lp_rows)):
                 r.output.append(t)
                 out.new_tokens.append(t)
                 if lp is not None:
-                    lp = chosen_top(lp, L[i], r.params)
+                    lp = chosen_top(lp, L[i], r.params, self.vocab_parts)
                     r.logprobs.append(lp)
                     out.new_logprobs.append(lp)
                 reason = self._stop_reason(r, t)

@@ -316,13 +316,22 @@ def row_kernels(x: torch.Tensor) -> bool:
     return kernels_available()
 
 
-def exp_sums(x: torch.Tensor, big: torch.Tensor) -> torch.Tensor:
+def exp_sums(x: torch.Tensor, big: torch.Tensor, parts: list[tuple[int, int]] | None = None) -> torch.Tensor:
     """FP32 [rows]: the sum of exp(x - big) over each row of FP32 logits x [rows, n], big FP32 [rows] (each row's
     largest value). With row_kernels(x): ops.vocab_chunk_sums and ops.vocab_row_stats, which add each row in an order
     that follows the row alone, so a row gets the same sum in a step of any number of rows and on every path (a
     plain step and a verify step of the same position, a step with or without CUDA graphs). PyTorch's sum takes its
     order from the shape of the whole tensor (a row's sum changed by 1 to 2 units in the last place between steps of
-    1 and of 8 rows of 248,320 values). Else PyTorch's sum."""
+    1 and of 8 rows of 248,320 values). Else PyTorch's sum.
+
+    parts: when x holds the logits of an LM head that tensor parallel ranks split by vocabulary, the [start, stop)
+    of each rank's part in rank order. Then each part's sum against its own largest value, joined by part_sums, as
+    spec.graph_logprobs computes them on the ranks: the sum of the whole row adds the values in another order, which
+    changed it by 1 unit in the last place in 7, 17 and 9 of 48 rows of 131,072 values on 2, 3 and 4 ranks."""
+    if parts is not None and len(parts) > 1:
+        bigs = torch.stack([x[:, a:b].amax(-1) for a, b in parts])
+        sums = torch.stack([exp_sums(x[:, a:b], part_big) for (a, b), part_big in zip(parts, bigs, strict=True)])
+        return part_sums(bigs, sums, big)
     if not row_kernels(x):
         return (x - big[:, None]).exp_().sum(-1)
     from ..ops import kernels
@@ -333,15 +342,28 @@ def exp_sums(x: torch.Tensor, big: torch.Tensor) -> torch.Tensor:
     return kernels.vocab_row_stats(sums, x, 0, probe, big, ones, zeros)[:, 0].contiguous()
 
 
+def part_sums(bigs: torch.Tensor, sums: torch.Tensor, big: torch.Tensor) -> torch.Tensor:
+    """FP32 [rows]: the sum of exp(x - big) over rows whose vocabulary is split in parts (big FP32 [rows]: each whole
+    row's largest value), from each part's largest value bigs FP32 [parts, rows] and its exp_sums against that value
+    sums FP32 [parts, rows]: each part's sum times exp(its largest value - big), added in part order."""
+    scaled = sums * torch.exp(bigs - big[None])
+    total = scaled[0]
+    for part in scaled[1:]:
+        total = total + part
+    return total
+
+
 LOGPROB_CHUNK = 1024
 """Vocabulary entries per chunk of exp_sums (the chunk of the whole-vocabulary sampling, spec.FULL_CHUNK)."""
 
 
-def logprobs_of(logits: torch.Tensor, tokens: torch.Tensor, n: int, rows: int = 64) -> list[TokenLogprobs]:
+def logprobs_of(logits: torch.Tensor, tokens: torch.Tensor, n: int, rows: int = 64,
+                parts: list[tuple[int, int]] | None = None) -> list[TokenLogprobs]:
     """Raw log probabilities of `tokens` (one per row) and the top-n of each row, `rows` rows at a time (the
     temporaries are rows x vocabulary), on the device of tokens (logits may be in host memory). With row_kernels: the
     arithmetic of spec.graph_logprobs (each value less the row's largest, less the log of exp_sums; the top by
-    ops.topk), so that the host path and the graphs give a row the same bits; else torch.log_softmax."""
+    ops.topk), so that the host path and the graphs give a row the same bits; else torch.log_softmax. parts: the
+    vocabulary parts of the tensor parallel ranks (exp_sums), None on one GPU."""
     out = []
     for r0 in range(0, logits.shape[0], rows):
         x = logits[r0 : r0 + rows].to(tokens.device, non_blocking=True).float()
@@ -350,7 +372,7 @@ def logprobs_of(logits: torch.Tensor, tokens: torch.Tensor, n: int, rows: int = 
             from ..ops import kernels
 
             big = x.amax(-1)
-            log_total = torch.log(exp_sums(x, big))
+            log_total = torch.log(exp_sums(x, big, parts))
             chosen = (x.gather(1, tok[:, None])[:, 0] - big) - log_total
             rank = (x - big[:, None]).sub_(log_total[:, None]).gt_(chosen[:, None]).sum(-1) + 1
             top_v, top_i = kernels.topk(x, max(n, 1))
@@ -510,13 +532,15 @@ def sample(logits: torch.Tensor, rows: list[RowState], eos_ids: tuple[int, ...] 
 
 
 def sample_start(logits: torch.Tensor, rows: list[RowState], eos_ids: tuple[int, ...] = (),
-                 raw: torch.Tensor | None = None, keep: bool = False) -> Sampled:
+                 raw: torch.Tensor | None = None, keep: bool = False,
+                 parts: list[tuple[int, int]] | None = None) -> Sampled:
     """sample() in two parts: this one queues the device work of the rows that on_device accepts and the copy of
     their tokens to pinned host memory; Sampled.finish waits for that copy only and gives what sample() gives. Work
     queued on the device after this call (the next part of a decode step) then runs while the host finishes.
     keep: that work can write logits or raw (a CUDA graph's output buffer): the rows that finish reads (the host
     path rows, the min_p_only and top_p_only rows, the logprobs rows) are copied first. The whole_vocab_keyed rows
-    of CUDA FP32 logits take keyed_whole_vocab together with the kernel library, else the host path."""
+    of CUDA FP32 logits take keyed_whole_vocab together with the kernel library, else the host path. parts: the
+    vocabulary parts of the tensor parallel ranks for the logprobs (exp_sums), None on one GPU."""
     fast = [i for i, r in enumerate(rows) if on_device(r)]
     whole = []
     if logits.is_cuda and logits.dtype == torch.float32:
@@ -568,7 +592,7 @@ def sample_start(logits: torch.Tensor, rows: list[RowState], eos_ids: tuple[int,
             index = torch.tensor(need, device=logits.device)
             logits = logits[index]
             raw = raw[index] if raw is not None else None
-    return Sampled(rows, eos_ids, logits, raw, kept, fast, got, exact, event, want, whole, whole_tokens)
+    return Sampled(rows, eos_ids, logits, raw, kept, fast, got, exact, event, want, whole, whole_tokens, parts)
 
 
 @dataclass
@@ -590,6 +614,8 @@ class Sampled:
     """The rows of keyed_whole_vocab."""
     whole_tokens: torch.Tensor | None = None
     """Their tokens (int64, pinned host memory, ready after event)."""
+    parts: list[tuple[int, int]] | None = None
+    """The vocabulary parts of the tensor parallel ranks for the logprobs (exp_sums), None on one GPU."""
 
     def _row(self, i: int, raw: bool = False) -> torch.Tensor:
         """Row i of the logits (raw: of the logits of the logprobs)."""
@@ -639,21 +665,24 @@ class Sampled:
         if want:
             n = max(rows[i].params.logprobs for i in want)
             source = torch.stack([self._row(i, raw=True) for i in want])
-            got = logprobs_of(source, torch.tensor([tokens[i] for i in want], device=source.device), n)
+            got = logprobs_of(source, torch.tensor([tokens[i] for i in want], device=source.device), n,
+                              parts=self.parts)
             for i, lp in zip(want, got):
-                lps[i] = chosen_top(lp, self._row(i, raw=True), rows[i].params)
+                lps[i] = chosen_top(lp, self._row(i, raw=True), rows[i].params, self.parts)
         return tokens, lps
 
 
-def chosen_top(lp: TokenLogprobs, logits: torch.Tensor, p: SamplingParams) -> TokenLogprobs:
+def chosen_top(lp: TokenLogprobs, logits: torch.Tensor, p: SamplingParams,
+               parts: list[tuple[int, int]] | None = None) -> TokenLogprobs:
     """A token's logprobs with the top list of the request: its top logprobs, or with vLLM's logprob_token_ids the
-    log probabilities of those tokens, in their order (on the GPU with the arithmetic of logprobs_of)."""
+    log probabilities of those tokens, in their order (on the GPU with the arithmetic of logprobs_of; parts as
+    there)."""
     if p.logprob_token_ids:
         ids = torch.tensor(p.logprob_token_ids, device=logits.device)
         x = logits.float().reshape(1, -1)
         if row_kernels(x):
             big = x.amax(-1)
-            vals = (x[0, ids] - big) - torch.log(exp_sums(x, big))
+            vals = (x[0, ids] - big) - torch.log(exp_sums(x, big, parts))
         else:
             vals = torch.log_softmax(x[0], dim=-1)[ids]
         lp.top = list(zip(p.logprob_token_ids, vals.tolist()))
