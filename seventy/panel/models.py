@@ -1801,9 +1801,9 @@ RECOMMENDED_DRAFTERS = (
      "flavor": "DFlash2 drafter", "kind": "for Qwen4-35B-A3B",
      "repo": "RadixArk/Qwen4-35B-A3B-Dflash2", "variant": None, "size": 0.79e9,
      "needs": "about 1.1 GB of GPU memory on one GPU, split over the GPUs",
-     "about": "drafts 7 tokens per step, faster than the MTP layer for code and math, slower for chat",
+     "about": "drafts 7 tokens per step, faster than the MTP layer for code, slower for prose",
      "default_with": ("RadixArk/Qwen4-35B-A3B-NVFP4",),
-     "note": "This drafter is faster than the MTP layer for code and math, and slower for chat, tool calls and other "
+     "note": "This drafter is faster than the MTP layer for code, and slower for tool calls, prose and other "
              "languages."},
     {"key": "dflash2-27b", "tab": "qwen", "model": "Qwen3.8-27B", "label": "DFlash2 drafter",
      "flavor": "DFlash2 drafter", "kind": "for Qwen3.8-27B", "repo": "incoai/Qwen3.8-27B-DFlash2",

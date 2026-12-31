@@ -514,7 +514,7 @@ def test_a_drafter_named_in_the_recommended_list_carries_its_default_models_and_
     raw = {"architectures": ["DFlash2DraftModel"], "dflash_config": {"block_size": 8}}
     for name in ("RadixArk/Qwen4-35B-A3B-Dflash2", "Qwen4-35B-A3B-Dflash2"):
         d = models.classify(raw, "d", name, 5, False).details
-        assert d["default_with"] == ("RadixArk/Qwen4-35B-A3B-NVFP4",) and "code and math" in d["note"]
+        assert d["default_with"] == ("RadixArk/Qwen4-35B-A3B-NVFP4",) and "faster than the MTP layer for code" in d["note"]
     assert models.classify(raw, "d", "incoai/Qwen3.8-27B-DFlash2", 5, False).details["default_with"] is None
 
 
