@@ -446,6 +446,36 @@ def test_a_prompt_step_plans_its_first_copy_again_before_its_layers(monkeypatch)
         assert bank.data_ptr() <= int(table[out]) < bank.data_ptr() + bank.numel(), f"array {a}"
 
 
+def test_the_copies_of_a_snapshot_write_each_layers_tables_once(monkeypatch):
+    """Each pool layer has pointer tables of its own per bank. The copies of one snapshot of the slots plan the same
+    for each layer, so a second prompt step without a decode step between (the next chunk of a prompt) writes no
+    tables (PrefillStage._tables_current) and keeps the GPU path's bits; after a published fill the next step writes
+    them again (the slots of the new snapshot)."""
+    from seventy import memory
+
+    monkeypatch.setattr(memory, "EXPERT_CACHE", "on")
+    monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "4")
+    pairs = [_pair(("Q4_K", "Q4_K", "Q6_K"), 0.5, monkeypatch) for _ in range(4)]
+    stage = moe.link_prefill_stage([cpu for _, cpu in pairs])
+    x = _inputs(150, 3)
+    wants = [gpu(x) for gpu, _ in pairs]
+    tables = stage._tables
+    written = []
+    monkeypatch.setattr(stage, "_tables", lambda i, b, pos, held: written.append(i) or tables(i, b, pos, held))
+    for step in range(3):
+        if step == 2:
+            _published(pairs[0][1].cpu_pool)
+        written.clear()
+        for (_, cpu), want in zip(pairs, wants):
+            assert torch.equal(cpu(x), want), (step, len(written))
+        if step == 0:
+            assert sorted(set(written)) == [0, 1, 2, 3]
+        elif step == 1:
+            assert written == [], "a step of the same snapshot wrote tables again"
+        else:
+            assert sorted(set(written)) == [0, 1, 2, 3]
+
+
 @pytest.mark.parametrize("nvfp4", [False, True])
 def test_the_next_prefill_plans_the_early_copy_again_with_the_new_slots(nvfp4, monkeypatch):
     """Four pool layers share the prefill stage. The copy of the first layer for the next prompt step starts while

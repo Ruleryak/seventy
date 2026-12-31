@@ -783,6 +783,8 @@ class PrefillStage:
         """The snapshots so far (_snapshot)."""
         self.begun = False
         """Whether the forward pass under way read the slots at its start (begin, prefill_pass)."""
+        self.written: dict[tuple[int, int], tuple[int, np.ndarray]] = {}
+        """Per (pool layer, bank): the snapshot and the plan of the pointer tables last written (_tables_current)."""
         self.planned: list[tuple[int, int, np.ndarray] | None] = [None, None]
         """Per bank: (layer, snapshot, bank position of each expert) of the plan of its last pool copy."""
         self.start = self.order[0] if self.order else 0
@@ -877,9 +879,23 @@ class PrefillStage:
         pos[order[in_slot]] = -1
         pos[order[take]] = np.arange(take.size, dtype=np.int32)
         pos[order[need[capacity:]]] = -2
-        self._tables(i, b, pos, held)
+        if not self._tables_current(i, b, pos):
+            self._tables(i, b, pos, held)
         self.planned[b] = (i, self.passes, pos)
         self._runs(i, b, take, np.arange(take.size))
+
+    def _tables_current(self, i: int, b: int, pos: np.ndarray) -> bool:
+        """Whether the pointer tables of pool layer i in bank b already hold the plan pos with the slots of this
+        snapshot (each layer has tables of its own per bank, and the plans of a snapshot repeat for the chunks of a
+        prompt and the visits of a loop): then the copy writes no tables. Else it records them as written. Before,
+        each copy wrote its 4 tables through small host-to-device copies on the copy stream, which also carries the
+        bank copies (a prompt step of 2,048 tokens of Inkling 2 Mini official, 48 MoE layer visits, is bound by
+        those copies)."""
+        last = self.written.get((i, b))
+        if last is not None and last[0] == self.passes and np.array_equal(last[1], pos):
+            return True
+        self.written[(i, b)] = (self.passes, pos.copy())
+        return False
 
     def _tables(self, i: int, b: int, pos: np.ndarray, held: np.ndarray) -> None:
         """The pointer tables of pool layer i in bank b (stage_ptrs) for the plan pos with the valid slots held, from
@@ -916,7 +932,8 @@ class PrefillStage:
         held = self._held(i)
         pos, src, dst = restage_plan(order, self.planned[b][2], held)
         with torch.cuda.stream(self.stream):
-            self._tables(i, b, pos, held)
+            if not self._tables_current(i, b, pos):
+                self._tables(i, b, pos, held)
             self._runs(i, b, src, dst)
         self.planned[b] = (i, self.passes, pos)
         ev = torch.cuda.Event()
