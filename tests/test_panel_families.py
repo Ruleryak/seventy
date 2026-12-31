@@ -2362,8 +2362,8 @@ def test_the_start_page_leaves_the_stream_count_to_the_engine(cache):
     when no count does, the most that leave a cache; when none does, 1 and the plan fails (the engine refuses the
     start). The plan of that count set by hand is the same. The sizes hold counts between 1 and 8 and counts that
     leave a cache of fewer than 32,768 tokens. On 32 GiB the count is 8. A count set by hand goes to the engine and to
-    the plan as it is. The slider of "Set by hand" shows the plan's count, and the Start page's limits are those of
-    the engine."""
+    the plan as it is. The slider of "Set by hand" shows the plan's count, and the Start page's most streams of an
+    automatic count is the engine's."""
     import re
 
     assert Settings(model="m", gpus=[0]).max_num_seqs is None
@@ -2400,8 +2400,7 @@ def test_the_start_page_leaves_the_stream_count_to_the_engine(cache):
     assert "max_model_len: null, max_num_seqs: null," in js
     assert 'pillsEl([["auto", "Automatic"], ["hand", "Set by hand"]], hand ? "hand" : "auto"' in js
     assert "value: now, disabled: !hand" in js and "planned || AUTO_STREAMS" in js
-    limits = re.search(r"const AUTO_STREAMS = (\d+), AUTO_KV_TOKENS = (\d+);", js).groups()
-    assert tuple(map(int, limits)) == (memory.AUTO_STREAMS, memory.SMALL_KV_TOKENS)
+    assert int(re.search(r"const AUTO_STREAMS = (\d+);", js).group(1)) == memory.AUTO_STREAMS
 
 
 def test_plans_name_the_files_they_cannot_read(cache, monkeypatch):
