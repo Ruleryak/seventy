@@ -650,3 +650,43 @@ def test_one_host_copy_gives_the_bits_of_two_copies(nvfp4, monkeypatch):
     for e in pool.hosted:
         for proj in ("gate_up", "down"):
             assert torch.equal(one.lora_dense(proj, e), both.lora_dense(proj, e)), (proj, e)
+
+
+def test_one_host_copy_moves_experts_in_cuda_graphs(monkeypatch):
+    """Decode steps of a GPU expert cache with one host copy replayed from CUDA graphs (as the engine's decode runs):
+    classify asks for fills and publishes their second phase inside the graph, the CPU's host function reads the
+    store's slot table in each replay. Graphs of steps with other inputs, replayed in turn, move experts and give the
+    bits of the same layer with two copies (eager)."""
+    from seventy import memory
+
+    gc.collect()
+    monkeypatch.setattr(memory, "EXPERT_CACHE", "on")
+    monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "4")
+    _, both = _pair(("Q4_K", "Q4_K", "Q6_K"), 0.5, monkeypatch)
+    monkeypatch.setattr(memory, "EXPERT_CACHE_COPY", "single")
+    one = moe.MoE(CFG, _Checkpoint(dict(zip(("gate", "up", "down"), ("Q4_K", "Q4_K", "Q6_K"))), 5), PREFIX,
+                  Parallel(), torch.float16, "cuda", False)
+    pool = one.cpu_pool
+    assert pool.single
+    xs = [_inputs(1 + i % 3, 40 + i) for i in range(6)]
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        for x in xs:
+            one(x)
+    torch.cuda.current_stream().wait_stream(s)
+    graphs, outs = [], []
+    for x in xs:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            outs.append(one(x))
+        graphs.append(graph)
+    moves = 0
+    for round_ in range(10):
+        for i, (graph, out) in enumerate(zip(graphs, outs)):
+            owners = pool.owner.tolist()
+            graph.replay()
+            torch.cuda.synchronize()
+            moves += sum(a != b for a, b in zip(owners, pool.owner.tolist()))
+            assert torch.equal(out, both(xs[i])), f"round {round_} graph {i}"
+    assert moves >= 4, f"only {moves} slot changes"
