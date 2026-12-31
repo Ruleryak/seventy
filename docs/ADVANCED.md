@@ -305,9 +305,10 @@ Limits:
   weights every row counts, and the copy takes its full size in GPU memory (FP16; FP32 for a router).
 - Whole copies of routed experts take the GPU memory of those experts in FP16 (the copy less the model's weight).
 - The start refuses, with the reason: DoRA, LoRA variants with other math (BD-LoRA, QALoRA, KaSA, Arrow) and
-  other PEFT types than LoRA, initializations that change the base weights (PiSSA, OLoRA, CorDA, LoftQ), pickle files
-  (`adapter_model.bin`), and an adapter for another model (also a copy of the embedding or the output head with
-  another vocabulary size).
+  other PEFT types than LoRA, initializations that change the base weights (PiSSA, OLoRA, CorDA, LoftQ), adapters
+  that add copies of layers (`layer_replication`), adapters for Conv1D layers (`fan_in_fan_out`; these models have
+  none), pickle files (`adapter_model.bin`), and an adapter for another model (also a copy of the embedding or the
+  output head with another vocabulary size).
 
 ## GGUF checkpoints
 
