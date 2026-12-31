@@ -185,8 +185,9 @@ HD_CANON_CASES = [
     (32, 2, 16, [81911], 1),
 ]
 """Steps of the row-invariant tests: MiniCPM5's 32/2 heads (128 rows per KV head at 8 tokens), a head group that does
-not fill 16 rows per token, rows that cross a step of the range ladder (5,120 and 10,240 keys), also inside a step of
-16 rows per KV head (the plain-step kernel), a plain step."""
+not fill 16 rows per token, rows that cross a step of the range size (5,120 and 10,240 keys at 40 ranges:
+kernels.canon_ranges for 2 KV heads on 80 SMs), also inside a step of 16 rows per KV head (the plain-step kernel), a
+plain step."""
 HD_RI_VARIANTS = ["decode_canon", "decode_tokens"]
 """The row-invariant attention variants (attention_hd.ROW_INVARIANT_ATTENTION "ranges" and "tokens")."""
 
@@ -224,7 +225,7 @@ def test_decode_canon_matches_reference(hq, hkv, block_size, ctx, n, variant):
     gate = qkv[:, : 2 * D * hq].view(t, hq, 2, D)[:, :, 1].reshape(t, hq * D)
     want = reference.paged_attention(q, k_cache, v_cache, qs, ctx, tables, D ** -0.5, ks, vs).reshape(t, hq * D)
     want = reference.sigmoid_gate(want, gate).float()
-    poison = torch.full((t * hq * kernels.VERIFY_CANON * 130,), float("nan"), device=dev)
+    poison = torch.full((t * hq * kernels.canon_ranges(hkv, dev) * 130,), float("nan"), device=dev)
     del poison
     fn = getattr(attention_hd, variant)
     got = fn(q, qkv, k_cache, v_cache, tables, torch.tensor(qs, dtype=torch.int32, device=dev),

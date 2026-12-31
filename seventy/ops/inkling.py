@@ -177,7 +177,7 @@ def attention(q: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, k_s
     window 1024, 4 to 16 tokens x 4 to 8 sequences and 1 token x 7 to 8 sequences: up to 41 % faster than
     heads_per_block_for, never slower). FP16 caches and chunk caches take no
     scales (None). canon: the row-invariant mode with at most canon key ranges per row (0: off; None: CANON_RANGES
-    with kernels.ROW_INVARIANT for steps of at most 32 rows per KV head without chunk caches or table rows). out
+    with kernels.invariant_attention for steps of at most 32 rows per KV head without chunk caches or table rows). out
     (FP16 [T, Hq * 128]) and workspace (FP32, at least seventy_inkling_attention_workspace bytes): buffers for the
     output and the split partials, made by the call when None."""
     _check_cache(k_cache, k_scale, v_scale)
@@ -202,7 +202,8 @@ def attention(q: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, k_s
     num_seqs = context_lens_t.numel()
     rows = hq // hkv * max_query_len
     if canon is None:
-        canon = CANON_RANGES if kernels.ROW_INVARIANT and rows <= 32 and chunk is None and table_rows is None else 0
+        canon = (CANON_RANGES if kernels.invariant_attention() and rows <= 32 and chunk is None and table_rows is None
+                 else 0)
     if canon:
         heads_per_block = 1
         splits = 2 * (canon + 2)

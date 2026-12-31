@@ -257,10 +257,22 @@ shape, and rows that other steps computed (the prefix cache).
   and Suresh, 2024). Seeded rows without top_k, top_p or min_p get their tokens from one launch for all rows
   (`csrc/vocab_sample.cu`: one block per row and chunk of 4,096 tokens; a 64-bit atomicMax of the value order and
   the token keeps the largest value and the smallest token of equal values).
+- Default mode, one stream: a verify step (at most 8 rows) gives each row the bits of a plain step where every
+  kernel of the step keeps a row's sums for 1 to 8 rows: 16-bit row-major weights (`kernels.dense_rows`: k in
+  chunks of 256 per warp in turn, lanes in k order, a fixed lane and warp reduction; 0.39 to 0.95 of the cuBLAS time
+  at 1 to 8 rows on Qwen4 and 27B shapes), packed 16-bit weights (`dense_gemm`, one launch shape up to 16
+  rows), NVFP4 (one configuration up to 8 rows), FP8 (up to 16 rows) and FP8 block weights (up to 8 rows), the
+  exact GGUF kernels, QSA attention (fixed parts of 64 entries up to 8 rows), DSA attention (up to 64 rows), the
+  peer-to-peer all-reduce (one block per row). The decode attention of heads of 256 (Qwen3.5-family full attention),
+  of heads of 128 and of Inkling 2 splits the keys by the step, so on those models a verify row can differ from its
+  plain row; their row-invariant kernels below are slower at some contexts (`SEVENTY_EXACT_ATTENTION=1` takes them
+  in the default mode). FP32 MoE routers take `kernels.router_rows` (the kernel of `dense_rows` on FP32 weights).
 - Row-invariant mode (`--repeatable`, `kernels.ROW_INVARIANT`) gives a row the same bits in
   any step of 1 to 64 rows, as a graph or a host step:
   - Attention splits a row's keys into aligned ranges sized by the row's own key count and merges them in order
-    (`csrc/inkling.cu`, `csrc/verify_int8.cu`, `csrc/attention_hd_verify.cu`).
+    (`csrc/inkling.cu`, `csrc/verify_int8.cu`, `csrc/attention_hd_verify.cu`). Heads of 256 and 128 take the SMs
+    per KV head as the most ranges (`kernels.canon_ranges`) and the fewest whole 64-key tiles per range that give at
+    most that many (`verify_canon_level`), so one sequence fills the GPU.
   - Heads of 128 run each new token of a verify step as a decode step of one token by default
     (`attention_hd.decode_tokens`; `SEVENTY_HD_ROW_INVARIANT=ranges` selects the key ranges): MiniCPM5 with its
     DSpark drafter on one V100 decodes 0 to 8 % faster at 1.5K to 24K tokens of context and 32 % faster at 100K.

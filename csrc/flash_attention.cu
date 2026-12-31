@@ -1681,7 +1681,7 @@ __global__ void verify_combine_canon_kernel(half *out, const float *partial_o, c
   int b = 0;
   while (b + 1 < num_seqs && query_start[b + 1] <= t) ++b;
   const int tiles = (context_lens[b] + (t - query_start[b]) + 1 + 63) / 64;
-  const int level = verify_canon_tiles(tiles, canon);
+  const int level = verify_canon_level(tiles, canon);
   const int used = (tiles + level - 1) / level;
   const int64_t base = (static_cast<int64_t>(t) * hq + head) * canon;
   float m = -FLT_MAX;

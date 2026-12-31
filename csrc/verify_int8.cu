@@ -27,9 +27,10 @@
  * Precision: FP16 Q, K, V and P operands with FP32 accumulation and FP32 softmax statistics.
  *
  * Row-invariant mode (canon > 0, seventy_verify_attention_canon): a row's keys split into aligned ranges of
- * canon_tiles(n) 64-key tiles, n the row's own tile count, so at most canon ranges. Grid x: canon blocks of class 0
- * (the ranges of the sequence's last row) and canon of class 1 (those of its first row, when they differ: the rows of
- * a step cross a step of the ladder). A block writes the partial of its range for the rows of its class only, at index
+ * verify_canon_level(n) 64-key tiles, n the row's own tile count, so at most canon ranges. Grid x: canon blocks of
+ * class 0 (the ranges of the sequence's last row) and canon of class 1 (those of its first row, when they differ: the
+ * rows of a step cross a step of the level). A block writes the partial of its range for the rows of its class only
+ * (a window of rows, set once per block), at index
  * (range) of canon entries per row; with fewer blocks than ranges (about one block per SM over the sequences and KV
  * heads), block j of a class takes the ranges j, j + blocks, ... in turn. seventy_verify_attention_canon's combine
  * reads the row's own ranges in order. Each
@@ -145,21 +146,23 @@ __global__ void __launch_bounds__(kThreads, 1)
   const int total = ctx + tokens;
   const int total_tiles = (total + kBN - 1) / kBN;
   int tile0, ntiles, slot = split, stride = splits, cls = 0, level0 = 0;
-  int nb = 0, level = 0, last_tiles = 0;
+  int nb = 0, level = 0, last_tiles = 0, first0 = 0;
   if (canon > 0) {
     stride = canon;
     nb = gridDim.x / 2;
     cls = split >= nb ? 1 : 0;
     slot = split - cls * nb;
-    level0 = verify_canon_tiles(total_tiles, canon);
-    const int level1 = verify_canon_tiles((ctx + 1 + kBN - 1) / kBN, canon);
+    level0 = verify_canon_level(total_tiles, canon);
+    const int level1 = verify_canon_level((ctx + 1 + kBN - 1) / kBN, canon);
     if (cls == 1 && level1 == level0) return;
     last_tiles = total_tiles;
-    if (cls == 1)
-      for (int j = 0; j < tokens; ++j) {
-        const int tj = (ctx + j + 1 + kBN - 1) / kBN;
-        if (verify_canon_tiles(tj, canon) == level1) last_tiles = tj;
+    for (int j = 0; j < tokens; ++j) {
+      const int tj = (ctx + j + 1 + kBN - 1) / kBN;
+      if (verify_canon_level(tj, canon) != level0) {
+        first0 = (j + 1) * group;
+        if (cls == 1) last_tiles = tj;
       }
+    }
     level = cls ? level1 : level0;
     if (slot * level >= last_tiles) return;
     tile0 = slot * level;
@@ -182,12 +185,9 @@ __global__ void __launch_bounds__(kThreads, 1)
   auto pidx = [&](int r) {
     return (static_cast<int64_t>(t0 + r / group) * hq + kh * group + r % group) * stride + slot;
   };
-  auto writes = [&](int r) {
-    if (r >= rows) return false;
-    if (canon <= 0) return true;
-    const int tj = (ctx + r / group + 1 + kBN - 1) / kBN;
-    return (verify_canon_tiles(tj, canon) == level0 ? 0 : 1) == cls;
-  };
+  const int write_lo = canon > 0 && cls == 0 ? first0 : 0;
+  const int write_hi = canon > 0 && cls == 1 ? first0 : rows;
+  auto writes = [&](int r) { return r >= write_lo && r < write_hi; };
   const int row_tiles = (rows + 15) / 16;
 
   for (int idx = tid; idx < kRows * (kD / 8); idx += kThreads) {

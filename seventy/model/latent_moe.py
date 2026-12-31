@@ -829,7 +829,8 @@ class LatentMoE(moe.MoE):
             return kernels.dense_gemm(r.contiguous(), self.gates, row_scale=self.gate_rows[: r.shape[0]])
         if self.router.dtype == torch.float16:
             return torch.mm(r, self.router.T, out_dtype=torch.float32) * self.gate_scale
-        return r.float() @ self.router.float().T
+        logits = kernels.router_rows(r, self.router)
+        return logits if logits is not None else r.float() @ self.router.float().T
 
     def route(self, r: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """(ids int32 [T, k], weights FP32 [T, k]) of the routed input r (moe_route_sigmoid; reference on the CPU)."""

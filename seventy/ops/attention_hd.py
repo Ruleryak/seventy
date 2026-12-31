@@ -179,11 +179,11 @@ def decode_canon(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v_ca
                  block_tables: torch.Tensor, query_start: torch.Tensor, context_lens: torch.Tensor, max_query_len: int,
                  scale: float, k_scale: torch.Tensor, v_scale: torch.Tensor, gated: bool = True) -> torch.Tensor:
     """decode in the row-invariant mode (kernels.ROW_INVARIANT; seventy_decode_attention_hd_canon): a row gets the
-    same bits in a step of any number of rows and sequences (plain and verify steps), at most kernels.VERIFY_CANON
+    same bits in a step of any number of rows and sequences (plain and verify steps), at most kernels.canon_ranges
     key ranges per row. INT8 caches only (canon_fits)."""
     t, hq, d = q.shape
     hkv, block_size = k_cache.shape[2], k_cache.shape[1]
-    canon = kernels.VERIFY_CANON
+    canon = kernels.canon_ranges(hkv, q.device)
     ws = torch.empty(t * hq * canon * 130, dtype=torch.float32, device=q.device)
     out = torch.empty(t, hq * d, dtype=torch.float16, device=q.device)
     check("decode_attention_hd_canon", lib().seventy_decode_attention_hd_canon(
@@ -346,19 +346,21 @@ def attend(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v_cache: t
            k_scale: torch.Tensor | None = None, v_scale: torch.Tensor | None = None,
            gated: bool = True) -> torch.Tensor:
     """The attention of a step (seventy.engine.step.StepInput): decode when its query rows per sequence and KV head
-    fit DECODE_ROWS, else prefill. In the row-invariant mode: decode_canon or decode_tokens (ROW_INVARIANT_ATTENTION)
-    on INT8 caches that decode_canon takes, decode_tokens on the others (FP16 caches)."""
+    fit DECODE_ROWS, else prefill. In the row-invariant mode and with kernels.EXACT_ATTENTION
+    (kernels.invariant_attention): decode_canon or decode_tokens (ROW_INVARIANT_ATTENTION) on INT8 caches that
+    decode_canon takes, decode_tokens on the others (FP16 caches)."""
     if (q.shape[1] // k_cache.shape[2]) * step.max_query_len <= DECODE_ROWS:
         canon = canon_fits(k_cache, k_scale)
         tokens = ROW_INVARIANT_ATTENTION == "tokens" or not canon
-        if kernels.ROW_INVARIANT and step.query_start and step.num_seqs > 1 and (
+        invariant = kernels.invariant_attention()
+        if invariant and step.query_start and step.num_seqs > 1 and (
                 step.query_start[-1] != step.max_query_len * (len(step.query_start) - 1)):
             variant = decode_tokens if tokens else decode_canon
             return kernels.by_token_count(
                 lambda q_, qkv_, tables, starts, lens, n: variant(q_, qkv_, k_cache, v_cache, tables, starts, lens, n,
                                                                  scale, k_scale, v_scale, gated),
                 q, qkv, step.block_tables, step.query_start, step.context_lens_t, q.shape[1] * q.shape[2])
-        if (kernels.ROW_INVARIANT and step.query_start
+        if (invariant and step.query_start
                 and step.query_start[-1] == step.max_query_len * (len(step.query_start) - 1)):
             if tokens:
                 return decode_tokens(q, qkv, k_cache, v_cache, step.block_tables, step.query_start_t,
