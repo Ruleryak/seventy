@@ -225,9 +225,9 @@ none run in the same steps.
   the name is the folder, file or repository name.
 - An adapter applies in full: terms on every projection, the MoE routers and shared-expert gates, the routed
   experts, the token embedding, the output head and the vision tower (the images of its requests), of ranks up to
-  2048; whole copies of modules
-  (`modules_to_save`, and the embedding copies of `save_embedding_layers`); trainable tokens
-  (`trainable_token_indices`); the bias of lora_B (`lora_bias`) and trained biases (`bias`).
+  2048; whole copies of modules (`modules_to_save`: projections, routers, routed experts, the embedding, the head and
+  the norms; the embedding copies of `save_embedding_layers`); trainable tokens (`trainable_token_indices`); the bias
+  of lora_B (`lora_bias`) and trained biases (`bias`).
 - vLLM's form: a request with `"model": "tenon"` applies the adapter. The reply's `model` names it. Another `model`
   value runs the base model.
 - llama.cpp's form: `"lora": [{"id": 0, "scale": 0.5}, {"name": "tenon", "scale": 1.0}]` applies up to 8 adapters
@@ -264,11 +264,12 @@ Limits:
   (slower steps, for those requests only). A copy keeps only the rows that differ from the base checkpoint's FP16,
   BF16 or FP32 weights; on quantized base weights every row counts, and the copy takes its full size in GPU memory
   (FP16; FP32 for a router).
+- Whole copies of routed experts take the GPU memory of those experts in FP16 (the copy less the model's weight),
+  and do not run with `--expert-compute cpu`.
 - The start refuses, with the reason: DoRA, LoRA variants with other math (aLoRA, BD-LoRA, QALoRA, KaSA, Arrow) and
   other PEFT types than LoRA, initializations that change the base weights (PiSSA, OLoRA, CorDA, LoftQ), pickle files
-  (`adapter_model.bin`), copies of norms other than the input, post-attention and final norms of Qwen3.8-27B,
-  MiniCPM5 and Llama models, and an adapter for another model (also a copy of the embedding
-  or the output head with another vocabulary size).
+  (`adapter_model.bin`), and an adapter for another model (also a copy of the embedding or the output head with
+  another vocabulary size).
 
 ## GGUF checkpoints
 

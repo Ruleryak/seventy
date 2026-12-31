@@ -535,12 +535,20 @@ The planner and the engine use one memory model. Per GPU:
   of one adapter at weight 1 gets the copy's product as it is; the embedding takes the copy's token rows; added
   values add w times their values. A copy of the embedding or the head with another vocabulary size is refused: a
   start has one vocabulary for the tokenizer, the sampler, the grammar tables and the drafters.
-- Copies of norms: the model lists the norms that take them (`Qwen35TextModel.lora_norms`: the input, post-attention
-  and final norms that its own forward applies, also in a looped model). In such a step `ops.NORM_HOOK` is the
-  runtime; `ops.rms_norm`, the custom all-reduce norm of `Parallel.reduce_norm`, the fused norm of `MoE.__call__` and
-  the loop's mixers (`_looped`) call `ops.norm_copies`, which recomputes the norm of the adapter rows with the copy (the same kernel on the norm's
-  input, after the residual sum) and combines as for products. The attention q/k norms (fused with RoPE and the KV
-  write), the Gated DeltaNet norm (fused with the recurrence) and the other families' norms take no copies.
+- Copies of norms: each text model lists the norms that take them (`lora_norms`: weight, offset, the rank's span, a
+  layer norm's bias). In such a step `ops.NORM_HOOK` is the runtime, and the fused launches keep their bits for the
+  other rows: the adapter rows get the norm with the mix's weights, (1 - w) W + w copy (every norm here is linear in
+  its weight; `norm_groups`), from the same launch on those rows: `ops.rms_norm`, the custom all-reduce norm of
+  `Parallel.reduce_norm`, the fused norm of `MoE.__call__` and the loop's mixers (`ops.norm_copies`); attn_prep for
+  the q/k norms (it writes the rows' keys and values again); a no-commit gdn_recurrent / gdp_mixer launch per mix
+  before the step's (the same state) for the Gated DeltaNet and GDP norms; the Qwen4 hyper-connections (`hc_call`),
+  PLE gates, indexer prep and qsa_pool (per part of the sequences: `seq_parts`); Nano's stream reads, DSA indexer
+  layer norms and latent norm; Inkling 2's embedding, input, MLP and final norms and message gates. Steps with norm
+  copies skip the Qwen4 row split of the streams (`_forward_sp`).
+- Copies of routed experts: the runtime keeps, per local expert, the copy less the weight that the layer computes
+  with (`lora_dense`, dequantized), FP16, and `moe_terms` adds w (x D^T) to the picks of the adapter's rows of that
+  expert (gate/up before the activation, down with the routing weight; `expert_addend` for the epilogue launches).
+  CPU-computed experts (`--expert-compute cpu`) refuse them: the CPU picks would not take them.
 - Routed experts of every format (NVFP4, MXFP4, FP8, FP16/BF16, GGUF; resident, offloaded or staged on the GPU) take
   the same parts: each MoE class gives its experts' geometry (`lora_experts`: the parts of the gate/up product in
   [gate | up] order, or `w1` alone for Nano, and of the down product), and every GPU path calls
