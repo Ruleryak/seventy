@@ -1674,28 +1674,35 @@ class MoE:
                    pair_weight: torch.Tensor | None = None, scales: torch.Tensor | None = None) -> torch.Tensor:
         """The weighted output row of each pick (FP32 [t * k, dim]) of a decode step with the GPU expert pool
         (cpu_pool, --expert-compute cpu): the pool's classify sorts the picks into the GPU's resident experts
-        (gpu_rows(plan, y): the layer's own GPU kernels write their rows), those in a valid slot (the pool kernels with
-        the CPU's numerics) and the misses (the CPU, on side stream 5, at the same time; the pool requests fills for
-        some of them). ids int [t, k]; pair_weight: FP32 [t * k] of the down product (default weights); scales: each
-        pick's factor on its gate and up sums (FP32 [t * k]) or None. At one pool setting the rows do not depend on
-        which experts the pool holds. The rows of other ranks' picks are not written."""
+        (gpu_rows(plan, y, gids): the layer's own GPU kernels write the rows of the picks gids, the others -1), those
+        in a valid slot (the pool kernels with the CPU's numerics) and the misses (the CPU, on side stream 5, at the
+        same time; the pool requests fills for some of them). ids int [t, k]; weights: the routing weights; pair_weight:
+        FP32 [t * k] of the down product (default weights); scales: each pick's factor on its gate and up sums (FP32
+        [t * k]) or None. LoRA terms on the routed experts (seventy.lora_host): the CPU and the pool add them in one
+        order, the resident rows in gpu_rows; the down terms take the routing weights. At one pool setting the rows do
+        not depend on which experts the pool holds. The rows of other ranks' picks are not written."""
         from ..ops import kernels
 
         t, k = ids.shape
         flat = ids.reshape(-1).int().contiguous()
         pw = (weights.reshape(-1).float() if pair_weight is None else pair_weight.reshape(-1).float()).contiguous()
         sc = scales.reshape(-1).float().contiguous() if scales is not None else None
+        lora = LORA_HOOK.runtime
+        buffers = lora.host.step_buffers(self) if lora is not None else None
+        tw = weights.reshape(-1).float().contiguous() if buffers is not None and pair_weight is not None else None
         cpu_ids = self.cpu.pick_ids(t, k)
         gids, pool_ids, plan = self.cpu_pool.classify(flat, cpu_ids)
         cur = torch.cuda.current_stream(x.device)
         side = side_stream(x.device, 5)
         side.wait_stream(cur)
         with torch.cuda.stream(side):
-            y_cpu = self.cpu.step_picks(x, pw.view(t, k), sc.view(t, k) if sc is not None else None)
+            y_cpu = self.cpu.step_picks(x, pw.view(t, k), sc.view(t, k) if sc is not None else None, lora=buffers,
+                                        lora_weights=tw.view(t, k) if tw is not None else None)
         y = torch.empty(t * k, x.shape[1], dtype=torch.float32, device=x.device)
         if self.gpu_resident:
-            gpu_rows(kernels.moe_plan(gids, self.e0, self.e1, 8), y)
-        self.cpu_pool.gated_rows(x, plan, pool_ids, y, k, pw, sc, tokens=t)
+            gpu_rows(kernels.moe_plan(gids, self.e0, self.e1, 8), y, gids)
+        terms = lora.host.pool(self, tw if tw is not None else pw) if buffers is not None else None
+        self.cpu_pool.gated_rows(x, plan, pool_ids, y, k, pw, sc, tokens=t, lora=terms)
         cur.wait_stream(side)
         self.cpu_pool.merge(y, y_cpu, cpu_ids)
         return y
@@ -1731,7 +1738,7 @@ class MoE:
         return host, torch.where(host, local, -1).int()
 
     def _cpu_side(self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor,
-                  scales: torch.Tensor | None = None) -> tuple:
+                  scales: torch.Tensor | None = None, routing: torch.Tensor | None = None) -> tuple:
         """The CPU's part of a step, (host [t, k]: the picks of cpu_mask, inputs, y_cpu, current stream, side stream):
         the CPU computes the host picks (cpu_experts step, one row per pick, local expert ids: _host_picks) on side
         stream 5 while the current stream goes on. inputs holds the tensors that the side stream reads (the local ids,
@@ -1741,19 +1748,24 @@ class MoE:
         experts that the step uses into the staging bank (_stage_disk, on the current stream, which the side stream
         and the GPU's picks wait for); the next layer's stage comes after _cpu_join. Without GPU picks (gpu_any False:
         the CPU holds every local expert) host is None and the CPU takes the local ids as they are: the library skips
-        the ids of other ranks' experts (below 0 or above its experts)."""
+        the ids of other ranks' experts (below 0 or above its experts). In a LoRA step with adapter terms on the
+        layer's experts (seventy.lora_host) the CPU adds the terms of its picks; routing: the routing weights [t, k] of
+        the down terms when weights hold more than them (else the weights)."""
         if getattr(self, "disk_layer", None) is not None:
             self._stage_disk(ids.reshape(-1).to(torch.int32).contiguous())
         if self.gpu_any:
             host, cpu_ids = MoE._host_picks(self, ids)
         else:
             host, cpu_ids = None, ids if self.e0 == 0 else ids - self.e0
+        lora = LORA_HOOK.runtime
+        buffers = lora.host.step_buffers(self) if lora is not None else None
+        routing = routing if buffers is not None else None
         cur = torch.cuda.current_stream(x.device)
         side = side_stream(x.device, 5)
         side.wait_stream(cur)
         with torch.cuda.stream(side):
-            y_cpu = self.cpu.step(x, cpu_ids, weights, scales)
-        return host, (x, cpu_ids, weights, scales), y_cpu, cur, side
+            y_cpu = self.cpu.step(x, cpu_ids, weights, scales, lora=buffers, lora_weights=routing)
+        return host, (x, cpu_ids, weights, scales, routing), y_cpu, cur, side
 
     @staticmethod
     def _cpu_join(y: torch.Tensor | None, job: tuple) -> torch.Tensor:
@@ -1781,18 +1793,25 @@ class MoE:
         ids = ids.reshape(t, k)
         self._count_picks(ids)
 
-        def gpu_rows(plan, y):
+        lora = expert_lora(self)
+
+        def gpu_rows(plan, y, gids):
             gp = self.gguf_ptrs
             if gkind == ukind:
                 a = torch.empty(t * k, gw.shape[1], dtype=torch.float16, device=x.device)
                 kernels.gguf_gemv_swiglu(x, gw, uw, gkind, hidden, a, plan, row_div=k, gate_ptrs=gp["gate"],
-                                         up_ptrs=gp["up"])
+                                         up_ptrs=gp["up"],
+                                         addend=lora.expert_addend(self, x, gids) if lora is not None else None)
             else:
                 h = torch.empty(t * k, 2 * gw.shape[1], dtype=torch.float16, device=x.device)
                 kernels.gguf_gemv(x, gw, gkind, hidden, h[:, : gw.shape[1]], plan, row_div=k, ptrs=gp["gate"])
                 kernels.gguf_gemv(x, uw, ukind, hidden, h[:, gw.shape[1] :], plan, row_div=k, ptrs=gp["up"])
+                if lora is not None:
+                    lora.moe_terms(self, "gate_up", x, h, gids)
                 a = ops.silu_mul(h)
             kernels.gguf_gemv(a, dw, dkind, width, y, plan, pair_weight=weights.reshape(-1), ptrs=gp["down"])
+            if lora is not None:
+                lora.moe_terms(self, "down", a, y, gids, pair_weight=weights.reshape(-1))
 
         if self.cpu_pool is not None:
             y = self._pool_step(x, ids, weights, gpu_rows)
@@ -1800,9 +1819,9 @@ class MoE:
         job = self._cpu_side(x, ids, weights)
         y = None
         if self.gpu_any:
-            plan = kernels.moe_plan(torch.where(job[0], -1, ids).int().reshape(-1), self.e0, self.e1, 8)
+            gids = torch.where(job[0], -1, ids).int().reshape(-1)
             y = torch.empty(t * k, dw.shape[1], dtype=torch.float32, device=x.device)
-            gpu_rows(plan, y)
+            gpu_rows(kernels.moe_plan(gids, self.e0, self.e1, 8), y, gids)
         y = self._cpu_join(y, job)
         return kernels.moe_finish(y, ids.reshape(-1), k, self.e0, self.e1, join(shared), gate, norm=norm)
 
@@ -1817,11 +1836,17 @@ class MoE:
         ids = ids.reshape(t, k)
         self._count_picks(ids)
         shared = self.shared_down(ops.silu_mul(self.shared_gate_up(x)))
+        lora = expert_lora(self)
 
-        def gpu_rows(plan, y):
+        def gpu_rows(plan, y, gids):
             h = torch.empty(t * k, self.gate_up.n, dtype=torch.float16, device=x.device)
             self._experts(x, k, self.gate_up, plan, 8, h)
-            self._experts(ops.silu_mul(h), 1, self.down, plan, 8, y, pair_weight=weights.reshape(-1))
+            if lora is not None:
+                lora.moe_terms(self, "gate_up", x, h, gids)
+            a = ops.silu_mul(h)
+            self._experts(a, 1, self.down, plan, 8, y, pair_weight=weights.reshape(-1))
+            if lora is not None:
+                lora.moe_terms(self, "down", a, y, gids, pair_weight=weights.reshape(-1))
 
         if self.cpu_pool is not None:
             y = self._pool_step(x, ids, weights, gpu_rows)
@@ -1829,9 +1854,9 @@ class MoE:
         job = self._cpu_side(x, ids, weights)
         y = None
         if self.gpu_any:
-            plan = kernels.moe_plan(torch.where(job[0], -1, ids).int().reshape(-1), self.e0, self.e1, 8)
+            gids = torch.where(job[0], -1, ids).int().reshape(-1)
             y = torch.empty(t * k, x.shape[1], dtype=torch.float32, device=x.device)
-            gpu_rows(plan, y)
+            gpu_rows(kernels.moe_plan(gids, self.e0, self.e1, 8), y, gids)
         y = self._cpu_join(y, job)
         return kernels.moe_finish(y, ids.reshape(-1), k, self.e0, self.e1, shared, gate, norm=norm)
 
@@ -3407,31 +3432,37 @@ class Inkling2MoE:
         if "down" in self.gguf_scale:
             pair_weight = pair_weight * self._pair_scale("down", ids)
         up_scale = self._pair_scale("gate_up", ids) if "gate_up" in self.gguf_scale else None
+        lora = expert_lora(self)
 
-        def gpu_rows(plan, y):
+        def gpu_rows(plan, y, gids):
             if self.interleaved and "gate_up" not in self.gguf and self.gate_up.gemm is not None:
-                a = torch.empty(t * k, self._rows("gate_up") // 2, dtype=torch.float16, device=x.device)
-                kernels.moe_mma_situ(x, k, self.gate_up, plan, a, 8, *self.caps)
+                if lora is not None:
+                    a = self._situ_terms(lora, x, plan, 8, gids)
+                else:
+                    a = torch.empty(t * k, self._rows("gate_up") // 2, dtype=torch.float16, device=x.device)
+                    kernels.moe_mma_situ(x, k, self.gate_up, plan, a, 8, *self.caps)
             elif up_scale is not None:
                 h = torch.empty(t * k, self._rows("gate_up"), dtype=torch.float32, device=x.device)
                 self._project("gate_up", x, k, plan, 8, h, pair_weight=up_scale)
-                a = self.activation(h.half())
+                a = self.activation(h.half()) if lora is None else self._act_terms(lora, x, h, gids)
             else:
                 h = torch.empty(t * k, self._rows("gate_up"), dtype=torch.float16, device=x.device)
                 self._project("gate_up", x, k, plan, 8, h)
-                a = self.activation(h)
+                a = self.activation(h) if lora is None else self._act_terms(lora, x, h, gids)
             self._project("down", a, 1, plan, 8, y, pair_weight=pair_weight)
+            if lora is not None:
+                lora.moe_terms(self, "down", a, y, gids, pair_weight=weights.reshape(-1).float().contiguous())
 
         if self.cpu_pool is not None:
             y = MoE._pool_step(self, x, ids, weights, gpu_rows, pair_weight=pair_weight, scales=up_scale)
             return kernels.moe_finish(y, ids.reshape(-1), k, self.e0, self.e1, None, None)
-        job = MoE._cpu_side(self, x, ids, pair_weight.view(t, k),
-                            up_scale.view(t, k) if up_scale is not None else None)
+        job = MoE._cpu_side(self, x, ids, pair_weight.view(t, k), up_scale.view(t, k) if up_scale is not None else None,
+                            routing=weights.float().view(t, k) if "down" in self.gguf_scale else None)
         y = None
         if self.gpu_any:
-            plan = kernels.moe_plan(torch.where(job[0], -1, ids).int().reshape(-1), self.e0, self.e1, 8)
+            gids = torch.where(job[0], -1, ids).int().reshape(-1)
             y = torch.empty(t * k, x.shape[1], dtype=torch.float32, device=x.device)
-            gpu_rows(plan, y)
+            gpu_rows(kernels.moe_plan(gids, self.e0, self.e1, 8), y, gids)
         y = MoE._cpu_join(y, job)
         return kernels.moe_finish(y, ids.reshape(-1), k, self.e0, self.e1, None, None)
 

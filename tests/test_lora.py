@@ -417,7 +417,7 @@ def test_read_files(tmp_path):
 def _runtime_bytes(adapter: lora.Adapter) -> int:
     """The GPU bytes that LoraRuntime.add counts for adapter on one GPU whose Linears hold each module of its linear
     Terms whole."""
-    from seventy import lora_runtime
+    from seventy import lora_host, lora_runtime
 
     rt = object.__new__(lora_runtime.LoraRuntime)
     sites = [SimpleNamespace(index=i, linear=SimpleNamespace(row_map=[(t.module, 0, t.b.shape[0], 0)],
@@ -425,6 +425,7 @@ def _runtime_bytes(adapter: lora.Adapter) -> int:
              for i, t in enumerate(adapter.terms)]
     rt.layout = SimpleNamespace(sites=sites)
     rt.prefix, rt.device, rt.adapters, rt.site_groups = "", torch.device("cpu"), {}, {}
+    rt.host = lora_host.HostExperts(rt)
     return rt.add(adapter).nbytes
 
 
@@ -784,8 +785,8 @@ def test_expert_sites_follow_the_layer_geometry():
     """Every MoE layer class gives its routed experts' geometry (lora_experts), so the runtime places expert terms of
     any format: find_moes finds the layers below the model, gate and up go on the two halves of the gate/up product
     (a layer without a gate has its one part there), the rank's experts e0 .. e1 - 1 take their slices of A and B,
-    and B rows are padded to a multiple of 4 ranks. Terms of another shape are refused with both shapes, and a layer
-    whose CPU computes the experts refuses them."""
+    and B rows are padded to a multiple of 4 ranks. Terms of another shape are refused with both shapes; a layer whose
+    CPU computes the experts takes them too (seventy.lora_host keeps host copies for its CPU store)."""
     from seventy import lora_runtime
 
     node = type("Node", (), {"__module__": "seventy.model.test"})
@@ -812,8 +813,7 @@ def test_expert_sites_follow_the_layer_geometry():
     with pytest.raises(lora.AdapterRefused, match=r"layers.0.mlp.experts.gate: expert terms of shape \(4, 3, 12\)"):
         lora_runtime.expert_parts(gate_up, bad, "cpu")
     hosted = lora_runtime.expert_sites(_Experts("model.layers.0.mlp", 0, 4, cpu=object()), "model.")[0]
-    with pytest.raises(lora.AdapterRefused, match="computes routed experts on the CPU"):
-        lora_runtime.expert_parts(hosted, terms, "cpu")
+    assert [p.y_col for p in lora_runtime.expert_parts(hosted, terms, "cpu")] == [0, 8]
 
 
 def test_runtime_places_expert_terms_and_reports_them_per_layer():
@@ -843,6 +843,53 @@ def test_runtime_places_expert_terms_and_reports_them_per_layer():
     late = lora.Term("layers.2.mlp.experts", "experts", "down", rnd(4, 2, 8), rnd(4, 16, 2), 1.0)
     with pytest.raises(lora.AdapterRefused, match="layers.2.mlp.experts.down: no projection"):
         rt.add(lora.Adapter("y", Path("y"), "peft", "", [late], "1"))
+
+
+class _CpuStore:
+    """A CPU expert store as lora_host.HostExperts drives it: the LoRA parts of each mix slot."""
+
+    def __init__(self):
+        self.slots: dict[int, list] = {}
+
+    def set_lora_slot(self, slot: int, parts: list) -> None:
+        self.slots[slot] = list(parts)
+
+
+def test_cpu_expert_layers_get_host_copies_and_slot_tables():
+    """A layer whose CPU computes the experts gets host copies of each adapter's expert parts (A, and B transposed
+    without the rank padding) and, when a mix takes a slot, the parts of the stack in its slot table: per product in
+    stack order with the GPU table's factor (scale times weight) and consecutive u columns; a dropped slot is cleared.
+    The CPU step gets the step's buffers only in a step and only for a layer with terms."""
+    from seventy import lora_runtime
+
+    node = type("Node", (), {"__module__": "seventy.model.test"})
+    holder = node()
+    store = _CpuStore()
+    hosted, plain = _Experts("layers.0.mlp", 0, 4, cpu=store), _Experts("layers.1.mlp", 0, 4)
+    holder.layers = [hosted, plain]
+    rt = lora_runtime.LoraRuntime(holder, "", 64, "cpu")
+    module = "layers.0.mlp.experts"
+
+    def adapter(name, rank, seed):
+        terms = [lora.Term(module, "experts", p, rnd(4, rank, k, seed=seed + i), rnd(4, n, rank, seed=seed + i),
+                           0.5 + i) for i, (p, k, n) in enumerate((("gate", 16, 8), ("up", 16, 8), ("down", 8, 16)))]
+        return rt.add(lora.Adapter(name, Path(name), "peft", "", terms, name))
+
+    x, y = adapter("x", 3, 0), adapter("y", 2, 10)
+    gate_up = rt.layout.by_id[id(rt.expert_site(hosted, "gate_up"))].index
+    copies = rt.host.copies["x"][gate_up]
+    gpu = x.parts[gate_up]
+    assert torch.equal(copies[0][0], gpu[0].a) and copies[1][1].shape == (4, 3, 8)
+    assert torch.equal(copies[1][1].transpose(1, 2), gpu[1].b_rows[:, :, :3])
+    rt.write(5, (("x", 1.0), ("y", 0.25)))
+    parts = store.slots[5]
+    assert [(p.down, p.col, p.n, p.rank, p.u_col) for p in parts] == [
+        (0, 0, 8, 3, 0), (0, 8, 8, 3, 3), (1, 0, 16, 3, 0), (0, 0, 8, 2, 6), (0, 8, 8, 2, 8), (1, 0, 16, 2, 3)]
+    assert parts[3].scale == pytest.approx(0.5 * 0.25) and parts[3].a == rt.host.copies["y"][gate_up][0][0].data_ptr()
+    assert rt.host.step_buffers(hosted) is None
+    rt._drop_slots("y")
+    assert store.slots[5] == []
+    assert y.name == "y" and not rt.host.copies.get("missing")
 
 
 def _runtime(budget, sizes):

@@ -26,6 +26,7 @@ import numpy as np
 import torch
 
 from .. import memory
+from ..lora_host import PoolTerms
 from . import cpu_experts
 
 FILLS = int(os.environ.get("SEVENTY_CPU_EXPERT_FILLS", "2"))
@@ -248,6 +249,8 @@ class ExpertPool:
             self.stats_host = pinned.empty((4,), torch.int64)
             self.stats_host.zero_()
         self.table = _hidden_table(clamp, cpu_experts.MODE_GGUF, dev) if gated is None else None
+        self.relu2 = (float(np.float32(clamp)), float(np.float32(1.0) / np.float32(clamp)) if clamp > 0 else 0.0)
+        """(clamp, the host's 1 / clamp) of the latent MoE's clamped squared ReLU (relu2_rows)."""
         d = _PoolDev()
         if ctypes.sizeof(d) != lib().seventy_expert_pool_bytes():
             raise RuntimeError("the expert pool struct does not match the kernel library")
@@ -327,12 +330,13 @@ class ExpertPool:
                      alpha, pair_weight, tokens)
 
     def gated_rows(self, x: torch.Tensor, plan: tuple, pool_ids: torch.Tensor, out: torch.Tensor, top_k: int,
-                   pair_weight: torch.Tensor, scales: torch.Tensor | None = None,
-                   tokens: int | None = None) -> torch.Tensor:
+                   pair_weight: torch.Tensor, scales: torch.Tensor | None = None, tokens: int | None = None,
+                   lora: PoolTerms | None = None) -> torch.Tensor:
         """The weighted output rows (out FP32 [pairs, dim]) of the pool picks of plan (classify's; pool_ids >= 0) of a
         layer of Gated form, with the CPU kernels' numerics: the W1 sums of x[pair / top_k], the hidden values (CPU's
         gated_value: scales, the pick's factor FP32 [pairs] on the gate and up sums, or None; or its hidden_value of
-        the latent MoE), the down sums times pair_weight."""
+        the latent MoE), the down sums times pair_weight. lora: the LoRA terms of the step on the layer's experts
+        (seventy.lora_host.PoolTerms: the picks take them as the CPU does), or None."""
         from ._lib import lib
         from .kernels import _stream, check
 
@@ -341,11 +345,10 @@ class ExpertPool:
         if g.act == cpu_experts.ACT_RELU2:
             s = torch.empty(pairs, width, dtype=torch.float32, device=dev)
             self.project(0, x, plan, s, top_k, tokens=tokens)
-            h = torch.empty(pairs, width, dtype=torch.float16, device=dev)
-            check("expert_pool_relu2", lib().seventy_expert_pool_relu2(
-                h.data_ptr(), s.data_ptr(), width, width, pool_ids.data_ptr(), pairs, g.clamp, g.inv_clamp, g.mode,
-                _stream(x)))
-            return self.project(1, h, plan, out, 1, pair_weight=pair_weight, tokens=tokens)
+            h = self._relu2(s, pool_ids, g.clamp, g.inv_clamp, g.mode,
+                            lora.w1(x, pool_ids, width) if lora is not None else None)
+            out = self.project(1, h, plan, out, 1, pair_weight=pair_weight, tokens=tokens)
+            return lora.down(h, pool_ids, out) if lora is not None else out
         if g.fused:
             s = torch.empty(pairs, 2 * width, dtype=torch.float32, device=dev)
             self.project(0, x, plan, s, top_k, tokens=tokens)
@@ -358,12 +361,43 @@ class ExpertPool:
             self.project(2, x, plan, su, top_k, tokens=tokens)
             gate, up, ld, keep = sg.data_ptr(), su.data_ptr(), width, (sg, su)
         h = torch.empty(pairs, width, dtype=torch.float16, device=dev)
+        terms = lora.w1(x, pool_ids, 2 * width) if lora is not None else None
         check("expert_pool_gated", lib().seventy_expert_pool_gated(
             h.data_ptr(), gate, up, ld, width, int(g.fused == cpu_experts.INTERLEAVED),
             scales.data_ptr() if scales is not None else None, pool_ids.data_ptr(), pairs, g.act, g.mode,
-            float(g.caps[0]), float(g.caps[1]), _stream(x)))
+            float(g.caps[0]), float(g.caps[1]), terms.data_ptr() if terms is not None else None, _stream(x)))
         del keep
-        return self.project(1, h, plan, out, 1, pair_weight=pair_weight, tokens=tokens)
+        out = self.project(1, h, plan, out, 1, pair_weight=pair_weight, tokens=tokens)
+        return lora.down(h, pool_ids, out) if lora is not None else out
+
+    def relu2_rows(self, x: torch.Tensor, plan: tuple, pool_ids: torch.Tensor, out: torch.Tensor, top_k: int,
+                   pair_weight: torch.Tensor, tokens: int, lora: PoolTerms) -> torch.Tensor:
+        """The weighted output rows (out FP32 [pairs, dim]) of the pool picks of a latent MoE layer of GGUF rows (no
+        Gated form) with adapter terms on its experts (lora as gated_rows): the FP32 up sums, the terms, the CPU's
+        hidden_value (mode 0) and the down sums times pair_weight, then the down terms. Without terms the hidden
+        values come from the table in one launch (rows): the same bits."""
+        width = self.hidden
+        s = torch.empty(out.shape[0], width, dtype=torch.float32, device=x.device)
+        _rows(False, x, plan, s, top_k, self.latent, width, self.kinds[0], self.row_bytes[0], self.ptr_up, 0, -1, 0,
+              None, None, None, tokens)
+        h = self._relu2(s, pool_ids, *self.relu2, cpu_experts.MODE_GGUF, lora.w1(x, pool_ids, width))
+        return lora.down(h, pool_ids, self.rows(False, h, plan, out, row_div=1, pair_weight=pair_weight, tokens=tokens))
+
+    @staticmethod
+    def _relu2(s: torch.Tensor, pool_ids: torch.Tensor, clamp: float, inv_clamp: float, mode: int,
+               terms: torch.Tensor | None) -> torch.Tensor:
+        """The FP16 hidden values [pairs, width] of the pool picks from the FP32 up sums s (pool_relu2_kernel), with
+        the LoRA terms of the up products (or None)."""
+        from ._lib import lib
+        from .kernels import _stream, check
+
+        pairs, width = s.shape
+        h = torch.empty(pairs, width, dtype=torch.float16, device=s.device)
+        check("expert_pool_relu2", lib().seventy_expert_pool_relu2(
+            h.data_ptr(), s.data_ptr(), width, width, pool_ids.data_ptr(), pairs, clamp, inv_clamp, mode,
+            terms.data_ptr() if terms is not None else None, _stream(s)))
+        return h
+
 
     def merge(self, y: torch.Tensor, cpu_out: torch.Tensor, cpu_ids: torch.Tensor) -> torch.Tensor:
         """Copy the CPU's rows (cpu_out, pinned FP32 [pairs, latent]) of the picks it computed (cpu_ids >= 0, pinned)

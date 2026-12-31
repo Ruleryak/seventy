@@ -717,6 +717,30 @@ def gpu_bytes(path: str | Path, family, raw: dict) -> int:
     return _GPU_BYTES[key]
 
 
+def cpu_expert_bytes(path: str | Path, family, raw: dict, layers: frozenset[int]) -> int:
+    """Host bytes of the copies that the MoE layers whose CPU computes the experts (--expert-compute cpu; layers: their
+    indices) keep of the adapter at path (seventy.lora_host): A and B of the routed-expert Terms in FP16, without the
+    rank padding of the GPU rows, for every expert. From the header."""
+    if not layers:
+        return 0
+    _, _, plan, _, names = _opened(path, family, raw)
+    total = 0
+    for entries in plan.groups().values():
+        item, place = entries[0]
+        match = re.search(r"(?:^|\.)layers\.(\d+)\.", place.module)
+        if place.kind != "experts" or match is None or int(match.group(1)) not in layers:
+            continue
+        if place.expert is not None:
+            r = max(i.rank for i, _ in entries)
+            total += 2 * names.experts * r * (item.pair.a_shape[-1] + item.pair.b_shape[-2])
+            continue
+        b = math.prod(item.pair.b_shape)
+        if place.rows is not None:
+            b = b // item.pair.b_shape[-2] * (place.rows[1] - place.rows[0])
+        total += 2 * (math.prod(item.pair.a_shape) + b)
+    return total
+
+
 def merged_weight(weight: torch.Tensor, terms: list[Term], weights: list[float] | None = None) -> torch.Tensor:
     """The CPU reference of an adapted weight: FP32 W + sum of w_i * scale_i * B_i @ A_i ([out, in]; experts
     [E, out, in]; the embedding table [vocab, hidden])."""

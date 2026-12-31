@@ -317,7 +317,7 @@ def test_pool_gated_kernel_gives_the_cpu_hidden_values(act, caps, mode):
     ids = torch.zeros(pairs, dtype=torch.int32, device=dev)
     check("expert_pool_gated", lib().seventy_expert_pool_gated(
         h.data_ptr(), gd.data_ptr(), ud.data_ptr(), width, width, 0, sd.data_ptr(), ids.data_ptr(), pairs, act, mode,
-        caps[0], caps[1], _stream(gd)))
+        caps[0], caps[1], None, _stream(gd)))
     got = h.cpu().numpy().view(np.uint16).reshape(-1)
     bad = np.flatnonzero(got != want)
     assert bad.size == 0, f"{bad.size} of {got.size} differ, first g={g[bad[0]]!r} u={u[bad[0]]!r}"
@@ -522,7 +522,8 @@ def test_pool_relu2_kernel_gives_the_cpu_hidden_values(clamp, mode):
     ids = torch.zeros(pairs, dtype=torch.int32, device=dev)
     inv = float(np.float32(1.0) / np.float32(clamp)) if clamp > 0 else 0.0
     check("expert_pool_relu2", lib().seventy_expert_pool_relu2(h.data_ptr(), vd.data_ptr(), width, width,
-                                                               ids.data_ptr(), pairs, clamp, inv, mode, _stream(vd)))
+                                                               ids.data_ptr(), pairs, clamp, inv, mode, None,
+                                                               _stream(vd)))
     got = h.cpu().numpy().view(np.uint16).reshape(-1)
     bad = np.flatnonzero(got != want)
     assert bad.size == 0, f"{bad.size} of {got.size} differ, first v={v[bad[0]]!r}"

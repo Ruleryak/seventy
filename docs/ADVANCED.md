@@ -244,6 +244,9 @@ Limits:
   `POST /lora-adapters` (seventy has no global scales). Adapters load only at start.
 - With `--lora-memory`, every adapter keeps a copy in host memory, and the size must hold the largest adapter. A
   move between host and GPU memory delays the steps of that moment.
+- With `--expert-compute cpu`, the CPU also computes the adapter terms of the routed experts that it computes. An
+  adapter with terms on the routed experts then takes host memory for them too (FP16, about its GPU size of those
+  layers). The start check and the panel's host memory count it.
 - The start refuses, with the reason: DoRA and other PEFT types than LoRA, `modules_to_save`, pickle files
   (`adapter_model.bin`), ranks above 256, terms on the router, the embedding or the output head, and an adapter for
   another model.

@@ -511,6 +511,20 @@ The planner and the engine use one memory model. Per GPU:
   its own adapters in. The pinned copies stay (the parts do not change): a move out copies and allocates nothing.
   The KV cache leaves out the budget's spare (`LoraRuntime.spare`: the budget less the adapters on the GPU), and
   `memory.HostMemory.lora` counts the copies in the host-memory rule of the engine and the panel.
+- Experts in host memory that the GPU reads (`--expert-offload`, `--expert-disk`, the prefill banks, the GPU expert
+  pool's prefill tables) take the GPU terms: the adapter parts of every local expert stay in GPU memory.
+- Experts that the CPU computes (`--expert-compute cpu`, `seventy/lora_host.py`): the CPU expert kernels
+  (`csrc/cpu/cpu_experts.cpp`) compute the terms of their picks from FP16 host copies of the adapter parts. A call
+  with adapter rows gets the step table (pinned memory, copied once per step) and has two more phases: u = x A of
+  the W1 parts before the up items, u = h A of the down parts after them. The sums are FP32 in one order: 16 lanes,
+  lane l adds x_i a_i for i = l mod 16 with fused multiply-adds, then v[l] + v[l + s] for s = 8, 4, 2, 1; each output
+  adds dot = fma(u_j, b_j, dot) over j in order and the parts in table order, d = fma(scale, dot, d). The W1 terms
+  join the products before the activation (FP16 products: the product plus d, rounded to FP16 again; FP32 products:
+  the sum), the down terms join each pick's weighted product with its routing weight: fma(w, d, product). The GPU
+  expert pool computes the terms of its picks in the same order (`csrc/lora_pool.cu`; the pool's activation kernels
+  take the W1 terms), so a step gives the same bits whatever the pool holds. The layer's GPU picks and prefill steps
+  take the GPU terms. The slot tables of the CPU layers are written while the device is idle (a new mix is rare).
+  The host-memory rule counts the copies (`lora.cpu_expert_bytes`).
 - Families: the engine applies adapters to the Qwen, Inkling 2 and Mistral 5 Nano families
   (`lora.RUNTIME_FAMILIES`), where end-to-end runs match an FP32 reference of the terms. The other families have name
   maps only, and the start refuses their adapters.
