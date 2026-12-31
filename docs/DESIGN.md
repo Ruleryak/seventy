@@ -602,7 +602,11 @@ The planner and the engine use one memory model. Per GPU:
   `lora_load` message; `Engine.load_lora` refuses a name that is loaded, an engine without a LoRA runtime and the
   family's KV rule, then `ModelRunner.lora_load` places it on every rank (`lora_runtime.load`: pinned host memory
   first, then the GPU when the budget has room; refused when it is larger than the budget; a refusal on one rank
-  unloads it on all). The adapter graphs are captured again on every rank (`capture_lora`, in the start's memory
+  unloads it on all). The start's profile run measured the steps without the adapters that load later, so
+  `LoraRuntime.step_bytes` bounds their work in a step of the most rows (the prefill budget or the largest graph
+  step): the shrink's u, and the largest temporaries of one site (copies, added values, norm and expert copies); a
+  load whose adapters loaded later need more together than the reserve's measured margin is unloaded again and
+  refused. The adapter graphs are captured again on every rank (`capture_lora`, in the start's memory
   pool; the plain graphs stay) when `LoraRuntime.graph_key` is not covered by the key of the capture
   (`graphs_cover`: the same slot tables, no new site with terms, the same adapters with copies, no new expert site
   with copies, no norm copies that the capture left out): the LoRA graphs launch only on the sites that had terms

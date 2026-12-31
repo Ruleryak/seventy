@@ -1282,15 +1282,17 @@ def test_side_workspaces_serve_products_on_a_side_stream():
 def test_engine_loads_and_unloads_adapters_while_it_runs(monkeypatch):
     """Engine.load_lora places an adapter on every rank (runner.lora_load) and captures the adapter graphs again only
     when the loaded adapters need launches that they lack (LoraRuntime.graphs_cover); a refusal is a ValueError with
-    the reason, also the family's KV rule and a name that is loaded; an engine without a LoRA runtime says how to start
-    one. unload_lora refuses new requests that name the adapter at once (_lora_mix), and lora_unloads unloads it on
-    every rank only once no request uses it."""
+    the reason, also the family's KV rule, a name that is loaded, and LoRA work of the adapters loaded while the
+    engine runs (LoraRuntime.step_bytes at the most rows of a step) above the measured margin of the reserve, which
+    unloads it again; an engine without a LoRA runtime says how to start one. unload_lora refuses new requests that
+    name the adapter at once (_lora_mix), and lora_unloads unloads it on every rank only once no request uses it."""
     from seventy import lora_runtime
     from seventy.engine import engine as engine_mod
 
     calls = []
     rt = SimpleNamespace(adapters={"a": None}, key=("t", frozenset({1}), (), frozenset(), False),
-                         graphs_cover=lora_runtime.LoraRuntime.graphs_cover)
+                         graphs_cover=lora_runtime.LoraRuntime.graphs_cover,
+                         step_bytes=lambda n, rows: rows * (40 if n == "huge" else 1))
     rt.graph_key = lambda: rt.key
 
     def load(name, path, model):
@@ -1305,11 +1307,12 @@ def test_engine_loads_and_unloads_adapters_while_it_runs(monkeypatch):
         rt.adapters.pop(name)
 
     runner = SimpleNamespace(lora_load=load, lora_unload=unload, capture_lora=lambda: calls.append("capture"),
-                             graphs=object(), spec_graphs=None)
+                             graphs=SimpleNamespace(buckets=(1, 128)), spec_graphs=None)
     eng = object.__new__(engine_mod.Engine)
-    eng.lora, eng.runner, eng.requests, eng._leaving = rt, runner, {}, set()
+    eng.lora, eng.runner, eng.requests, eng._leaving, eng._loaded_later = rt, runner, {}, set(), set()
     eng._lora_key = rt.graph_key()
-    eng.config, eng.model_config = SimpleNamespace(model="/path/to/model", kv_dtype="int8"), object()
+    eng.config = SimpleNamespace(model="/path/to/model", kv_dtype="int8", prefill_budget=64)
+    eng.model_config, eng.memory = object(), {"margin": 4096}
     kv = {"problem": None}
     monkeypatch.setattr(engine_mod.families, "of", lambda cfg: SimpleNamespace(
         start_kv_problem=lambda c, dtype, with_lora: kv["problem"]))
@@ -1319,6 +1322,9 @@ def test_engine_loads_and_unloads_adapters_while_it_runs(monkeypatch):
     assert calls[-2:] == [("load", "b", "/path/to/b"), "capture"] and eng._lora_key == rt.key
     with pytest.raises(ValueError, match="adapter big: the adapter needs 900.0 MiB"):
         eng.load_lora("big", "/path/to/big")
+    with pytest.raises(ValueError, match="adapter huge: .* needs up to 0 MiB beside a step of 128 rows"):
+        eng.load_lora("huge", "/path/to/huge")
+    assert "huge" not in rt.adapters and calls[-1] == ("unload", "huge") and eng._loaded_later == {"b", "c"}
     with pytest.raises(ValueError, match="The lora adapter 'b' has already been loaded"):
         eng.load_lora("b", "/path/to/b")
     kv["problem"] = "with LoRA adapters this Llama model takes only the KV cache format fp16"

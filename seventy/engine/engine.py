@@ -584,6 +584,7 @@ class Engine:
         drafter_bytes = torch.cuda.memory_allocated(self.device) - weights
         self.lora = None
         self._leaving: set[str] = set()
+        self._loaded_later: set[str] = set()
         self._lora_key = None
         if config.lora_modules is not None or config.lora_memory_gib is not None:
             from .. import lora_runtime
@@ -1057,6 +1058,17 @@ class Engine:
             self.runner.lora_load(name, path, str(self.config.model))
         except lora_io.AdapterRefused as e:
             raise ValueError(f"adapter {name}: {e}") from e
+        rows = max(self.config.prefill_budget, self._graph_rows())
+        need = sum(self.lora.step_bytes(n, rows) for n in self._loaded_later | {name})
+        margin = self.memory.get("margin", memory.RESERVE_MARGIN) if isinstance(self.memory, dict) else \
+            memory.RESERVE_MARGIN
+        if need > margin:
+            self.runner.lora_unload(name)
+            raise ValueError(f"adapter {name}: the LoRA work of the adapters loaded while the engine runs needs up to "
+                             f"{need / 2**20:.0f} MiB beside a step of {rows} rows, more than the "
+                             f"{margin / 2**20:.0f} MiB that the engine keeps beside its measured steps; start the "
+                             "engine with this adapter (--lora-modules), which measures its work")
+        self._loaded_later.add(name)
         self._lora_graphs()
 
     def unload_lora(self, name: str) -> None:
@@ -1075,10 +1087,22 @@ class Engine:
                 continue
             self.runner.lora_unload(name)
             self._leaving.discard(name)
+            self._loaded_later.discard(name)
             done.append(name)
         if done:
             self._lora_graphs()
         return done
+
+    def _graph_rows(self) -> int:
+        """The most rows of a step of the CUDA graphs (decode buckets; speculative buckets times their verify rows),
+        0 without graphs."""
+        from .spec_graphs import step_rows
+
+        runner = self.runner
+        decode = max(runner.graphs.buckets, default=0) if runner.graphs is not None else 0
+        spec = max((b * step_rows(o) for b, o in runner.spec_graphs.keys()), default=0) \
+            if runner.spec_graphs is not None else 0
+        return max(decode, spec)
 
     def _lora_graphs(self) -> None:
         """Capture the adapter graphs again on every rank when the loaded adapters need launches that they lack

@@ -256,8 +256,9 @@ other adapters or none run in the same steps.
   ```
 
   `lora_path` takes the same forms as `--lora-modules`; `"load_inplace": true` replaces a loaded adapter of that
-  name. A loaded adapter gets the next id of the `lora` field. A load that does not fit the adapter memory, or that
-  the start would refuse, gets HTTP 400 with the reason, and the engine stays as it was. An unload waits for the
+  name. A loaded adapter gets the next id of the `lora` field. A load that does not fit the adapter memory, whose
+  step work (large whole copies) does not fit beside the steps that the start measured, or that the start would
+  refuse, gets HTTP 400 with the reason, and the engine stays as it was. An unload waits for the
   requests that use the adapter; new requests that name it run the base model (`model`) or get HTTP 400 (`lora`).
   Room for loads: the adapter memory less the adapters in it, so start with `--lora-memory GIB` (also without
   `--lora-modules`) to load adapters later. A load or unload that changes which layers take adapters captures the

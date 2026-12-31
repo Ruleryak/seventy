@@ -331,6 +331,7 @@ class LoraRuntime:
         experts = [site for m in find_moes(model) if m.prefix.startswith(f"{prefix}layers.")
                    for site in expert_sites(m, prefix)]
         self.layout = SlotLayout(linears + experts)
+        self.layout_hidden = hidden
         self.norm_sites = model.lora_norms() if hasattr(model, "lora_norms") else {}
         vision = getattr(model, "vision", None)
         self.vision_modules = vision.lora_modules() if hasattr(vision, "lora_modules") else {}
@@ -1135,6 +1136,32 @@ class LoraRuntime:
         res.host.clear()
         res.host_copies.clear()
         res.host_experts.clear()
+
+    def step_bytes(self, name: str, rows: int) -> int:
+        """An upper bound of the GPU bytes that the LoRA work of the loaded adapter name adds to an eager step of rows
+        rows: the shrink's u (FP32, its widest rank sum, at most LORA_U_COLS), and the largest temporaries of one site
+        (the sites run one after the other): a whole copy's FP32 product and blends (4 values per row and column), the
+        embedding copy's rows (3 per hidden value), added values (2 per column), a norm copy's blends (3 per value of
+        the wider of the norm and the hidden state), a routed-expert copy's FP32 rows and its D in FP32."""
+        res = self.adapters[name]
+        ranks = [sum(p.rank for p in parts) for parts in res.parts.values()]
+        u = rows * min(LORA_U_COLS, max(ranks, default=0)) * 4
+        sites = [0]
+        for index, copy in res.copies.items():
+            lin = self.layout.sites[index].linear
+            if getattr(lin, "kind", "linear") == "embedding" and copy.values is not None:
+                sites.append(rows * copy.values.shape[1] * 4 * 3)
+            elif copy.values is not None:
+                sites.append(rows * copy.cols.numel() * 4 * 4)
+            if copy.add_cols is not None:
+                sites.append(rows * copy.add_cols.numel() * 4 * 2)
+        for weight in res.norms.values():
+            sites.append(rows * max(weight.numel(), self.layout_hidden) * 4 * 3)
+        for store in res.experts.values():
+            for d in store.values():
+                sites.append(rows * sum(d.shape) * 4 * 2 + d.numel() * 4)
+                break
+        return u + max(sites)
 
     def graph_key(self) -> tuple:
         """What the adapter graphs capture of the loaded adapters: the slot tables' tensor, the sites with terms, the

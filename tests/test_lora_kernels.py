@@ -1348,6 +1348,7 @@ def test_adapters_load_and_unload_with_the_decode_graphs(monkeypatch):
     graphs.capture_lora()
     captured = rt.graph_key()
     assert graphs.copies and set(graphs.copy_graphs) == {1, 2} and rt.copy_slots() == set()
+    assert rt.step_bytes("a", 100) == 100 * 8 * 4 and rt.step_bytes("c", 100) == 100 * 50 * 4 * 4
     got, want, plain = step([(("c", 1.0),), (("a", 0.5),)])
     assert torch.equal(got, want) and not torch.equal(got[0], plain[0])
     rt.remove("a")
