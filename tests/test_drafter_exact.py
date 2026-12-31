@@ -39,9 +39,9 @@ COLORS = ("red", "green", "blue", "yellow", "white", "black", "orange")
 
 
 def long_prompt() -> str:
-    """A question after a fixed text of about 700 tokens (above the prompt-snapshot length of 512 tokens)."""
+    """A question after a fixed text of about 1,000 tokens (above the prompt-snapshot length of 512 tokens)."""
     text = "\n".join(f"Box {i}: the {COLORS[i % 7]} box holds {i * 7 % 13} red balls and {i * 5 % 11} blue balls."
-                     for i in range(40))
+                     for i in range(60))
     return text + "\n\nWhich box holds the most red balls, and how many blue balls does it hold?"
 
 
