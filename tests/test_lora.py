@@ -574,7 +574,7 @@ def test_read_whole_module_copies_and_the_base_rows(tmp_path):
                "base_model.model.lm_head.weight": head.bfloat16()}, str(peft / lora.WEIGHTS))
     x = lora.read(peft, family, QWEN)
     assert [(c.module, c.kind, c.bias) for c in x.saved] == [("lm_head", "head", None)]
-    assert torch.equal(x.saved[0].weight, head.bfloat16().float())
+    assert torch.equal(x.saved[0].weight, head.bfloat16())
     assert lora.gpu_bytes(peft, family, QWEN) == 2 * (4 * 16 + 24 * 4) + 2 * 40 * 16
     model = tmp_path / "model"
     model.mkdir()

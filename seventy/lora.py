@@ -705,9 +705,9 @@ def _term(module: str, part: str, entries: list, names: NameMap) -> Term:
 @dataclass
 class SavedWeight:
     """A whole module copy of an adapter (Saved) with its values: the base module (Place.module), its kind (Place.kind),
-    the weight FP32 in the checkpoint's layout ([out, in]; the embedding [vocab, hidden]), the bias FP32 [out] or None,
-    the file key, and rows: for trainable tokens, the token rows (int64) that the weight's rows replace (None: the
-    weight is the whole module). A trained bias alone (PEFT bias "all" or "lora_only") has no weight (None)."""
+    the weight in the checkpoint's layout and the file's type ([out, in]; the embedding [vocab, hidden]), the bias FP32
+    [out] or None, the file key, and rows: for trainable tokens, the token rows (int64) that the weight's rows replace
+    (None: the weight is the whole module). A trained bias alone (PEFT bias "all" or "lora_only") has no weight."""
 
     module: str
     kind: str
@@ -718,14 +718,15 @@ class SavedWeight:
 
 
 def load_saved(plan: Plan, fetch) -> list[SavedWeight]:
-    """The SavedWeights of a plan's copies. fetch(key) gives a file tensor as FP32."""
+    """The SavedWeights of a plan's copies. fetch(key) gives a file tensor in its own type (FP16, BF16 or FP32): a
+    weight keeps it (a copy of a large embedding then takes no FP32 copy in host memory), a bias becomes FP32."""
+    import torch
+
     out = []
     for p in plan.saved:
-        import torch
-
         bias = _fp32(fetch(p.saved.bias)) if p.saved.bias else None
         rows = torch.tensor(p.saved.tokens, dtype=torch.int64) if p.saved.tokens else None
-        weight = _fp32(fetch(p.saved.key)) if p.saved.key else None
+        weight = torch.as_tensor(fetch(p.saved.key)) if p.saved.key else None
         out.append(SavedWeight(p.place.module, p.place.kind, weight, bias, p.saved.key or p.saved.bias, rows))
     return out
 
@@ -822,7 +823,7 @@ def read(path: str | Path, family, raw: dict, name: str | None = None) -> Adapte
 
         with safe_open(str(file), framework="pt") as f:
             terms = load(plan, lambda key: f.get_tensor(key).float(), names)
-            saved = load_saved(plan, lambda key: f.get_tensor(key).float())
+            saved = load_saved(plan, f.get_tensor)
     else:
         shapes = {i.pair.a: i.pair.a_shape for i in plan.items} | {i.pair.b: i.pair.b_shape for i in plan.items}
         terms = load(plan, lambda key: g.tensors[key].dequantize().reshape(shapes[key]), names)
