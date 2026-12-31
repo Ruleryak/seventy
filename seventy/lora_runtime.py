@@ -222,11 +222,15 @@ class Resident:
     norms: dict[int, torch.Tensor] = field(default_factory=dict)
     """Its whole copies of norms: id of the model's norm weight -> the weight that the copy gives (FP32, with the
     model's offset), in GPU memory."""
+    host_experts: list = field(default_factory=list)
+    experts: dict[int, dict[int, torch.Tensor]] = field(default_factory=dict)
+    """Its whole copies of routed experts: expert site index -> {local expert: the copy less the layer's weight (FP16
+    [outputs, inputs] of the site's product)}, in GPU memory (moe_terms adds the products of these differences)."""
 
     def holds_copies(self) -> bool:
         """Whether the adapter holds whole copies, trainable tokens, added values or norm copies (its requests run
         their steps outside the CUDA graphs)."""
-        return bool(self.copies or self.norms)
+        return bool(self.copies or self.norms or self.experts)
 
 
 @dataclass
@@ -261,6 +265,8 @@ class LoraRuntime:
 
     copy_sites: frozenset[int] | set[int] = frozenset()
     """The sites where a loaded adapter has whole module copies."""
+    expert_copy_sites: frozenset[int] | set[int] = frozenset()
+    """The expert sites where a loaded adapter holds whole copies of routed experts."""
     norm_ids: frozenset[int] | set[int] = frozenset()
     """ids of the norm weights of which a loaded adapter holds a copy."""
     norm_sites: dict = {}
@@ -358,6 +364,11 @@ class LoraRuntime:
             if saved.kind == "norm":
                 self._place_norm(saved, res, device)
                 continue
+            if saved.kind == "experts":
+                if not self._place_experts(saved, res):
+                    raise lora_io.AdapterRefused(f"The adapter holds a whole copy of the routed experts "
+                                                 f"{saved.module}, which this model does not have.")
+                continue
             if saved.weight is None:
                 base = self.base_weight(saved.module, 0, saved.bias.shape[0], "bias") if self.base_weight else None
                 if not self._place_bias(saved.module, saved.bias - (0 if base is None else base), res, device):
@@ -368,6 +379,7 @@ class LoraRuntime:
                 raise lora_io.AdapterRefused(f"The adapter holds a whole copy of {saved.module}, but the model has no "
                                              f"module {saved.module}.")
         res.nbytes += sum(c.nbytes() for c in res.copies.values())
+        res.nbytes += sum(2 * d.numel() for store in res.experts.values() for d in store.values())
         if self.layout.fit(res.parts):
             self._new_tables()
         if host:
@@ -377,10 +389,13 @@ class LoraRuntime:
             for copy, pinned in res.host_copies:
                 for n, t in pinned.items():
                     setattr(copy, n, t)
+            for store, e, pinned in res.host_experts:
+                store[e] = pinned
             res.on_gpu = False
         self.adapters[adapter.name] = res
         self.copy_sites = set(self.copy_sites) | set(res.copies)
         self.norm_ids = set(self.norm_ids) | set(res.norms)
+        self.expert_copy_sites = set(self.expert_copy_sites) | set(res.experts)
         self.host.add(res)
         for i, parts in res.parts.items():
             self.site_groups[i] = max(self.site_groups.get(i, 0), sum((p.rank + 7) // 8 for p in parts))
@@ -478,6 +493,76 @@ class LoraRuntime:
             for product, terms in (res.vision.items() if res is not None else ()):
                 out.setdefault(product, []).extend((a, b, s * float(weight), at) for a, b, s, at in terms)
         return out or None
+
+    def _place_experts(self, saved: lora_io.SavedWeight, res: Resident) -> bool:
+        """Put a whole copy of routed experts (fused: all experts of a projection; or one projection part of one
+        expert) on the layer's expert site of that projection: for each local expert, the copy less the weight that
+        the layer computes with (moe.lora_dense, dequantized), FP16 in GPU memory, counted in res.nbytes; an expert
+        whose copy equals the layer's weight takes none. Whether the model has the site. AdapterRefused when the copy
+        does not fit, and for a layer whose CPU computes experts (--expert-compute cpu: its picks would not take the
+        copy)."""
+        proj = "down" if saved.part in ("down", "w2") else "gate_up"
+        site = next((s for s in self.layout.sites if isinstance(s.linear, ExpertSite) and s.linear.proj == proj
+                     and s.linear.module == saved.module), None)
+        if site is None:
+            return False
+        moe, geometry = site.linear.moe, site.linear.geometry
+        if getattr(moe, "cpu", None) is not None:
+            raise lora_io.AdapterRefused(f"The adapter holds a whole copy of the routed experts {saved.module}; the "
+                                         "CPU computes experts of this layer (--expert-compute cpu), and its picks "
+                                         "do not take copies. Start with the experts computed on the GPU.")
+        n_out, k_in = sum(n for *_, n in geometry), geometry[0][1]
+        cols = next(((c, n) for part, _, c, n in geometry if part == saved.part), (0, n_out))
+        experts = (range(moe.e0, moe.e1) if saved.expert is None
+                   else [saved.expert] if moe.e0 <= saved.expert < moe.e1 else [])
+        store = res.experts.setdefault(site.index, {})
+        for e in experts:
+            w = saved.weight[e] if saved.expert is None else saved.weight
+            if tuple(w.shape) != (cols[1], k_in):
+                raise lora_io.AdapterRefused(f"The adapter's copy of the experts {saved.module} ({saved.part}) is "
+                                             f"{list(w.shape)}, which does not fit experts of {k_in} inputs and "
+                                             f"{cols[1]} outputs. The adapter is for another model.")
+            local = e - moe.e0
+            base = moe.lora_dense(proj, local).float()
+            d = store.get(local)
+            d = torch.zeros(n_out, k_in, device=base.device) if d is None else d.float()
+            d[cols[0]:cols[0] + cols[1]] = w.to(base.device).float() - base[cols[0]:cols[0] + cols[1]]
+            store[local] = d.half()
+        for local in [e for e, d in store.items() if not bool(d.any())]:
+            del store[local]
+        if not store:
+            del res.experts[site.index]
+        return True
+
+    def _expert_copies(self, site, moe, proj: str, x: torch.Tensor, y: torch.Tensor, ids: torch.Tensor,
+                       prow: torch.Tensor | None, pair_weight: torch.Tensor | None, cs: CopyStep) -> None:
+        """The whole copies of routed experts of the step's adapters on an expert product (moe_terms' arguments):
+        for each pick of a row of such an adapter whose local expert has a copy, w (x D^T) added to the pick's row of
+        y (D: the copy less the layer's weight, w: the adapter's weight in the row's mix; on the down product also
+        the pick's routing weight when y has it), in FP32: the pick then takes the copy's product (up to the order
+        of the layer's own sums)."""
+        k = moe.top_k
+        flat = ids.reshape(-1).long()
+        rows_t = cs.rows
+        pairs = (rows_t[:, None] * k + torch.arange(k, device=rows_t.device)).reshape(-1)
+        local = flat[pairs] - moe.e0
+        out_rows = pairs if prow is None else prow.reshape(-1)[pairs].long()
+        in_rows = torch.div(pairs, k, rounding_mode="floor") if proj == "gate_up" else out_rows
+        for n, coef in cs.coef.items():
+            deltas = self.adapters[n].experts.get(site.index)
+            if not deltas:
+                continue
+            c = coef.repeat_interleave(k)
+            keep = (c != 0) & (local >= 0) & (local < moe.e1 - moe.e0) & (out_rows >= 0)
+            for e in torch.unique(local[keep]).tolist():
+                d = deltas.get(e)
+                if d is None:
+                    continue
+                sel = keep & (local == e)
+                add = (x.index_select(0, in_rows[sel]).float() @ d.float().T) * c[sel][:, None]
+                if pair_weight is not None:
+                    add = add * pair_weight.reshape(-1)[pairs[sel]][:, None]
+                y.index_add_(0, out_rows[sel], add.to(y.dtype))
 
     def _place_norm(self, saved: lora_io.SavedWeight, res: Resident, device) -> None:
         """Put a whole copy of a norm (FP32 with the model's offset; norm_sites may give the span of the weight that
@@ -737,6 +822,9 @@ class LoraRuntime:
         if res.copies and not res.host_copies:
             res.host_copies = [(c, {n: getattr(c, n).cpu().pin_memory() for n in c.tensors()})
                                for c in res.copies.values()]
+        if res.experts and not res.host_experts:
+            res.host_experts = [(store, e, d.cpu().pin_memory()) for store in res.experts.values()
+                                for e, d in store.items()]
         if res.host:
             return
         pinned: dict[int, tuple] = {}
@@ -758,6 +846,8 @@ class LoraRuntime:
         for copy, pinned in a.host_copies:
             for n, t in pinned.items():
                 setattr(copy, n, t)
+        for store, e, pinned in a.host_experts:
+            store[e] = pinned
         a.on_gpu = False
         self._drop_slots(name)
 
@@ -775,6 +865,8 @@ class LoraRuntime:
         for copy, pinned in a.host_copies:
             for n, t in pinned.items():
                 setattr(copy, n, t.to(self.device, non_blocking=True))
+        for store, e, pinned in a.host_experts:
+            store[e] = pinned.to(self.device, non_blocking=True)
         a.on_gpu = True
 
     def _drop_slots(self, name: str) -> None:
@@ -835,7 +927,7 @@ class LoraRuntime:
     def _copy_step(self, row_slots: list[int], pinned: bool = False) -> CopyStep | None:
         """The CopyStep of rows whose row t uses slot row_slots[t], or None when no row's mix holds an adapter with
         whole module copies. coef follows the load order of the adapters, so a row's sums depend only on its mix."""
-        if not self.copy_sites and not self.norm_ids:
+        if not self.copy_sites and not self.norm_ids and not self.expert_copy_sites:
             return None
         rows: list[int] = []
         weights: dict[str, dict[int, float]] = {}
@@ -872,7 +964,7 @@ class LoraRuntime:
     def copies_in(self, mixes) -> bool:
         """Whether a mix of mixes (stacks of (adapter, weight)) holds an adapter with whole module copies: the engine
         runs the steps of such rows outside the CUDA graphs, where the copies apply."""
-        return bool(self.copy_sites or self.norm_ids) and any(
+        return bool(self.copy_sites or self.norm_ids or self.expert_copy_sites) and any(
             self.adapters[n].holds_copies() for m in mixes if m for n, _ in m if n in self.adapters)
 
     def graph_step(self, entries: torch.Tensor, rows: torch.Tensor, n: int, total: int | None = None) -> StepTables:
@@ -999,7 +1091,7 @@ class LoraRuntime:
         on it, also in a CUDA graph capture."""
         if self.step is None:
             return False
-        return any(self.site_groups.get(site.index, 0) > 0 for site in
+        return any(self.site_groups.get(site.index, 0) > 0 or site.index in self.expert_copy_sites for site in
                    (self.expert_sites.get((id(moe), proj)) for proj in ("gate_up", "down")) if site is not None)
 
     def expert_addend(self, moe, x: torch.Tensor, ids: torch.Tensor, rows: int | None = None,
@@ -1009,7 +1101,8 @@ class LoraRuntime:
         [rows (default: the pairs), gate/up columns] in [gate | up] order, zero where a pair has no term; None when no
         loaded adapter has terms on that product (then the plain launch runs). x, ids and prow as moe_terms."""
         site = self.expert_sites.get((id(moe), "gate_up"))
-        if site is None or self.step is None or not self.site_groups.get(site.index):
+        if site is None or self.step is None or not (self.site_groups.get(site.index) or
+                                                     site.index in self.expert_copy_sites):
             return None
         cols = sum(n for *_, n in site.linear.geometry)
         out = torch.zeros(ids.numel() if rows is None else rows, cols, dtype=torch.float32, device=x.device)
@@ -1027,10 +1120,17 @@ class LoraRuntime:
         terms."""
         site = self.expert_sites.get((id(moe), proj))
         st = self.step
-        if site is None or st is None or not x.is_cuda or not self.site_groups.get(site.index):
+        if site is None or st is None or not x.is_cuda:
+            return
+        copies = st.copy is not None and site.index in self.expert_copy_sites
+        if not self.site_groups.get(site.index) and not copies:
             return
         if x.shape[0] != (st.total if proj == "gate_up" else y.shape[0]):
             raise RuntimeError(f"routed-expert LoRA terms of {site.linear.module} took {x.shape[0]} rows")
+        if copies:
+            self._expert_copies(site, moe, proj, x, y, ids, prow, pair_weight, st.copy)
+        if not self.site_groups.get(site.index):
+            return
         ids = ids.reshape(-1)
         ids = ids if ids.dtype == torch.int32 else ids.int()
         prow = None if prow is None else (prow if prow.dtype == torch.int32 else prow.int())

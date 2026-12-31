@@ -2665,6 +2665,18 @@ class MoE:
             return stack.fp8_weight(e, (arrays[2 * j], arrays[2 * j + 1]) if arrays is not None else None).to(dtype)
         return stack.dense(e, dtype)
 
+    def lora_dense(self, proj: str, e: int) -> torch.Tensor:
+        """Local expert e's weight FP32 [n, k] of the product proj ("gate_up": its gate rows, then its up rows;
+        "down"), as the layer computes with it (dequantized), for the whole copies of LoRA adapters
+        (seventy.lora_runtime.LoraRuntime: a copy less this weight)."""
+        if self.gguf is not None:
+            from ..ops import kernels
+
+            names = [m for m in (("gate", "up") if proj == "gate_up" else ("down",)) if m in self.gguf]
+            return torch.cat([kernels.gguf_dequant(self._gguf_blocks(m, e), *self.gguf[m][1:]).float()
+                              for m in names])
+        return self._expert_weight(0 if proj == "gate_up" else 1, e, torch.float32)
+
     def lora_experts(self) -> dict | None:
         """The routed experts of the layer as LoRA sites (seventy.lora_runtime.expert_sites), the same for every
         expert format: the experts' module name, the parts of the gate/up product before the activation (gate on the
@@ -3327,6 +3339,14 @@ class Inkling2MoE:
         kernels.moe_mma_situ(x, self.top_k, self.gate_up, plan, a, per, *self.caps,
                              addend=lora.expert_addend(self, x, ids))
         return a
+
+    def lora_dense(self, proj: str, e: int) -> torch.Tensor:
+        """Local expert e's weight FP32 [n, k] of the product proj (MoE.lora_dense): gate_up with its gate rows, then
+        its up rows (alternating rows of an interleaved layer put in that order), with the GGUF .scale factors."""
+        w = self._dense(proj, e, torch.float32).float()
+        if proj == "gate_up" and getattr(self, "interleaved", False):
+            w = torch.cat((w[0::2], w[1::2]))
+        return w
 
     def lora_experts(self) -> dict | None:
         """The routed experts as LoRA sites (MoE.lora_experts): gate and up on the two halves of the gate/up columns

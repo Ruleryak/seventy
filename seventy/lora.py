@@ -190,9 +190,20 @@ class Saved:
     bias: str = ""
     base_layer: bool = False
     tokens: tuple[int, ...] = ()
+    param: str = ""
+    """The parameter of a module's whole copy that is not its weight: gate_up_proj or down_proj of fused routed
+    experts (the module's experts in one tensor [experts, out, in]); empty for a weight."""
 
 
 _SAVED_KEY = re.compile(r"^(?P<module>.+?)(?P<base>\.base_layer)?\.(?P<which>weight|bias)$")
+_PARAM_KEY = re.compile(r"^(?P<module>.+)\.(?P<param>gate_up_proj|down_proj)$")
+
+
+def _within(module: str, saved: tuple[str, ...]) -> bool:
+    """Whether module or a module that holds it ends with an entry of saved (modules_to_save, as PEFT matches the
+    module that it wraps: the keys of a wrapped ModuleList name its children)."""
+    parts = module.split(".")
+    return any(".".join(parts[:i]).endswith(s) for s in saved for i in range(len(parts), 0, -1))
 
 
 def peft_saved(header: dict, saved: tuple[str, ...], biases: bool = False) -> tuple[dict, list[Saved]]:
@@ -202,10 +213,16 @@ def peft_saved(header: dict, saved: tuple[str, ...], biases: bool = False) -> tu
     <module>.bias or <module>.base_layer.bias of another module is its trained bias (a Saved without a weight key).
     Other keys stay in the header (peft_pairs refuses them)."""
     rest, found = {}, {}
+    params = []
     for key, info in header.items():
+        p = _PARAM_KEY.match(key) if key.startswith(PEFT_ROOT) and not _PEFT_KEY.match(key) else None
+        if p is not None and _within(p["module"][len(PEFT_ROOT):], saved):
+            params.append(Saved(p["module"][len(PEFT_ROOT):], key, tuple(info["shape"]), info["dtype"],
+                                param=p["param"]))
+            continue
         m = None if key == "__metadata__" or _PEFT_KEY.match(key) else _SAVED_KEY.match(key)
         module = m["module"][len(PEFT_ROOT):] if m is not None and key.startswith(PEFT_ROOT) else ""
-        whole = bool(module) and any(module.endswith(s) for s in saved)
+        whole = bool(module) and _within(module, saved)
         if not module or not (whole or m["base"] and m["which"] == "weight" or biases and m["which"] == "bias"):
             rest[key] = info
             continue
@@ -219,7 +236,7 @@ def peft_saved(header: dict, saved: tuple[str, ...], biases: bool = False) -> tu
             continue
         key, shape, kind = entry["weight"]
         copies.append(Saved(module, key, shape, kind, entry.get("bias", ("",))[0], entry["base"]))
-    return rest, copies
+    return rest, copies + params
 
 
 _TOKENS_KEY = re.compile(r"^(?P<module>.+)\.token_adapter\.trainable_tokens_delta$")
@@ -461,6 +478,11 @@ def _saved_place(c: Saved, names: NameMap) -> Place:
     shape = c.shape if len(c.shape) == 2 else (c.shape[0], 1)
     pair = Pair(c.name, c.key, c.key, shape, shape, c.type, c.type, c.name.endswith("embed_tokens"))
     found = names.peft(names.strip(c.name), pair)
+    experts = [p for p in found if p.kind == "experts"]
+    if experts and c.param and len(c.shape) == 3:
+        return Place(experts[0].module, "experts", "down" if c.param == "down_proj" else "gate_up", fused=True)
+    if experts and not c.param and len(c.shape) == 2 and experts[0].expert is not None:
+        return experts[0]
     flat = len(c.shape) == 2 or (not c.key and len(c.shape) == 1)
     places = [p for p in found if p.kind in SAVED_KINDS and p.rows is None and p.slots == 1 and flat]
     what = (f"trainable tokens of {c.name} (trainable_token_indices)" if c.tokens else
@@ -717,6 +739,11 @@ class SavedWeight:
     bias: torch.Tensor | None
     key: str
     rows: torch.Tensor | None = None
+    part: str = ""
+    """Routed experts (kind "experts"): the projection part (gate_up or down of fused experts, [experts, out, in];
+    gate, up, down, w1 or w2 of one expert)."""
+    expert: int | None = None
+    """Routed experts: the expert of a per-expert copy (None: all of them, fused)."""
 
 
 def load_saved(plan: Plan, fetch) -> list[SavedWeight]:
@@ -729,7 +756,8 @@ def load_saved(plan: Plan, fetch) -> list[SavedWeight]:
         bias = _fp32(fetch(p.saved.bias)) if p.saved.bias else None
         rows = torch.tensor(p.saved.tokens, dtype=torch.int64) if p.saved.tokens else None
         weight = torch.as_tensor(fetch(p.saved.key)) if p.saved.key else None
-        out.append(SavedWeight(p.place.module, p.place.kind, weight, bias, p.saved.key or p.saved.bias, rows))
+        out.append(SavedWeight(p.place.module, p.place.kind, weight, bias, p.saved.key or p.saved.bias, rows,
+                               p.place.part, p.place.expert))
     return out
 
 

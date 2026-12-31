@@ -267,6 +267,20 @@ def test_biases_of_row_parallel_products_go_on_the_first_shard():
     assert got == [(True, True), (False, False)]
 
 
+def test_expert_copies_are_read():
+    """Whole copies of routed experts: the fused parameters gate_up_proj and down_proj of a module under an entry of
+    modules_to_save ([experts, out, in]), and the per-expert projections of a wrapped ModuleList, each placed on the
+    experts of its layer with the part and the expert."""
+    nm = names("qwen", QWEN)
+    header = _saved_header({"model.layers.1.mlp.experts.gate_up_proj": [4, 16, 16],
+                            "model.layers.1.mlp.experts.down_proj": [4, 16, 8],
+                            "model.layers.2.mlp.experts.3.up_proj.weight": [8, 16]})
+    plan = lora.plan_peft({"r": 2, "lora_alpha": 2, "modules_to_save": ["experts"]}, header, nm)
+    got = sorted((p.place.module, p.place.kind, p.place.part, p.place.expert) for p in plan.saved)
+    assert got == [("layers.1.mlp.experts", "experts", "down", None),
+                   ("layers.1.mlp.experts", "experts", "gate_up", None), ("layers.2.mlp.experts", "experts", "up", 3)]
+
+
 def test_unmapped_key_names_the_key():
     nm = names("qwen", QWEN)
     pairs = {"model.layers.0.self_attn.q_proj": (rnd(2, 16), rnd(48, 2)),

@@ -937,6 +937,14 @@ class LatentMoE(moe.MoE):
                                ptrs=ptrs, addend=lora.expert_addend(self, lat, ids, rows=m, prow=prow))
         return a
 
+    def lora_dense(self, proj: str, e: int) -> torch.Tensor:
+        """Local expert e's weight FP32 [n, k] of w1 (proj "gate_up") or w2 ("down"), as the layer computes with it
+        (moe.MoE.lora_dense)."""
+        name = "w1" if proj == "gate_up" else "w2"
+        if name in (getattr(self, "gguf", None) or {}):
+            return self._expert_fp16(name, e).float()
+        return (self.gate_up if proj == "gate_up" else self.down).dense(e, torch.float32)
+
     def lora_experts(self) -> dict | None:
         """The routed experts as LoRA sites (moe.MoE.lora_experts): w1 (no gate) on the latent input before the
         clamped squared ReLU, w2 back to the latent width after it; None when this rank holds no expert."""
