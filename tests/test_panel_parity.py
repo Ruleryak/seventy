@@ -38,7 +38,8 @@ def panel_options() -> set[str]:
     """The options that the panel's start commands pass, over settings that turn on every setting at least once."""
     every = Settings(
         model="/m", gpus=[0, 1], draft_model="mtp", mtp_tokens=3, mtp_experts="q2_0", gguf_int8=True, dense_q8=True,
-        nano_fp8=True, mxfp8_rows=True, repeatable=True, exact_drafts=True, ngram_table="mapped", max_model_len=4096, max_num_seqs=4,
+        nano_fp8=True, mxfp8_rows=True, repeatable=True, exact_drafts=True, ngram_table="mapped", max_model_len=4096,
+        max_num_seqs=4,
         gpu_memory_utilization=0.9, gpu_memory=12.0, prefill_budget=4096, kv_cache_dtype="fp16", host="0.0.0.0",
         port=8001, served_model_name="m", thinking=False, max_image_pixels=1 << 20, max_images_per_request=2,
         max_videos_per_request=0, cuda_graphs=False, vision_precision="fp32", expert_offload=0.5, expert_profile="/p",
