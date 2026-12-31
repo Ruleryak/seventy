@@ -1400,7 +1400,8 @@ class Engine:
             ban = [*self.eos, *p.stop_token_ids] if early else []
             reason = ("drafts" if len(r.draft) < k else not_eligible(p)
                       or ("min_tokens" if len(ban) > BAN_SLOTS else None)
-                      or ("stop_tokens" if len(stop) > STOP_SLOTS else None))
+                      or ("stop_tokens" if len(stop) > STOP_SLOTS else None)
+                      or ("lora_copies" if self.lora is not None and self.lora.copies_in([p.lora]) else None))
             if reason is not None:
                 self._host_step(reason)
                 return None
@@ -1459,7 +1460,8 @@ class Engine:
         """Count a speculative decode step that runs outside the CUDA graphs (the whole batch takes the host verify
         path), by the reason of the first sequence that needs it: "no_graph" (no graphs, or more sequences than the
         largest bucket), "drafts" (too few drafts), "logprobs", "logit_bias", "host_only" (sampling.host_only),
-        "sampling", "min_tokens" or "stop_tokens" (/metrics: spec_host_steps_total)."""
+        "sampling", "min_tokens", "stop_tokens" or "lora_copies" (an adapter with whole module copies,
+        LoraRuntime.copies_in) (/metrics: spec_host_steps_total)."""
         steps = self.stats.setdefault("host_steps", {})
         steps[reason] = steps.get(reason, 0) + 1
 

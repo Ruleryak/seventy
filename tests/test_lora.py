@@ -105,7 +105,7 @@ def test_scale_rules():
 
 
 @pytest.mark.parametrize("field, value, words", [
-    ("peft_type", "LOHA", "LOHA"), ("use_dora", True, "DoRA"), ("modules_to_save", ["lm_head"], "modules_to_save"),
+    ("peft_type", "LOHA", "LOHA"), ("use_dora", True, "DoRA"),
     ("trainable_token_indices", [5], "trainable_token_indices"), ("alora_invocation_tokens", [1], "aLoRA"),
     ("lora_bias", True, "lora_bias"), ("bias", "all", "bias: all"), ("fan_in_fan_out", True, "Conv1D"),
     ("init_lora_weights", "pissa", "pissa"), ("layer_replication", [[0, 2]], "layer_replication"),
@@ -120,6 +120,56 @@ def test_config_refusals(field, value, words):
 def test_config_accepts_safe_inits():
     for init in (True, False, "gaussian", "eva", "orthogonal"):
         assert lora.read_settings({"r": 8, "lora_alpha": 16, "init_lora_weights": init}).r == 8
+
+
+def _saved_header(entries: dict[str, list[int]]) -> dict:
+    return {f"{lora.PEFT_ROOT}{k}": {"dtype": "BF16", "shape": v} for k, v in entries.items()}
+
+
+def test_modules_to_save_and_base_layer_copies_have_places():
+    """A PEFT file with whole module copies: the weights (and a bias) of the modules that end with a modules_to_save
+    entry, as PEFT matches them, and the base_layer copy of an embedding layer that PEFT saves with
+    save_embedding_layers, each with its place in the base model; the LoRA pairs stay pairs."""
+    nm = names("qwen", QWEN)
+    header = _saved_header({"model.layers.0.self_attn.q_proj.lora_A.weight": [2, 16],
+                            "model.layers.0.self_attn.q_proj.lora_B.weight": [48, 2],
+                            "model.embed_tokens.lora_embedding_A": [2, 40],
+                            "model.embed_tokens.lora_embedding_B": [16, 2],
+                            "model.embed_tokens.base_layer.weight": [40, 16],
+                            "lm_head.weight": [40, 16],
+                            "model.layers.1.mlp.gate.weight": [4, 16],
+                            "model.layers.1.mlp.shared_expert.down_proj.weight": [16, 8],
+                            "model.layers.1.mlp.shared_expert.down_proj.bias": [16]})
+    plan = lora.plan_peft({"r": 2, "lora_alpha": 2, "modules_to_save": ["lm_head", "mlp.gate", "down_proj"]},
+                          header, nm)
+    assert sorted(i.pair.name for i in plan.items) == ["model.embed_tokens", "model.layers.0.self_attn.q_proj"]
+    got = {p.saved.name: (p.place.module, p.place.kind, p.saved.base_layer, bool(p.saved.bias)) for p in plan.saved}
+    assert got == {"model.embed_tokens": ("embed_tokens", "embedding", True, False),
+                   "lm_head": ("lm_head", "head", False, False),
+                   "model.layers.1.mlp.gate": ("layers.1.mlp.gate", "router", False, False),
+                   "model.layers.1.mlp.shared_expert.down_proj": ("layers.1.mlp.shared_expert.down_proj", "linear",
+                                                                  False, True)}
+    assert lora.saved_bytes(next(p for p in plan.saved if p.place.kind == "router")) == 4 * 4 * 16
+    assert lora.saved_bytes(next(p for p in plan.saved if p.place.kind == "head")) == 2 * 40 * 16
+
+
+def test_modules_to_save_refusals():
+    """A copy of a module that the model does not have names the module; a copy of the embedding or the head with
+    another number of tokens than the model's vocabulary gives both sizes; a weight key of a module outside
+    modules_to_save stays a key that seventy does not read."""
+    nm = names("qwen", QWEN)
+    with pytest.raises(lora.AdapterRefused, match="the model has no module score"):
+        lora.plan_peft({"r": 2, "lora_alpha": 2, "modules_to_save": ["score"]},
+                       _saved_header({"score.weight": [3, 16]}), nm)
+    with pytest.raises(lora.AdapterRefused, match="lm_head.weight is not a LoRA tensor"):
+        lora.plan_peft({"r": 2, "lora_alpha": 2}, _saved_header({"lm_head.weight": [40, 16]}), nm)
+    plan = lora.plan_peft({"r": 2, "lora_alpha": 2, "modules_to_save": ["embed_tokens"]},
+                          _saved_header({"model.embed_tokens.weight": [44, 16]}), nm)
+    raw = {**QWEN, "text_config": {**QWEN["text_config"], "vocab_size": 40}}
+    assert lora.vocab_problem(plan, QWEN) is None
+    with pytest.raises(lora.AdapterRefused, match="has 44 tokens, but the model's vocabulary has 40"):
+        problem = lora.vocab_problem(plan, raw)
+        raise lora.AdapterRefused(problem)
 
 
 def test_unmapped_key_names_the_key():
@@ -412,6 +462,35 @@ def test_read_files(tmp_path):
         lora.read(pickled, family, QWEN)
     with pytest.raises(lora.AdapterRefused, match="do not run with"):
         lora.read(peft, type("NoLora", (families.Family,), {"name": "none", "title": ""})(), LLAMA)
+
+
+def test_read_whole_module_copies_and_the_base_rows(tmp_path):
+    """read() of a PEFT folder with modules_to_save gives the copies' FP32 values; gpu_bytes counts them whole;
+    lora_runtime.base_reader reads the rows of a dense base weight (by its name or under the text prefix) and gives
+    None for a module that the checkpoint does not hold."""
+    from seventy import lora_runtime
+
+    family = families.named("qwen")
+    head, q_a, q_b = rnd(40, 16), rnd(4, 16), rnd(24, 4)
+    peft = tmp_path / "peft"
+    peft.mkdir()
+    (peft / lora.CONFIG).write_text(json.dumps({"r": 4, "lora_alpha": 8, "modules_to_save": ["lm_head"]}))
+    save_file({"base_model.model.model.layers.3.self_attn.q_proj.lora_A.weight": q_a,
+               "base_model.model.model.layers.3.self_attn.q_proj.lora_B.weight": q_b,
+               "base_model.model.lm_head.weight": head.bfloat16()}, str(peft / lora.WEIGHTS))
+    x = lora.read(peft, family, QWEN)
+    assert [(c.module, c.kind, c.bias) for c in x.saved] == [("lm_head", "head", None)]
+    assert torch.equal(x.saved[0].weight, head.bfloat16().float())
+    assert lora.gpu_bytes(peft, family, QWEN) == 2 * (4 * 16 + 24 * 4) + 2 * 40 * 16
+    model = tmp_path / "model"
+    model.mkdir()
+    emb = rnd(40, 16).bfloat16()
+    save_file({"model.embed_tokens.weight": emb, "lm_head.weight": head.bfloat16()}, str(model / "model.safetensors"))
+    read = lora_runtime.base_reader(str(model), "model.")
+    assert torch.equal(read("embed_tokens", 2, 5), emb[2:5].float())
+    assert torch.equal(read("lm_head", 0, 40), head.bfloat16().float())
+    assert read("model.layers.0.self_attn.q_proj", 0, 4) is None
+    assert lora_runtime.base_reader(str(tmp_path / "none"), "model.") is None
 
 
 def _runtime_bytes(adapter: lora.Adapter) -> int:

@@ -122,11 +122,53 @@ def expert_parts(site: ExpertSite, terms: dict, device) -> list[LinearPart]:
 
 
 @dataclass
+class SiteCopy:
+    """An adapter's whole module copies on one site (lora.SavedWeight), only the rows that differ from the base
+    module: a product site (linear, router, head) has cols, the output columns of the product that they replace
+    (int64), values [cols, inputs] (FP16; FP32 on a router) and bias (FP32 [cols] or None); the embedding site has
+    cols, the row of values of each token (int32 [vocab], -1: the base row), and values [rows, hidden] FP16."""
+
+    cols: torch.Tensor
+    values: torch.Tensor
+    bias: torch.Tensor | None = None
+
+    def tensors(self) -> list[str]:
+        """The names of the tensor fields (for the moves between GPU and host memory)."""
+        return ["cols", "values"] + (["bias"] if self.bias is not None else [])
+
+    def nbytes(self) -> int:
+        """Bytes of the tensors."""
+        return sum(getattr(self, n).numel() * getattr(self, n).element_size() for n in self.tensors())
+
+
+@dataclass
+class CopyStep:
+    """The rows of an eager step whose mixes hold adapters with whole module copies (rows, int64 on the device) and,
+    for each such adapter, its weight in each of these rows (coef: name -> FP32 [rows], 0 where a row's mix does not
+    hold it). Graph steps have none: the engine runs the steps of such rows outside the CUDA graphs."""
+
+    rows: torch.Tensor
+    coef: dict[str, torch.Tensor]
+
+
+@dataclass
+class _Token:
+    """What begin gives finish: the site, its input rows x (FP16), whether the site takes LoRA terms in the step
+    (terms: the shrink ran) and whether whole module copies apply (copy)."""
+
+    site: object
+    x: torch.Tensor
+    terms: bool
+    copy: bool
+
+
+@dataclass
 class Resident:
     """A loaded adapter: its name, content digest, parts by site index (lora_mix.LinearPart lists), GPU bytes,
     whether its parts are in GPU memory (else in pinned host memory), the step clock of its last use, and host: (part,
     A, B rows) in pinned host memory for every part once the adapter was in host memory (the parts never change, so
-    a later move to host memory takes these copies again and copies nothing)."""
+    a later move to host memory takes these copies again and copies nothing). copies: its whole module copies by
+    site index (SiteCopy; they move with the parts, host_copies holds their pinned copies)."""
 
     name: str
     sha256: str
@@ -135,6 +177,8 @@ class Resident:
     on_gpu: bool = True
     used: int = 0
     host: list = field(default_factory=list)
+    copies: dict[int, SiteCopy] = field(default_factory=dict)
+    host_copies: list = field(default_factory=list)
 
 
 @dataclass
@@ -144,8 +188,9 @@ class StepTables:
     rows of the step (a hooked Linear must take them all), the expand's rows per unit (8 for steps of up to
     SMALL_STEP rows: more blocks at once; else 32: B read once per 32 rows), the u of the side workspaces (None:
     the step has none, so hooked products with terms run on one stream), head_slots: the slot of each logit row
-    of an eager step whose logit rows are not all its rows (None: they are, as in every graph step), and head: the
-    tables of those logit rows (None: none of them has an adapter)."""
+    of an eager step whose logit rows are not all its rows (None: they are, as in every graph step), head: the
+    tables of those logit rows (None: none of them has an adapter), and copy: the rows of the whole module copies
+    (CopyStep; None: no row's adapters have copies, as in every graph step)."""
 
     entries: torch.Tensor
     rows: torch.Tensor
@@ -157,6 +202,7 @@ class StepTables:
     side_u: torch.Tensor | None = None
     head_slots: list[int] | None = None
     head: "StepTables | None" = None
+    copy: CopyStep | None = None
 
 
 class LoraRuntime:
@@ -164,6 +210,13 @@ class LoraRuntime:
     prefix + "layers."). hidden: the widest input of a hooked Linear without an input shard (the hidden size).
     site_groups: per hooked Linear, the most rank groups of one loaded adapter there; with the step's rows it bounds
     the grids of the launches (a step with more work loops over it; the grid never changes the bits)."""
+
+    copy_sites: frozenset[int] | set[int] = frozenset()
+    """The sites where a loaded adapter has whole module copies."""
+    base_weight = None
+    """base_weight(name, r0, r1) -> the FP32 rows [r0, r1) of a checkpoint module of the base model (its full name,
+    without .weight), or None when the checkpoint has no such dense weight (FP16, BF16 or FP32): add keeps the rows of
+    a whole module copy that differ from it. start sets it (base_reader); None: every row counts as different."""
 
     def __init__(self, model, prefix: str, hidden: int, device, budget: int | None = None):
         self.device = torch.device(device)
@@ -239,16 +292,100 @@ class LoraRuntime:
                          for key in set(terms) | set(expert_terms) if key not in reached)
         if missing:
             raise lora_io.AdapterRefused(f"{missing[0]}: no projection of this model takes this adapter term")
+        for saved in adapter.saved:
+            if not self._place_saved(saved, res, device):
+                raise lora_io.AdapterRefused(f"The adapter holds a whole copy of {saved.module}, but the model has no "
+                                             f"module {saved.module}.")
+        res.nbytes += sum(c.nbytes() for c in res.copies.values())
         if host:
             self._pin(res)
             for part, a, b_rows in res.host:
                 part.a, part.b_rows = a, b_rows
+            for copy, pinned in res.host_copies:
+                for n, t in pinned.items():
+                    setattr(copy, n, t)
             res.on_gpu = False
         self.adapters[adapter.name] = res
+        self.copy_sites = set(self.copy_sites) | set(res.copies)
         self.host.add(res)
         for i, parts in res.parts.items():
             self.site_groups[i] = max(self.site_groups.get(i, 0), sum((p.rank + 7) // 8 for p in parts))
         return res
+
+    def _place_saved(self, saved: lora_io.SavedWeight, res: Resident, device) -> bool:
+        """Put a whole module copy of an adapter on the sites of its module (res.copies): the rows that differ from the
+        base module (base_weight), in this rank's rows and input columns of each site. Whether a site of this model
+        has the module. AdapterRefused when the copy does not fit the module (another vocabulary, another model)."""
+        reached = False
+        for site in self.layout.sites:
+            lin = site.linear
+            kind = getattr(lin, "kind", "linear")
+            if isinstance(lin, ExpertSite) or (kind == "embedding") != (saved.kind == "embedding"):
+                continue
+            cols, values, bias = [], [], []
+            for module, r0, r1, off in lin.row_map:
+                if term_name(module, self.prefix) != saved.module:
+                    continue
+                reached = True
+                w = saved.weight
+                whole = getattr(lin, "module_rows", {}).get(module)
+                if kind == "embedding":
+                    if w.shape[0] != lin.vocab or w.shape[1] != r1:
+                        raise lora_io.AdapterRefused(self._misfit(saved, w, lin.vocab))
+                    keep = self._differ(module, w, 0, w.shape[0], False)
+                    table = torch.full((w.shape[0],), -1, dtype=torch.int32)
+                    table[keep] = torch.arange(keep.numel(), dtype=torch.int32)
+                    if keep.numel():
+                        res.copies[site.index] = SiteCopy(table.to(device), w[keep].to(device, torch.float16))
+                    continue
+                n_in = lin.cols[1] if lin.cols is not None else w.shape[1]
+                if (whole is not None and w.shape[0] != whole) or w.shape[0] < r1 or w.shape[1] < n_in:
+                    raise lora_io.AdapterRefused(self._misfit(saved, w, whole if kind == "head" else None))
+                keep = self._differ(module, w, r0, r1, kind == "router")
+                rows = w[r0:r1][keep - r0] if keep.numel() else w[:0]
+                if lin.cols is not None:
+                    rows = rows[:, lin.cols[0]:lin.cols[1]]
+                tiled = getattr(lin, "tiled", None)
+                if tiled:
+                    from .model.loop import tiled_columns
+
+                    rows = rows[:, tiled_columns(*tiled)]
+                cols.append(keep - r0 + off)
+                values.append(rows)
+                if saved.bias is not None:
+                    bias.append(saved.bias[keep])
+            if values and sum(v.shape[0] for v in values):
+                dtype = torch.float32 if kind == "router" else torch.float16
+                res.copies[site.index] = SiteCopy(
+                    torch.cat(cols).to(device), torch.cat(values).to(device, dtype).contiguous(),
+                    torch.cat(bias).to(device, torch.float32) if bias else None)
+        return reached
+
+    @staticmethod
+    def _misfit(saved: lora_io.SavedWeight, w: torch.Tensor, vocab: int | None) -> str:
+        """The reason why a whole module copy of shape w does not fit its module (vocab: the model's vocabulary, for
+        the embedding and the output head)."""
+        if vocab is not None and w.shape[0] != vocab:
+            return (f"The adapter's copy of {saved.module} has {w.shape[0]} tokens, but the model's vocabulary has "
+                    f"{vocab}. A start has one vocabulary for the tokenizer, the sampler, the grammar tables and the "
+                    "drafters, so it does not take another.")
+        return (f"The adapter's copy of {saved.module} is {list(w.shape)}, which does not fit the model's module. The "
+                "adapter is for another model.")
+
+    def _differ(self, module: str, w: torch.Tensor, r0: int, r1: int, fp32: bool) -> torch.Tensor:
+        """The rows r0 .. r1 - 1 of the copy w whose values differ from the base module's (int64, ascending; every row
+        when base_weight has no dense weight of module): in FP16, the type of the model's products, or in FP32 (fp32:
+        a router, whose products are FP32). A copy keeps only those rows: the others give the base model's values."""
+        step = 8192
+        out = []
+        for a in range(r0, r1, step):
+            b = min(a + step, r1)
+            base = self.base_weight(module, a, b) if self.base_weight is not None else None
+            if base is None or tuple(base.shape) != (b - a, w.shape[1]):
+                return torch.arange(r0, r1)
+            same = (w[a:b] == base).all(dim=1) if fp32 else (w[a:b].half() == base.half()).all(dim=1)
+            out.append(torch.nonzero(~same).flatten() + a)
+        return torch.cat(out) if out else torch.arange(r0, r0)
 
     def gpu_bytes(self) -> int:
         """Bytes of the adapters whose parts are in GPU memory."""
@@ -348,6 +485,9 @@ class LoraRuntime:
     def _pin(res: Resident) -> None:
         """Fill res.host with pinned host copies of res's parts, unless it has them (an A that parts share is copied
         once and stays shared)."""
+        if res.copies and not res.host_copies:
+            res.host_copies = [(c, {n: getattr(c, n).cpu().pin_memory() for n in c.tensors()})
+                               for c in res.copies.values()]
         if res.host:
             return
         pinned: dict[int, tuple] = {}
@@ -366,6 +506,9 @@ class LoraRuntime:
         self._pin(a)
         for part, a_host, b_host in a.host:
             part.a, part.b_rows = a_host, b_host
+        for copy, pinned in a.host_copies:
+            for n, t in pinned.items():
+                setattr(copy, n, t)
         a.on_gpu = False
         self._drop_slots(name)
 
@@ -380,6 +523,9 @@ class LoraRuntime:
             if id(a_host) not in moved:
                 moved[id(a_host)] = a_host.to(self.device, non_blocking=True)
             part.a, part.b_rows = moved[id(a_host)], b_host.to(self.device, non_blocking=True)
+        for copy, pinned in a.host_copies:
+            for n, t in pinned.items():
+                setattr(copy, n, t.to(self.device, non_blocking=True))
         a.on_gpu = True
 
     def _drop_slots(self, name: str) -> None:
@@ -434,7 +580,45 @@ class LoraRuntime:
         if pinned:
             entries, rows = entries.pin_memory(), rows.pin_memory()
         return StepTables(entries.to(self.device, non_blocking=pinned), rows.to(self.device, non_blocking=pinned),
-                          len(used), split, u, len(row_slots), side_u=self.side_u if split else None)
+                          len(used), split, u, len(row_slots), side_u=self.side_u if split else None,
+                          copy=self._copy_step(row_slots, pinned))
+
+    def _copy_step(self, row_slots: list[int], pinned: bool = False) -> CopyStep | None:
+        """The CopyStep of rows whose row t uses slot row_slots[t], or None when no row's mix holds an adapter with
+        whole module copies. coef follows the load order of the adapters, so a row's sums depend only on its mix."""
+        if not self.copy_sites:
+            return None
+        rows: list[int] = []
+        weights: dict[str, dict[int, float]] = {}
+        for t, s in enumerate(row_slots):
+            hit = [(n, float(w)) for n, w in (self.slot_mix[s] or ()) if self.adapters[n].copies] if s >= 0 else []
+            if not hit:
+                continue
+            for n, w in hit:
+                at = weights.setdefault(n, {})
+                at[len(rows)] = at.get(len(rows), 0.0) + w
+            rows.append(t)
+        if not rows:
+            return None
+
+        def put(values):
+            host = torch.as_tensor(values)
+            return host.pin_memory().to(self.device, non_blocking=True) if pinned else host.to(self.device)
+
+        coef = {}
+        for n in self.adapters:
+            if n in weights:
+                c = np.zeros(len(rows), dtype=np.float32)
+                for i, w in weights[n].items():
+                    c[i] = w
+                coef[n] = put(c)
+        return CopyStep(put(np.asarray(rows, dtype=np.int64)), coef)
+
+    def copies_in(self, mixes) -> bool:
+        """Whether a mix of mixes (stacks of (adapter, weight)) holds an adapter with whole module copies: the engine
+        runs the steps of such rows outside the CUDA graphs, where the copies apply."""
+        return bool(self.copy_sites) and any(self.adapters[n].copies for m in mixes if m for n, _ in m
+                                             if n in self.adapters)
 
     def graph_step(self, entries: torch.Tensor, rows: torch.Tensor, n: int, total: int | None = None) -> StepTables:
         """The step tables of a graph of up to n sequences and total rows (default n): entries and rows are its static
@@ -479,17 +663,21 @@ class LoraRuntime:
         return st.side_u, self.side_ws, self.side_tickets
 
     def takes(self, linear) -> bool:
-        """Whether a loaded adapter has terms on linear (a hooked Linear or LoraSite)."""
+        """Whether a loaded adapter has terms or whole module copies on linear (a hooked Linear or LoraSite)."""
         site = self.layout.by_id.get(id(linear))
-        return site is not None and self.site_groups.get(site.index, 0) > 0
+        return site is not None and (self.site_groups.get(site.index, 0) > 0 or site.index in self.copy_sites)
 
     def begin(self, linear, x: torch.Tensor, st: StepTables | None = None):
         """Start the LoRA terms of linear for the step (st: other step tables than the step's, as head_terms gives):
         the shrink, before the base product (the expand in finish adds to it). Returns what finish takes, or None when
-        linear takes no LoRA term (also when no loaded adapter has terms on it: then nothing launches)."""
+        linear takes no LoRA term and no whole module copy (also when no loaded adapter has them: then nothing
+        launches)."""
         site = self.layout.by_id.get(id(linear))
         st = self.step if st is None else st
-        if site is None or st is None or not x.is_cuda or not self.site_groups.get(site.index):
+        if site is None or st is None or not x.is_cuda:
+            return None
+        terms, copy = bool(self.site_groups.get(site.index)), self._copies_at(site, st)
+        if not terms and not copy:
             return None
         if x.shape[0] != st.total:
             raise RuntimeError(f"a LoRA projection ({linear.row_map[0][0]}) took {x.shape[0]} rows of a step of "
@@ -498,12 +686,19 @@ class LoraRuntime:
             x = x.half()
         if x.stride(-1) != 1 or x.stride(0) % 4:
             x = x.contiguous()
-        bound = self._shrink_bound(site, st, x.shape[1] if st.split else 1)
-        u, ws, tickets = self._work(st)
-        kernels.lora_shrink(self.parts, site.offset, self.layout.stride, self.heads, site.index,
-                            len(self.layout.sites), st.entries, st.n, st.rows, st.rows, x, u, min(bound, 65535),
-                            ws if st.split else None, tickets if st.split else None)
-        return site
+        if terms:
+            bound = self._shrink_bound(site, st, x.shape[1] if st.split else 1)
+            u, ws, tickets = self._work(st)
+            kernels.lora_shrink(self.parts, site.offset, self.layout.stride, self.heads, site.index,
+                                len(self.layout.sites), st.entries, st.n, st.rows, st.rows, x, u, min(bound, 65535),
+                                ws if st.split else None, tickets if st.split else None)
+        return _Token(site, x, terms, copy)
+
+    def _copies_at(self, site, st: StepTables) -> bool:
+        """Whether whole module copies of the step's adapters apply on site (an eager step with rows of such
+        adapters)."""
+        return (st.copy is not None and site.index in self.copy_sites and
+                any(site.index in self.adapters[n].copies for n in st.copy.coef))
 
     def _shrink_bound(self, site, st: StepTables, k: int) -> int:
         """An upper bound of the split shrink items of a step on site (row tiles x rank groups x chunks of k)."""
@@ -534,7 +729,8 @@ class LoraRuntime:
         u, ws, tickets = self._work(st)
         lora = kernels.lora_gemm(self.parts, site.offset, self.layout.stride, self.heads, site.index,
                                  len(self.layout.sites), st.entries, st.n, st.rows, x, u, ws, tickets, blocks)
-        return kernels.nvfp4_gemm_lora(xg, linear.gemm, lora, out), site
+        copy = self._copies_at(site, st)
+        return kernels.nvfp4_gemm_lora(xg, linear.gemm, lora, out), _Token(site, x.half() if copy else x, True, copy)
 
     def expert_site(self, moe, proj: str) -> ExpertSite | None:
         """The expert site of a MoE layer's product proj ("gate_up" or "down"), or None when the layer has none."""
@@ -592,32 +788,104 @@ class LoraRuntime:
                                 proj == "down", u, min(picks * groups, 65535))
         kernels.lora_moe_expand(*args, u, y, pair_weight, min(-(-picks * -(-y.shape[1] // 32) // 4), 65535))
 
-    def finish(self, site, y: torch.Tensor, st: StepTables | None = None) -> None:
-        """Add the LoRA terms that begin started to the base product y (after the shrink; st as begin took it)."""
+    def finish(self, token: _Token, y: torch.Tensor, st: StepTables | None = None) -> None:
+        """Apply the whole module copies of the step's adapters to the base product y (the rows of their requests,
+        _apply_copies), then add the LoRA terms that begin started (after the shrink; st as begin took it)."""
         st = self.step if st is None else st
         if y.shape[0] != st.total:
             raise RuntimeError(f"a LoRA projection gave {y.shape[0]} rows of a step of {st.total}")
+        if token.copy:
+            self._apply_copies(token.site, token.x, y, st.copy)
+        if token.terms:
+            self._expand(token.site, y, st)
+
+    def _apply_copies(self, site, x: torch.Tensor, y: torch.Tensor, cs: CopyStep) -> None:
+        """The product of the whole module copies on site for the rows of their adapters, in y (the base product of
+        the input x, FP16 or FP32): in each such row, the columns c of a copy become (1 - w) y_c + w (x copy_c^T) for
+        the adapter's weight w in the row's mix, in FP32 (several adapters: their weights and products summed, in
+        load order). A row of one adapter at weight 1 gets the copy's product as it is."""
+        hits = [(cs.coef[n], self.adapters[n].copies[site.index]) for n in cs.coef
+                if site.index in self.adapters[n].copies]
+        if not hits:
+            return
+        rows = cs.rows
+        xr = x.index_select(0, rows)
+        union, inverse = torch.unique(torch.cat([c.cols for _, c in hits]), sorted=True, return_inverse=True)
+        at = (rows[:, None], union[None, :])
+        base = y[at].float()
+        acc = torch.zeros_like(base)
+        total = torch.zeros_like(base)
+        first = 0
+        for coef, copy in hits:
+            pos = inverse[first:first + copy.cols.numel()]
+            first += copy.cols.numel()
+            acc[:, pos] += coef[:, None] * self._copy_product(xr, copy)
+            total[:, pos] += coef[:, None]
+        y[at] = ((1.0 - total) * base + acc).to(y.dtype)
+
+    @staticmethod
+    def _copy_product(x: torch.Tensor, copy: SiteCopy) -> torch.Tensor:
+        """x copy.values^T (+ the bias), FP32 [rows, cols]: FP16 products with FP32 sums (FP32 for a router's copy).
+        In the row-invariant mode (kernels.ROW_INVARIANT) one row per product, so a row has the same bits in a step
+        of any rows."""
+        v = copy.values
+
+        def product(a: torch.Tensor) -> torch.Tensor:
+            return a.float() @ v.T if v.dtype == torch.float32 else torch.mm(a, v.T, out_dtype=torch.float32)
+
+        if kernels.ROW_INVARIANT and x.shape[0] > 1:
+            out = torch.cat([product(x[i:i + 1]) for i in range(x.shape[0])])
+        else:
+            out = product(x)
+        return out if copy.bias is None else out + copy.bias
+
+    def _expand(self, site, y: torch.Tensor, st: StepTables) -> None:
+        """Add the LoRA terms of site to y (the expand, after the shrink of begin or of lora_gather)."""
         units = min(st.total, st.n + st.total // st.unit_rows)
         kernels.lora_expand(self.parts, site.offset, self.layout.stride, self.heads, site.index,
                             len(self.layout.sites), st.entries, st.n, st.rows, self._work(st)[0], y,
                             min(units * -(-y.shape[1] // 128), 65535), unit_rows=st.unit_rows)
 
     def embed_terms(self, linear, ids: torch.Tensor, y: torch.Tensor) -> None:
-        """Add the step's LoRA terms on the token embedding (linear: its LoraSite) to y, the embedding rows of the
-        step's tokens ids (FP16 [rows, hidden]): u = A[:, token] for each row (lora_gather), then the expand as for a
-        Linear. Nothing when no loaded adapter has such terms."""
+        """Apply the step's whole copies of the token embedding (linear: its LoraSite) to y, the embedding rows of the
+        step's tokens ids (FP16 [rows, hidden]), then add the step's LoRA terms on it: u = A[:, token] for each row
+        (lora_gather), then the expand as for a Linear. Nothing when no loaded adapter has such terms or copies."""
         site = self.layout.by_id.get(id(linear))
         st = self.step
-        if site is None or st is None or not y.is_cuda or not self.site_groups.get(site.index):
+        terms = site is not None and bool(self.site_groups.get(site.index))
+        if site is None or st is None or not y.is_cuda or not (terms or self._copies_at(site, st)):
             return
         if y.shape[0] != st.total or ids.numel() != st.total:
             raise RuntimeError(f"LoRA embedding terms took {y.shape[0]} rows of a step of {st.total}")
         tokens = ids.reshape(-1)
         tokens = (tokens if tokens.dtype == torch.int32 else tokens.int()).contiguous()
+        if self._copies_at(site, st):
+            self._embed_copies(site, tokens, y, st.copy)
+        if not terms:
+            return
         kernels.lora_gather(self.parts, site.offset, self.layout.stride, self.heads, site.index,
                             len(self.layout.sites), st.entries, st.n, tokens, st.rows, st.rows, linear.vocab,
                             self._work(st)[0], min(st.n * LORA_STACK, 65535))
-        self.finish(site, y)
+        self._expand(site, y, st)
+
+    def _embed_copies(self, site, tokens: torch.Tensor, y: torch.Tensor, cs: CopyStep) -> None:
+        """The token rows of the whole embedding copies for the rows of their adapters, in y: a row whose token has a
+        row in a copy becomes (1 - w) y + w (that row) for the adapter's weight w in the row's mix, in FP32 (as
+        _apply_copies). A row of one adapter at weight 1 gets the copy's row as it is."""
+        rows = cs.rows
+        tok = tokens.index_select(0, rows).long()
+        base = y.index_select(0, rows).float()
+        acc = torch.zeros_like(base)
+        total = torch.zeros(rows.numel(), 1, dtype=torch.float32, device=y.device)
+        for n, coef in cs.coef.items():
+            copy = self.adapters[n].copies.get(site.index)
+            if copy is None:
+                continue
+            at = copy.cols[tok]
+            c = (coef * (at >= 0))[:, None]
+            acc += c * copy.values[at.clamp(min=0).long()].float()
+            total += c
+        y[rows] = ((1.0 - total) * base + acc).to(y.dtype)
 
     def head_terms(self, linear, x: torch.Tensor, y: torch.Tensor, row0: int) -> None:
         """Add the step's LoRA terms on the output head (linear: its LoraSite, this rank's span of the vocabulary) to
@@ -626,7 +894,8 @@ class LoraRuntime:
         has such terms or no row of x has an adapter."""
         site = self.layout.by_id.get(id(linear))
         st = self.step
-        if site is None or st is None or not x.is_cuda or not self.site_groups.get(site.index):
+        if site is None or st is None or not x.is_cuda or not (self.site_groups.get(site.index) or
+                                                               site.index in self.copy_sites):
             return
         if st.head_slots is not None:
             whole = row0 == 0 and x.shape[0] == len(st.head_slots)
@@ -677,6 +946,30 @@ def text_prefix(model) -> str:
     return max(counts, key=counts.get) if counts else ""
 
 
+def base_reader(model_path: str, prefix: str):
+    """LoraRuntime.base_weight for the checkpoint at model_path (prefix: its text prefix): the FP32 rows of a module
+    that the checkpoint holds as an FP16, BF16 or FP32 weight (the name as it is, or with the prefix), else None.
+    None for a GGUF folder."""
+    from .checkpoint import Checkpoint
+
+    try:
+        ckpt = Checkpoint(model_path)
+    except (FileNotFoundError, OSError, ValueError):
+        return None
+    if not isinstance(ckpt, Checkpoint):
+        return None
+
+    def read(module: str, r0: int, r1: int) -> torch.Tensor | None:
+        for name in (module, f"{prefix}{module}"):
+            key = f"{name}.weight"
+            if key in ckpt and ckpt.kind(name) == "dense" and \
+                    ckpt._handle(key).get_slice(key).get_dtype() in ("BF16", "F16", "F32"):
+                return ckpt.rows(key, r0, r1).float()
+        return None
+
+    return read
+
+
 def start(model, model_path: str, modules: list[tuple[str, str]], hidden: int, device,
           budget: int | None = None) -> LoraRuntime:
     """The LoRA runtime of a rank's model with the adapters modules [(name, path)] read and placed (every rank reads
@@ -694,6 +987,7 @@ def start(model, model_path: str, modules: list[tuple[str, str]], hidden: int, d
     if problem:
         raise lora_io.AdapterRefused(problem)
     runtime = LoraRuntime(model, text_prefix(model), hidden, device)
+    runtime.base_weight = base_reader(model_path, runtime.prefix)
     for name, path in modules:
         try:
             res = runtime.add(lora_io.read(path, family, raw, name=name), host=budget is not None)

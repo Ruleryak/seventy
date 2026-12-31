@@ -173,10 +173,12 @@ class ModelRunner:
         self.cache.apply(copies)
 
     def run_decode(self, work: list[Work]) -> torch.Tensor:
-        """Decode work (one new token per sequence) through the CUDA graphs when a bucket fits. self.penalized tells,
-        for each row, whether its logits already have its sampling penalties (the graphs apply them; rows that ask
-        for logprobs keep the host path)."""
-        if self.graphs is None or self.graphs.bucket(len(work)) is None:
+        """Decode work (one new token per sequence) through the CUDA graphs when a bucket fits and no request uses an
+        adapter with whole module copies (they apply outside the graphs: LoraRuntime.copies_in). self.penalized
+        tells, for each row, whether its logits already have its sampling penalties (the graphs apply them; rows that
+        ask for logprobs keep the host path)."""
+        if self.graphs is None or self.graphs.bucket(len(work)) is None or (
+                self.lora is not None and self.lora.copies_in([w.request.params.lora for w in work])):
             self.penalized = [False] * len(work)
             return self.run(work)
         payload, rebuilds, self.penalized = [], [], []

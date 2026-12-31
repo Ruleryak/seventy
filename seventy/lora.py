@@ -88,6 +88,7 @@ class Settings:
     rank_pattern: dict = field(default_factory=dict)
     alpha_pattern: dict = field(default_factory=dict)
     target_parameters: tuple[str, ...] = ()
+    saved: tuple[str, ...] = ()
 
     def rank(self, module: str) -> int:
         """The rank that the config gives module."""
@@ -105,8 +106,6 @@ class Settings:
 REFUSED = (
     ("use_dora", lambda v: bool(v), "DoRA adapters do not run in seventy. Merge the adapter into the model with PEFT "
      "merge_and_unload, or use a plain LoRA adapter."),
-    ("modules_to_save", lambda v: bool(v), "The adapter holds whole copies of modules (modules_to_save: {v}), which "
-     "seventy does not load."),
     ("trainable_token_indices", lambda v: bool(v), "The adapter trains rows of the token embedding "
      "(trainable_token_indices), which seventy does not load."),
     ("alora_invocation_tokens", lambda v: bool(v), "Activated LoRA (aLoRA) adapters do not run in seventy."),
@@ -148,7 +147,8 @@ def read_settings(config: dict) -> Settings:
     return Settings(r=r, alpha=alpha, rslora=bool(config.get("use_rslora")),
                     rank_pattern=dict(config.get("rank_pattern") or {}),
                     alpha_pattern=dict(config.get("alpha_pattern") or {}),
-                    target_parameters=tuple(config.get("target_parameters") or ()))
+                    target_parameters=tuple(config.get("target_parameters") or ()),
+                    saved=tuple(str(m) for m in config.get("modules_to_save") or ()))
 
 
 @dataclass(frozen=True)
@@ -170,9 +170,49 @@ _PEFT_KEY = re.compile(r"^(?P<module>.+)\.(?P<which>lora_A|lora_B)\.weight$|"
                        r"^(?P<emodule>.+)\.(?P<ewhich>lora_embedding_A|lora_embedding_B)$")
 
 
+@dataclass(frozen=True)
+class Saved:
+    """A whole copy of a module in a PEFT file (modules_to_save, or the base_layer copy of an embedding layer that
+    PEFT saves with save_embedding_layers): the module's name in the file (without base_model.model.), the key,
+    PyTorch shape and type of its weight, the key of its bias ("" without), and base_layer for the second form."""
+
+    name: str
+    key: str
+    shape: tuple[int, ...]
+    type: str
+    bias: str = ""
+    base_layer: bool = False
+
+
+_SAVED_KEY = re.compile(r"^(?P<module>.+?)(?P<base>\.base_layer)?\.(?P<which>weight|bias)$")
+
+
+def peft_saved(header: dict, saved: tuple[str, ...]) -> tuple[dict, list[Saved]]:
+    """The LoRA tensors of a PEFT safetensors header (a header without the copies) and its whole module copies: the
+    keys <module>.weight and <module>.bias of a module whose name ends with an entry of saved (modules_to_save, as
+    PEFT matches them), and <module>.base_layer.weight. Other keys stay in the header (peft_pairs refuses them)."""
+    rest, found = {}, {}
+    for key, info in header.items():
+        m = None if key == "__metadata__" or _PEFT_KEY.match(key) else _SAVED_KEY.match(key)
+        module = m["module"][len(PEFT_ROOT):] if m is not None and key.startswith(PEFT_ROOT) else ""
+        if not module or not (m["base"] and m["which"] == "weight" or any(module.endswith(s) for s in saved)):
+            rest[key] = info
+            continue
+        entry = found.setdefault(module, {"base": bool(m["base"])})
+        entry[m["which"]] = (key, tuple(info["shape"]), info["dtype"])
+    copies = []
+    for module, entry in sorted(found.items()):
+        if "weight" not in entry:
+            raise AdapterRefused(f"The adapter has the bias of {module} without its weight.")
+        key, shape, kind = entry["weight"]
+        copies.append(Saved(module, key, shape, kind, entry.get("bias", ("",))[0], entry["base"]))
+    return rest, copies
+
+
 def peft_pairs(header: dict) -> list[Pair]:
-    """The pairs of a PEFT safetensors header ({key: {"dtype", "shape"}}, without __metadata__); AdapterRefused for a
-    key that is not a LoRA tensor of PEFT's form or a pair without one of its tensors."""
+    """The pairs of a PEFT safetensors header ({key: {"dtype", "shape"}}, without __metadata__ and the copies of
+    peft_saved); AdapterRefused for a key that is not a LoRA tensor of PEFT's form or a pair without one of its
+    tensors."""
     parts: dict[str, dict] = {}
     for key, info in header.items():
         if key == "__metadata__":
@@ -279,13 +319,22 @@ class Planned:
 
 
 @dataclass
+class PlannedSaved:
+    """One whole module copy of a plan (Saved) and its place in the base model."""
+
+    saved: Saved
+    place: Place
+
+
+@dataclass
 class Plan:
-    """The pairs of an adapter file with their places (plan_peft, plan_gguf): enough to check an adapter and to size
-    it before its tensors are read."""
+    """The pairs of an adapter file with their places (plan_peft, plan_gguf), and its whole module copies (saved):
+    enough to check an adapter and to size it before its tensors are read."""
 
     format: str
     items: list[Planned]
     base: str = ""
+    saved: list[PlannedSaved] = field(default_factory=list)
 
     def groups(self) -> dict[tuple[str, str], list[tuple[Planned, Place]]]:
         """The pieces of each module (and expert projection) as load() puts them together: (module, part) to
@@ -333,6 +382,7 @@ def _no_target(name: str, key: str) -> AdapterRefused:
 def plan_peft(config: dict, header: dict, names: NameMap) -> Plan:
     """The plan of a PEFT adapter from its adapter_config.json and its safetensors header."""
     settings = read_settings(config)
+    header, copies = peft_saved(header, settings.saved)
     items = []
     for pair in peft_pairs(header):
         places = names.peft(names.strip(pair.name), pair)
@@ -347,7 +397,45 @@ def plan_peft(config: dict, header: dict, names: NameMap) -> Plan:
         if settings.rank(module) != rank:
             raise AdapterRefused(f"The rank of {pair.name} is {rank}, but {CONFIG} gives {settings.rank(module)}.")
         items.append(Planned(pair, places, settings.scale(module), rank))
-    return Plan("peft", items, str(config.get("base_model_name_or_path") or ""))
+    saved = [PlannedSaved(c, _saved_place(c, names)) for c in copies]
+    return Plan("peft", items, str(config.get("base_model_name_or_path") or ""), saved)
+
+
+SAVED_KINDS = ("linear", "router", "embedding", "head")
+"""The kinds of module whose whole copies an adapter can hold (Place.kind)."""
+
+
+def _saved_place(c: Saved, names: NameMap) -> Place:
+    """The place of a whole module copy: the module of the base model that it replaces. AdapterRefused when the model
+    has no such module or its type is not one that seventy reads."""
+    if c.type not in SAFETENSORS_TYPES:
+        raise AdapterRefused(f"The adapter's copy of {c.name} has type {c.type}. seventy reads "
+                             f"{', '.join(SAFETENSORS_TYPES)}.")
+    shape = c.shape if len(c.shape) == 2 else (c.shape[0], 1)
+    pair = Pair(c.name, c.key, c.key, shape, shape, c.type, c.type, c.name.endswith("embed_tokens"))
+    found = names.peft(names.strip(c.name), pair)
+    places = [p for p in found if p.kind in SAVED_KINDS and p.rows is None and p.slots == 1 and len(c.shape) == 2]
+    if found and not places:
+        raise AdapterRefused(f"The adapter holds a whole copy of {c.name} (modules_to_save), a module of the "
+                             f"{found[0].kind} kind, which seventy does not apply as a whole copy.")
+    if not places:
+        raise AdapterRefused(f"The adapter holds a whole copy of {c.name} (modules_to_save), but the model has no "
+                             f"module {c.name}.")
+    return places[0]
+
+
+def vocab_problem(plan: Plan, raw: dict) -> str | None:
+    """Why the copies of the token embedding or the output head in plan do not fit the vocabulary of the model with
+    the raw configuration raw (another number of tokens), else None."""
+    text = raw.get("text_config") or {}
+    vocab = text.get("vocab_size") or raw.get("vocab_size")
+    for p in plan.saved:
+        rows = p.saved.shape[0]
+        if p.place.kind in ("embedding", "head") and vocab and rows != int(vocab):
+            return (f"The adapter's copy of {p.saved.name} has {rows} tokens, but the model's vocabulary has "
+                    f"{int(vocab)}. A start has one vocabulary for the tokenizer, the sampler, the grammar tables and "
+                    "the drafters, so it does not take another.")
+    return None
 
 
 def _pattern_name(name: str, place: Place, settings: Settings) -> str:
@@ -537,9 +625,32 @@ def _term(module: str, part: str, entries: list, names: NameMap) -> Term:
 
 
 @dataclass
+class SavedWeight:
+    """A whole module copy of an adapter (Saved) with its values: the base module (Place.module), its kind (Place.kind),
+    the weight FP32 in the checkpoint's layout ([out, in]; the embedding [vocab, hidden]), the bias FP32 [out] or None,
+    and the file key."""
+
+    module: str
+    kind: str
+    weight: torch.Tensor
+    bias: torch.Tensor | None
+    key: str
+
+
+def load_saved(plan: Plan, fetch) -> list[SavedWeight]:
+    """The SavedWeights of a plan's copies. fetch(key) gives a file tensor as FP32."""
+    out = []
+    for p in plan.saved:
+        bias = _fp32(fetch(p.saved.bias)) if p.saved.bias else None
+        out.append(SavedWeight(p.place.module, p.place.kind, _fp32(fetch(p.saved.key)), bias, p.saved.key))
+    return out
+
+
+@dataclass
 class Adapter:
-    """A read adapter: its name, path, file format (peft or gguf), the base model it names, its Terms and the SHA-256
-    of its tensor file (a reload of changed weights under the same name has another digest)."""
+    """A read adapter: its name, path, file format (peft or gguf), the base model it names, its Terms, the SHA-256
+    of its tensor file (a reload of changed weights under the same name has another digest) and its whole module
+    copies (saved)."""
 
     name: str
     path: Path
@@ -547,6 +658,7 @@ class Adapter:
     base: str
     terms: list[Term]
     sha256: str
+    saved: list[SavedWeight] = field(default_factory=list)
 
     def nbytes(self) -> int:
         """Bytes of the Terms' A and B as FP16."""
@@ -598,7 +710,11 @@ def _opened(path: str | Path, family, raw: dict):
     fmt, file = adapter_file(path)
     if fmt == "peft":
         config = json.loads((file.parent / CONFIG).read_text())
-        return fmt, file, plan_peft(config, safetensors_header(file), names), None, names
+        plan = plan_peft(config, safetensors_header(file), names)
+        problem = vocab_problem(plan, raw)
+        if problem:
+            raise AdapterRefused(problem)
+        return fmt, file, plan, None, names
     from .gguf import GGUFFile
 
     g = GGUFFile(file, tokenizer=False)
@@ -621,11 +737,13 @@ def read(path: str | Path, family, raw: dict, name: str | None = None) -> Adapte
 
         with safe_open(str(file), framework="pt") as f:
             terms = load(plan, lambda key: f.get_tensor(key).float(), names)
+            saved = load_saved(plan, lambda key: f.get_tensor(key).float())
     else:
         shapes = {i.pair.a: i.pair.a_shape for i in plan.items} | {i.pair.b: i.pair.b_shape for i in plan.items}
         terms = load(plan, lambda key: g.tensors[key].dequantize().reshape(shapes[key]), names)
+        saved = []
     label = name or (Path(path).stem if Path(path).is_file() else Path(path).name)
-    return Adapter(label, Path(path), fmt, plan.base, terms, _sha256(file))
+    return Adapter(label, Path(path), fmt, plan.base, terms, _sha256(file), saved)
 
 
 def _ld(rank: int) -> int:
@@ -710,10 +828,18 @@ def gpu_bytes(path: str | Path, family, raw: dict) -> int:
         if any(_by_values(e) for e in groups):
             fetch = _np_fetch(file, plan, g)
             total += sum(_value_gpu_bytes(e, fetch) for e in groups if _by_values(e))
+        total += sum(saved_bytes(p) for p in plan.saved)
         if len(_GPU_BYTES) >= 64:
             _GPU_BYTES.clear()
         _GPU_BYTES[key] = total
     return _GPU_BYTES[key]
+
+
+def saved_bytes(p: PlannedSaved) -> int:
+    """GPU bytes of a whole module copy when every row differs from the base (lora_runtime keeps the rows that
+    differ): FP16 values, FP32 for a router, and the bias."""
+    size = 4 if p.place.kind == "router" else 2
+    return size * (math.prod(p.saved.shape) + (p.saved.shape[0] if p.saved.bias else 0))
 
 
 def cpu_expert_bytes(path: str | Path, family, raw: dict, layers: frozenset[int]) -> int:

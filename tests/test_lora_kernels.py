@@ -589,3 +589,109 @@ def test_router_embedding_and_head_terms_of_the_runtime():
     wide = lora.Term("embed_tokens", "embedding", "", rn(16, vocab + 4), rn(hidden, 16), 2.0)
     with pytest.raises(lora.AdapterRefused, match="vocabulary"):
         rt.add(lora.Adapter("w", Path("w"), "peft", "", [wide], "1"))
+
+
+def test_whole_module_copies_of_the_runtime():
+    """An adapter's whole module copies (modules_to_save, lora.SavedWeight) in an eager step: in the rows of its
+    requests at weight 1 a product site gives the copy's product (a router in FP32, a decoder projection of this
+    rank's input columns, this rank's span of the head) and the embedding the copy's rows, only where the copy
+    differs from the base weights; weight 0.5 gives half of each; LoRA terms of another adapter in the same mix add
+    on top; rows without these adapters keep their bits. A move to host memory and back keeps the copies; graph
+    steps have no copies (the engine runs such rows outside the graphs); a copy of a module that the model does not
+    have and an embedding copy of another vocabulary are refused."""
+    from seventy import lora_runtime
+    from seventy.model.layers import LoraSite
+
+    hidden, vocab, experts, span = 64, 96, 10, (32, 96)
+    model, mlp = _term_model(hidden, vocab, span, experts)
+    q = LoraSite()
+    q.row_map = [("model.layers.0.self_attn.q_proj", 0, 24, 0), ("model.layers.0.self_attn.k_proj", 0, 8, 24)]
+    q.module_rows, q.cols = {"model.layers.0.self_attn.q_proj": 24, "model.layers.0.self_attn.k_proj": 8}, (16, 48)
+    mlp.q = q
+    g = torch.Generator().manual_seed(9)
+
+    def rn(*shape, scale=0.2):
+        return torch.randn(*shape, generator=g) * scale
+
+    base_q, base_emb = rn(24, 64), rn(vocab, hidden)
+    copy_q, copy_emb = base_q.clone(), base_emb.clone()
+    copy_q[[3, 17]] += 0.5
+    copy_emb[[7, 64]] = rn(2, hidden)
+    bases = {"model.layers.0.self_attn.q_proj": base_q, "model.embed_tokens": base_emb}
+    saved = [lora.SavedWeight("layers.0.mlp.gate", "router", rn(experts, hidden), None, "g"),
+             lora.SavedWeight("layers.0.self_attn.q_proj", "linear", copy_q, None, "q"),
+             lora.SavedWeight("embed_tokens", "embedding", copy_emb, None, "e"),
+             lora.SavedWeight("lm_head", "head", rn(vocab, hidden), rn(vocab), "h")]
+    terms = [lora.Term("lm_head", "head", "", rn(8, hidden), rn(vocab, 8), 0.75)]
+    rt = lora_runtime.LoraRuntime(model, "model.", hidden, DEV)
+    rt.base_weight = lambda m, a, b: bases[m if m in bases else f"model.{m}"][a:b] if (
+        m in bases or f"model.{m}" in bases) else None
+    rt.add(lora.Adapter("c", Path("c"), "peft", "", [], "0", saved))
+    rt.add(lora.Adapter("t", Path("t"), "peft", "", terms, "1"))
+    qsite = rt.layout.by_id[id(q)].index
+    assert rt.adapters["c"].copies[qsite].cols.tolist() == [3, 17]
+    emb_site = rt.layout.by_id[id(model.lora_embed)].index
+    assert torch.nonzero(rt.adapters["c"].copies[emb_site].cols >= 0).flatten().tolist() == [7, 64]
+    rt._to_host("c")
+    rt._to_gpu("c")
+    mixes = [(("c", 1.0),), (("c", 0.5),), (("c", 1.0), ("t", 1.0)), (("t", 1.0),)]
+    for s, m in enumerate(mixes):
+        rt.write(s, m)
+    assert rt.copies_in([mixes[0]]) and not rt.copies_in([mixes[3], ()])
+    slots = [0, -1, 1, 2, 3, 0]
+    rows = len(slots)
+    st = rt.eager_step(slots)
+    x = half(rows, hidden, seed=60)
+    xq = x[:, 16:48].contiguous()
+    ids = torch.tensor([7, 7, 64, 3, 64, 40], device=DEV)
+    with rt.run(st):
+        logits = torch.randn(rows, experts + 1, generator=gen(61), device=DEV)
+        lg0 = logits.clone()
+        mlp.lora_router.add_terms(x, logits)
+        yq = half(rows, 32, seed=62)
+        yq0 = yq.clone()
+        mlp.q.add_terms(xq, yq)
+        emb = half(rows, hidden, seed=63)
+        emb0 = emb.clone()
+        rt.embed_terms(model.lora_embed, ids, emb)
+        out = torch.randn(rows, span[1] - span[0], generator=gen(64), device=DEV)
+        out0 = out.clone()
+        rt.head_terms(model.lora_head, x, out, 0)
+    torch.cuda.synchronize()
+    w = [1.0, 0.0, 0.5, 1.0, 0.0, 1.0]
+    xd = x.double().cpu()
+    gate = saved[0].weight.double()
+    qv = saved[1].weight[:, 16:48].half().double()
+    hv, hb = saved[3].weight[span[0]:span[1]].half().double(), saved[3].bias[span[0]:span[1]].double()
+    for t in range(rows):
+        c = w[t]
+        ref = (1 - c) * lg0[t, :experts].double().cpu() + c * (xd[t] @ gate.T)
+        assert torch.allclose(logits[t, :experts].double().cpu(), ref, rtol=1e-5, atol=1e-5)
+        assert torch.equal(logits[t, experts], lg0[t, experts])
+        refq = yq0[t].double().cpu()
+        for j in (3, 17):
+            refq[j] = (1 - c) * refq[j] + c * float(xq[t].double().cpu() @ qv[j])
+        assert torch.allclose(yq[t].double().cpu(), refq, rtol=2e-3, atol=2e-3)
+        keep = [j for j in range(32) if j not in (3, 17)]
+        assert torch.equal(yq[t, keep], yq0[t, keep])
+        tok = int(ids[t])
+        erow = (1 - c) * emb0[t].double().cpu() + c * copy_emb[tok].half().double() if tok in (7, 64) else \
+            emb0[t].double().cpu()
+        assert torch.allclose(emb[t].double().cpu(), erow, rtol=2e-3, atol=2e-3)
+        href = (1 - c) * out0[t].double().cpu() + c * (xd[t] @ hv.T + hb)
+        if slots[t] in (2, 3):
+            href += 0.75 * (xd[t] @ terms[0].a.half().double().T) @ terms[0].b.half().double()[span[0]:span[1]].T
+        assert torch.allclose(out[t].double().cpu(), href, rtol=1e-4, atol=1e-4)
+    assert torch.equal(emb[0], copy_emb[7].half().to(DEV)) and torch.equal(emb[5], emb0[5])
+    for t in (1, 4):
+        for got, before in ((logits, lg0), (yq, yq0), (emb, emb0)):
+            assert torch.equal(got[t], before[t])
+    assert torch.equal(out[1], out0[1])
+    graph = rt.graph_step(st.entries, st.rows, rows)
+    assert graph.copy is None
+    with pytest.raises(lora.AdapterRefused, match="the model has no module layers.0.mlp.experts"):
+        rt.add(lora.Adapter("x", Path("x"), "peft", "", [], "2",
+                            [lora.SavedWeight("layers.0.mlp.experts", "linear", rn(4, hidden), None, "x")]))
+    with pytest.raises(lora.AdapterRefused, match="has 100 tokens, but the model's vocabulary has 96"):
+        rt.add(lora.Adapter("v", Path("v"), "peft", "", [], "3",
+                            [lora.SavedWeight("embed_tokens", "embedding", rn(100, hidden), None, "v")]))
