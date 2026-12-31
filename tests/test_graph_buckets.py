@@ -97,6 +97,7 @@ def test_adaptive_rows_choose_the_most_tokens_per_second():
     g.costs = {(1, 2): 1.0, (1, 4): 1.5, (1, 8): 3.0, (2, 2): 1.0, (2, 4): 2.0, (2, 8): 4.0}
     g.steps, g.seen, g.yields, g.pending, g.adaptive, g.plain = {}, {}, {}, {}, True, False
     g.samples, g.mode, g.stale = {}, {}, set()
+    g.episode, g.plain_ref = {}, {}
     sure, unsure = [0.95] * 7, [0.3] + [0.9] * 6
     assert g.choose(1, [np.array(sure)]) == 4
     assert g.choose(1, [np.array(unsure)]) == 2
@@ -120,6 +121,7 @@ def test_adaptive_rows_recheck_the_stalest_plausible_option():
     g.costs = {(1, 2): 1.0, (1, 4): 1.5, (1, 8): 30.0}
     g.steps, g.seen, g.yields, g.pending, g.adaptive, g.plain = {}, {}, {}, {}, True, False
     g.samples, g.mode, g.stale = {}, {}, set()
+    g.episode, g.plain_ref = {}, {}
     conf = [np.array([0.95] * 7)]
     picks = []
     for _ in range(3 * spec_graphs.RECHECK_EVERY):
@@ -153,6 +155,7 @@ def test_plain_steps_turn_speculation_off_where_it_does_not_pay():
     g.costs = {(1, PLAIN): 0.0153, (1, 1): 0.018, (1, 8): 0.025, (4, PLAIN): 0.0215, (4, 1): 0.026, (4, 8): 0.030}
     g.steps, g.seen, g.yields, g.pending, g.adaptive, g.plain = {}, {}, {}, {}, False, True
     g.samples, g.mode, g.stale = {}, {}, set()
+    g.episode, g.plain_ref = {}, {}
     assert g.choose(4, [None] * 4, 7) == 8
     g.observe(4, 8, 0.0492, 4 * 1.0)
     assert g.yields[8] == 1.0 and g.choose(4, [None] * 4, 7) == 8
@@ -190,6 +193,7 @@ def test_plain_steps_with_adaptive_rows_compare_the_best_measured_option():
     g.costs = {(1, v): c for v, c in ((PLAIN, 6.0), (1, 7.5), (2, 8.6), (3, 9.5), (4, 10.5), (6, 48.0), (8, 57.0))}
     g.steps, g.seen, g.pending, g.adaptive, g.plain, g.mode = {}, {(1, 2): 0, (1, 4): 0}, {}, True, True, {}
     g.yields, g.samples, g.stale = {2: 1.2, 4: 2.9}, {2: 100, 4: 100}, set()
+    g.episode, g.plain_ref = {}, {}
     unsure = [np.array([0.1] + [0.5] * 6)]
     assert g.choose(1, unsure, 7) == 2
     g.yields[4] = 1.5
@@ -265,6 +269,7 @@ def test_a_bucket_in_plain_steps_measures_speculation_again():
     g.costs = dict(costs)
     g.steps, g.seen, g.yields, g.pending, g.adaptive, g.plain = {}, {}, {}, {}, False, True
     g.samples, g.mode, g.stale = {}, {}, set()
+    g.episode, g.plain_ref = {}, {}
 
     def run(steps: int, tokens_per_verify: int) -> int:
         drafts, plain = 7, 0
@@ -278,3 +283,96 @@ def test_a_bucket_in_plain_steps_measures_speculation_again():
     assert run(300, 5) > 270
     assert g.yields[8] < 0.7 * 0.0604 / 0.0219
     assert run(600, 18) < 200
+
+
+def _one_bucket(n: int, block: int, costs: dict, per_sequence: float, mode: int) -> SpecGraphs:
+    """The step-choice state of one bucket of n sequences, a drafter block of block tokens and no adaptive rows:
+    real step costs, a long average of per_sequence tokens per sequence for the bucket's verify rows, and mode (the
+    bucket's option, PLAIN for plain steps)."""
+    from seventy.engine.spec_graphs import PLAIN, row_options
+
+    g = SpecGraphs.__new__(SpecGraphs)
+    v = verify_rows(n, block)
+    g.block, g.buckets = block, (n,)
+    g.rows, g.options = {n: v}, {n: row_options(n, block, False, True)}
+    g.costs = dict(costs)
+    g.steps, g.seen, g.pending, g.adaptive, g.plain = {}, {(n, PLAIN): 0, (n, v): 0}, {}, False, True
+    g.yields, g.samples, g.mode, g.stale = {v: per_sequence}, {v: 1000}, {n: mode}, set()
+    g.episode, g.plain_ref = {}, {}
+    return g
+
+
+def _drive(g: SpecGraphs, n: int, costs: dict, steps: int, per_sequence: float) -> list[int]:
+    """The options of steps steps of n sequences in bucket n of g, each step with its graph's cost in costs; a
+    speculative step gives per_sequence tokens for each sequence, a plain or one-row step one."""
+    from seventy.engine.spec_graphs import PLAIN
+
+    picks, drafts = [], 7
+    for _ in range(steps):
+        v = g.choose(n, [None] * n, drafts)
+        g.observe(n, v, costs[(n, v)], n * per_sequence if v > 1 else n)
+        picks.append(v)
+        drafts = 0 if v == PLAIN else 7
+    return picks
+
+
+def test_the_tokens_per_sequence_count_only_the_counted_sequences():
+    """observe() takes a step's cost when it gets a time (not None), and its tokens per sequence only from the
+    sequences that the engine counts (no token limit below the step's rows, no stop token in the new tokens): a step
+    whose sequences all end leaves the average and its sample count as they were."""
+    from seventy.engine.spec_graphs import PLAIN
+
+    g = _one_bucket(4, 4, {(4, PLAIN): 0.02, (4, 1): 0.025, (4, 4): 0.04}, 3.0, 4)
+    g.samples = {4: 16}
+    g.observe(4, 4, 0.06, 0, 0)
+    assert g.costs[(4, 4)] == pytest.approx(0.05) and g.yields == {4: 3.0} and g.samples == {4: 16}
+    g.observe(4, 4, None, 2, 1)
+    assert g.yields[4] == pytest.approx(3.0 - (3.0 - 2.0) / 17) and g.samples == {4: 17}
+    assert g.costs[(4, 4)] == pytest.approx(0.05)
+
+
+def test_speculative_steps_recheck_plain_steps_only_where_they_can_change_the_choice():
+    """In speculative steps, the recheck runs a plain step (and then a one-row step for the next drafts) only when
+    plain steps could win: speculation leads by less than PLAIN_LEAD, or the verify cost moved by more than
+    PLAIN_DRIFT since the last plain step (new contexts), or no plain step of the bucket was measured yet. Step
+    costs of one V100, 27B Ternary Bonsai Q2_0 with its MTP layer (block 5), 4 streams of 2K tokens: plain 23.8 ms,
+    one row 26.3 ms, 5 rows 54.5 ms. At 3.0 tokens per sequence speculation gives 1.31 times plain's tokens per
+    second: one plain recheck in 128 steps (the first, to measure it), where every recheck ran one before."""
+    from seventy.engine import spec_graphs
+    from seventy.engine.spec_graphs import PLAIN
+
+    costs = {(4, PLAIN): 0.0238, (4, 1): 0.0263, (4, 5): 0.0545}
+    g = _one_bucket(4, 5, costs, 3.0, 5)
+    picks = _drive(g, 4, costs, 4 * spec_graphs.RECHECK_EVERY, 3.0)
+    assert picks.count(PLAIN) == 1 and picks.count(1) == 1 and g.mode[4] == 5
+    g.yields[5] = 2.6
+    picks = _drive(g, 4, costs, 2 * spec_graphs.RECHECK_EVERY, 2.6)
+    assert picks.count(PLAIN) == 2 and g.mode[4] == 5
+    longer = {(4, PLAIN): 0.0257, (4, 1): 0.0284, (4, 5): 0.0589}
+    g.yields[5] = 3.0
+    picks = _drive(g, 4, longer, 4 * spec_graphs.RECHECK_EVERY, 3.0)
+    assert picks.count(PLAIN) == 1 and g.mode[4] == 5
+
+
+def test_the_rechecks_of_a_plain_episode_follow_the_text_of_now():
+    """When a bucket goes into plain steps, the average of tokens per sequence of its speculative option starts a
+    plain mean again, in which the average from before counts as one step of the bucket, so the rechecks of the text
+    now decide when speculation pays again; the mean goes on after the switch until it holds 1 / YIELD_WEIGHT
+    sequences. Step costs of one V100, Inkling 2 Mini with DFlash2 (block 8) at 4 streams: plain 21.9 ms, one row
+    24.2 ms, 8 rows 60.4 ms (speculation pays above 2.76 tokens per sequence, and takes over at 2.90). From an average
+    of 2.0: rechecks of 3.3 tokens per sequence turn speculation on at the third recheck (before: about 30 rechecks,
+    950 steps); rechecks of 2.2 keep plain steps."""
+    from seventy.engine import spec_graphs
+    from seventy.engine.spec_graphs import PLAIN
+
+    costs = {(4, PLAIN): 0.0219, (4, 1): 0.0242, (4, 8): 0.0604}
+    g = _one_bucket(4, 8, costs, 2.0, 8)
+    picks = _drive(g, 4, costs, 4 * spec_graphs.RECHECK_EVERY, 3.3)
+    checks = [i for i, v in enumerate(picks) if v == 8]
+    assert picks[0] == PLAIN and g.mode[4] == 8
+    assert PLAIN in picks[checks[1]:checks[2]] and PLAIN not in picks[checks[2]:] and g.episode == {}
+    g = _one_bucket(4, 8, costs, 2.0, 8)
+    picks = _drive(g, 4, costs, 8 * spec_graphs.RECHECK_EVERY, 2.2)
+    k = picks.count(8)
+    assert g.mode[4] == PLAIN and k >= 7 and picks.count(1) == k and g.episode == {(4, 8): 4 * (k + 1)}
+    assert g.yields[8] == pytest.approx(2.2 - 0.2 / (k + 1))
