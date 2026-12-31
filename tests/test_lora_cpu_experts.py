@@ -80,16 +80,19 @@ def _layers(case: str, offload: float, monkeypatch):
     return gpu, cpu, scale
 
 
-@pytest.mark.parametrize("case", ["gguf", "gguf2", "nvfp4", "gguf-pool", "nvfp4-pool"])
-@pytest.mark.parametrize("offload", [1.0, 0.5])
+def _offload_cases(cases):
+    """(offload, case) pairs. The pool takes slots from the GPU share of the experts, so a pool case runs only when
+    a part of the experts stays on the GPU (offload 0.5)."""
+    return [(o, c) for o in (1.0, 0.5) for c in cases if not (c.endswith("-pool") and o == 1.0)]
+
+
+@pytest.mark.parametrize("offload,case", _offload_cases(["gguf", "gguf2", "nvfp4", "gguf-pool", "nvfp4-pool"]))
 def test_cpu_experts_take_expert_terms(case, offload, monkeypatch):
     """Decode steps of 1, 5 and 24 tokens and a prompt step of 150 tokens: rows without the adapter keep the bits of
     the step without adapters; rows with it are within 2e-3 of the output scale of the GPU path with the adapter,
     whose change is 20 times that distance at least."""
     from test_moe_cpu import _inputs
 
-    if case.endswith("-pool") and offload == 1.0:
-        pytest.skip("the pool takes slots from the GPU share of the experts")
     gpu, cpu, scale = _layers(case, offload, monkeypatch)
     adapter = _adapter(cpu, 7, GGUF_SPREAD if case.startswith("gguf") else 0.5)
     for tokens in (1, 5, 24, 150):
@@ -128,16 +131,13 @@ def _copies(layer, seed: int, size: float) -> lora.Adapter:
     return adapter
 
 
-@pytest.mark.parametrize("case", ["gguf", "nvfp4", "gguf-pool", "nvfp4-pool"])
-@pytest.mark.parametrize("offload", [1.0, 0.5])
+@pytest.mark.parametrize("offload,case", _offload_cases(["gguf", "nvfp4", "gguf-pool", "nvfp4-pool"]))
 def test_cpu_experts_take_whole_copies_of_experts(case, offload, monkeypatch):
     """Whole copies of routed experts with the CPU computing experts: decode steps of 1, 5 and 24 tokens and a prompt
     step of 150 tokens; rows without the adapter keep the bits of the step without adapters; rows with it are within
     2e-3 of the output scale of the GPU path with the same copies, whose change is 20 times that distance at least."""
     from test_moe_cpu import _inputs
 
-    if case.endswith("-pool") and offload == 1.0:
-        pytest.skip("the pool takes slots from the GPU share of the experts")
     gpu, cpu, scale = _layers(case, offload, monkeypatch)
     adapter = _copies(cpu, 11, 0.5)
     for tokens in (1, 5, 24, 150):
