@@ -426,11 +426,17 @@ The planner and the engine use one memory model. Per GPU:
 - Prefill with the pool (`PrefillStage`): the pointer tables come from the host plan and go to the GPU with the copy
   through page-locked staging; one `cuMemcpyBatchAsync` per plan (driver entry point, CUDA 12.8 or later; a loop
   elsewhere, `SEVENTY_BATCH_COPY=0`). Only the arrays that the products read are copied. The first layer's copy for
-  the next prompt step starts at the end of the step; the next step plans it again with the new slots
-  (`moe.restage_plan`) before its layers are queued (`moe.prefill_pass`, `PrefillStage.begin`), so the patch copies
-  run during the work before the first layer. The snapshot of the slots waits for the current stream and the
-  filler's fills (`seventy_expert_pool_sync`; a ring of 16), not for the copy stream, and stays when no fill was
-  published since. A copy writes the pointer tables of its layer and bank only when the snapshot or the plan changed
+  the next prompt step starts at the end of the step. At the end of the step the stage gives the plan of each bank
+  to the filler (`PrefillStage.end`, `seventy_expert_pool_plan`), which keeps it current while decode steps move
+  experts: a request carries the expert that leaves the slot, which takes a free bank position (copied from the slot,
+  device to device, before the fill writes it), and the tables go to the GPU after each change, all on the filler's
+  stream. The next step checks the plan with the new slots (`moe.restage_plan`) before its layers are queued
+  (`moe.prefill_pass`, `PrefillStage.begin`) and copies only what the filler did not. The filler also keeps the slot
+  of each expert per layer (`seventy_expert_pool_held`): the snapshot waits for the current stream and the filler's
+  fills (`seventy_expert_pool_sync`; a ring of 16), not for the copy stream, reads that record (the GPU arrays only
+  when the filler has not taken every request) and stays when no fill was published since (synthetic stage of 20
+  layers of 128 experts after 2 fills per layer: `begin` 0.48 to 0.60 ms of host time before, 0.13 to 0.16 ms). A copy
+  writes the pointer tables of its layer and bank only when the snapshot or the plan changed
   (`PrefillStage._tables_current`). The latent MoE (no prefill stage) reads an expert of a valid slot from the slot, the
   others from the store (`LatentMoE._pool_tables`).
 - Expert disk tier (`--expert-disk`, `seventy/model/expert_disk.py`): a share of the offloaded experts stays in the

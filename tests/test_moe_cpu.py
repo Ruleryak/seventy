@@ -504,3 +504,89 @@ def test_the_next_prefill_plans_the_early_copy_again_with_the_new_slots(nvfp4, m
     for a in range(4):
         table, bank = first.stage_ptrs[0][a // 2][a % 2], stage.banks[0][a]
         assert bank.data_ptr() <= int(table[out]) < bank.data_ptr() + bank.numel(), f"array {a}"
+
+
+def _device_held(pool) -> np.ndarray:
+    """The valid slot of each expert of a pool layer (-1: none) from its GPU arrays."""
+    slot, valid = pool.slot_of.cpu().numpy(), pool.valid.cpu().numpy()
+    return np.where((slot >= 0) & (valid[np.clip(slot, 0, None)] == 1), slot, -1).astype(np.int32)
+
+
+def _cache_layers(monkeypatch, nvfp4=False, count=4):
+    """(pairs of GPU-path and pool layers, their prefill stage, prompt rows, the GPU path's output of each layer)."""
+    from seventy import memory
+
+    gc.collect()
+    monkeypatch.setattr(memory, "EXPERT_CACHE", "on")
+    monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "4")
+    pairs = [_nvfp4_pair(0.5, monkeypatch) if nvfp4 else _pair(("Q4_K", "Q4_K", "Q6_K"), 0.5, monkeypatch)
+             for _ in range(count)]
+    stage = moe.link_prefill_stage([cpu for _, cpu in pairs])
+    x = _inputs(150, 3) * (50 if nvfp4 else 1)
+    return pairs, stage, x, [gpu(x) for gpu, _ in pairs]
+
+
+def test_a_prompt_step_after_decode_fills_finds_its_first_bank_current(monkeypatch):
+    """At the end of a prompt step the stage gives the plan of its first layer's early copy to the filler, which keeps
+    it current while decode steps move that layer's experts: the expert that leaves its slot takes a free bank
+    position (copied from the slot before the fill writes it), the expert that takes the slot gives its position
+    free, and the pointer tables follow. The next prompt step then copies nothing and writes no tables at its start
+    (PrefillStage.begin), its tables send the expert that left to the bank and the moved one to its slot, and every
+    layer gives the GPU path's bits. Before, begin planned the copy again and copied the expert that left into the
+    bank on the copy stream: about 0.5 ms of host time and 0.7 ms of copies at the start of a prompt step after decode
+    steps (Inkling 2 Mini official, one V100, --expert-offload 0.5)."""
+    pairs, stage, x, wants = _cache_layers(monkeypatch)
+    with moe.prefill_pass(x.shape[0]):
+        for (_, cpu), want in zip(pairs, wants):
+            assert torch.equal(cpu(x), want)
+    first = pairs[0][1]
+    moved = first.cpu.held[0]
+    s, out = _move(first.cpu_pool, moved)
+    calls = []
+    for name in ("_runs", "_tables"):
+        method = getattr(stage, name)
+        monkeypatch.setattr(stage, name, lambda *a, method=method, name=name: calls.append(name) or method(*a))
+    with moe.prefill_pass(x.shape[0]):
+        assert calls == [], "the prompt step copied or wrote tables at its start"
+        assert stage.planned[0][:2] == (0, stage.passes)
+        for a in range(4):
+            table, bank = first.stage_ptrs[0][a // 2][a % 2], stage.banks[0][a]
+            assert bank.data_ptr() <= int(table[out]) < bank.data_ptr() + bank.numel(), f"array {a}"
+            slot = stage.host_tables[0][a][1]
+            if slot is not None:
+                assert int(table[moved]) == slot[0] + s * slot[1], f"array {a}"
+        for (_, cpu), want in zip(pairs, wants):
+            assert torch.equal(cpu(x), want)
+
+
+def test_the_snapshot_reads_the_slots_without_gpu_memory(monkeypatch):
+    """After decode fills, the snapshot of a prompt step takes the valid slot of each expert from the filler's own
+    record (expert_pool.held), not from the GPU arrays (no concatenation, copy and wait); it equals them."""
+    pairs, stage, x, wants = _cache_layers(monkeypatch, count=2)
+    for (_, cpu), want in zip(pairs, wants):
+        assert torch.equal(cpu(x), want)
+    for _, cpu in pairs:
+        _move(cpu.cpu_pool, cpu.cpu.held[0])
+    stage.raw_parts = None
+    stage._snapshot()
+    for i, (_, cpu) in enumerate(pairs):
+        assert np.array_equal(stage._held(i), _device_held(cpu.cpu_pool)), f"layer {i}"
+
+
+@pytest.mark.parametrize("nvfp4", [False, True])
+def test_prompt_steps_between_decode_fills_keep_the_gpu_path_bits(nvfp4, monkeypatch):
+    """Rounds of decode fills of random experts (of the first layer, whose plan the filler keeps, in every round; of
+    the other three layers in every second round), each followed by a prompt step: every layer gives the GPU path's
+    bits, and the slots of the step's snapshot are those of the GPU arrays."""
+    pairs, stage, x, wants = _cache_layers(monkeypatch, nvfp4)
+    gen = np.random.default_rng(7)
+    for step in range(8):
+        for _ in range(3):
+            cpu = pairs[int(gen.integers(len(pairs))) if step % 2 else 0][1]
+            held = _device_held(cpu.cpu_pool)
+            _move(cpu.cpu_pool, int(gen.choice([e for e in cpu.cpu.held if held[e] < 0])))
+        with moe.prefill_pass(x.shape[0]):
+            got = [cpu(x) for _, cpu in pairs]
+        for i, ((_, cpu), want) in enumerate(zip(pairs, wants)):
+            assert torch.equal(got[i], want), f"step {step} layer {i}"
+            assert np.array_equal(stage._held(i), _device_held(cpu.cpu_pool)), f"step {step} layer {i}"

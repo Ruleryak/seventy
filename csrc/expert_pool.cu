@@ -38,8 +38,8 @@
  * slot of the least used expert among the slots that the step does not use and that are not being filled (empty
  * slots first, then the least recently used), and only when the miss has more uses than that expert: so the pool
  * keeps the experts that the recent steps use most, and a pick of an expert that comes up rarely does not push them
- * out. The miss marks the slot "filling" and writes a request (layer, expert, slot) into a ring in mapped host
- * memory. A host thread (the filler) copies the expert's rows
+ * out. The miss marks the slot "filling" and writes a request (layer, expert, slot, the expert that left the slot or
+ * -1) into a ring in mapped host memory. A host thread (the filler) copies the expert's rows
  * from the CPU store into the slot with cudaMemcpyAsync on its own stream (the copy engine, no SM), then sets the
  * slot's valid flag with a 4-byte copy on the same stream (after the data). Later steps compute the expert's picks
  * in the slot. A slot that is filling is never read and never taken again until it is valid.
@@ -1496,7 +1496,7 @@ __global__ void __launch_bounds__(kClassifyThreads) pool_classify_kernel(const i
         entry[0] = pd.layer;
         entry[1] = e;
         entry[2] = s;
-        entry[3] = 0;
+        entry[3] = old;
         *pd.head = head + 1;
         ++n_fill;
       }
@@ -1523,6 +1523,27 @@ __global__ void __launch_bounds__(kClassifyThreads) pool_classify_kernel(const i
   }
 }
 
+/*
+ * The plan of a prefill stage bank that holds a copy of one pool layer's experts for the next prompt step (moe.
+ * PrefillStage, registered with seventy_expert_pool_plan): pos, the bank position of each expert (-1: in a valid slot,
+ * -2: read from host memory, -3: not in the CPU store), and the bank's pointer tables. The filler keeps it current
+ * while the decode steps move experts of the layer: an expert that gets a slot gives its bank position free, and an
+ * expert that leaves its slot takes a free position, copied from its slot on the GPU before the fill writes the slot
+ * (else from the CPU store). So the prompt step after decode steps finds the bank current and copies nothing at its
+ * start.
+ */
+struct BankPlan {
+  bool active = false;
+  bool waited = false;
+  cudaEvent_t ready[2] = {nullptr, nullptr};
+  int experts = 0, arrays = 0;
+  std::vector<int32_t> pos, where, copied;
+  std::vector<int> spare;
+  std::vector<int64_t> bank, per, store, slot_addr, slot_step, table, base;
+  int64_t *tables = nullptr;
+  size_t tables_size = 0;
+};
+
 /* The filler (host thread): copies requested experts from the CPU store into their slots. */
 struct HostPool {
   int64_t up_base = 0, down_base = 0, up_bytes = 0, down_bytes = 0;
@@ -1531,6 +1552,8 @@ struct HostPool {
   int experts = 0;
   std::vector<int32_t> part_bank;
   std::vector<int64_t> part_offset, part_bytes, host;
+  std::vector<int32_t> held;
+  BankPlan plan;
 };
 
 struct Filler {
@@ -1548,6 +1571,58 @@ struct Filler {
 };
 
 Filler g_filler;
+
+/*
+ * Keep the bank plan of hp current for the request (expert e into slot s, old out of it; ok: the filler copies e) on
+ * stream, before the fill's copies (the slot still holds old): see BankPlan. The first patch after the plan's
+ * registration waits for its bank copy (ready). The pointer tables go to the GPU whole after each change.
+ */
+void patch_plan(HostPool &hp, int e, int s, int old, bool ok, cudaStream_t stream) {
+  BankPlan &p = hp.plan;
+  const int n = p.experts;
+  bool dirty = false;
+  auto wait = [&] {
+    if (!p.waited)
+      for (cudaEvent_t ev : p.ready) cudaStreamWaitEvent(stream, ev, 0);
+    p.waited = true;
+  };
+  if (ok && e >= 0 && e < n && p.where[e] >= 0) {
+    if (p.pos[e] >= 0) p.spare.push_back(p.pos[e]);
+    p.pos[e] = -1;
+    for (int a = 0; a < p.arrays; ++a)
+      p.tables[static_cast<size_t>(a) * n + e] =
+          p.slot_step[a] ? p.slot_addr[a] + s * p.slot_step[a] : p.base[static_cast<size_t>(a) * n + e];
+    dirty = true;
+  }
+  if (old >= 0 && old < n && old != e && p.where[old] >= 0 && p.pos[old] == -1) {
+    if (!p.spare.empty()) {
+      const int q = p.spare.back();
+      p.spare.pop_back();
+      wait();
+      const bool slotted = old < static_cast<int>(hp.held.size()) && hp.held[old] == s;
+      for (int a = 0; a < p.arrays; ++a) {
+        if (p.copied[a]) {
+          const int64_t src = slotted && p.slot_step[a] ? p.slot_addr[a] + s * p.slot_step[a]
+                                                        : p.store[a] + p.where[old] * p.per[a];
+          cudaMemcpyAsync(reinterpret_cast<void *>(p.bank[a] + q * p.per[a]), reinterpret_cast<const void *>(src),
+                          static_cast<size_t>(p.per[a]), cudaMemcpyDefault, stream);
+        }
+        p.tables[static_cast<size_t>(a) * n + old] = p.bank[a] + q * p.per[a];
+      }
+      p.pos[old] = q;
+    } else {
+      for (int a = 0; a < p.arrays; ++a)
+        p.tables[static_cast<size_t>(a) * n + old] = p.base[static_cast<size_t>(a) * n + old];
+      p.pos[old] = -2;
+    }
+    dirty = true;
+  }
+  if (!dirty) return;
+  wait();
+  for (int a = 0; a < p.arrays; ++a)
+    cudaMemcpyAsync(reinterpret_cast<void *>(p.table[a]), p.tables + static_cast<size_t>(a) * n, n * sizeof(int64_t),
+                    cudaMemcpyHostToDevice, stream);
+}
 
 void filler_main() {
   Filler &f = g_filler;
@@ -1599,7 +1674,7 @@ void filler_main() {
     std::atomic_thread_fence(std::memory_order_acquire);
     while (tail < pub) {
       const int32_t *entry = f.ring + 4 * (tail % f.ring_size);
-      const int layer = entry[0], expert = entry[1], slot = entry[2];
+      const int layer = entry[0], expert = entry[1], slot = entry[2], old = entry[3];
       bool ok = false;
       struct Copy {
         int64_t dst, src, bytes;
@@ -1609,7 +1684,7 @@ void filler_main() {
       {
         std::lock_guard<std::mutex> lock(f.mu);
         if (layer >= 0 && layer < static_cast<int>(f.pools.size())) {
-          const HostPool &hp = f.pools[layer];
+          HostPool &hp = f.pools[layer];
           if (expert >= 0 && expert < hp.experts && hp.host[expert] != 0) {
             for (size_t i = 0; i < hp.part_bytes.size(); ++i) {
               const bool down = hp.part_bank[i] != 0;
@@ -1620,6 +1695,9 @@ void filler_main() {
             valid = hp.valid + slot;
             ok = true;
           }
+          if (hp.plan.active) patch_plan(hp, expert, slot, old, ok, stream);
+          if (old >= 0 && old < static_cast<int>(hp.held.size()) && hp.held[old] == slot) hp.held[old] = -1;
+          if (expert >= 0 && expert < static_cast<int>(hp.held.size())) hp.held[expert] = ok ? slot : -1;
         }
       }
       if (ok) {
@@ -1918,6 +1996,136 @@ SEVENTY_API int seventy_expert_pool_add_layer(int layer, int64_t up_base, int64_
   hp.part_offset.assign(part_offset, part_offset + parts);
   hp.part_bytes.assign(part_bytes, part_bytes + parts);
   hp.host.assign(host, host + static_cast<size_t>(parts) * experts);
+  hp.held.assign(experts, -1);
+  hp.plan.active = false;
+  return 0;
+}
+
+/*
+ * The valid slot of each expert of layer `layer` (held: int32 [experts], -1: none) when the layer's slots are filled
+ * at the start (before any fill request). The filler then keeps it (seventy_expert_pool_held). Returns 0.
+ */
+SEVENTY_API int seventy_expert_pool_set_held(int layer, const int32_t *held, int experts) {
+  using namespace seventy;
+  std::lock_guard<std::mutex> lock(g_filler.mu);
+  if (layer < 0 || layer >= static_cast<int>(g_filler.pools.size()) || held == nullptr ||
+      experts != g_filler.pools[layer].experts)
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  g_filler.pools[layer].held.assign(held, held + experts);
+  return 0;
+}
+
+/*
+ * The valid slot of each expert (-1: none) of the n layers `layers` into out, one layer after the other (each its
+ * experts): the slots after every fill request that the filler has taken, once those fills are done (a wait for the
+ * filler's stream, seventy_expert_pool_sync); requests that it has not taken yet are not in it. Returns 0.
+ */
+SEVENTY_API int seventy_expert_pool_held(const int32_t *layers, int n, int32_t *out) {
+  using namespace seventy;
+  if (n < 0 || (n && (layers == nullptr || out == nullptr))) return SEVENTY_ERR_INVALID_ARGUMENT;
+  std::lock_guard<std::mutex> lock(g_filler.mu);
+  for (int i = 0; i < n; ++i)
+    if (layers[i] < 0 || layers[i] >= static_cast<int>(g_filler.pools.size())) return SEVENTY_ERR_INVALID_ARGUMENT;
+  for (int i = 0; i < n; ++i) {
+    const std::vector<int32_t> &held = g_filler.pools[layers[i]].held;
+    std::memcpy(out, held.data(), held.size() * sizeof(int32_t));
+    out += held.size();
+  }
+  return 0;
+}
+
+/*
+ * Register the plan of a prefill stage bank with a copy of layer `layer` (BankPlan; arrays 0: drop the layer's plan):
+ * pos (int32 [experts], the bank position of each expert, -1 in a valid slot, -2 in host memory, -3 not in the store),
+ * where (int32 [experts], each expert's position in the CPU store, -1: none), held (the valid slots that pos was made
+ * with), capacity (bank positions), and per array a (0 .. arrays - 1): bank[a] (the bank's device address), per[a]
+ * (bytes per expert), store[a] (the CPU store's host address, at its position 0), slot_addr[a] and slot_step[a]
+ * (the array's rows in slot 0 and the bytes per slot; step 0: the slots do not hold it), table[a] (the device
+ * address of the bank's pointer table, int64 [experts]), base[a * experts + e] (the table entry of an expert in
+ * neither the bank nor a slot) and copied[a] (whether the bank holds the array). The first patch waits for the work
+ * queued now on copy (the bank's copy) and on compute (the products that read the bank). Returns 0.
+ */
+SEVENTY_API int seventy_expert_pool_plan(int layer, int experts, const int32_t *pos, const int32_t *where,
+                                         const int32_t *held, int capacity, int arrays, const int64_t *bank,
+                                         const int64_t *per, const int64_t *store, const int64_t *slot_addr,
+                                         const int64_t *slot_step, const int64_t *table, const int64_t *base,
+                                         const int32_t *copied, cudaStream_t copy, cudaStream_t compute) {
+  using namespace seventy;
+  std::lock_guard<std::mutex> lock(g_filler.mu);
+  if (layer < 0 || layer >= static_cast<int>(g_filler.pools.size()) || arrays < 0) return SEVENTY_ERR_INVALID_ARGUMENT;
+  BankPlan &p = g_filler.pools[layer].plan;
+  p.active = false;
+  if (arrays == 0) return 0;
+  if (experts != g_filler.pools[layer].experts || pos == nullptr || where == nullptr || held == nullptr ||
+      capacity < 0 || bank == nullptr || per == nullptr || store == nullptr || slot_addr == nullptr ||
+      slot_step == nullptr || table == nullptr || base == nullptr || copied == nullptr)
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  const size_t cells = static_cast<size_t>(arrays) * experts;
+  if (p.tables_size < cells) {
+    if (p.tables != nullptr) cudaFreeHost(p.tables);
+    p.tables = nullptr;
+    p.tables_size = 0;
+    if (cudaHostAlloc(reinterpret_cast<void **>(&p.tables), cells * sizeof(int64_t), cudaHostAllocDefault) !=
+        cudaSuccess) {
+      p.tables = nullptr;
+      return static_cast<int>(cudaGetLastError());
+    }
+    p.tables_size = cells;
+  }
+  p.experts = experts;
+  p.arrays = arrays;
+  p.pos.assign(pos, pos + experts);
+  p.where.assign(where, where + experts);
+  p.copied.assign(copied, copied + arrays);
+  p.bank.assign(bank, bank + arrays);
+  p.per.assign(per, per + arrays);
+  p.store.assign(store, store + arrays);
+  p.slot_addr.assign(slot_addr, slot_addr + arrays);
+  p.slot_step.assign(slot_step, slot_step + arrays);
+  p.table.assign(table, table + arrays);
+  p.base.assign(base, base + cells);
+  std::vector<char> used(capacity > 0 ? capacity : 0, 0);
+  for (int e = 0; e < experts; ++e)
+    if (pos[e] >= 0 && pos[e] < capacity) used[pos[e]] = 1;
+  p.spare.clear();
+  for (int q = capacity - 1; q >= 0; --q)
+    if (!used[q]) p.spare.push_back(q);
+  for (int a = 0; a < arrays; ++a)
+    for (int e = 0; e < experts; ++e) {
+      const size_t i = static_cast<size_t>(a) * experts + e;
+      int64_t v = p.base[i];
+      if (pos[e] >= 0)
+        v = bank[a] + pos[e] * per[a];
+      else if (pos[e] == -1 && held[e] >= 0 && slot_step[a])
+        v = slot_addr[a] + held[e] * slot_step[a];
+      p.tables[i] = v;
+    }
+  const cudaStream_t streams[2] = {copy, compute};
+  for (int k = 0; k < 2; ++k) {
+    if (p.ready[k] == nullptr && cudaEventCreateWithFlags(&p.ready[k], cudaEventDisableTiming) != cudaSuccess) {
+      p.ready[k] = nullptr;
+      return static_cast<int>(cudaGetLastError());
+    }
+    const cudaError_t err = cudaEventRecord(p.ready[k], streams[k]);
+    if (err != cudaSuccess) return static_cast<int>(err);
+  }
+  p.waited = false;
+  p.active = true;
+  return 0;
+}
+
+/*
+ * The bank plan of layer `layer` as the filler keeps it (pos: int32 [experts], see seventy_expert_pool_plan): returns
+ * 0 with pos written, 1 when the layer has no plan (pos untouched).
+ */
+SEVENTY_API int seventy_expert_pool_plan_get(int layer, int32_t *pos) {
+  using namespace seventy;
+  std::lock_guard<std::mutex> lock(g_filler.mu);
+  if (layer < 0 || layer >= static_cast<int>(g_filler.pools.size()) || pos == nullptr)
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  const BankPlan &p = g_filler.pools[layer].plan;
+  if (!p.active) return 1;
+  std::memcpy(pos, p.pos.data(), p.pos.size() * sizeof(int32_t));
   return 0;
 }
 

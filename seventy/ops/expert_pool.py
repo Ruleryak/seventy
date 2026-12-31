@@ -140,6 +140,16 @@ class _Shared:
 _shared: dict[int, _Shared] = {}
 
 
+def held(layers: np.ndarray, out: np.ndarray) -> None:
+    """The valid slot of each expert (-1: none) of the pool layers `layers` (int32, ExpertPool.layer) into out (int32,
+    their experts one layer after the other), as the filler keeps it: the slots after every fill request that it has
+    taken, valid once those fills are done (wait_fills). It reads no GPU memory."""
+    from ._lib import lib
+    from .kernels import check
+
+    check("expert_pool_held", lib().seventy_expert_pool_held(layers.ctypes.data, layers.size, out.ctypes.data))
+
+
 def wait_fills() -> None:
     """Wait until the fills that the filler of this process has issued are done (their copies and the valid flags,
     on the filler's own stream; nothing to wait for before it starts): no other stream of the GPU is waited for."""
@@ -283,6 +293,11 @@ class ExpertPool:
                                                   self.host_parts.data_ptr(), self.experts, d.stats)
         if err:
             raise RuntimeError(f"expert pool layer {self.layer}: the filler did not take it ({err})")
+        held = np.full(self.experts, -1, dtype=np.int32)
+        held[self.first] = np.arange(len(self.first), dtype=np.int32)
+        err = lib().seventy_expert_pool_set_held(self.layer, held.ctypes.data, self.experts)
+        if err:
+            raise RuntimeError(f"expert pool layer {self.layer}: the filler did not take its slots ({err})")
         shared.start()
 
     def classify(self, ids: torch.Tensor, cpu_ids: torch.Tensor,
