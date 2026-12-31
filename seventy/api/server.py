@@ -1480,8 +1480,9 @@ def create_app(config: ServerConfig) -> FastAPI:
               "Seconds spent in those reads, summed over the read threads (first GPU).")
         m("vision_encodes_total", "counter", s.get("images", 0), "Images and video frame pairs encoded.")
         m("gpu_alloc_retries_total", "counter", s.get("alloc_retries", 0),
-          "Allocations on the first GPU that the PyTorch allocator retried after it freed its cached memory (memory "
-          "full or in pieces too small).")
+          "Allocations on all GPUs of the engine that the PyTorch allocator retried after it freed its cached "
+          "memory (memory full or in pieces too small); the activation reserve counts the memory that the steps "
+          "map, so a retry means a step needed more.")
         m("gpu_alloc_ooms_total", "counter", s.get("alloc_ooms", 0),
           "Allocations on the first GPU that failed: out of memory.")
         m("gpu_activation_peak_bytes", "gauge", s.get("activation_peak", 0),

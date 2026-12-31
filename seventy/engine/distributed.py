@@ -406,6 +406,50 @@ def hold_cap(device: torch.device, cap: int, keep: int = 0) -> None:
     torch.cuda.set_per_process_memory_fraction(limit / total, device)
 
 
+def alloc_retries(device: torch.device) -> int:
+    """The allocations on device that PyTorch's allocator retried since the process started: it had no free cached
+    block that fits, could not map more memory under its limit, gave every cached block that it could back to CUDA
+    (a device synchronization) and tried again (torch.cuda.memory_stats, num_alloc_retries)."""
+    return int(torch.cuda.memory_stats(device).get("num_alloc_retries", 0))
+
+
+class PoolProfile:
+    """What the steps of the engine's profile run map on one GPU (Engine._measure_reserve). start gives the
+    allocator's cached blocks back and sets the bases; note folds in the peaks since the last reset of the peak
+    statistics (call it before each reset); result gives (memory mapped above the base at the most, memory allocated
+    above the base at the most, allocations that the allocator retried meanwhile). The steps' allocations take free
+    cached blocks of the same stream; when none fits, the allocator maps more memory. The mapped memory grows beyond
+    the allocated memory when blocks that steps freed are in pieces too small for later allocations, when a block
+    that stays (a buffer that a later step reads) sits between free blocks, and when a stream's cached blocks wait for
+    that stream's allocations only. The mapped memory of the whole profile, also from one step to the next, is the
+    memory that the activations need: the allocated peak alone missed 0.21 to 0.54 GiB of it (Inkling 2 Mini, one
+    GPU, an 8,192-token prompt step after the cached blocks went back: 2,233,798,656 bytes allocated, 2,459,959,296
+    to 2,816,475,136 bytes mapped with 0 to 0.9 of the experts in host memory), and the steps that did not have it
+    retried allocations under load."""
+
+    def __init__(self, device: torch.device):
+        self.device = device
+        self.alloc_base = self.mapped_base = self.alloc_top = self.mapped_top = self.retries = 0
+
+    def start(self) -> None:
+        torch.cuda.synchronize(self.device)
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(self.device)
+        self.alloc_base = self.alloc_top = torch.cuda.memory_allocated(self.device)
+        self.mapped_base = self.mapped_top = torch.cuda.memory_reserved(self.device)
+        self.retries = alloc_retries(self.device)
+
+    def note(self) -> None:
+        self.alloc_top = max(self.alloc_top, torch.cuda.max_memory_allocated(self.device))
+        self.mapped_top = max(self.mapped_top, torch.cuda.max_memory_reserved(self.device))
+
+    def result(self) -> tuple[int, int, int]:
+        torch.cuda.synchronize(self.device)
+        self.note()
+        return (self.mapped_top - self.mapped_base, self.alloc_top - self.alloc_base,
+                alloc_retries(self.device) - self.retries)
+
+
 def memory_in_use(device: torch.device) -> int:
     """The memory in use on device (by every program, as cudaMemGetInfo counts it)."""
     free, total = torch.cuda.mem_get_info(device)

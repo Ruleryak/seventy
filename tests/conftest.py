@@ -108,6 +108,30 @@ def _release_gpu_memory_per_test():
     release_gpu_memory()
 
 
+RESERVE_MARGIN_21 = 512 << 20
+"""The allocator term of the activation reserve of seventy 2.1.x starts: a margin of a tenth of the activations, at
+least 512 MiB (every start that the tests pin had activations below 5 GiB, so 512 MiB). Since then the reserve holds
+the memory that the profile run mapped beyond its allocations, measured at each start (memory.fragmentation_estimate,
+start_fragmentation.json)."""
+
+LEGACY_FRAGMENTATION = {("2.1 starts", 1, d): {"family": "2.1 starts", "gpus": 1, "drafter": d,
+                                                "least": RESERVE_MARGIN_21, "most": RESERVE_MARGIN_21, "starts": 0}
+                        for d in ("none", "MTP", "DFlash2", "DSpark")}
+
+
+@pytest.fixture(autouse=True)
+def _reserve_rows_of_21_starts(request, monkeypatch):
+    """The reserves that the tests pin come from engine starts of seventy 2.1.x, whose reserve held RESERVE_MARGIN_21
+    where a start now holds its measured fragmentation: the planner's allocator term is RESERVE_MARGIN_21 for them, so
+    the estimate and those starts compare with the same term on both sides (the other terms are as the starts
+    measured them). Tests marked fragmentation_table use the measured table (start_fragmentation.json)."""
+    if "fragmentation_table" not in request.keywords:
+        from seventy import memory
+
+        monkeypatch.setattr(memory, "_start_fragmentation", lambda: LEGACY_FRAGMENTATION)
+    yield
+
+
 def from_ranks(queue, procs, timeout: float):
     """The next result that a rank process puts on queue. Fails at once when every process has exited without one
     (an exception in a rank shows in the captured stderr), else after timeout seconds."""

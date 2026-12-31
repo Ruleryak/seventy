@@ -441,14 +441,16 @@ def estimated_reserve(s: Settings, cfg, tp: int, drafter, least: bool = False) -
     """memory.activation_estimate of settings s: a GGUF folder's experts with .scale factors
     (Family.gguf_scaled_experts) count their FP32 prefill buffers; the vision tower's all-reduce takes the
     temporaries of the mode that Repeatable replies set (--repeatable); the CUDA graphs take the buckets of
-    s.max_num_seqs (None: the automatic count, as the engine's profile). least: the reserve of the high end of the
-    plan's range (activation_estimate's least)."""
+    s.max_num_seqs (None: the automatic count, as the engine's profile); with LoRA adapters, the room for the work of
+    adapters that load while the engine runs (memory.lora_later_bytes of the prefill budget's rows). least: the
+    reserve of the high end of the plan's range (activation_estimate's least)."""
     gguf = is_gguf_folder(s.model)
-    return memory.activation_estimate(cfg, tp, s.prefill_budget, s.max_image_pixels, s.vision,
-                                      dflash2=captures(s, cfg, drafter), graphs=s.cuda_graphs, gguf=gguf,
-                                      scaled=gguf and families.of(cfg).gguf_scaled_experts(s.model),
-                                      vision_fp32=vision_fp32(s), drafter=drafter_kind(s, cfg, drafter),
-                                      repeatable=invariant_mode(s, cfg), streams=s.max_num_seqs, least=least)
+    later = memory.lora_later_bytes(s.prefill_budget) if s.lora_modules or s.lora_memory is not None else 0
+    return later + memory.activation_estimate(cfg, tp, s.prefill_budget, s.max_image_pixels, s.vision,
+                                              dflash2=captures(s, cfg, drafter), graphs=s.cuda_graphs, gguf=gguf,
+                                              scaled=gguf and families.of(cfg).gguf_scaled_experts(s.model),
+                                              vision_fp32=vision_fp32(s), drafter=drafter_kind(s, cfg, drafter),
+                                              repeatable=invariant_mode(s, cfg), streams=s.max_num_seqs, least=least)
 
 
 def vision_fp32(s: Settings) -> bool:

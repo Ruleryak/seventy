@@ -1331,7 +1331,7 @@ def test_engine_loads_and_unloads_adapters_while_it_runs(monkeypatch):
     eng.lora, eng.runner, eng.requests, eng._leaving, eng._loaded_later = rt, runner, {}, set(), set()
     eng._lora_key = rt.graph_key()
     eng.config = SimpleNamespace(model="/path/to/model", kv_dtype="int8", prefill_budget=64)
-    eng.model_config, eng.memory = object(), {"margin": 4096}
+    eng.model_config, eng.memory = object(), {"lora_later": 4096}
     kv = {"problem": None}
     monkeypatch.setattr(engine_mod.families, "of", lambda cfg: SimpleNamespace(
         start_kv_problem=lambda c, dtype, with_lora: kv["problem"]))
