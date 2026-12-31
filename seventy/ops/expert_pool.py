@@ -89,8 +89,9 @@ class _PoolDev(ctypes.Structure):
                 ("up_bytes", ctypes.c_int64), ("down_bytes", ctypes.c_int64), ("ring", ctypes.c_void_p),
                 ("head", ctypes.c_void_p), ("pub", ctypes.c_void_p), ("tail", ctypes.c_void_p),
                 ("stats", ctypes.c_void_p), ("uses", ctypes.c_void_p), ("slots", ctypes.c_int32),
-                ("ring_size", ctypes.c_int32),
-                ("layer", ctypes.c_int32), ("pad", ctypes.c_int32)]
+                ("ring_size", ctypes.c_int32), ("layer", ctypes.c_int32), ("swap", ctypes.c_int32),
+                ("taken", ctypes.c_void_p), ("freed", ctypes.c_void_p), ("clock_host", ctypes.c_void_p),
+                ("spares", ctypes.c_int64), ("incoming", ctypes.c_void_p)]
 
 
 class _Shared:
@@ -138,6 +139,16 @@ class _Shared:
 
 
 _shared: dict[int, _Shared] = {}
+
+
+def held(layers: np.ndarray, out: np.ndarray) -> None:
+    """The valid slot of each expert (-1: none) of the pool layers `layers` (int32, ExpertPool.layer) into out (int32,
+    their experts one layer after the other), as the filler keeps it: the slots after every fill request that it has
+    taken, valid once those fills are done (wait_fills). It reads no GPU memory."""
+    from ._lib import lib
+    from .kernels import check
+
+    check("expert_pool_held", lib().seventy_expert_pool_held(layers.ctypes.data, layers.size, out.ctypes.data))
 
 
 def wait_fills() -> None:
@@ -190,11 +201,17 @@ class ExpertPool:
     to put in the slots first (in order). e0: the global id of the rank's first expert (several GPUs). gated: the
     gated form (Gated) of a layer of moe.MoE or moe.Inkling2MoE, else the latent MoE's clamped squared ReLU (kinds,
     row_bytes, clamp). A slot holds the expert's rows of every region of the CPU store (UP_REGIONS in the up bank,
-    DOWN_REGIONS in the down bank, each part at a 16-byte boundary)."""
+    DOWN_REGIONS in the down bank, each part at a 16-byte boundary).
+
+    single: keep one host copy of each expert. The CPU store then holds the hosted experts that are not in warm's
+    slots, and its other store slots are spares: an expert that leaves a GPU slot goes to a spare store slot (copied
+    from the slot), and the store slot of an expert that takes a GPU slot becomes a spare (csrc/expert_pool.cu,
+    SwapState). warm_rows(region, expert): the rows of a warm expert's region in the store's form (uint8), which the
+    store does not hold."""
 
     def __init__(self, cpu: cpu_experts.CpuExpertLayer, hosted: list[int], slots: int, kinds: tuple[str, str],
                  row_bytes: tuple[int, int], clamp: float, device: torch.device, warm: list[int], e0: int = 0,
-                 gated: Gated | None = None):
+                 gated: Gated | None = None, single: bool = False, warm_rows=None):
         from ._lib import lib
 
         self.cpu, self.device, self.e0, self.gated = cpu, torch.device(device), e0, gated
@@ -239,7 +256,9 @@ class ExpertPool:
         for s, e in enumerate(self.first):
             owner[s], slot_of[e], valid[s] = e, s, 1
             for r, bank, off, size in self.parts:
-                banks[bank][s, off : off + size].copy_(_host_view(hosts[r][e], size))
+                src = (_host_view(hosts[r][e], size) if not single else
+                       torch.from_numpy(np.ascontiguousarray(warm_rows(r, e)).view(np.uint8).reshape(-1)))
+                banks[bank][s, off : off + size].copy_(src)
         self.slot_of = torch.tensor(slot_of, dtype=torch.int32, device=dev)
         self.owner = torch.tensor(owner, dtype=torch.int32, device=dev)
         self.stamp = torch.zeros(max(slots, 1), dtype=torch.int32, device=dev)
@@ -272,6 +291,25 @@ class ExpertPool:
         d.stats = self.stats_host.data_ptr() if self.stats_host is not None else None
         d.uses = self.uses.data_ptr()
         d.slots, d.ring_size, d.layer = slots, RING, self.layer
+        self.single = single
+        self._statics: dict[int, np.ndarray] = {}
+        """Host copies of the static pointer tables that store_bases starts from, by their GPU address."""
+        if single:
+            from .. import pinned
+
+            self.taken = torch.zeros(1, dtype=torch.int64, device=dev)
+            self.freed = pinned.empty((1,), torch.int64)
+            self.freed.zero_()
+            self.clock_host = pinned.empty((1,), torch.int32)
+            self.clock_host.zero_()
+            self.incoming = torch.full((max(slots, 1),), -1, dtype=torch.int32, device=dev)
+            d.incoming = self.incoming.data_ptr()
+            self.spare_slots = np.arange(len(cpu.held), cpu.slots, dtype=np.int32)
+            if not self.spare_slots.size:
+                raise ValueError("a pool with one host copy needs a spare store slot")
+            d.swap, d.spares = 1, int(self.spare_slots.size)
+            d.taken, d.freed, d.clock_host = (self.taken.data_ptr(), self.freed.data_ptr(),
+                                              self.clock_host.data_ptr())
         self._dev = d
         n = len(self.parts)
         self._part_args = (torch.tensor([b for _, b, _, _ in self.parts], dtype=torch.int32),
@@ -283,6 +321,20 @@ class ExpertPool:
                                                   self.host_parts.data_ptr(), self.experts, d.stats)
         if err:
             raise RuntimeError(f"expert pool layer {self.layer}: the filler did not take it ({err})")
+        held = np.full(self.experts, -1, dtype=np.int32)
+        held[self.first] = np.arange(len(self.first), dtype=np.int32)
+        err = lib().seventy_expert_pool_set_held(self.layer, held.ctypes.data, self.experts)
+        if err:
+            raise RuntimeError(f"expert pool layer {self.layer}: the filler did not take its slots ({err})")
+        if single:
+            base = np.array([cpu.region(r)[0] for r, _, _, _ in self.parts], dtype=np.int64)
+            step = np.array([per[r] for r, _, _, _ in self.parts], dtype=np.int64)
+            err = lib().seventy_expert_pool_swap(self.layer, cpu.slot_table().ctypes.data, self.spare_slots.ctypes.data,
+                                                 self.spare_slots.size, base.ctypes.data, step.ctypes.data,
+                                                 self.slot_of.data_ptr(), self.owner.data_ptr(),
+                                                 self.freed.data_ptr(), self.clock_host.data_ptr())
+            if err:
+                raise RuntimeError(f"expert pool layer {self.layer}: the filler did not take its store ({err})")
         shared.start()
 
     def classify(self, ids: torch.Tensor, cpu_ids: torch.Tensor,
@@ -430,17 +482,61 @@ class ExpertPool:
     def slot_place(self, table: torch.Tensor) -> tuple[int, int] | None:
         """(region, offset) of the rows that a pointer table of the layer (int64 [experts] on the GPU, as the GPU
         kernels read: host experts at their rows in the CPU store) gives for the experts of the store: the region of
-        the store and the bytes from the start of the expert's part of it, found at the pool's first expert; None
-        when the table does not lead into a region of a slot (or there is no first expert)."""
+        the store and the bytes from the start of the expert's part of it, found at the pool's first expert (with one
+        host copy: at an expert of the store at the start); None when the table does not lead into a region of a slot
+        (or there is no first expert)."""
         if not self.first:
             return None
         e = self.first[0]
+        if self.single:
+            e = next((x for x in self.hosted if int(self.host_parts[0][x])), e)
         value = int(table[e])
         for i, (region, _, _, size) in enumerate(self.parts):
             start = int(self.host_parts[i][e])
             if start <= value < start + size:
                 return region, value - start
         return None
+
+    def store_bases(self, static: torch.Tensor, place: tuple[int, int] | None) -> torch.Tensor:
+        """A pointer table (int64 [experts] on the GPU) of a layer with one host copy (single) for a prompt step
+        without a prefill stage: each expert of the store at its rows in its store slot now (place: slot_place of
+        static), every other expert at its entry of static (the GPU's resident bank; an expert that only a slot holds
+        is read from its slot by prefill_table). Read only after the filler has taken every request
+        (moe.stageless_sync)."""
+        if place is None:
+            return static
+        region, offset = place
+        key = static.data_ptr()
+        host = self._statics.get(key)
+        if host is None:
+            host = self._statics[key] = static.cpu().numpy()
+        table = self.cpu.slot_table()
+        have = table >= 0
+        out = host.copy()
+        address, size = self.cpu.region(region)
+        out[have] = address + table[have].astype(np.int64) * (size // self.cpu.slots) + offset
+        return torch.from_numpy(out).to(static.device)
+
+    def slot_copy(self, stack, e: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Views of expert e's rows in its valid slot (uint8 on the GPU, [1, ...] in the form of each host array of
+        stack, a stand-in or repacked stack over this pool's store), for an expert without a host copy (single). An
+        array that the slots do not hold gives its store row 0 (a placeholder)."""
+        s = int(self.slot_of[e])
+        if s < 0 or int(self.valid[s]) != 1:
+            raise ValueError(f"expert {e} has neither a host copy nor a valid slot")
+        out = []
+        for half in range(2):
+            store = stack.store[half]
+            place = self.slot_place(stack.gemm_ptrs[half])
+            if place is None:
+                out.append(store[:1])
+                continue
+            region, offset = place
+            bank = self.up_bank if region in UP_REGIONS else self.down_bank
+            start = self.offset[region] + offset
+            rows = bank[s, start : start + store[0].numel()]
+            out.append(rows.view(1, *store.shape[1:]))
+        return out[0], out[1]
 
     def slot_rows(self, place: tuple[int, int] | None) -> tuple[int, int] | None:
         """(address, bytes per slot): where the rows that place (slot_place) gives start in slot 0, and the step to

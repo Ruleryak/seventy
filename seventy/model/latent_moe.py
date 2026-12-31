@@ -556,14 +556,24 @@ class LatentMoE(moe.MoE):
         host_index = {e: i for i, e in enumerate(off)}
         cached = [e for e in prefer if e not in keep]
         first = cached[: moe.disk_tier(self.device, self.par.rank).slots(len(off), self.top_k)] if disk else []
+        warm = [e for e in prefer if e not in keep][:slots]
+        single = pooled and bool(warm) and memory.EXPERT_CACHE_COPY == "single"
+        stored = [e for e in off if e not in set(warm)] if single else off
+        capacity = len(stored) + (memory.CACHE_COPY_SPARES if single else 0)
         self.cpu = cpu_experts.CpuExpertLayer(kind1, kind2, local, self.spec.latent, self.spec.expert_hidden,
                                               self.spec.clamp, mode=cpu_experts.MODE_GGUF, device=self.device,
-                                              top_k=self.top_k, slots=len(off), pairs=pooled)
+                                              top_k=self.top_k, slots=capacity, pairs=pooled)
         if not disk:
-            for a in range(0, len(off), 64):
-                part = torch.tensor(off[a : a + 64], device=rows1.device)
-                self.cpu.load(off[a : a + 64], rows1[part].cpu().numpy(), rows2[part].cpu().numpy())
+            for a in range(0, len(stored), 64):
+                part = torch.tensor(stored[a : a + 64], device=rows1.device)
+                self.cpu.load(stored[a : a + 64], rows1[part].cpu().numpy(), rows2[part].cpu().numpy())
             self.cpu.pin()
+        warm_rows = None
+        if single:
+            rows = {region: {e: w[e].cpu().numpy() for e in warm} for region, w in ((0, rows1), (1, rows2))}
+
+            def warm_rows(region: int, e: int, rows=rows) -> np.ndarray:
+                return rows[region][e]
         del rows1, rows2
         banks, ptrs, arrays = {}, {}, {}
         first_w = self.gguf["w1"][0]
@@ -579,7 +589,7 @@ class LatentMoE(moe.MoE):
                                               w.device)
             else:
                 host = self.cpu.expert_pointers(proj)
-                table = [bank[bank_index[e]].data_ptr() if e in keep else host[e] for e in range(local)]
+                table = [bank[bank_index[e]].data_ptr() if e in keep else host.get(e, 0) for e in range(local)]
                 ptrs[name] = torch.tensor(table, dtype=torch.int64, device=w.device)
             banks[name] = bank
             self.gguf[name] = (bank, *self.gguf[name][1:])
@@ -606,7 +616,8 @@ class LatentMoE(moe.MoE):
             return
         if pooled:
             self.pool = expert_pool.ExpertPool(self.cpu, off, slots, (kind1, kind2), row_bytes, self.spec.clamp,
-                                               self.device, [e for e in prefer if e not in keep], e0=self.e0)
+                                               self.device, [e for e in prefer if e not in keep], e0=self.e0,
+                                               single=single, warm_rows=warm_rows)
         if moe.EXPERT_COUNT:
             self.cache = moe.ExpertCache(self.gate_up, self.down, [e for e in prefer if e not in keep], count=True)
 
@@ -957,13 +968,19 @@ class LatentMoE(moe.MoE):
     def _pool_tables(self) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
         """The pointer tables (codes, scales) of gate_up and down for a prompt step without a prefill stage with the
         GPU expert pool of the NVFP4 GEMM tiles: an expert in a valid slot at its rows in the slot, every other expert
-        at its rows in the CPU store (ExpertPool.prefill_table; the same bytes, so the same bits)."""
+        at its rows in the CPU store (ExpertPool.prefill_table; the same bytes, so the same bits). A pool with one host
+        copy (single) moves its experts in the store: the tables start from the store's slot table after the wait of
+        moe.stageless_sync (ExpertPool.store_bases)."""
         pool = self.pool
         if self._pool_places is None:
             self._pool_places = [pool.slot_place(s.gemm_ptrs[h]) for s in (self.gate_up, self.down) for h in range(2)]
+        bases = [s.gemm_ptrs[h] for s in (self.gate_up, self.down) for h in range(2)]
+        if pool.single:
+            moe.stageless_sync(pool)
+            bases = [pool.store_bases(b, place) for b, place in zip(bases, self._pool_places)]
         none = torch.full_like(pool.slot_of, -1)
-        return tuple(tuple(pool.prefill_table(s.gemm_ptrs[h], self._pool_places[2 * j + h], none, pool.slot_of, 0, 0)
-                           for h in range(2)) for j, s in enumerate((self.gate_up, self.down)))
+        return tuple(tuple(pool.prefill_table(bases[2 * j + h], self._pool_places[2 * j + h], none, pool.slot_of, 0, 0)
+                           for h in range(2)) for j in range(2))
 
     def _gguf_pairs(self, r: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """_expert_pairs with GGUF experts: up to SMALL_TOKENS tokens on the exact GGUF kernel with the plan of 8
@@ -1034,7 +1051,11 @@ class LatentMoE(moe.MoE):
         ptrs = ((self.stage_ptrs[bank][0][0], self.stage_ptrs[bank][1][0]) if bank is not None
                 else (gp.get("w1"), gp.get("w2")))
         if bank is None and self.pool is not None:
-            ptrs = self.pool.prefill_pointers(gp["w1"], gp["w2"])
+            static = (gp["w1"], gp["w2"])
+            if self.pool.single:
+                moe.stageless_sync(self.pool)
+                static = tuple(self.pool.store_bases(t, self.pool.slot_place(t)) for t in static)
+            ptrs = self.pool.prefill_pointers(*static)
         a = torch.empty(m, w1.shape[1], dtype=torch.float16, device=r.device)
         kernels.gguf_moe_gemm(lat, w1, kind1, k1, a, plan, row_div=k, compact=2, ptrs=ptrs[0])
         if lora is not None:

@@ -123,3 +123,21 @@ def test_the_plan_counts_the_mtp_layers_state_slot_bytes_as_the_engine_does():
     block = memory.kv_bytes_per_block(cfg, 16, kv, 1, 1, memory.kv_split(cfg, 1, 16))
     assert models.host_tier_floor(cfg, 1, True) == memory.host_tier_minimum(
         memory.state_bytes_per_slot(cfg, 1, extra_layers=1, kv_dtype=kv), block, 1)
+
+
+def test_one_host_copy_keeps_only_spares_beside_the_offloaded_experts(monkeypatch):
+    """With --expert-compute cpu and a GPU expert pool, host memory holds the offloaded experts and the pool's experts
+    (two copies, memory.EXPERT_CACHE_COPY "both"), or the offloaded experts and CACHE_COPY_SPARES spare store slots
+    (one copy, "single"); without a pool the offloaded experts only."""
+    from types import SimpleNamespace
+
+    from seventy import memory
+
+    cfg = SimpleNamespace(text=SimpleNamespace(num_experts=128, is_moe=True))
+    monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "all")
+    monkeypatch.setattr(memory, "EXPERT_CACHE_COPY", "both")
+    assert memory.expert_host_share(cfg, 1, 0.5, cpu=True) == 1.0
+    monkeypatch.setattr(memory, "EXPERT_CACHE_COPY", "single")
+    assert memory.expert_host_share(cfg, 1, 0.5, cpu=True) == (64 + memory.CACHE_COPY_SPARES) / 128
+    monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "off")
+    assert memory.expert_host_share(cfg, 1, 0.5, cpu=True) == 0.5

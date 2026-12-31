@@ -577,10 +577,11 @@ void lora_phase(Job &job, const Layer &L, int phase) {
     wait_count(g_lora_done[phase], count);
 }
 
-/* The products of rows [r0, r0 + n) of projection P of the expert in slot with the activation vectors xs: out
-   [n][tokens]. GPU forms (n = 32) on dot32 with buf, GGUF rows one row at a time. */
-void proj_rows(const Layer &L, const Proj &P, int slot, int r0, int n, const float *const *xs, int tokens, float *out,
-               std::vector<uint8_t> &buf) {
+/* The products of rows [r0, r0 + n) of projection P of expert `expert` in slot with the activation vectors xs: out
+   [n][tokens], times the expert's row factors (alpha, NVFP4) if any. GPU forms (n = 32) on dot32 with buf, GGUF rows
+   one row at a time. */
+void proj_rows(const Layer &L, const Proj &P, int slot, int expert, int r0, int n, const float *const *xs, int tokens,
+               float *out, std::vector<uint8_t> &buf) {
     const uint8_t *src = reinterpret_cast<const uint8_t *>(L.region[P.region] + slot * L.region_expert[P.region] +
                                                            P.offset + r0 * P.row);
     if (P.type->dot32 && n == kTileRows) {
@@ -593,7 +594,7 @@ void proj_rows(const Layer &L, const Proj &P, int slot, int r0, int n, const flo
         for (int r = 0; r < n; r++) P.type->dot(src + r * P.row, P.k, xs, tokens, out + r * tokens);
     }
     if (P.alpha.empty()) return;
-    const float *alpha = P.alpha.data() + static_cast<size_t>(slot) * P.rows + r0;
+    const float *alpha = P.alpha.data() + static_cast<size_t>(expert) * P.rows + r0;
     for (int r = 0; r < n; r++)
         for (int t = 0; t < tokens; t++) out[r * tokens + t] *= alpha[r];
 }
@@ -605,11 +606,11 @@ void up_item_lora(const Job &job, const Layer &L, const Group &g, int r0, const 
     float dg[kTileRows] = {}, du[kTileRows] = {};
     for (int a = r0; a < r0 + kUpChunk; a += kTileRows) {
         if (L.interleaved) {
-            proj_rows(L, L.up, g.slot, 2 * a, kTileRows, xs, g.count, gv, buf);
-            proj_rows(L, L.up, g.slot, 2 * a + kTileRows, kTileRows, xs, g.count, gv + kTileRows * g.count, buf);
+            proj_rows(L, L.up, g.slot, g.expert, 2 * a, kTileRows, xs, g.count, gv, buf);
+            proj_rows(L, L.up, g.slot, g.expert, 2 * a + kTileRows, kTileRows, xs, g.count, gv + kTileRows * g.count, buf);
         } else {
-            proj_rows(L, L.up, g.slot, a, kTileRows, xs, g.count, out, buf);
-            if (L.gated()) proj_rows(L, L.gate, g.slot, a, kTileRows, xs, g.count, gv, buf);
+            proj_rows(L, L.up, g.slot, g.expert, a, kTileRows, xs, g.count, out, buf);
+            if (L.gated()) proj_rows(L, L.gate, g.slot, g.expert, a, kTileRows, xs, g.count, gv, buf);
         }
         for (int t = 0; t < g.count; t++) {
             uint32_t cg = 0, cu = 0;
@@ -653,8 +654,8 @@ void up_item(const Job &job, const Layer &L, int node, int item, const float **x
     }
     if (L.interleaved) {
         for (int a = r0; a < r0 + kUpChunk; a += kTileRows) {
-            proj_rows(L, L.up, g.slot, 2 * a, kTileRows, xs, g.count, gv, buf);
-            proj_rows(L, L.up, g.slot, 2 * a + kTileRows, kTileRows, xs, g.count, gv + kTileRows * g.count, buf);
+            proj_rows(L, L.up, g.slot, g.expert, 2 * a, kTileRows, xs, g.count, gv, buf);
+            proj_rows(L, L.up, g.slot, g.expert, 2 * a + kTileRows, kTileRows, xs, g.count, gv + kTileRows * g.count, buf);
             for (int r = 0; r < kTileRows; r++)
                 for (int t = 0; t < g.count; t++)
                     h[static_cast<size_t>(t) * L.width + a + r] =
@@ -663,7 +664,7 @@ void up_item(const Job &job, const Layer &L, int node, int item, const float **x
         return;
     }
     for (int a = r0; a < r0 + kUpChunk; a += kTileRows) {
-        proj_rows(L, L.up, g.slot, a, kTileRows, xs, g.count, out, buf);
+        proj_rows(L, L.up, g.slot, g.expert, a, kTileRows, xs, g.count, out, buf);
         if (L.relu2_table) {
             for (int r = 0; r < kTileRows; r++)
                 for (int t = 0; t < g.count; t++)
@@ -677,7 +678,7 @@ void up_item(const Job &job, const Layer &L, int node, int item, const float **x
                     h[static_cast<size_t>(t) * L.width + a + r] = hidden_value(out[r * g.count + t], L);
             continue;
         }
-        proj_rows(L, L.gate, g.slot, a, kTileRows, xs, g.count, gv, buf);
+        proj_rows(L, L.gate, g.slot, g.expert, a, kTileRows, xs, g.count, gv, buf);
         for (int r = 0; r < kTileRows; r++)
             for (int t = 0; t < g.count; t++)
                 h[static_cast<size_t>(t) * L.width + a + r] =
@@ -707,7 +708,7 @@ void down_item(const Job &job, const Layer &L, int node, int item, const float *
         const Group &g = job.group[gi];
         const float *h = job.h.data() + static_cast<size_t>(g.offset) * L.width;
         for (int t = 0; t < g.count; t++) xs[t] = h + static_cast<size_t>(t) * L.width;
-        proj_rows(L, L.down, g.slot, r0, n, xs, g.count, out, buf);
+        proj_rows(L, L.down, g.slot, g.expert, r0, n, xs, g.count, out, buf);
         if (g.mixed) {
             for (int t = 0; t < g.count; t++)
                 cover[t] = g.mixes[t] >= 0 ? lora_terms(job, L, g.offset + t, 1, r0, n, terms[t]) : 0u;
@@ -887,10 +888,15 @@ int compute(int layer, int tokens, int k, const uint16_t *x, const int32_t *ids,
     int picks = 0;
     for (int i = 0; i < tokens * k; i++) {
         const int e = ids[i];
-        if (e < 0 || e >= L.experts || L.slot_of[e] < 0) continue;
+        if (e < 0 || e >= L.experts || slot[e] == -2) continue;
         if (slot[e] < 0) {
+            const int held = __atomic_load_n(&L.slot_of[e], __ATOMIC_ACQUIRE);
+            if (held < 0) {
+                slot[e] = -2;
+                continue;
+            }
             slot[e] = job.groups;
-            job.group[job.groups].slot = L.slot_of[e];
+            job.group[job.groups].slot = held;
             job.group[job.groups].expert = e;
             job.group[job.groups].count = 0;
             job.groups++;
@@ -908,7 +914,7 @@ int compute(int layer, int tokens, int k, const uint16_t *x, const int32_t *ids,
     }
     for (int i = 0; i < tokens * k; i++) {
         const int e = ids[i];
-        if (e < 0 || e >= L.experts || L.slot_of[e] < 0) continue;
+        if (e < 0 || e >= L.experts || slot[e] < 0) continue;
         Group &g = job.group[slot[e]];
         job.pick[i] = g.offset + g.count;
         g.tokens[g.count] = i / k;
@@ -1076,34 +1082,39 @@ __attribute__((visibility("default"))) int seventy_cpu_experts_add_layer2(int ac
 }
 
 /* Set the FP32 factor of each output row of projection proj (0 W1: the up rows, or the gate then the up rows, as
-   in region 0; 1 down) for `count` held experts (ids experts[i]): alpha [count][rows], the GPU's per-row alpha of
-   NVFP4 GEMM tiles without its factor 2^7. Returns 0, or -1 for an expert not held. */
+   in region 0; 1 down) for `count` experts of the layer (ids experts[i], held or not: an expert that the GPU expert
+   pool holds can come back to the store, seventy_cpu_experts_slot_table): alpha [count][rows], the GPU's per-row
+   alpha of NVFP4 GEMM tiles without its factor 2^7. The factors are kept per expert, not per slot. Returns 0, or -1
+   for an expert out of range. */
 __attribute__((visibility("default"))) int seventy_cpu_experts_set_alpha(int layer, int proj, int count,
                                                                           const int *experts, const float *alpha) {
     Layer &L = *g_layers[layer];
+    for (int i = 0; i < count; i++)
+        if (experts[i] < 0 || experts[i] >= L.experts) return -1;
     if (proj == 0 && L.has_gate()) {
         const int w = L.width;
         for (Proj *P : {&L.gate, &L.up})
-            if (P->alpha.empty()) P->alpha.assign(static_cast<size_t>(L.slots) * w, 0.0f);
+            if (P->alpha.empty()) P->alpha.assign(static_cast<size_t>(L.experts) * w, 0.0f);
         for (int i = 0; i < count; i++) {
-            const int slot = experts[i] >= 0 && experts[i] < L.experts ? L.slot_of[experts[i]] : -1;
-            if (slot < 0) return -1;
-            memcpy(L.gate.alpha.data() + static_cast<size_t>(slot) * w, alpha + static_cast<size_t>(i) * 2 * w,
-                   w * sizeof(float));
-            memcpy(L.up.alpha.data() + static_cast<size_t>(slot) * w, alpha + static_cast<size_t>(i) * 2 * w + w,
-                   w * sizeof(float));
+            const size_t e = static_cast<size_t>(experts[i]);
+            memcpy(L.gate.alpha.data() + e * w, alpha + static_cast<size_t>(i) * 2 * w, w * sizeof(float));
+            memcpy(L.up.alpha.data() + e * w, alpha + static_cast<size_t>(i) * 2 * w + w, w * sizeof(float));
         }
         return 0;
     }
     Proj &P = proj == 0 ? L.up : L.down;
-    if (P.alpha.empty()) P.alpha.assign(static_cast<size_t>(L.slots) * P.rows, 0.0f);
-    for (int i = 0; i < count; i++) {
-        const int slot = experts[i] >= 0 && experts[i] < L.experts ? L.slot_of[experts[i]] : -1;
-        if (slot < 0) return -1;
-        memcpy(P.alpha.data() + static_cast<size_t>(slot) * P.rows, alpha + static_cast<size_t>(i) * P.rows,
+    if (P.alpha.empty()) P.alpha.assign(static_cast<size_t>(L.experts) * P.rows, 0.0f);
+    for (int i = 0; i < count; i++)
+        memcpy(P.alpha.data() + static_cast<size_t>(experts[i]) * P.rows, alpha + static_cast<size_t>(i) * P.rows,
                P.rows * sizeof(float));
-    }
     return 0;
+}
+
+/* The store slot of each expert of a layer (int [experts], -1: not in the store): the table that each layer call
+   reads once per expert (acquire). The GPU expert pool's filler moves experts between the store and its GPU slots
+   with it (release stores) when the pool keeps a single host copy. */
+__attribute__((visibility("default"))) int *seventy_cpu_experts_slot_table(int layer) {
+    return g_layers[layer]->slot_of.data();
 }
 
 /* Copy `count` experts of a layer (ids experts[i]) in the store's form into free slots: expert i's rows of region r

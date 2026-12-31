@@ -194,3 +194,42 @@ def test_mistral_checkpoint_prefill_reads_the_pool_slots(monkeypatch):
     for (e, region), data in saved.items():
         ctypes.memmove(store.expert_pointers(region)[e], data, len(data))
     assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize("form", ["mistral", "gguf"])
+def test_one_host_copy_gives_the_bits_of_two_copies(form, monkeypatch):
+    """The latent MoE of Nano (Mistral's checkpoint, NVFP4 tiles; a GGUF build) with a GPU expert cache that keeps one
+    host copy (memory.EXPERT_CACHE_COPY "single"), without a prefill stage: rounds of decode steps (fills move experts
+    between the store and the slots) give the bits of the same layer with two copies, and prompt steps
+    (moe.prefill_pass: one wait for the filler per step, moe.stageless_sync) the GPU path's bits from the store's
+    slot table and the valid slots."""
+    from seventy import memory
+    from seventy.model import moe
+    from test_latent_moe_layer import DictCheckpoint, random_layer
+
+    gc.collect()
+    monkeypatch.setattr(memory, "EXPERT_CACHE", "on")
+    monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "4")
+    monkeypatch.setattr(lm, "MXFP4_GGUF", True)
+    ckpt = DictCheckpoint(random_layer(SPEC, 31)) if form == "mistral" else _layer({"w1": "IQ2_XXS", "w2": "IQ1_S"},
+                                                                                   21)[1]
+    monkeypatch.setattr(cpu_experts, "COMPUTE", "gpu")
+    gpu = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda", offload=0.5)
+    monkeypatch.setattr(cpu_experts, "COMPUTE", "cpu")
+    both = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda", offload=0.5)
+    monkeypatch.setattr(memory, "EXPERT_CACHE_COPY", "single")
+    one = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda", offload=0.5)
+    pool = one.pool
+    assert pool is not None and pool.single and one.stage is None and not both.pool.single
+    r, f = (x.cuda() for x in _inputs(150, 3))
+    want = gpu(r, f)
+    moves = 0
+    for step in range(8):
+        for t in range(8):
+            owners = pool.owner.tolist()
+            rd, fd = (x.cuda() for x in _inputs(1 + t % 3, 100 * step + t))
+            assert torch.equal(one(rd, fd), both(rd, fd)), f"decode step {step}.{t}"
+            moves += sum(a != b for a, b in zip(owners, pool.owner.tolist()))
+        with moe.prefill_pass(r.shape[0]):
+            assert torch.equal(one(r, f), want), f"prompt step {step}"
+    assert moves >= 4, f"only {moves} slot changes"

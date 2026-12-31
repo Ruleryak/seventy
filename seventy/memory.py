@@ -1849,14 +1849,18 @@ def expert_host_share(cfg: ModelConfig, tp: int, offload: float, pool: int | Non
     """The share of a MoE model's routed experts in host memory with --expert-offload offload: the offloaded ones
     and those that take turns in the GPU slots of the expert cache (pool slots, default expert_pool; beside_cpu: of a
     layer on the GPU path with --expert-compute cpu, gpu_path_slots), or with --expert-compute cpu (cpu) those of the
-    GPU expert pool (cpu_expert_pool)."""
+    GPU expert pool (cpu_expert_pool; with one host copy, EXPERT_CACHE_COPY "single": CACHE_COPY_SPARES spare store
+    slots instead)."""
     t = cfg.text
     per_gpu = max(1, t.num_experts // tp) if t.is_moe else 1
     hosted = round(per_gpu * offload)
     if hosted == 0:
         return 0.0
     if cpu:
-        return (hosted + cpu_expert_pool(per_gpu - hosted)) / per_gpu
+        pool = cpu_expert_pool(per_gpu - hosted)
+        if pool and EXPERT_CACHE_COPY == "single":
+            return min(per_gpu, hosted + CACHE_COPY_SPARES) / per_gpu
+        return (hosted + pool) / per_gpu
     pool = gpu_path_slots(per_gpu, hosted, expert_pool(cfg) if pool is None else pool, beside_cpu)
     return min(per_gpu, hosted + pool) / per_gpu
 
@@ -2124,6 +2128,18 @@ cache. Measured on 1 V100 with --expert-compute cpu, prompt tok/s with the cache
 (at 128K outside the ranges of the samples), decode +18..+37 %: off; Qwen4-35B-A3B NVFP4 (0.5) +1.0 / -0.6 / -0.6 /
 +0.5 %, decode +63..+76 %: off; Qwen4-35B-A3B Q4_K_M (0.5) +0.6 / -1.0 / -0.8 / -0.1 %, decode +28..+58 %: off;
 MiniCPM5 Q4_K_M (0.5) +3.6 / -1.1 / -0.1 / -0.2 %, decode +45..+67 %: off. The GGUF builds of Mistral 5 Nano: on."""
+
+
+EXPERT_CACHE_COPY = os.environ.get("SEVENTY_EXPERT_CACHE_COPY", "both")
+"""SEVENTY_EXPERT_CACHE_COPY: "both" (the CPU store keeps a copy of each expert of the GPU expert cache too) or
+"single" (one host copy: an expert that leaves the cache goes back to the store, ops.expert_pool.ExpertPool single;
+the GGUF experts of moe.MoE and Inkling2MoE and the NVFP4 experts of every family; the GGUF experts of the latent
+MoE keep two copies)."""
+
+CACHE_COPY_SPARES = 6
+"""Spare store slots per layer with EXPERT_CACHE_COPY "single": an expert that leaves a GPU slot takes one until the
+store slot of the expert that replaced it is free again (the fills in flight, ops.expert_pool.INFLIGHT, and the 2
+layer calls before a store slot is free)."""
 
 
 def set_expert_cache(value: str) -> None:

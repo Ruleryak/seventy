@@ -452,14 +452,31 @@ The planner and the engine use one memory model. Per GPU:
   so the output does not depend on which experts the pool holds. The store keeps a copy of each expert of the pool
   (the CPU computes an expert at once when it leaves the pool). `auto` takes `Family.cpu_expert_pool_default` (GGUF)
   and `Family.cpu_expert_pool_nvfp4_default` (NVFP4, MXFP4). With the disk tier a layer has no pool.
+- One host copy (`SEVENTY_EXPERT_CACHE_COPY=single`, `ExpertPool(single=True)`): the store holds the experts outside
+  the slots plus `memory.CACHE_COPY_SPARES` spare store slots, and its slot table moves. A fill request marks the
+  leaving expert LEAVING (still a GPU hit) and the incoming one PENDING (the CPU computes it). The filler copies the
+  leaving expert from its slot into a spare store slot, publishes it, then marks the slot RETIRING (no hit); the
+  next classify of the layer, which runs after every kernel that read the slot, publishes the second phase, and the
+  filler copies the incoming expert in. Its old store slot is freed when the layer's classify clock is 2 past its
+  value after the fill (the CPU call of a classify ends before the next classify starts); a free leaves the entry
+  of an expert that left the GPU again (compare-and-swap). Classify takes an evicting fill only with a free spare.
+  The prefill stage reads store positions and base tables from the slot table at each snapshot; Nano's prompt steps
+  (no stage) build their tables from it after one wait for the filler per prompt step (`moe.stageless_sync`). Host
+  copies of an expert that only a slot holds (LoRA whole copies) come from the slot.
 - Prefill with the pool (`PrefillStage`): the pointer tables come from the host plan and go to the GPU with the copy
   through page-locked staging; one `cuMemcpyBatchAsync` per plan (driver entry point, CUDA 12.8 or later; a loop
   elsewhere, `SEVENTY_BATCH_COPY=0`). Only the arrays that the products read are copied. The first layer's copy for
-  the next prompt step starts at the end of the step; the next step plans it again with the new slots
-  (`moe.restage_plan`) before its layers are queued (`moe.prefill_pass`, `PrefillStage.begin`), so the patch copies
-  run during the work before the first layer. The snapshot of the slots waits for the current stream and the
-  filler's fills (`seventy_expert_pool_sync`; a ring of 16), not for the copy stream, and stays when no fill was
-  published since. A copy writes the pointer tables of its layer and bank only when the snapshot or the plan changed
+  the next prompt step starts at the end of the step. At the end of the step the stage gives the plan of each bank
+  to the filler (`PrefillStage.end`, `seventy_expert_pool_plan`), which keeps it current while decode steps move
+  experts: a request carries the expert that leaves the slot, which takes a free bank position (copied from the slot,
+  device to device, before the fill writes it), and the tables go to the GPU after each change, all on the filler's
+  stream. The next step checks the plan with the new slots (`moe.restage_plan`) before its layers are queued
+  (`moe.prefill_pass`, `PrefillStage.begin`) and copies only what the filler did not. The filler also keeps the slot
+  of each expert per layer (`seventy_expert_pool_held`): the snapshot waits for the current stream and the filler's
+  fills (`seventy_expert_pool_sync`; a ring of 16), not for the copy stream, reads that record (the GPU arrays only
+  when the filler has not taken every request) and stays when no fill was published since (synthetic stage of 20
+  layers of 128 experts after 2 fills per layer: `begin` 0.48 to 0.60 ms of host time before, 0.13 to 0.16 ms). A copy
+  writes the pointer tables of its layer and bank only when the snapshot or the plan changed
   (`PrefillStage._tables_current`). The latent MoE (no prefill stage) reads an expert of a valid slot from the slot, the
   others from the store (`LatentMoE._pool_tables`).
 - Expert disk tier (`--expert-disk`, `seventy/model/expert_disk.py`): a share of the offloaded experts stays in the

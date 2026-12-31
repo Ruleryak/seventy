@@ -2,6 +2,7 @@ import faulthandler
 import gc
 import os
 import signal
+import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -72,6 +73,24 @@ def _hang_guard():
     (pyproject.toml) writes the stacks."""
     with stall_limit(TEST_TIMEOUT):
         yield
+
+
+@pytest.fixture(autouse=True)
+def _fill_rings_stay_whole():
+    """After each test: the fill ring of the GPU expert pool (seventy.ops.expert_pool, one per process and GPU) is
+    whole: the published requests (pub) are those that the decode steps wrote into the ring (head), and the filler
+    has taken them all (tail). The ring outlives the test, so a test that leaves it broken breaks the later ones: a
+    test that moved pub and tail by hand put them ahead of head, the filler then took no request of the next tests
+    (tail >= pub), and their fills never reached their slots."""
+    yield
+    pools = sys.modules.get("seventy.ops.expert_pool")
+    if pools is None or not pools._shared:
+        return
+    torch.cuda.synchronize()
+    for shared in pools._shared.values():
+        shared.drain()
+        head, pub, tail = int(shared.head), int(shared.pub[0]), int(shared.tail[0])
+        assert head == pub == tail, f"the expert pool's fill ring is broken: head {head}, pub {pub}, tail {tail}"
 
 
 def release_gpu_memory() -> None:

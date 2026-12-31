@@ -157,6 +157,8 @@ def _library() -> ctypes.CDLL:
                                                  ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_size_t)]
     handle.seventy_cpu_experts_set_alpha.argtypes = [ctypes.c_int] * 3 + [ctypes.POINTER(ctypes.c_int),
                                                                           ctypes.c_void_p]
+    handle.seventy_cpu_experts_slot_table.argtypes = [ctypes.c_int]
+    handle.seventy_cpu_experts_slot_table.restype = ctypes.c_void_p
     handle.seventy_cpu_dot32.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
                                          ctypes.c_size_t, ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
     handle.seventy_cpu_experts_run2.argtypes = [ctypes.c_int] * 3 + [ctypes.c_void_p] * 5
@@ -473,12 +475,12 @@ class CpuExpertLayer:
         return first
 
     def set_alpha(self, proj: int, experts: list[int], alpha: np.ndarray) -> None:
-        """The FP32 factor of each output row of projection proj (0 W1, rows as region 0; 1 down) for held experts:
-        alpha [count, rows] (NVFP4G: the GPU's alpha without its factor 2^7)."""
+        """The FP32 factor of each output row of projection proj (0 W1, rows as region 0; 1 down) for experts of the
+        layer, held or not (kept per expert): alpha [count, rows] (NVFP4G: the GPU's alpha without its factor 2^7)."""
         alpha = np.ascontiguousarray(alpha, dtype=np.float32)
         ids = (ctypes.c_int * len(experts))(*experts)
         if self.lib.seventy_cpu_experts_set_alpha(self.id, proj, len(experts), ids, alpha.ctypes.data):
-            raise ValueError(f"experts {list(experts)[:4]}...: not held")
+            raise ValueError(f"experts {list(experts)[:4]}...: out of range")
 
     def region(self, proj: int) -> tuple[int, int]:
         """(address, bytes) of the host memory of region proj ([slots, rows, row bytes]): 0 the up rows (latent MoE),
@@ -494,6 +496,13 @@ class CpuExpertLayer:
         ptr, size = self.region(proj)
         per = size // self.slots
         return {e: ptr + slot * per + offset for slot, e in enumerate(self.held)}
+
+    def slot_table(self) -> np.ndarray:
+        """The store slot of each expert (int32 [experts], -1: not in the store) as the layer calls read it, without a
+        copy: with a GPU expert pool that keeps a single host copy (expert_pool.ExpertPool spares), its filler moves
+        experts between the store and the GPU slots through it."""
+        address = self.lib.seventy_cpu_experts_slot_table(self.id)
+        return np.ctypeslib.as_array((ctypes.c_int32 * self.experts).from_address(address))
 
     def host_view(self, proj: int) -> torch.Tensor:
         """Region proj as a uint8 CPU tensor [slots, rows, row bytes] without a copy (page-locked after pin; for the
