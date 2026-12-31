@@ -21,9 +21,11 @@ product per picked expert.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import math
 import os
+import weakref
 
 import numpy as np
 import torch
@@ -779,6 +781,8 @@ class PrefillStage:
         """The slot_of and valid arrays of every pool layer at the last snapshot, one after the other."""
         self.passes = 0
         """The snapshots so far (_snapshot)."""
+        self.begun = False
+        """Whether the forward pass under way read the slots at its start (begin, prefill_pass)."""
         self.planned: list[tuple[int, int, np.ndarray] | None] = [None, None]
         """Per bank: (layer, snapshot, bank position of each expert) of the plan of its last pool copy."""
         self.start = self.order[0] if self.order else 0
@@ -824,6 +828,23 @@ class PrefillStage:
         pools = list(self.pooled.items())
         self.raw = torch.cat([torch.cat((pool.slot_of, pool.valid)) for _, (pool, *_) in pools]).cpu().numpy()
         self.slots = {}
+
+    def begin(self) -> None:
+        """At the start of a prompt step, before its layers are queued (prefill_pass): the snapshot of the slots
+        (_snapshot) and, when the bank of the first layer holds an early copy planned with an older snapshot, its new
+        plan and patch copies (_restage), so that they run on the copy stream while the GPU computes the work before
+        the first layer's products; the first layer's acquire in this pass then neither reads the slots nor plans
+        again. Before, both happened at the first layer, and the GPU waited there for the patch copies (Inkling 2
+        Mini official on one V100, --expert-offload 0.5: 0.7 to 2 ms per prompt step after decode steps)."""
+        i = self.start
+        if getattr(self.layers[i], "disk_layer", None) is not None:
+            return
+        self._snapshot()
+        b = i % 2
+        if (self.held[b] == i and i in self.pooled and self.planned[b] is not None and self.planned[b][0] == i
+                and self.planned[b][1] != self.passes):
+            self._restage(i, b)
+        self.begun = True
 
     def _held(self, i: int) -> np.ndarray:
         """The valid slot of each expert of pool layer i (-1: none) at the last snapshot (slots; made from the raw
@@ -947,7 +968,7 @@ class PrefillStage:
                 self.banks[b][a][: src.numel()].copy_(src, non_blocking=True)
             self.held[b] = None
             return b
-        if self.pooled and i == self.start and (not self.order or self.visit == 0):
+        if self.pooled and i == self.start and (not self.order or self.visit == 0) and not self.begun:
             self._snapshot()
         if self.held[b] != i:
             self._copy(i, b)
@@ -1004,6 +1025,26 @@ def finish_disk_tiers(mlps: list) -> None:
             m.disk_next = nxt
 
 
+PREFILL_STAGES: "weakref.WeakSet[PrefillStage]" = weakref.WeakSet()
+"""The prefill stages of this process (link_prefill_stage), for prefill_pass."""
+
+
+@contextlib.contextmanager
+def prefill_pass(tokens: int):
+    """The forward pass of a step of `tokens` rows (Runner.run, Runner.run_payload). In a prompt step (more than
+    SMALL_TOKENS rows: the products of MoE._large) each prefill stage with pool layers reads the slots and plans the
+    copy of its first layer again before the layers are queued (PrefillStage.begin); the stages read the slots again
+    at their first layer in every other pass (decode steps between can move experts)."""
+    stages = [s for s in PREFILL_STAGES if s.pooled] if tokens > SMALL_TOKENS else []
+    try:
+        for stage in stages:
+            PrefillStage.begin(stage)
+        yield
+    finally:
+        for stage in stages:
+            stage.begun = False
+
+
 def link_prefill_stage(mlps: list, visits: list[int] | None = None) -> PrefillStage | None:
     """The PrefillStage of a model's MoE layers with offloaded experts (None without): MoE layers and layers with
     the same expert stacks (Inkling2MoE). visits: the indices into mlps in the order a forward pass visits them, when
@@ -1021,7 +1062,9 @@ def link_prefill_stage(mlps: list, visits: list[int] | None = None) -> PrefillSt
     if visits is not None:
         index = {id(m): i for i, m in enumerate(staged)}
         order = [index[id(mlps[v])] for v in visits if id(mlps[v]) in index]
-    return PrefillStage(staged, order)
+    stage = PrefillStage(staged, order)
+    PREFILL_STAGES.add(stage)
+    return stage
 
 
 def link_prefetch(mlps: list) -> int:
