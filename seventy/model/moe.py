@@ -1020,17 +1020,22 @@ class PrefillStage:
         """On the copy stream: the plan of pool layer i in bank b, copied at an older snapshot, again with the slots of
         this pass (restage_plan): the new pointer tables (_tables), the patch copies and a new ready event. When the
         filler kept the plan current during the decode steps (end, _given_plan), the bank and its tables already
-        hold the plan of these slots: nothing is copied or written. Else the plan starts from the filler's plan (the
-        bank holds that one), or from the copy's own."""
+        hold the plan of these slots: nothing is copied or written, unless the filler marked the tables stale (one
+        host copy: an expert left its slot without a free bank position, and its rows went to a store slot that the
+        plan does not know); the tables are then written again from the store's slot table. Else the plan starts from
+        the filler's plan (the bank holds that one), or from the copy's own."""
         order = self._store(i)[0]
         held = self._held(i)
-        kept = self._given_plan(i, b)
+        given = self._given_plan(i, b)
+        kept, stale = given if given is not None else (None, False)
         pos, src, dst = restage_plan(order, self.planned[b][2] if kept is None else kept, held)
-        if kept is not None and not src.size and np.array_equal(pos, kept):
+        if kept is not None and not stale and not src.size and np.array_equal(pos, kept):
             self.planned[b] = (i, self.passes, pos)
             self.written[(i, b)] = (self.passes, pos.copy())
             return
         self._take_back(b)
+        if stale:
+            self.written.pop((i, b), None)
         with torch.cuda.stream(self.stream):
             if not self._tables_current(i, b, pos):
                 self._tables(i, b, pos, held)
@@ -1105,17 +1110,18 @@ class PrefillStage:
                 np.ascontiguousarray(np.stack([base for base, _ in self.host_tables[i]]), dtype=np.int64),
                 np.array([int(a in self.used[i]) for a, *_ in arrays], dtype=np.int32))
 
-    def _given_plan(self, i: int, b: int) -> np.ndarray | None:
-        """The plan of pool layer i in bank b as the filler kept it (_give), or None when the filler has no plan of
-        that bank."""
+    def _given_plan(self, i: int, b: int) -> tuple[np.ndarray, bool] | None:
+        """(the plan of pool layer i in bank b as the filler kept it (_give), whether its pointer tables are stale:
+        seventy_expert_pool_plan_get), or None when the filler has no plan of that bank."""
         from ..ops._lib import lib
 
         if self.given[b] != i:
             return None
         pos = np.empty(self.pooled[i][0].experts, dtype=np.int32)
-        if lib().seventy_expert_pool_plan_get(self.pooled[i][0].layer, pos.ctypes.data):
+        code = lib().seventy_expert_pool_plan_get(self.pooled[i][0].layer, pos.ctypes.data)
+        if code not in (0, 2):
             return None
-        return pos
+        return pos, code == 2
 
     def _take_back(self, b: int) -> None:
         """Before the stage writes bank b: the filler stops keeping the plan of that bank (_give)."""

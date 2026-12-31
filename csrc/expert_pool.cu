@@ -1584,11 +1584,16 @@ __global__ void __launch_bounds__(kClassifyThreads) pool_classify_kernel(const i
  * while the decode steps move experts of the layer: an expert that gets a slot gives its bank position free, and an
  * expert that leaves its slot takes a free position, copied from its slot on the GPU before the fill writes the slot
  * (else from the CPU store). So the prompt step after decode steps finds the bank current and copies nothing at its
- * start.
+ * start. In a layer with one host copy (SwapState) the store slots of the experts move, so the plan's store positions
+ * and base entries hold only until an expert moves: an expert that leaves its slot takes the bank position of the
+ * incoming expert when no position is free (the incoming expert is then read from its store slot until its fill), and
+ * else stale is set: the stage writes the pointer tables again (from the store's slot table) before a prompt step
+ * reads them (seventy_expert_pool_plan_get).
  */
 struct BankPlan {
   bool active = false;
   bool waited = false;
+  bool stale = false;
   cudaEvent_t ready[2] = {nullptr, nullptr};
   int experts = 0, arrays = 0;
   std::vector<int32_t> pos, where, copied;
@@ -1686,7 +1691,9 @@ Filler g_filler;
 /*
  * Keep the bank plan of hp current for the request (expert e into slot s, old out of it; ok: the filler copies e) on
  * stream, before the fill's copies (the slot still holds old): see BankPlan. The first patch after the plan's
- * registration waits for its bank copy (ready). The pointer tables go to the GPU whole after each change.
+ * registration waits for its bank copy (ready). The pointer tables go to the GPU whole after each change. A layer with
+ * one host copy copies old into the bank only from its slot; without a free position, old takes the position of e
+ * (still in its store slot), else the plan is stale.
  */
 void patch_plan(HostPool &hp, int e, int s, int old, bool ok, cudaStream_t stream) {
   BankPlan &p = hp.plan;
@@ -1707,10 +1714,18 @@ void patch_plan(HostPool &hp, int e, int s, int old, bool ok, cudaStream_t strea
   }
   if (old >= 0 && old < n && old != e && p.where[old] != -1 && p.pos[old] == -1) {
     const bool slotted = old < static_cast<int>(hp.held.size()) && hp.held[old] == s;
-    bool can = p.where[old] >= 0;
+    bool can = p.where[old] >= 0 && hp.swap == nullptr;
     if (!can) {
       can = slotted;
       for (int a = 0; a < p.arrays; ++a) can = can && (!p.copied[a] || p.slot_step[a] != 0);
+    }
+    if (p.spare.empty() && can && hp.swap != nullptr && e >= 0 && e < n && p.pos[e] >= 0) {
+      const int h = __atomic_load_n(hp.swap->store + e, __ATOMIC_ACQUIRE);
+      if (h >= 0) {
+        for (int a = 0; a < p.arrays; ++a) p.tables[static_cast<size_t>(a) * n + e] = p.store[a] + h * p.per[a];
+        p.spare.push_back(p.pos[e]);
+        p.pos[e] = -2;
+      }
     }
     if (!p.spare.empty() && can) {
       const int q = p.spare.back();
@@ -1727,9 +1742,13 @@ void patch_plan(HostPool &hp, int e, int s, int old, bool ok, cudaStream_t strea
       }
       p.pos[old] = q;
     } else {
+      const bool swap = hp.swap != nullptr;
       for (int a = 0; a < p.arrays; ++a)
-        p.tables[static_cast<size_t>(a) * n + old] = p.base[static_cast<size_t>(a) * n + old];
+        p.tables[static_cast<size_t>(a) * n + old] = swap && slotted && p.slot_step[a]
+                                                          ? p.slot_addr[a] + s * p.slot_step[a]
+                                                          : p.base[static_cast<size_t>(a) * n + old];
       p.pos[old] = -2;
+      p.stale = p.stale || swap;
     }
     dirty = true;
   }
@@ -2376,6 +2395,7 @@ SEVENTY_API int seventy_expert_pool_plan(int layer, int experts, const int32_t *
     if (err != cudaSuccess) return static_cast<int>(err);
   }
   p.waited = false;
+  p.stale = false;
   p.active = true;
   return 0;
 }
@@ -2450,7 +2470,8 @@ SEVENTY_API int seventy_expert_pool_barrier(cudaStream_t copy, cudaStream_t comp
 
 /*
  * The bank plan of layer `layer` as the filler keeps it (pos: int32 [experts], see seventy_expert_pool_plan): returns
- * 0 with pos written, 1 when the layer has no plan (pos untouched).
+ * 0 with pos written, 2 with pos written when its pointer tables are stale (BankPlan: write them again before a prompt
+ * step reads the bank), 1 when the layer has no plan (pos untouched).
  */
 SEVENTY_API int seventy_expert_pool_plan_get(int layer, int32_t *pos) {
   using namespace seventy;
@@ -2460,6 +2481,6 @@ SEVENTY_API int seventy_expert_pool_plan_get(int layer, int32_t *pos) {
   const BankPlan &p = g_filler.pools[layer].plan;
   if (!p.active) return 1;
   std::memcpy(pos, p.pos.data(), p.pos.size() * sizeof(int32_t));
-  return 0;
+  return p.stale ? 2 : 0;
 }
 
