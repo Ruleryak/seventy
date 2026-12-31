@@ -125,6 +125,25 @@ HC_Q8_UP_LANES = 0
 """The blocks per column group of hc_up_q8_rows (0: chosen by the library)."""
 
 
+def hc_call(hc: "HyperConnection", h: torch.Tensor):
+    """hc(h), and in a LoRA step whose adapters hold copies of hc's norm (ops.NORM_HOOK.norm_groups) the rows of each
+    such mix from hc on those rows with the mix's norm weight (the hyper-connection is row-wise)."""
+    out = hc(h)
+    hook = ops.NORM_HOOK
+    if hook is None:
+        return out
+    for rows, (w,) in hook.norm_groups((hc.norm,)):
+        saved, hc.norm = hc.norm, w
+        try:
+            x, inject = hc(h.index_select(0, rows))
+        finally:
+            hc.norm = saved
+        out[0][rows] = x
+        if out[1] is not None:
+            out[1][rows] = inject
+    return out
+
+
 class HyperConnection:
     def __init__(self, cfg: TextConfig, ckpt: Checkpoint, p: str, dtype, device, combine: bool = True):
         e = cfg.exp
@@ -611,9 +630,16 @@ class PLE:
         else:
             emb = part
         key16, value16 = g["key"](emb), g["value"](emb)
+        groups = (ops.NORM_HOOK.norm_groups((self.norm_key, self.norm_query, self.norm_conv))
+                  if ops.NORM_HOOK is not None and shard is None else [])
         if shard is None and key16.dtype == torch.float16 and value16.dtype == torch.float16:
             gated, normed = kernels.ple_gate(key16, value16, h, self.norm_key, self.norm_query, self.norm_conv,
                                              self.hc, self.eps)
+            for rows, (wk, wq, wc) in groups:
+                gated[rows], normed[rows] = kernels.ple_gate(key16.index_select(0, rows),
+                                                             value16.index_select(0, rows), h.index_select(0, rows),
+                                                             wk, wq, wc, self.hc, self.eps)
+            groups = []
         elif key16.dtype == torch.float16 and value16.dtype == torch.float16:
             r0, r1, gather = shard
             scales = torch.zeros(h.shape[0], 2 * self.hc, dtype=torch.float32, device=h.device)
@@ -637,6 +663,14 @@ class PLE:
             gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
             gated = (torch.sigmoid(gate) * value[:, None, :]).reshape(rows, -1).contiguous()
             normed = grouped_rms_norm(gated, self.norm_conv, self.hidden, self.eps).contiguous()
+            for r, (wk, wq, wc) in groups:
+                k = grouped_rms_norm(key16.index_select(0, r).float(), wk, self.hidden, self.eps)
+                q = grouped_rms_norm(h.index_select(0, r), wq, self.hidden, self.eps)
+                g = (k.view(-1, self.hc, self.hidden) * q.view(-1, self.hc, self.hidden)).sum(-1)
+                g = g[:, :, None] / math.sqrt(self.hidden)
+                g = g.abs().clamp_min(1e-6).sqrt() * g.sign()
+                gated[r] = (torch.sigmoid(g) * value.index_select(0, r)[:, None, :]).reshape(r.numel(), -1)
+                normed[r] = grouped_rms_norm(gated[r], wc, self.hidden, self.eps)
         out = kernels.ple_conv(gated, normed, cache.ple_conv[index], self.conv, step.state_slots_t,
                                step.query_start_t, step.context_lens_t, self.taps, self.dilation)
         if stash is not None:
@@ -767,6 +801,17 @@ class Indexer:
             qk = torch.mm(x, self.proj.dense.T, out_dtype=torch.float32)
         return kernels.qsa_index_prep(qk, self.q_norm, cos, sin, self.heads, self.eps, self.scale)
 
+    def query_copies(self, iq: torch.Tensor, x: torch.Tensor, cos, sin) -> None:
+        """In a LoRA step whose adapters hold copies of q_layernorm (ops.NORM_HOOK.norm_groups): the queries iq of the
+        rows of each such mix from prep on those rows with the mix's norm weight."""
+        for rows, (w,) in ops.NORM_HOOK.norm_groups((self.q_norm,)):
+            saved, self.q_norm = self.q_norm, w
+            try:
+                q, _ = self.prep(x.index_select(0, rows), cos.index_select(0, rows), sin.index_select(0, rows))
+            finally:
+                self.q_norm = saved
+            iq[rows] = q
+
     def queries_and_keys(self, x: torch.Tensor, cos, sin) -> tuple[torch.Tensor, torch.Tensor]:
         """(normed, rotated queries [T, heads, dim], raw keys [T, dim]) of the block input x [T, hidden]."""
         qk = F.linear(x.float(), self.proj.dense.float()) * self.scale
@@ -808,10 +853,44 @@ class Indexer:
         return out
 
 
+def seq_parts(step: StepInput, groups: list) -> list[tuple[list[int], list[int], object]]:
+    """The sequences of a step split by the norm copies of their rows: [(sequence indices, their token rows, the
+    weights of norm_rows or None for the sequences without copies)]. A sequence's rows share one mix."""
+    starts = step.query_start
+    owner = {}
+    for b in range(len(starts) - 1):
+        for r in range(starts[b], starts[b + 1]):
+            owner[r] = b
+    parts, taken = [], set()
+    for _, ts, eff in groups:
+        seqs = sorted({owner[r] for r in ts})
+        taken.update(seqs)
+        parts.append((seqs, [r for b in seqs for r in range(starts[b], starts[b + 1])], eff))
+    rest = [b for b in range(len(starts) - 1) if b not in taken]
+    if rest:
+        parts.append((rest, [r for b in rest for r in range(starts[b], starts[b + 1])], None))
+    return parts
+
+
 class ExpAttention:
     """Gated full attention with the QSA indexer. On the GPU (head size 256), the QSA kernels (_kernels). Elsewhere
     (the reference path), each query attends to the tokens Indexer.selected gives, in chunks of QUERY_CHUNK queries
     over the gathered keys and values (PyTorch), with the raw indexer keys per token in the cache."""
+
+    def _pool_copies(self, pool, raw: torch.Tensor, step: StepInput, groups: list) -> None:
+        """The indexer's pooled keys and rings with copies of k_layernorm (groups: norm_rows): pool (qsa_pool of
+        the layer) on each part of the step's sequences (seq_parts) with its norm weight, the model's for the
+        sequences without copies (a block's pooled key and a ring depend on their own sequence only)."""
+        import itertools
+
+        dev = raw.device
+        for seqs, rows, eff in seq_parts(step, groups):
+            idx = torch.tensor(seqs, device=dev)
+            counts = [step.query_start[b + 1] - step.query_start[b] for b in seqs]
+            starts = torch.tensor([0, *itertools.accumulate(counts)], dtype=torch.int32, device=dev)
+            pool(raw.index_select(0, torch.tensor(rows, device=dev)), self.indexer.k_norm if eff is None else eff[0],
+                 step.state_slots_t.index_select(0, idx), step.block_tables.index_select(0, idx), starts,
+                 step.context_lens_t.index_select(0, idx), len(rows))
 
     def __init__(self, cfg: TextConfig, ckpt: Checkpoint, p: str, par: Parallel, dtype, device, keep_dense):
         self.attn = AttentionLayer(cfg, ckpt, p, par, dtype, device, keep_dense)
@@ -856,12 +935,22 @@ class ExpAttention:
         a, e = self.attn, self.cfg.exp
         t = x.shape[0]
 
+        def pool(raw, k_norm, slots_t, tables, starts, lens, tokens):
+            kernels.qsa_pool(cache.pooled[layer], raw, cache.idx_ring[layer], slots_t, cache.positions, tables, starts,
+                             lens, tokens, k_norm, a.inv_freq, a.section, self.cfg.rotary_dim, e.indexer_compress,
+                             cache.block_size, self.indexer.eps, rope_scale=a.rope_scale)
+
         def index():
             iq, raw = self.indexer.prep(x, cos, sin)
-            kernels.qsa_pool(cache.pooled[layer], raw, cache.idx_ring[layer], step.state_slots_t, cache.positions,
-                             step.block_tables, step.query_start_t, step.context_lens_t, t, self.indexer.k_norm,
-                             a.inv_freq, a.section, self.cfg.rotary_dim, e.indexer_compress, cache.block_size,
-                             self.indexer.eps, rope_scale=a.rope_scale)
+            hook = ops.NORM_HOOK
+            if hook is not None:
+                self.indexer.query_copies(iq, x, cos, sin)
+                groups = hook.norm_rows((self.indexer.k_norm,))
+                if groups:
+                    self._pool_copies(pool, raw, step, groups)
+                    return iq
+            pool(raw, self.indexer.k_norm, step.state_slots_t, step.block_tables, step.query_start_t,
+                 step.context_lens_t, t)
             return iq
 
         side = None
@@ -880,6 +969,8 @@ class ExpAttention:
         q = kernels.attn_prep(qkv, a.q_norm, a.k_norm, step.positions, a.inv_freq, a.section, step.kv_slots_t,
                               cache.k[layer], cache.v[layer], a.heads, a.kv_heads, a.eps, ks, vs,
                               rope_scale=a.rope_scale, kv_split=g, kv_part=part)
+        if ops.NORM_HOOK is not None:
+            a._norm_copies(q, qkv, step, cache, layer, ks, vs, g, part)
         if side is not None:
             cur.wait_stream(side)
             if not torch.cuda.is_current_stream_capturing():
@@ -1111,6 +1202,28 @@ class Qwen4ExpTextModel(Qwen35TextModel):
             self.lm_head = None
             torch.cuda.empty_cache()
 
+    def lora_norms(self) -> dict[str, tuple[torch.Tensor, float]]:
+        """The norms whose whole copies LoRA adapters can hold (Qwen35TextModel.lora_norms): the hyper-connection
+        norms of each layer and of the final mix (hc_call), the attention q/k norms (ExpAttention: attn_prep again on
+        the adapter rows), the indexer's q_layernorm (Indexer.query_copies) and k_layernorm (_pool_copies), the Gated
+        DeltaNet norm and the PLE norms (PLE._gpu_call)."""
+        out = {"hyper_connection_mixer.hc_norm": (self.mixer.norm, 1.0)}
+        for i, layer in enumerate(self.layers):
+            p = f"layers.{i}"
+            out[f"{p}.attn_hyper_connection.hc_norm"] = (layer.attn_hc.norm, 1.0)
+            out[f"{p}.mlp_hyper_connection.hc_norm"] = (layer.mlp_hc.norm, 1.0)
+            m = layer.mixer
+            if isinstance(m, ExpAttention):
+                out[f"{p}.self_attn.q_norm"], out[f"{p}.self_attn.k_norm"] = (m.attn.q_norm, 1.0), (m.attn.k_norm, 1.0)
+                out[f"{p}.self_attn.indexer.q_layernorm"] = (m.indexer.q_norm, 1.0)
+                out[f"{p}.self_attn.indexer.k_layernorm"] = (m.indexer.k_norm, 1.0)
+            elif isinstance(m, GatedDeltaNetLayer):
+                out[f"{p}.linear_attn.norm"] = (m.norm, 0.0)
+            if layer.ple is not None:
+                for name in ("norm_key", "norm_query", "norm_conv"):
+                    out[f"{p}.ple.{name}"] = (getattr(layer.ple, name), 1.0)
+        return out
+
     def read_error(self) -> str | None:
         """The reason of a failed read of weight rows that stay in their files (the n-gram table, --ngram-table mapped
         or stream) since the last call, or None. Call after the step synchronized."""
@@ -1165,7 +1278,7 @@ class Qwen4ExpTextModel(Qwen35TextModel):
         else:
             slots = ops.kv_slots(step.query_start, step.context_lens, step.block_tables, step.block_size)
         cache.positions.view(-1, 3)[slots] = step.positions.T.to(cache.positions.dtype)
-        if x0.is_cuda and stash is None and self.splits(x0.shape[0]):
+        if x0.is_cuda and stash is None and self.splits(x0.shape[0]) and ops.NORM_HOOK is None:
             return self._forward_sp(step, cache, capture, top, x0, rope, slots)
         h = x0.repeat(1, e.hc_count)
         captured = {}
@@ -1192,7 +1305,7 @@ class Qwen4ExpTextModel(Qwen35TextModel):
             stash["ple"] = ple_stash
         if STREAMS in capture:
             captured[STREAMS] = h
-        x, _ = self.mixer(h)
+        x, _ = hc_call(self.mixer, h)
         x = x.to(self.dtype)
         if FINAL in capture:
             captured[FINAL] = x
@@ -1229,7 +1342,7 @@ class Qwen4ExpTextModel(Qwen35TextModel):
         e, layer = self.cfg.exp, self.layers[i]
         if layer.ple is not None:
             h = h + layer.ple(h, step, cache, e.ple_layers.index(i), self.par, ple_stash)
-        x, inject = layer.attn_hc(h)
+        x, inject = hc_call(layer.attn_hc, h)
         xin = x.to(self.dtype)
         if i - 1 in self._tap_layers:
             self._tap_into[i - 1] = xin
@@ -1240,7 +1353,7 @@ class Qwen4ExpTextModel(Qwen35TextModel):
         else:
             y = layer.mixer(xin, step, cache, ci, rope, slots)
         h = self._inject(h, self.par.all_reduce(y), inject)
-        x, inject = layer.mlp_hc(h)
+        x, inject = hc_call(layer.mlp_hc, h)
         return self._inject(h, self.par.all_reduce(layer.mlp(x.to(self.dtype))), inject)
 
     def _looped(self, h: torch.Tensor, run: tuple, capture: tuple[int, ...], captured: dict) -> torch.Tensor:

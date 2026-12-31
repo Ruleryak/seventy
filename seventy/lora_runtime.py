@@ -183,7 +183,8 @@ class CopyStep:
     rows: torch.Tensor
     coef: dict[str, torch.Tensor]
     groups: list = field(default_factory=list)
-    """The rows of each mix: [(rows int64 on the device, {adapter: its weight in the mix})] (norm_groups)."""
+    """The rows of each mix: [(rows int64 on the device, {adapter: its weight in the mix}, the rows as a list)]
+    (norm_groups, norm_rows)."""
 
 
 @dataclass
@@ -506,7 +507,7 @@ class LoraRuntime:
         if cs is None or not any(id(w) in self.norm_ids for w in weights):
             return []
         out = []
-        for rows, mix in cs.groups:
+        for rows, mix, _ in cs.groups:
             eff, hit = [], False
             for w in weights:
                 copies = [(c, self.adapters[n].norms[id(w)]) for n, c in mix.items()
@@ -522,6 +523,14 @@ class LoraRuntime:
             if hit:
                 out.append((rows, eff))
         return out
+
+    def norm_rows(self, weights: tuple) -> list[tuple[torch.Tensor, list[int], list[torch.Tensor]]]:
+        """norm_groups with the host list of each group's rows: [(rows, rows as a list, weights)]."""
+        groups = self.norm_groups(weights)
+        if not groups:
+            return []
+        host = {id(rows): ts for rows, _, ts in self.step.copy.groups}
+        return [(rows, host[id(rows)], eff) for rows, eff in groups]
 
     def norm(self, weight: torch.Tensor, out: torch.Tensor, norm_of) -> None:
         """The whole copies of the norm whose weight is weight, in out (the norm's output for the step's rows): the
@@ -848,7 +857,7 @@ class LoraRuntime:
                 for i, w in weights[n].items():
                     c[i] = w
                 coef[n] = put(c)
-        groups = [(put(np.asarray(ts, dtype=np.int64)), dict(mix)) for mix, ts in by_mix.items()]
+        groups = [(put(np.asarray(ts, dtype=np.int64)), dict(mix), ts) for mix, ts in by_mix.items()]
         return CopyStep(put(np.asarray(rows, dtype=np.int64)), coef, groups)
 
     def copies_in(self, mixes) -> bool:

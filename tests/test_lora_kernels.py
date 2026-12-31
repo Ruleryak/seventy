@@ -1021,3 +1021,50 @@ def test_gated_deltanet_norm_copies_take_the_rows_of_their_adapters(tokens):
         rows = list(rows)
         assert torch.equal(got[rows], runs[want][0][rows]), want
     assert torch.equal(c.state[0], runs["base"][1].state[0]) and torch.equal(c.conv[0], runs["base"][1].conv[0])
+
+
+@pytest.mark.parametrize("rows", [3, 40])
+def test_hyper_connection_norm_copies(tmp_path, rows):
+    """Copies of a Qwen4 hyper-connection norm (hc_call): the rows of each mix give the hyper-connection's output and
+    injection weights with the mix's norm weight (fused kernels up to 8 rows, cuBLAS above), the plain rows keep
+    their bits."""
+    from safetensors.torch import save_file
+
+    from seventy.checkpoint import Checkpoint
+    from seventy.model import qwen4_exp
+
+    hc, hidden, rank = 4, 1024, 64
+    g = torch.Generator().manual_seed(51)
+    save_file({"m.hc_norm.weight": (torch.randn(hc * hidden, generator=g) * 0.1).bfloat16(),
+               "m.input_mix_weight_down.weight": (torch.randn(rank, hc * hidden, generator=g) * 0.01).bfloat16(),
+               "m.input_mix_weight_up.weight": (torch.randn(hc * hidden, rank, generator=g) * 0.2).bfloat16(),
+               "m.block_inject_weight.weight": (torch.randn(hc, hc * hidden, generator=g) * 0.01).bfloat16()},
+              str(tmp_path / "model.safetensors"))
+    cfg = SimpleNamespace(exp=SimpleNamespace(hc_count=hc), hidden_size=hidden, rms_norm_eps=1e-6)
+    m = qwen4_exp.HyperConnection(cfg, Checkpoint(tmp_path), "m", torch.float16, DEV)
+    copy = torch.randn(hc * hidden, generator=g) * 0.2
+    rt = _norm_runtime({"layers.0.attn_hyper_connection.hc_norm": (m.norm, 1.0)},
+                       {"layers.0.attn_hyper_connection.hc_norm": copy})
+    h = torch.randn(rows, hc * hidden, generator=g).to(DEV)
+    slots = [(0, -1, 1)[r % 3] for r in range(rows)]
+    base = m(h)
+    with rt.run(rt.eager_step(slots)):
+        got = qwen4_exp.hc_call(m, h)
+    for c, mix in ((1.0, 0), (0.5, 1)):
+        rows_c = torch.tensor([r for r in range(rows) if slots[r] == mix], device=DEV)
+        saved, m.norm = m.norm, (1 - c) * m.norm + c * (copy + 1.0).to(DEV)
+        want = m(h.index_select(0, rows_c))
+        m.norm = saved
+        assert torch.equal(got[0][rows_c], want[0]) and torch.equal(got[1][rows_c], want[1])
+    plain = torch.tensor([r for r in range(rows) if slots[r] < 0], device=DEV)
+    assert torch.equal(got[0][plain], base[0][plain]) and torch.equal(got[1][plain], base[1][plain])
+
+
+def test_sequence_parts_of_norm_copies():
+    """seq_parts splits a step's sequences by the mixes of their rows (the k_layernorm copies of the indexer's pooled
+    keys): each mix's sequences with their token rows, then the sequences without copies."""
+    from seventy.model.qwen4_exp import seq_parts
+
+    step = SimpleNamespace(query_start=[0, 2, 3, 6, 7])
+    groups = [(None, [0, 1, 6], ("w1",)), (None, [2], ("w2",))]
+    assert seq_parts(step, groups) == [([0, 3], [0, 1, 6], ("w1",)), ([1], [2], ("w2",)), ([2], [3, 4, 5], None)]

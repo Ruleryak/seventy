@@ -151,16 +151,17 @@ class AttentionLayer:
         o = ops.sigmoid_gate(o.reshape(t, self.heads * d), gate)
         return self.o_proj(self._owned(o))
 
-    def _norm_copies(self, q, qkv, step: StepInput, cache: ModelCache, layer: int, ks, vs) -> None:
+    def _norm_copies(self, q, qkv, step: StepInput, cache: ModelCache, layer: int, ks, vs, kv_split: int = 1,
+                     kv_part: int = 0) -> None:
         """In a LoRA step whose adapters hold copies of q_norm or k_norm (ops.NORM_HOOK.norm_groups): attn_prep again
         on the rows of each such mix with its norm weights, which gives those rows' queries (in q) and writes their
         keys and values to the cache over the ones of the step's launch. Rows without such adapters keep the bits of
-        that launch."""
+        that launch. kv_split, kv_part: those of the step's attn_prep (a split KV cache)."""
         for rows, (wq, wk) in ops.NORM_HOOK.norm_groups((self.q_norm, self.k_norm)):
             q[rows] = kernels.attn_prep(qkv.index_select(0, rows), wq, wk, step.positions[:, rows].contiguous(),
                                         self.inv_freq, self.section, step.kv_slots_t.index_select(0, rows).contiguous(),
                                         cache.k[layer], cache.v[layer], self.heads, self.kv_heads, self.eps, ks, vs,
-                                        rope_scale=self.rope_scale)
+                                        rope_scale=self.rope_scale, kv_split=kv_split, kv_part=kv_part)
 
     def _tokens_attention(self, q, qkv, k_cache, v_cache, step: StepInput, n: int):
         """The attention of a decode or verify step in the row-invariant mode over an FP16 cache (the canon kernel
