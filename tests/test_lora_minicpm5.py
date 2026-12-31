@@ -149,3 +149,14 @@ def test_the_command_line_stops_an_int8_kv_cache_with_adapters_before_the_start(
         assert cli._kv_problem("int8", cfg, False) is None
         assert "with LoRA adapters" in cli._kv_problem("int8", cfg, True)
         assert "int8, fp16" in cli._kv_problem("int8g32", cfg, False)
+
+
+def test_a_llama_config_without_head_dim_or_kv_heads_gets_the_parsers_values():
+    """Llama configs may leave out head_dim and num_key_value_heads (parse_llama: hidden_size over the heads, one KV
+    head per head); the name map takes the same values, so the GGUF rotary order of attn_k has the config's rows."""
+    raw = {k: v for k, v in LLAMA.items() if k not in ("head_dim", "num_key_value_heads")}
+    cfg = parse_config(raw)
+    nm = families.named("llama").lora_names(raw)
+    assert (cfg.text.head_dim, cfg.text.num_kv_heads) == (128, 4)
+    order, _ = nm.order(lora.Place("layers.0.self_attn.k_proj", order="rope_k"))
+    assert sorted(order.tolist()) == list(range(cfg.text.num_kv_heads * cfg.text.head_dim))

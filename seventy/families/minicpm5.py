@@ -375,14 +375,17 @@ class MiniCPM5Family(Family):
         of PEFT adapters made there): both names go to q_proj, the name of the model's query rows (GatedAttention).
         In minicpm5_moe GGUF files attn_q and attn_gate hold the query and gate rows of each head of q_proj (joined
         again per head); in llama GGUF files the rows of attn_q and attn_k are in llama.cpp's rotary order (put
-        back)."""
+        back). A config without head_dim or num_key_value_heads gets the parsers' values (hidden_size over the heads;
+        one KV head per head)."""
         import numpy as np
 
         from .. import gguf_minicpm5
         from ..lora import NameMap, table_places
 
         llama = (raw.get("model_type") or "") == "llama"
-        heads, kv, d = int(raw["num_attention_heads"]), int(raw["num_key_value_heads"]), int(raw["head_dim"])
+        heads = int(raw["num_attention_heads"])
+        kv = int(raw.get("num_key_value_heads") or heads)
+        d = int(raw.get("head_dim") or int(raw["hidden_size"]) // heads)
         linear = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.gate_proj",
                   "mlp.up_proj", "mlp.down_proj", "mlp.shared_experts.gate_proj", "mlp.shared_experts.up_proj",
                   "mlp.shared_experts.down_proj")
