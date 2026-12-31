@@ -109,6 +109,48 @@ def test_int8_products_take_pointer_tables_and_fp16_rows(kind):
         torch.testing.assert_close(got.float(), want.half().float(), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("kind", KINDS)
+def test_int8_products_of_a_pair_do_not_depend_on_the_plan(kind):
+    """Every int8 config (and the exact kernel) gives a token's pairs the same bits in a plan of 9 tokens (slots of 1
+    to 8 pairs) and in the plan of that token alone, so --exact-drafts can give every row of a step the int8 products
+    of a 1-token step; also llama.cpp's int8 products of the GGUF rows (moe.gguf_int8_products, and gate and up with
+    SwiGLU, kernels.gguf_gate_up) where they take the type. Outputs NaN before each launch."""
+    from seventy.model import moe
+    from seventy.ops import kernels
+
+    k = 512
+    w, lk, x, pw, plan, top, n = case(kind, k, 11 + len(kind))
+    g = torch.Generator().manual_seed(len(kind))
+    ids = torch.stack([torch.randperm(6, generator=g)[:top] for _ in range(x.shape[0])]).int()
+    ids[: x.shape[0] // 2, 0] = 0
+    plan = kernels.moe_plan(ids.reshape(-1).cuda(), 0, 6, 8)
+    alone_plans = [kernels.moe_plan(ids[t].cuda(), 0, 6, 8) for t in range(x.shape[0])]
+    for cfg in [0] + CONFIGS:
+        full = torch.full((x.shape[0] * top, n), float("nan"), dtype=torch.float32, device="cuda")
+        kernels.gguf_gemv(x, w, lk, k, full, plan, row_div=top, pair_weight=pw, int8=cfg)
+        for t in range(x.shape[0]):
+            one = torch.full((top, n), float("nan"), dtype=torch.float32, device="cuda")
+            kernels.gguf_gemv(x[t : t + 1], w, lk, k, one, alone_plans[t], row_div=top,
+                              pair_weight=pw[t * top : (t + 1) * top].contiguous(), int8=cfg)
+            assert torch.equal(one, full[t * top : (t + 1) * top]), (kind, cfg, t)
+    if not moe.gguf_int8_takes(kind, k):
+        return
+    raw = torch.from_numpy(random_blocks(kind, 6 * n * (k // gguf.BLOCKS[kind][0]), 13).reshape(6, n, -1)).cuda()
+    full = torch.full((x.shape[0] * top, n), float("nan"), dtype=torch.float32, device="cuda")
+    moe.gguf_int8_products(x, raw, kind, k, full, plan, row_div=top, pair_weight=pw)
+    for t in range(x.shape[0]):
+        one = torch.full((top, n), float("nan"), dtype=torch.float32, device="cuda")
+        moe.gguf_int8_products(x[t : t + 1], raw, kind, k, one, alone_plans[t], row_div=top,
+                               pair_weight=pw[t * top : (t + 1) * top].contiguous())
+        assert torch.equal(one, full[t * top : (t + 1) * top]), (kind, "rows", t)
+    up = torch.from_numpy(random_blocks(kind, 6 * n * (k // gguf.BLOCKS[kind][0]), 17).reshape(6, n, -1)).cuda()
+    xq = kernels.gguf_q8_1(x)
+    full = kernels.gguf_gate_up(xq, raw, up, kind, k, plan, x.shape[0] * top, top)
+    for t in range(x.shape[0]):
+        one = kernels.gguf_gate_up(xq[t : t + 1], raw, up, kind, k, alone_plans[t], top, top)
+        assert torch.equal(one, full[t * top : (t + 1) * top]), (kind, "gate_up", t)
+
+
 def test_int8_configs_that_do_not_fit_take_the_exact_products():
     """IQ2_S tiles at k 4096 (staged rows and grid over 48 KB of shared memory) and a layout without int8 kernels
     (Q6_KP): the exact kernel's bits."""
@@ -143,7 +185,9 @@ def test_int8_config_follows_the_table(monkeypatch):
 def test_the_repeatable_mode_keeps_the_gguf_products_exact(monkeypatch):
     """--repeatable (kernels.ROW_INVARIANT) with --gguf-int8: the int8 tables pick a config by the step size (local
     pairs, rows of a dense product), so a row would take int8 products in one step and exact ones in another. In the
-    mode every int8 lookup gives 0 (the exact products); the SwiGLU variants (the same bits) stay."""
+    mode every int8 lookup gives 0 (the exact products); the SwiGLU variants (the same bits) stay. With
+    kernels.PROMPT_DEFAULT (--exact-drafts) the lookups keep the tables, and every step takes the entry of a 1-token
+    step (kernels.int8_tokens), so each row gets the products of a 1-token step at the default settings."""
     from seventy.ops import kernels
 
     entry = (1, 5, 9, 13, 17, 21, 3, 7, 11)
@@ -155,9 +199,14 @@ def test_the_repeatable_mode_keeps_the_gguf_products_exact(monkeypatch):
                lambda: kernels.gguf_int8_swiglu_config("Q4_KT", 4096, 768, 4),
                lambda: kernels.gguf_int8_dense_config("Q6_KT", 3072, 512, 2))
     assert [f() for f in lookups] == [5, 5, 13]
+    assert [kernels.int8_tokens(t) for t in (0, 1, 9, 64)] == [0, 1, 9, 64]
     monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
     assert [f() for f in lookups] == [0, 0, 0]
     assert kernels.gguf_swiglu_variant("IQ2_XST", 640, 2560, 8) == 3
+    assert [kernels.int8_tokens(t) for t in (0, 1, 9, 64)] == [0, 1, 9, 64]
+    monkeypatch.setattr(kernels, "PROMPT_DEFAULT", True)
+    assert [f() for f in lookups] == [5, 5, 13]
+    assert [kernels.int8_tokens(t) for t in (0, 1, 9, 64)] == [0, 1, 1, 1]
 
 
 @pytest.mark.parametrize("kinds", [("Q4_K", "Q4_K", "Q6_K"), ("IQ2_XXS", "IQ3_S", "Q4_K"), ("Q4_0", "Q4_0", "Q4_0")])

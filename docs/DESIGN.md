@@ -319,7 +319,10 @@ shape, and rows that other steps computed (the prefix cache).
   row-invariant launches (the bits of a decode step of one sequence at the default settings); prompt steps and the
   vision tower take the default launches (`kernels.prompt_launches`, the prefill message tells the workers), and a
   prefill step holds the chunk of one request, cut as alone (`Scheduler.single_prefill`, `exact_reuse`). So each
-  request gets the tokens that it gets alone at the default settings.
+  request gets the tokens that it gets alone at the default settings. With `--gguf-int8` every decode and verify step
+  takes the int8 configs of a 1-token step (`kernels.int8_tokens`; dense products in launches of up to 8 rows): a
+  config, the exact kernel and llama.cpp's int8 products give a pair the same bits in any plan (`--repeatable` keeps
+  the exact products).
 - More than 64 streams (both modes, with CUDA graphs): the largest decode graph holds 64 rows, so a decode step of
   more rows runs as whole parts of 64 rows on the graphs, the streams beyond the last whole part wait, and the ones
   that ran longest ago go first in the next step (`engine.step_parts`, `Request.ran`). Each part reads every weight,

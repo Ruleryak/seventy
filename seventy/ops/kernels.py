@@ -3088,8 +3088,8 @@ the two shapes."""
 
 def gguf_int8_swiglu_config(kind: str, n: int, k: int, pairs: int) -> int:
     """The int8 config of gate and up (GGUF_INT8_SWIGLU_TABLE) for a decode step of pairs local pairs (local_pairs); 0:
-    the fused exact kernel (also in the row-invariant mode, as gguf_int8_config)."""
-    return 0 if ROW_INVARIANT else _pair_entry(GGUF_INT8_SWIGLU_TABLE, kind, n, k, pairs)
+    the fused exact kernel (also in the row-invariant mode without PROMPT_DEFAULT, as gguf_int8_config)."""
+    return 0 if ROW_INVARIANT and not PROMPT_DEFAULT else _pair_entry(GGUF_INT8_SWIGLU_TABLE, kind, n, k, pairs)
 
 
 def gguf_swiglu_variant(kind: str, n: int, k: int, pairs: int) -> int:
@@ -3124,12 +3124,20 @@ def gguf_row_plan(rows: int, device: torch.device) -> tuple:
     return _ROW_PLANS[key][rows - 1]
 
 
+def int8_tokens(tokens: int) -> int:
+    """The tokens of the step whose int8 configs (GGUF_INT8_TABLE, GGUF_INT8_SWIGLU_TABLE, GGUF_INT8_DENSE_TABLE) a
+    decode or verify step of tokens tokens takes: 1 in the row-invariant mode with PROMPT_DEFAULT (--exact-drafts with
+    --gguf-int8: a config gives each pair and row the same bits in any plan, so every row gets the products of a
+    1-token step at the default settings), else tokens."""
+    return 1 if ROW_INVARIANT and PROMPT_DEFAULT and tokens > 0 else tokens
+
+
 def gguf_int8_dense_config(kind: str, n: int, k: int, rows: int) -> int:
     """The int8 config of a dense product of rows rows of x on layout kind (n rows of k values):
-    GGUF_INT8_DENSE_TABLE, 0 (exact) for a shape outside it, more than 8 rows or the row-invariant mode (as
-    gguf_int8_config)."""
+    GGUF_INT8_DENSE_TABLE, 0 (exact) for a shape outside it, more than 8 rows or the row-invariant mode without
+    PROMPT_DEFAULT (as gguf_int8_config; the caller gives the rows of int8_tokens)."""
     entries = GGUF_INT8_DENSE_TABLE.get((kind, n, k))
-    if ROW_INVARIANT or entries is None or not 0 < rows <= GGUF_DENSE_ROWS[-1]:
+    if (ROW_INVARIANT and not PROMPT_DEFAULT) or entries is None or not 0 < rows <= GGUF_DENSE_ROWS[-1]:
         return 0
     return entries[next(i for i, r in enumerate(GGUF_DENSE_ROWS) if r >= rows)]
 
@@ -3137,9 +3145,9 @@ def gguf_int8_dense_config(kind: str, n: int, k: int, rows: int) -> int:
 def gguf_int8_config(kind: str, n: int, k: int, pairs: int) -> int:
     """The int8 config of gguf_gemv (GGUF_INT8_TABLE) for the decode products of a plan of pairs local pairs
     (local_pairs) on experts of layout kind (n rows of k values); 0: the exact products. Always 0 in the row-invariant
-    mode (ROW_INVARIANT, --repeatable): the tables pick by the step size, so a row would change its products with the
-    batch."""
-    return 0 if ROW_INVARIANT else _pair_entry(GGUF_INT8_TABLE, kind, n, k, pairs)
+    mode without PROMPT_DEFAULT (--repeatable): the tables pick by the step size, so a row would change its products
+    with the batch. With PROMPT_DEFAULT (--exact-drafts) the callers give the pairs of a 1-token step (int8_tokens)."""
+    return 0 if ROW_INVARIANT and not PROMPT_DEFAULT else _pair_entry(GGUF_INT8_TABLE, kind, n, k, pairs)
 
 
 def gguf_gemv(x: torch.Tensor, weight: torch.Tensor, kind: str, k: int, out: torch.Tensor, plan: tuple | None = None,

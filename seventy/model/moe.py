@@ -2202,10 +2202,11 @@ class MoE:
                     lora.moe_terms(self, "down", a, y, ids, pair_weight=weights.reshape(-1))
                 return kernels.moe_finish(y, ids, k, self.e0, self.e1, join(shared), gate, norm=norm)
             pairs = kernels.local_pairs(t, k, self.e1 - self.e0, n)
-            c = ({m: kernels.gguf_int8_config(kind, w.shape[-2], kk, pairs) for m, (w, kind, kk) in self.gguf.items()}
+            p8 = kernels.local_pairs(kernels.int8_tokens(t), k, self.e1 - self.e0, n)
+            c = ({m: kernels.gguf_int8_config(kind, w.shape[-2], kk, p8) for m, (w, kind, kk) in self.gguf.items()}
                  if self.int8_configs else {})
             if c and gkind == ukind:
-                c["gate"] = c["up"] = kernels.gguf_int8_swiglu_config(gkind, gw.shape[-2], hidden, pairs)
+                c["gate"] = c["up"] = kernels.gguf_int8_swiglu_config(gkind, gw.shape[-2], hidden, p8)
             if self.gguf_exact and gkind == ukind and not c.get("gate"):
                 gp = self.gguf_ptrs
                 a = torch.empty(t * k, gw.shape[1], dtype=torch.float16, device=x.device)
@@ -3421,7 +3422,7 @@ class Inkling2MoE:
                 kernels.gguf_moe_gemm(x, w, kind, k, out, plan, row_div=row_div, pair_weight=pair_weight,
                                       compact=compact, ptrs=table)
             else:
-                pairs = kernels.local_pairs(tokens, self.top_k, self.e1 - self.e0, self.experts)
+                pairs = kernels.local_pairs(kernels.int8_tokens(tokens), self.top_k, self.e1 - self.e0, self.experts)
                 int8 = kernels.gguf_int8_config(kind, w.shape[-2], k, pairs) if self.int8_configs and tokens else 0
                 kernels.gguf_gemv(x, w, kind, k, out, plan, row_div=row_div, pair_weight=pair_weight, compact=compact,
                                   ptrs=table, int8=int8)

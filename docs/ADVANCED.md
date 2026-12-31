@@ -118,13 +118,14 @@ Tested on four Tesla V100-PCIE-16GB GPUs (no NVLink):
 - MiniCPM5's DSpark drafters verify 2 to 8 rows by their confidences (`SEVENTY_SPEC_ADAPTIVE=0`: always 8).
 - Both choose by measured step times: to compare drafter counters of two runs, set both to `0`.
 - One stream of Qwen4-35B-A3B (NVFP4 or GGUF), Qwen3.8 Flash-Next or Mistral 5 Nano: a verify step gives each row
-  the bits of a plain step, so the drafter does not change a greedy or seeded reply (not with `--gguf-int8`).
+  the bits of a plain step, so the drafter does not change a greedy or seeded reply. `--gguf-int8` picks its int8
+  products by the step size; with `--exact-drafts` every step takes those of a plain step.
 - One stream of Qwen3.8-27B, MiniCPM5, Llama and Inkling 2 with `--exact-drafts`: the same; they reply as without
   the drafter at the default settings. The attention of their verify steps takes longer (one V100): Qwen3.8-27B up
   to 3 % at some contexts from 15K to 125K tokens (8-token steps; faster below 10K), MiniCPM5 1.2 to 2.1 times,
   Inkling 2 1.3 to 2.0 times up to 32K tokens and up to 3.1 times at 128K.
 - Several streams of any model with `--exact-drafts`: each request gets the reply that it gets alone, with the
-  drafter or without it, at the default settings (not with `--gguf-int8`). A prefill step then holds one prompt,
+  drafter or without it, at the default settings. A prefill step then holds one prompt,
   and a prompt reuses only cached prefixes that hold the rows it would compute itself. Steps of several streams take
   longer (one V100, per kernel): products of 9 to 64 rows on 16-bit weights (the 16-bit layers of Qwen4-35B-A3B
   NVFP4 and of 16-bit builds) up to 1.5 times at 9 to 16 rows and up to 3.8 times at 64 rows, on NVFP4 weights up to
