@@ -473,7 +473,10 @@ The planner and the engine use one memory model. Per GPU:
   to the filler (`PrefillStage.end`, `seventy_expert_pool_plan`), which keeps it current while decode steps move
   experts: a request carries the expert that leaves the slot, which takes a free bank position (copied from the slot,
   device to device, before the fill writes it), and the tables go to the GPU after each change, all on the filler's
-  stream. The next step checks the plan with the new slots (`moe.restage_plan`) before its layers are queued
+  stream. With one host copy the leaving expert gets its store slot only after that request, so the plan cannot
+  point at it: without a free position it takes the position of the incoming expert (read from its store slot until
+  its fill), else the filler marks the tables stale and the next prompt step writes them again from the slot table.
+  The next step checks the plan with the new slots (`moe.restage_plan`) before its layers are queued
   (`moe.prefill_pass`, `PrefillStage.begin`) and copies only what the filler did not. The filler also keeps the slot
   of each expert per layer (`seventy_expert_pool_held`): the snapshot waits for the current stream and the filler's
   fills (`seventy_expert_pool_sync`; a ring of 16), not for the copy stream, reads that record (the GPU arrays only

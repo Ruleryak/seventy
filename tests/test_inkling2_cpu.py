@@ -177,3 +177,61 @@ def test_one_host_copy_gives_the_bits_of_two_copies(kinds, monkeypatch):
         with moe.prefill_pass(x.shape[0]):
             assert torch.equal(one(x), want), f"prompt step {step}"
     assert moves >= 4, f"only {moves} slot changes"
+
+
+@pytest.mark.parametrize("form", ["gguf", "nvfp4"])
+def test_one_host_copy_prompt_steps_after_experts_leave_full_banks(form, monkeypatch, tmp_path):
+    """Inkling 2 experts (GGUF blocks, and the NVFP4 experts of the checkpoint with gate and up rows alternating) with a
+    GPU expert cache that keeps one host copy and holds half of the experts (no resident expert): the first prompt step
+    fills the prefill stage's bank with every store expert, so that the filler keeps a bank plan without a free bank
+    position. Decode steps then move experts out of their slots, and each prompt step after them gives the GPU path's
+    bits: after the first move, and then after 1 to 3 decode steps (prompt steps between the two phases of a move,
+    and plans whose tables the filler marks stale). Before, an expert that left its slot without a free bank position
+    kept the plan's table entry of the end of the prompt step: 0 for an expert that only its slot held (an illegal
+    memory access in the next prompt step)."""
+    from seventy import memory
+
+    gc.collect()
+    monkeypatch.setattr(memory, "EXPERT_CACHE", "on")
+    monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "all")
+    monkeypatch.setattr(memory, "EXPERT_CACHE_COPY", "single")
+    if form == "gguf":
+        gpu, one = _pair(("Q4_K", "Q5_0"), 0.5, monkeypatch)
+        hidden, scale = HIDDEN, 0.002
+    else:
+        from test_expert_disk_families_gpu import (INK_EXPERTS, INK_NV_HIDDEN, INK_PREFIX, INK_TOP_K, INK_WIDTH,
+                                                   _inkling_safetensors)
+
+        cfg = SimpleNamespace(experts_per_token=INK_TOP_K, num_experts=INK_EXPERTS, route_scale=8.0,
+                              gate_softcap=4.0, up_softcap=25.0, moe_intermediate_size=INK_WIDTH)
+        ckpt = _inkling_safetensors("nvfp4", 61, tmp_path / "ckpt")
+        monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.5)
+        monkeypatch.setattr(cpu_experts, "COMPUTE", "gpu")
+        gpu = moe.Inkling2MoE(cfg, ckpt, INK_PREFIX, torch.float16, "cuda", False)
+        monkeypatch.setattr(cpu_experts, "COMPUTE", "cpu")
+        one = moe.Inkling2MoE(cfg, ckpt, INK_PREFIX, torch.float16, "cuda", False)
+        hidden, scale = INK_NV_HIDDEN, 0.1
+    pool = one.cpu_pool
+    assert pool is not None and pool.single and not one.gpu_resident
+    stage = moe.link_prefill_stage([one])
+    assert stage is not None
+    g = torch.Generator().manual_seed(11)
+    x = (torch.randn(150, hidden, generator=g) * scale).half().cuda()
+    want = gpu(x)
+    with moe.prefill_pass(x.shape[0]):
+        assert torch.equal(one(x), want), "first prompt step"
+    capacity = stage.pooled[0][3]
+    assert int((stage.planned[0][2] >= 0).sum()) == capacity == len(pool.hosted) - pool.slots
+    moves = 0
+    for step, decode in enumerate([0, 1, 1, 2, 1, 3, 1, 1, 2, 1, 1, 3]):
+        for t in range(48 if not decode else decode):
+            owners = pool.owner.tolist()
+            one((torch.randn(1 + t % 3, hidden, generator=g) * scale).half().cuda())
+            moves += sum(a != b for a, b in zip(owners, pool.owner.tolist()))
+            if not decode and moves:
+                break
+        assert moves, f"no slot changes before prompt step {step + 1}"
+        with moe.prefill_pass(x.shape[0]):
+            got = one(x)
+        torch.cuda.synchronize()
+        assert torch.equal(got, want), f"prompt step {step + 1}"
