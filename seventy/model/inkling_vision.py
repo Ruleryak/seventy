@@ -51,7 +51,7 @@ from ..checkpoint import Checkpoint
 from ..config import VisionConfig
 from ..ops import dense_attention, vit_fused
 from ..parallel import SINGLE, Parallel, all_reduce_sum
-from .vision import CHUNK, _f16, _f32, block_major
+from .vision import CHUNK, LoraShard, _f16, _f32, block_major, lora_terms
 
 PREFIX = "model.visual."
 PAD_VALUE = -1.0
@@ -79,6 +79,8 @@ class InklingVisionBlock:
             return (t[:, order] if reorder else t).reshape(-1, *t.shape[2:]).squeeze(-1)
 
         self.heads, self.head_dim, self.dim = h1 - h0, hd, d
+        q_rows = torch.cat([h * hd + order for h in range(h0, h1)])
+        nq = (h1 - h0) * hd
         names = (("q_proj", True), ("k_proj", True), ("v_proj", False))
         self.qkv_w = _f16(torch.cat([heads_of(n, "weight", r) for n, r in names]), device)
         self.qkv_b = _f16(torch.cat([heads_of(n, "bias", r) for n, r in names]), device)
@@ -91,6 +93,14 @@ class InklingVisionBlock:
         self.fc1_b = _f16(ckpt.tensor(f"{p}.mlp.c_fc.bias")[i0:i1], device)
         self.fc2_w = _f16(ls2[:, None] * ckpt.tensor(f"{p}.mlp.c_proj.weight").float()[:, i0:i1], device)
         self.fc2_b = _f32(ls2 * ckpt.tensor(f"{p}.mlp.c_proj.bias").float(), device)
+        self.lora_shards = {"self_attn.q_proj": (q_rows, None, "qkv", 0, None),
+                            "self_attn.k_proj": (q_rows, None, "qkv", nq, None),
+                            "self_attn.v_proj": (torch.arange(h0 * hd, h1 * hd), None, "qkv", 2 * nq, None),
+                            "self_attn.out_proj": (None, (h0 * hd, h1 * hd), "out", 0, ls1),
+                            "mlp.c_fc": (torch.arange(i0, i1), None, "fc1", 0, None),
+                            "mlp.c_proj": (None, (i0, i1), "fc2", 0, ls2)}
+        """This rank's part of each projection for LoRA terms (InklingVisionTower.lora_modules): (output rows of the
+        whole weight in the product's order, input columns, product, first column there, the folded layer scale)."""
         self.norm1 = (_f32(ckpt.tensor(f"{p}.ln_1.weight"), device), _f32(ckpt.tensor(f"{p}.ln_1.bias"), device))
         self.norm2 = (_f32(ckpt.tensor(f"{p}.ln_2.weight"), device), _f32(ckpt.tensor(f"{p}.ln_2.bias"), device))
 
@@ -119,6 +129,10 @@ class InklingVisionTower:
         j0, j1 = par.span(proj_in.shape[0], 8 if proj_in.shape[0] % 8 == 0 else 1)
         self.proj_in = _f16(proj_in[j0:j1], dev)
         self.proj_out = _f16(ckpt.tensor(f"{prefix}proj_out.weight")[:, j0:j1], dev)
+        self.proj_shards = {"proj_in": LoraShard(torch.arange(j0, j1), None, "proj_in"),
+                            "proj_out": LoraShard(None, (j0, j1), "proj_out")}
+        self.lora = None
+        """The LoRA terms of the image that encode runs now (lora_terms), or None."""
         axis = cfg.hidden_size // cfg.num_heads // 2
         self.inv_freq = 1.0 / (cfg.rope_theta ** (torch.arange(0, axis, 2, dtype=torch.float32, device=dev) / axis))
 
@@ -173,14 +187,28 @@ class InklingVisionTower:
         rot = torch.cat([-xf[..., half:], xf[..., :half]], dim=-1)
         return (xf * cos[:, None] + rot * sin[:, None]).half()
 
+    def lora_modules(self) -> dict[str, LoraShard]:
+        """The projections that LoRA adapters' vision terms take ({name: LoraShard}): q, k, v (one product, the query
+        and key rows in the loader's order), out_proj and c_proj (with their layer scales), c_fc of each block, and
+        proj_in and proj_out."""
+        out = {f"visual.backbone.layers.{i}.{name}": LoraShard(rows, cols, f"{product}{i}", at, scale)
+               for i, blk in enumerate(self.blocks)
+               for name, (rows, cols, product, at, scale) in blk.lora_shards.items()}
+        return out | {f"visual.{name}": shard for name, shard in self.proj_shards.items()}
+
+    def _terms(self, product: str, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        """y plus the LoRA terms of the image that runs now (self.lora) on product (lora_terms)."""
+        return lora_terms(self.lora, product, x, y) if self.lora else y
+
     def _block(self, blk: InklingVisionBlock, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
         """One encoder block on x (FP32 [n, dim], updated in place). The row-wise parts run on CHUNK rows at a time."""
         n, hd = x.shape[0], blk.head_dim
+        i = self.blocks.index(blk) if self.lora else 0
         q, k, v = (torch.empty(1, blk.heads, n, hd, dtype=torch.float16, device=x.device) for _ in range(3))
         for a in range(0, n, CHUNK):
             b = min(n, a + CHUNK)
             h = F.layer_norm(x[a:b], (blk.dim,), blk.norm1[0], blk.norm1[1], self.eps).half()
-            qkv = F.linear(h, blk.qkv_w, blk.qkv_b).view(b - a, 3, blk.heads, hd)
+            qkv = self._terms(f"qkv{i}", h, F.linear(h, blk.qkv_w, blk.qkv_b)).view(b - a, 3, blk.heads, hd)
             q[0, :, a:b] = self._rotate(qkv[:, 0], cos[a:b], sin[a:b]).transpose(0, 1)
             k[0, :, a:b] = self._rotate(qkv[:, 1], cos[a:b], sin[a:b]).transpose(0, 1)
             v[0, :, a:b] = qkv[:, 2].transpose(0, 1)
@@ -194,11 +222,11 @@ class InklingVisionTower:
             b = min(n, a + CHUNK)
             xa = x[a:b]
             oa = o[0, :, a:b].transpose(0, 1).reshape(b - a, blk.heads * hd)
-            xa += self._reduce(torch.mm(oa, blk.out_w.T, out_dtype=torch.float32))
+            xa += self._reduce(self._terms(f"out{i}", oa, torch.mm(oa, blk.out_w.T, out_dtype=torch.float32)))
             xa += blk.out_b
             h = F.layer_norm(xa, (blk.dim,), blk.norm2[0], blk.norm2[1], self.eps).half()
-            h = F.gelu(F.linear(h, blk.fc1_w, blk.fc1_b))
-            xa += self._reduce(torch.mm(h, blk.fc2_w.T, out_dtype=torch.float32))
+            h = F.gelu(self._terms(f"fc1{i}", h, F.linear(h, blk.fc1_w, blk.fc1_b)))
+            xa += self._reduce(self._terms(f"fc2{i}", h, torch.mm(h, blk.fc2_w.T, out_dtype=torch.float32)))
             xa += blk.fc2_b
         return x
 
@@ -206,7 +234,8 @@ class InklingVisionTower:
                    qkv: tuple) -> None:
         """The q, k, v rows a .. a + len(h) of blk from its normalized FP16 input h (vit_fused.rope_qkv)."""
         rows = h.shape[0]
-        fused = F.linear(h, blk.qkv_w, blk.qkv_b).view(rows, 3, blk.heads, blk.head_dim)
+        product = f"qkv{self.blocks.index(blk)}" if self.lora else ""
+        fused = self._terms(product, h, F.linear(h, blk.qkv_w, blk.qkv_b)).view(rows, 3, blk.heads, blk.head_dim)
         vit_fused.rope_qkv(fused, cos[a : a + rows], sin[a : a + rows], *qkv, a)
 
     def _blocks_fused(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
@@ -241,10 +270,10 @@ class InklingVisionTower:
                 b = min(n, a + CHUNK)
                 xa = x[a:b]
                 oa = o[0, :, a:b].transpose(0, 1).reshape(b - a, blk.heads * blk.head_dim)
-                y = self._reduce(torch.mm(oa, blk.out_w.T, out_dtype=torch.float32))
+                y = self._reduce(self._terms(f"out{i}", oa, torch.mm(oa, blk.out_w.T, out_dtype=torch.float32)))
                 h = vit_fused.residual_ln(xa, y, blk.out_b, blk.norm2, eps)
-                h = F.gelu(F.linear(h, blk.fc1_w, blk.fc1_b))
-                y = self._reduce(torch.mm(h, blk.fc2_w.T, out_dtype=torch.float32))
+                h = F.gelu(self._terms(f"fc1{i}", h, F.linear(h, blk.fc1_w, blk.fc1_b)))
+                y = self._reduce(self._terms(f"fc2{i}", h, torch.mm(h, blk.fc2_w.T, out_dtype=torch.float32)))
                 h = vit_fused.residual_ln(xa, y, blk.fc2_b, nxt.norm1 if nxt is not None else None, eps)
                 if nxt is not None:
                     self._qkv_fused(nxt, h, a, cos, sin, qkv)
@@ -265,10 +294,19 @@ class InklingVisionTower:
         return band.reshape(hh * ww, p * p * 3).half()
 
     @torch.inference_mode()
-    def encode(self, image: torch.Tensor) -> torch.Tensor:
+    def encode(self, image: torch.Tensor, lora: dict | None = None) -> torch.Tensor:
         """An image (uint8 [H, W, 3], any size, not padded) to FP16 embeddings [rows * cols, out_hidden_size] in
         raster order of its 40 x 40 pixel tiles. The patch embedding and the merger run on bands of about CHUNK
-        patches (whole tiles), so only the FP32 residual stream x grows with the whole image."""
+        patches (whole tiles), so only the FP32 residual stream x grows with the whole image. lora: the LoRA terms of
+        the request's adapters (seventy.model.vision.lora_terms), or None."""
+        self.lora = lora
+        try:
+            return self._encode(image)
+        finally:
+            self.lora = None
+
+    def _encode(self, image: torch.Tensor) -> torch.Tensor:
+        """encode with the terms of self.lora."""
         c = self.cfg
         p, m, d = c.patch_size, c.spatial_merge_size, c.hidden_size
         if image.dtype != torch.uint8 or image.dim() != 3 or image.shape[-1] != 3 or min(image.shape[:2]) < 1:
@@ -307,6 +345,6 @@ class InklingVisionTower:
         for a in range(0, tokens, step):
             b = min(tokens, a + step)
             y = x[a * m * m : b * m * m].half().view(b - a, m * m * d)
-            y = F.gelu(F.linear(y, self.proj_in))
-            out[a:b] = self._reduce(torch.mm(y, self.proj_out.T, out_dtype=torch.float32))
+            y = F.gelu(self._terms("proj_in", y, F.linear(y, self.proj_in)))
+            out[a:b] = self._reduce(self._terms("proj_out", y, torch.mm(y, self.proj_out.T, out_dtype=torch.float32)))
         return out

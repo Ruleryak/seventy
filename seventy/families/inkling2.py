@@ -840,7 +840,7 @@ class Inkling2Family(Family):
         llama.cpp's converter reads them), the GGUF names of gguf_inkling2, and the routed experts as gate, up and
         down (the port's fused gate_up_proj and the GGUF ffn_gate_up_exps hold the gate rows, then the up rows)."""
         from .. import gguf_inkling2
-        from ..lora import NameMap, table_places
+        from ..lora import INKLING_VISION, NameMap, table_places, with_vision
 
         t = raw.get("text_config") or raw
         inter = int(t.get("intermediate_size") or 0)
@@ -854,7 +854,8 @@ class Inkling2Family(Family):
         fused = {"mlp.experts": "mlp.experts", "mlp.experts.base_layer": "mlp.experts"}
         top = {"embed_tokens": ("embed", "embedding"), "embed": ("embed", "embedding"), "lm_head": ("unembed", "head"),
                "unembed": ("unembed", "head")}
-        peft = table_places(native | {r: native[m] for r, m in port.items()}, top=top, fused=fused)
+        peft = with_vision(table_places(native | {r: native[m] for r, m in port.items()}, top=top, fused=fused),
+                           INKLING_VISION)
         tables = {k[:-7]: native[v[:-7]] for k, v in gguf_inkling2._LAYER.items()
                   if k.endswith(".weight") and v.endswith(".weight") and v[:-7] in native}
 

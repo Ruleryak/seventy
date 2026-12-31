@@ -27,6 +27,8 @@ bias is added once, so every rank ends with the same embeddings.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import torch
 import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
@@ -38,6 +40,31 @@ from ..upload import to_device
 
 _EPS = 1e-6
 CHUNK = 4096
+
+
+@dataclass(frozen=True)
+class LoraShard:
+    """This rank's part of a vision projection for LoRA terms (lora_modules of a tower,
+    seventy.lora_runtime.LoraRuntime.vision_terms): rows, the output rows of the whole weight that the rank's product
+    has, in its order (None: all); cols, its input columns ((first, end) or an index in its order; None: all);
+    product, the name of the product that the tower adds the terms to (lora_terms); at, the product's first output
+    column of this projection (q, k and v of one fused product); row_scale, a factor of each of the rank's output
+    rows that the tower folded into the weight (a layer scale; None: none)."""
+
+    rows: torch.Tensor | None
+    cols: tuple[int, int] | torch.Tensor | None
+    product: str
+    at: int = 0
+    row_scale: torch.Tensor | None = None
+
+
+def lora_terms(lora: dict | None, product: str, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """y (the product of the rows x, FP16 or FP32) plus the LoRA terms of lora {product: [(A FP16 [r, in], B FP16
+    [out, r], scale times the mix weight, first output column)]} (LoraRuntime.vision_terms): scale (x A^T) B^T in FP32
+    on the term's columns, in place. Returns y."""
+    for a, b, s, at in (lora or {}).get(product, ()):
+        y[:, at:at + b.shape[0]] += (s * ((x.float() @ a.float().T) @ b.float().T)).to(y.dtype)
+    return y
 
 
 def _f16(t: torch.Tensor, device) -> torch.Tensor:
@@ -91,7 +118,7 @@ class VisionBlock:
         self.lora_shards = {"attn.qkv": (rows, None), "attn.proj": (None, (h0 * hd, h1 * hd)),
                             "mlp.linear_fc1": (torch.arange(i0, i1), None), "mlp.linear_fc2": (None, (i0, i1))}
         """This rank's part of each projection, for LoRA terms (VisionTower.lora_modules): (its output rows of the
-        whole weight, or None: all; its input columns, or None: all)."""
+        whole weight or None, its input columns or None)."""
         self.norm1 = (_f32(ckpt.tensor(f"{p}.norm1.weight"), device), _f32(ckpt.tensor(f"{p}.norm1.bias"), device))
         self.norm2 = (_f32(ckpt.tensor(f"{p}.norm2.weight"), device), _f32(ckpt.tensor(f"{p}.norm2.bias"), device))
         self.qkv_w = _f16(_weight(ckpt, f"{p}.attn.qkv")[rows], device)
@@ -183,19 +210,13 @@ class VisionTower:
 
     def lora_modules(self) -> dict[str, tuple]:
         """The projections that LoRA adapters' vision terms take (seventy.lora_runtime.LoraRuntime.vision_terms):
-        {name in the adapters' terms ("visual.blocks.N.attn.qkv", "visual.merger.linear_fc1", ...): (this rank's
-        output rows of the whole weight or None, its input columns or None)}."""
-        out = {f"visual.blocks.{i}.{name}": shard for i, blk in enumerate(self.blocks)
-               for name, shard in blk.lora_shards.items()}
-        return out | {f"visual.{name}": shard for name, shard in self.merge_shards.items()}
+        {name in the adapters' terms ("visual.blocks.N.attn.qkv", "visual.merger.linear_fc1", ...): LoraShard}."""
+        out = {f"visual.blocks.{i}.{name}": LoraShard(*shard, f"visual.blocks.{i}.{name}")
+               for i, blk in enumerate(self.blocks) for name, shard in blk.lora_shards.items()}
+        merger = {f"visual.{name}": LoraShard(*shard, f"visual.{name}") for name, shard in self.merge_shards.items()}
+        return out | merger
 
-    @staticmethod
-    def _terms(lora: dict | None, name: str, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-        """y (the product of the rows x on the projection name) plus the LoRA terms of lora {name: [(A FP16 [r, in],
-        B FP16 [out, r], scale times the mix weight)]}: scale (x A^T) B^T in FP32, in place. Returns y."""
-        for a, b, s in (lora or {}).get(name, ()):
-            y += (s * ((x.float() @ a.float().T) @ b.float().T)).to(y.dtype)
-        return y
+    _terms = staticmethod(lora_terms)
 
     def _block(self, blk: VisionBlock, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, lora: dict | None = None,
                name: str = "") -> torch.Tensor:

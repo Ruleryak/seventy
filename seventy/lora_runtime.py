@@ -213,8 +213,9 @@ class Resident:
     copies: dict[int, SiteCopy] = field(default_factory=dict)
     host_copies: list = field(default_factory=list)
     vision: dict[str, list] = field(default_factory=dict)
-    """Its terms on the vision tower's projections: name -> [(A FP16 [rank, this rank's inputs], B FP16 [this rank's
-    outputs, rank], scale)], in GPU memory (they stay there when the parts move to host memory)."""
+    """Its terms on the vision tower's products: product -> [(A FP16 [rank, this rank's inputs], B FP16 [this rank's
+    outputs, rank], scale, first output column)], in GPU memory (they stay there when the parts move to host
+    memory)."""
     norms: dict[int, torch.Tensor] = field(default_factory=dict)
     """Its whole copies of norms: id of the model's norm weight -> the weight that the copy gives (FP32, with the
     model's offset), in GPU memory."""
@@ -455,21 +456,24 @@ class LoraRuntime:
         if shard is None:
             raise lora_io.AdapterRefused(f"The adapter changes {term.module} of the vision tower, which this model's "
                                          "vision tower does not have. The adapter is for another model.")
-        rows, cols = shard
-        a = term.a if cols is None else term.a[:, cols[0]:cols[1]]
-        b = term.b if rows is None else term.b[rows]
+        cols = shard.cols
+        a = term.a if cols is None else term.a[:, cols[0]:cols[1]] if isinstance(cols, tuple) else term.a[:, cols]
+        b = term.b if shard.rows is None else term.b[shard.rows]
+        if shard.row_scale is not None:
+            b = b * shard.row_scale.float().cpu()[:, None]
         a, b = (t.to(self.device, torch.float16).contiguous() for t in (a, b))
-        res.vision.setdefault(term.module, []).append((a, b, term.scale))
+        res.vision.setdefault(shard.product, []).append((a, b, term.scale, shard.at))
         res.nbytes += 2 * (a.numel() + b.numel())
 
     def vision_terms(self, mix: tuple) -> dict | None:
-        """The terms of the adapters of mix (a request's stack of (adapter, weight)) on the vision tower, for
-        VisionTower.encode: {projection: [(A, B, scale x weight)]} in stack order, or None when none has such terms."""
+        """The terms of the adapters of mix (a request's stack of (adapter, weight)) on the vision tower, for the
+        tower's encode (seventy.model.vision.lora_terms): {product: [(A, B, scale x weight, first output column)]} in
+        stack order, or None when none has such terms."""
         out: dict[str, list] = {}
         for name, weight in mix:
             res = self.adapters.get(name)
-            for module, terms in (res.vision.items() if res is not None else ()):
-                out.setdefault(module, []).extend((a, b, s * float(weight)) for a, b, s in terms)
+            for product, terms in (res.vision.items() if res is not None else ()):
+                out.setdefault(product, []).extend((a, b, s * float(weight), at) for a, b, s, at in terms)
         return out or None
 
     def _place_norm(self, saved: lora_io.SavedWeight, res: Resident, device) -> None:

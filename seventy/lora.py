@@ -1056,12 +1056,41 @@ QWEN_VISION = re.compile(r"visual\.(blocks\.\d+\.(attn\.qkv|attn\.proj|mlp\.line
 names without the model prefix."""
 
 
-def with_vision(peft, pattern=QWEN_VISION):
-    """A NameMap.peft function that also places the vision tower's projections (pattern: their names) as kind
-    "vision" Terms (LoraRuntime.vision_terms); other names as peft places them."""
+INKLING_VISION = re.compile(r"visual\.(backbone\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|out_proj)|"
+                            r"mlp\.(c_fc|c_proj))|proj_in|proj_out)")
+"""The projections of the Inkling 2 vision tower (seventy.model.inkling_vision) by their PEFT names."""
+NANO_VISION = re.compile(r"(vision_encoder\.transformer\.layers\.\d+\.(attention\.w[qkvo]|feed_forward\.w[123])|"
+                         r"patch_merger\.merging_layer|vision_language_adapter\.w_(in|out)|"
+                         r"vision_tower\.transformer\.layers\.\d+\.(attention\.[qkvo]_proj|"
+                         r"feed_forward\.(gate|up|down)_proj)|multi_modal_projector\.(patch_merger\.merging_layer|"
+                         r"linear_[12]))")
+"""The projections of the Mistral 5 Nano (Pixtral) vision tower (seventy.model.pixtral) by their names in Mistral's
+format and in transformers' (nano_vision_name gives the first)."""
+_NANO_PORT = (("vision_tower.", "vision_encoder."), ("attention.q_proj", "attention.wq"),
+              ("attention.k_proj", "attention.wk"), ("attention.v_proj", "attention.wv"),
+              ("attention.o_proj", "attention.wo"), ("feed_forward.gate_proj", "feed_forward.w1"),
+              ("feed_forward.up_proj", "feed_forward.w3"), ("feed_forward.down_proj", "feed_forward.w2"),
+              ("multi_modal_projector.patch_merger.", "patch_merger."),
+              ("multi_modal_projector.linear_1", "vision_language_adapter.w_in"),
+              ("multi_modal_projector.linear_2", "vision_language_adapter.w_out"))
+
+
+def nano_vision_name(name: str) -> str:
+    """The Mistral-format name of a Nano vision projection given by its transformers name (or by its own)."""
+    for old, new in _NANO_PORT:
+        name = name.replace(old, new)
+    return name
+
+
+def with_vision(peft, pattern=QWEN_VISION, rename=None):
+    """A NameMap.peft function that also places the vision tower's projections (pattern: their names; rename: the
+    tower's name of a matched name, default the same) as kind "vision" Terms (LoraRuntime.vision_terms); other names
+    as peft places them."""
 
     def places(name: str, pair: Pair) -> list[Place]:
-        return [Place(name, "vision")] if pattern.fullmatch(name) else peft(name, pair)
+        if pattern.fullmatch(name):
+            return [Place(rename(name) if rename else name, "vision")]
+        return peft(name, pair)
 
     return places
 
