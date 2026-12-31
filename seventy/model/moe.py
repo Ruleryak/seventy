@@ -2209,24 +2209,39 @@ class MoE:
             act = cpu_experts.ACT_SWIGLU
         kind = MoE._nvfp4_form(self)
         relu2 = act == cpu_experts.ACT_RELU2
-        self.cpu = MoE._nvfp4_cpu_layer(self, len(hosted), interleaved, act, clamp, pool=slots > 0)
+        warm = [e for e in prefer if e in set(hosted)][:slots]
+        single = bool(warm) and memory.EXPERT_CACHE_COPY == "single"
+        stored = hosted[: len(hosted) - len(warm)] if single else hosted
+        self.cpu = MoE._nvfp4_cpu_layer(self, len(stored) + (SINGLE_SPARES if single else 0), interleaved, act, clamp,
+                                        pool=slots > 0)
         shift = nvfp4.GEMM_ALPHA_SHIFT
         for a in range(0, len(hosted), 64):
             part = hosted[a : a + 64]
-            self.cpu.load(part, gu.host[0][a : a + 64].numpy(), dn.host[0][a : a + 64].numpy(), None,
-                          gu.host[1][a : a + 64].numpy(), dn.host[1][a : a + 64].numpy())
+            if a < len(stored):
+                load = part[: len(stored) - a]
+                n = len(load)
+                self.cpu.load(load, gu.host[0][a : a + n].numpy(), dn.host[0][a : a + n].numpy(), None,
+                              gu.host[1][a : a + n].numpy(), dn.host[1][a : a + n].numpy())
             for proj, stack in ((0, gu), (1, dn)):
                 alpha = stack.gemm.alpha.view(local, -1)[torch.tensor(part, device=stack.gemm.alpha.device)]
                 self.cpu.set_alpha(proj, part, (alpha[:, : stack.gemm.n] / shift).cpu().numpy())
         self.cpu.pin()
+        warm_rows = None
+        if single:
+            at = {e: i for i, e in enumerate(hosted)}
+            rows = {region: {e: stack.host[half][at[e]].numpy().copy() for e in warm}
+                    for region, stack, half in ((0, gu, 0), (3, gu, 1), (1, dn, 0), (4, dn, 1))}
+
+            def warm_rows(region: int, e: int, rows=rows) -> np.ndarray:
+                return rows[region][e]
         for stack, (codes, scales) in ((gu, (0, 3)), (dn, (1, 4))):
-            shapes = (stack.host[0].shape, stack.host[1].shape)
+            shapes = ((self.cpu.slots, *stack.host[0].shape[1:]), (self.cpu.slots, *stack.host[1].shape[1:]))
             stack.host = (self.cpu.host_view(codes).view(shapes[0]), self.cpu.host_view(scales).view(shapes[1]))
             tables = [stack.gemm_ptrs[0].cpu(), stack.gemm_ptrs[1].cpu()]
             for half, region in enumerate((codes, scales)):
                 where = self.cpu.expert_pointers(region)
                 for e in hosted:
-                    tables[half][e] = where[e]
+                    tables[half][e] = where.get(e, 0)
             stack.gemm_ptrs = tuple(t.to(self.device) for t in tables)
         if slots:
             for stack in (gu, dn):
@@ -2239,10 +2254,14 @@ class MoE:
                  for r, stack in ((0, gu), (1, dn))}
         fused = 0 if relu2 else cpu_experts.INTERLEAVED if interleaved else cpu_experts.FUSED_ROWS
         mode = cpu_experts.MODE_NVFP4 if interleaved or relu2 else cpu_experts.MODE_GGUF
-        return expert_pool.ExpertPool(
+        pool = expert_pool.ExpertPool(
             self.cpu, hosted, slots, (kind, kind), (0, 0), 0.0, self.device, [e for e in prefer if e in set(hosted)],
             e0=self.e0, gated=expert_pool.Gated(act, mode, fused, getattr(self, "caps", (1.0, 1.0)),
-                                                {0: kind, 1: kind}, alpha, clamp=clamp))
+                                                {0: kind, 1: kind}, alpha, clamp=clamp), single=single,
+            warm_rows=warm_rows)
+        if single:
+            gu.single_pool = dn.single_pool = pool
+        return pool
 
     def _disk_register(self, names: list[str], host_index: dict, banks: dict, ptrs: dict, arrays: dict,
                        cached: list[int], pool: int) -> None:
@@ -3240,15 +3259,23 @@ class Inkling2MoE:
         host_index = {e: i for i, e in enumerate(off)}
         cached = [e for e in prefer if e not in keep]
         first = cached[: disk_tier(self.device, self.par.rank).slots(len(off), self.top_k)] if disk else []
+        single = bool(slots) and memory.EXPERT_CACHE_COPY == "single"
+        stored = off[: len(off) - len(warm)] if single else off
         self.cpu = cpu_experts.CpuExpertLayer(kind1, kind2, local, dim, width, 0.0, device=self.device,
-                                              top_k=self.top_k, slots=len(off), act=cpu_experts.ACT_SITU,
-                                              gate_type=kind1, fused=cpu_experts.FUSED_ROWS, caps=self.caps, pairs=True,
-                                              scaled="gate_up" in self.gguf_scale)
+                                              top_k=self.top_k, slots=len(stored) + (SINGLE_SPARES if single else 0),
+                                              act=cpu_experts.ACT_SITU, gate_type=kind1, fused=cpu_experts.FUSED_ROWS,
+                                              caps=self.caps, pairs=True, scaled="gate_up" in self.gguf_scale)
         if not disk:
-            for a in range(0, len(off), 64):
-                part = torch.tensor(off[a : a + 64], device=w1.device)
-                self.cpu.load(off[a : a + 64], w1[part].cpu().numpy(), w2[part].cpu().numpy())
+            for a in range(0, len(stored), 64):
+                part = torch.tensor(stored[a : a + 64], device=w1.device)
+                self.cpu.load(stored[a : a + 64], w1[part].cpu().numpy(), w2[part].cpu().numpy())
             self.cpu.pin()
+        warm_rows = None
+        if single:
+            rows = {region: {e: w[e].cpu().numpy() for e in warm} for region, w in ((0, w1), (1, w2))}
+
+            def warm_rows(region: int, e: int, rows=rows) -> np.ndarray:
+                return rows[region][e]
         del w1, w2
         stacks = []
         banks, ptrs, arrays = {}, {}, {}
@@ -3258,7 +3285,7 @@ class Inkling2MoE:
             pad_table = expert_table([pad_bank[bank_index[e]] if e in keep else None for e in range(local)],
                                      self.device, PAD_ALIGN)
         else:
-            pad_host = pinned.empty((len(off), 1, 16))
+            pad_host = pinned.empty((max(len(off), self.cpu.slots), 1, 16))
             pad_host.zero_()
             pad_table = torch.tensor([pad_bank[bank_index[e]].data_ptr() if e in keep
                                       else pad_host[host_index[e]].data_ptr() for e in range(local)],
@@ -3275,7 +3302,7 @@ class Inkling2MoE:
                 host = None
             else:
                 where = self.cpu.expert_pointers(region)
-                table = torch.tensor([bank[bank_index[e]].data_ptr() if e in keep else where[e]
+                table = torch.tensor([bank[bank_index[e]].data_ptr() if e in keep else where.get(e, 0)
                                       for e in range(local)], dtype=torch.int64, device=w.device)
                 host = self.cpu.host_view(region)
             self.gguf[which] = (bank, kind, k)
@@ -3302,7 +3329,10 @@ class Inkling2MoE:
             self.cpu_pool = expert_pool.ExpertPool(
                 self.cpu, off, slots, (kind1, kind2), (0, 0), 0.0, self.device, [e for e in prefer if e not in keep],
                 e0=self.e0, gated=expert_pool.Gated(cpu_experts.ACT_SITU, cpu_experts.MODE_GGUF,
-                                                    cpu_experts.FUSED_ROWS, self.caps, {0: kind1, 1: kind2}))
+                                                    cpu_experts.FUSED_ROWS, self.caps, {0: kind1, 1: kind2}),
+                single=single, warm_rows=warm_rows)
+            if single:
+                self.gate_up.single_pool = self.down.single_pool = self.cpu_pool
         if EXPERT_COUNT:
             self.cache = ExpertCache(self.gate_up, self.down, [], count=True)
 

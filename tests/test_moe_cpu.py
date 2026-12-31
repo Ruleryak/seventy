@@ -598,33 +598,34 @@ def test_prompt_steps_between_decode_fills_keep_the_gpu_path_bits(nvfp4, monkeyp
             assert np.array_equal(stage._held(i), _device_held(cpu.cpu_pool)), f"step {step} layer {i}"
 
 
-def test_one_host_copy_gives_the_bits_of_two_copies(monkeypatch):
-    """GGUF experts with a GPU expert cache that keeps one host copy (memory.EXPERT_CACHE_COPY "single"): the store
-    holds the 8 hosted experts outside the 4 slots and SINGLE_SPARES spare store slots. Rounds of decode steps (fills
-    move experts between the store and the slots) and a prompt step through the prefill stage: each decode step gives
-    the bits of the same layer with two copies, each prompt step the GPU path's bits; afterwards each expert of the
-    pool is in exactly one place, the store or a valid slot."""
+@pytest.mark.parametrize("nvfp4", [False, True])
+def test_one_host_copy_gives_the_bits_of_two_copies(nvfp4, monkeypatch):
+    """GGUF and NVFP4 experts with a GPU expert cache that keeps one host copy (memory.EXPERT_CACHE_COPY "single"):
+    the store holds the hosted experts outside the 4 slots and SINGLE_SPARES spare store slots. Rounds of decode
+    steps (fills move experts between the store and the slots) and a prompt step through the prefill stage: each
+    decode step gives the bits of the same layer with two copies, each prompt step the GPU path's bits; afterwards
+    each expert of the pool is in exactly one place, the store or a valid slot."""
     from seventy import memory
     from seventy.ops import expert_pool
 
     gc.collect()
     monkeypatch.setattr(memory, "EXPERT_CACHE", "on")
     monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "4")
-    gpu, both = _pair(("Q4_K", "Q4_K", "Q6_K"), 0.5, monkeypatch)
+    gpu, both = _nvfp4_pair(0.5, monkeypatch) if nvfp4 else _pair(("Q4_K", "Q4_K", "Q6_K"), 0.5, monkeypatch)
     monkeypatch.setattr(memory, "EXPERT_CACHE_COPY", "single")
-    one = moe.MoE(CFG, _Checkpoint(dict(zip(("gate", "up", "down"), ("Q4_K", "Q4_K", "Q6_K"))), 5), PREFIX,
-                  Parallel(), torch.float16, "cuda", False)
+    ckpt = _Nvfp4Checkpoint(8) if nvfp4 else _Checkpoint(dict(zip(("gate", "up", "down"), ("Q4_K", "Q4_K", "Q6_K"))), 5)
+    one = moe.MoE(CFG, ckpt, PREFIX, Parallel(), torch.float16, "cuda", False)
     pool = one.cpu_pool
     assert pool.single and one.cpu.slots == len(pool.hosted) - 4 + moe.SINGLE_SPARES
     stages = [moe.link_prefill_stage([layer]) for layer in (both, one)]
     assert all(stages)
-    x = _inputs(150, 3)
+    x = _inputs(150, 3) * (50 if nvfp4 else 1)
     want = gpu(x)
     moves = 0
     for step in range(8):
         for t in range(6):
             owners = pool.owner.tolist()
-            xd = _inputs(1 + t % 3, 100 * step + t)
+            xd = _inputs(1 + t % 3, 100 * step + t) * (50 if nvfp4 else 1)
             assert torch.equal(one(xd), both(xd)), f"decode step {step}.{t}"
             moves += sum(a != b for a, b in zip(owners, pool.owner.tolist()))
         with moe.prefill_pass(x.shape[0]):

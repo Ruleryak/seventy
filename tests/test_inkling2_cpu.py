@@ -142,3 +142,38 @@ def test_nvfp4_cpu_prefill_and_graph(monkeypatch):
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(out, eager)
+
+
+@pytest.mark.parametrize("kinds", [("Q4_K", "Q5_0"), ("NVFP4", "NVFP4")])
+def test_one_host_copy_gives_the_bits_of_two_copies(kinds, monkeypatch):
+    """Inkling 2 experts (GGUF, NVFP4) with a GPU expert cache that keeps one host copy (memory.EXPERT_CACHE_COPY
+    "single"), the prefill stage visiting the layer 3 times per pass as the loop core does: rounds of decode steps
+    (fills move experts between the store and the slots) give the bits of the same layer with two copies, the prompt
+    steps the GPU path's bits."""
+    import time
+
+    from seventy import memory
+    from seventy.ops import expert_pool
+
+    gc.collect()
+    monkeypatch.setattr(memory, "EXPERT_CACHE", "on")
+    monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "4")
+    gpu, both = _pair(kinds, 0.5, monkeypatch)
+    monkeypatch.setattr(memory, "EXPERT_CACHE_COPY", "single")
+    _, one = _pair(kinds, 0.5, monkeypatch)
+    pool = one.cpu_pool
+    assert pool is not None and pool.single and both.cpu_pool is not None and not both.cpu_pool.single
+    for layer in (both, one):
+        assert moe.link_prefill_stage([layer], [0, 0, 0]) is not None
+    x = _inputs(150, 3, 0.002)
+    want = gpu(x)
+    moves = 0
+    for step in range(10):
+        for t in range(8):
+            owners = pool.owner.tolist()
+            xd = _inputs(1 + t % 3, 100 * step + t, 0.002 * (1 + t))
+            assert torch.equal(one(xd), both(xd)), f"decode step {step}.{t}"
+            moves += sum(a != b for a, b in zip(owners, pool.owner.tolist()))
+        with moe.prefill_pass(x.shape[0]):
+            assert torch.equal(one(x), want), f"prompt step {step}"
+    assert moves >= 4, f"only {moves} slot changes"
