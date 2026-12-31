@@ -128,3 +128,24 @@ def test_linear_rows_of_a_verify_step_equal_plain_steps(n, k):
     verify = lin._product(x)
     plain = torch.cat([lin._product(x[r : r + 1]) for r in range(8)])
     assert torch.equal(verify.view(torch.int16), plain.view(torch.int16))
+
+
+def test_linear_takes_dense_rows_for_a_strided_x_and_any_out():
+    """Linear's dense_rows path also takes x with a row stride the kernel does not read (a copy) and an out tensor in
+    another dtype (a copy into it): the bits of the contiguous product."""
+    from seventy.model import layers
+    from seventy.ops import kernels
+
+    g = _gen(9)
+    lin = layers.Linear.__new__(layers.Linear)
+    lin.dense = (torch.randn(96, 256, generator=g) * 0.02).half().cuda()
+    lin.gguf = lin.gemm = lin.packed = lin.block = lin.fp8 = lin.fp8_tail = None
+    lin.rot_input = None
+    lin.out_features = 96
+    wide = torch.randn(4, 256 + 3, generator=g).half().cuda()
+    x = wide[:, 3:]
+    assert not kernels.dense_rows_fits(x, lin.dense)
+    want = kernels.dense_rows(x.contiguous(), lin.dense)
+    assert torch.equal(lin._product(x).view(torch.int16), want.view(torch.int16))
+    out = torch.full((4, 96), float("nan"), dtype=torch.float32, device="cuda")
+    assert lin._product(x, out) is out and torch.equal(out, want.float())
