@@ -725,7 +725,7 @@ class LatentMoE(moe.MoE):
         t, k, s = r.shape[0], self.top_k, self.spec
         ids, weights = self.route(r)
         lat = self.latent(r)
-        lora = moe.MoE._expert_terms(self)
+        lora = moe.expert_lora(self)
         if self.cache is not None and self.cache.uses is not None:
             local = ids.reshape(-1).long() - self.e0
             inside = (local >= 0) & (local < self.cache.uses.numel())
@@ -772,8 +772,11 @@ class LatentMoE(moe.MoE):
             latent_moe.relu2_clamp(a, s.clamp, out=a)
             kernels.gguf_gemv(a, w2, kind2, k2, y, plan, pair_weight=gw, ptrs=gp.get("w2"))
         else:
-            a = torch.empty(t * k, self.gate_up.n, dtype=torch.float16, device=lat.device)
-            latent_moe.moe_mma_act(lat, k, self.gate_up, plan, a, 8, s.clamp)
+            if lora is not None:
+                a = self._act_terms(lora, lat, plan, 8, gids)
+            else:
+                a = torch.empty(t * k, self.gate_up.n, dtype=torch.float16, device=lat.device)
+                latent_moe.moe_mma_act(lat, k, self.gate_up, plan, a, 8, s.clamp)
             latent_moe.moe_mma_act(a, 1, self.down, plan, y, 8, 0.0, pair_weight=gw, act=0)
         if lora is not None:
             lora.moe_terms(self, "down", a, y, gids, pair_weight=gw.float().contiguous())
@@ -800,7 +803,7 @@ class LatentMoE(moe.MoE):
             host, cpu_ids = self._host_picks(ids)
         else:
             cpu_ids = ids if self.e0 == 0 else ids - self.e0
-        lora = moe.MoE._expert_terms(self)
+        lora = moe.expert_lora(self)
         buffers = lora.host.step_buffers(self) if lora is not None else None
         cur = torch.cuda.current_stream(r.device)
         side = side_stream(r.device, 5)

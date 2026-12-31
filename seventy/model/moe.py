@@ -1788,13 +1788,6 @@ class MoE:
             y_cpu.record_stream(cur)
         return out
 
-    def _expert_terms(self):
-        """The LoRA runtime (seventy.lora_runtime.LoraRuntime) when the step that runs now adds adapter terms on the
-        routed experts of this layer with experts on the CPU (lora_host.HostExperts.step_buffers), else None: the GPU
-        rows of the layer's CPU steps take the terms then."""
-        lora = LORA_HOOK.runtime
-        return lora if lora is not None and lora.host.step_buffers(self) is not None else None
-
     def _gguf_cpu_step(self, x: torch.Tensor, norm: tuple | None = None):
         """A step of up to SMALL_TOKENS tokens with experts on the CPU (--expert-compute cpu): the picks of cpu_mask
         run on the CPU (cpu_experts, on side stream 5) and give one row per pick; the others run on the GPU at the
@@ -1810,7 +1803,7 @@ class MoE:
         ids = ids.reshape(t, k)
         self._count_picks(ids)
 
-        lora = MoE._expert_terms(self)
+        lora = expert_lora(self)
 
         def gpu_rows(plan, y, gids):
             gp = self.gguf_ptrs
@@ -1828,9 +1821,7 @@ class MoE:
                     lora.moe_terms(self, "gate_up", x, h, gids)
                 a = ops.silu_mul(h)
             elif lora is not None:
-                before = h.clone()
-                lora.moe_terms(self, "gate_up", x, h, gids)
-                a = torch.where((h != before).any(dim=1)[:, None], ops.silu_mul(h), a)
+                a = torch.where(gate_up_terms(self, lora, x, h, gids)[:, None], ops.silu_mul(h), a)
             kernels.gguf_gemv(a, dw, dkind, width, y, plan, pair_weight=weights.reshape(-1), ptrs=gp["down"])
             if lora is not None:
                 lora.moe_terms(self, "down", a, y, gids, pair_weight=weights.reshape(-1))
@@ -1858,7 +1849,7 @@ class MoE:
         ids = ids.reshape(t, k)
         self._count_picks(ids)
         shared = self.shared_down(ops.silu_mul(self.shared_gate_up(x)))
-        lora = MoE._expert_terms(self)
+        lora = expert_lora(self)
 
         def gpu_rows(plan, y, gids):
             h = torch.empty(t * k, self.gate_up.n, dtype=torch.float16, device=x.device)
@@ -3477,24 +3468,23 @@ class Inkling2MoE:
         if "down" in self.gguf_scale:
             pair_weight = pair_weight * self._pair_scale("down", ids)
         up_scale = self._pair_scale("gate_up", ids) if "gate_up" in self.gguf_scale else None
-        lora = MoE._expert_terms(self)
+        lora = expert_lora(self)
 
         def gpu_rows(plan, y, gids):
             if self.interleaved and "gate_up" not in self.gguf and self.gate_up.gemm is not None:
-                a = torch.empty(t * k, self._rows("gate_up") // 2, dtype=torch.float16, device=x.device)
-                kernels.moe_mma_situ(x, k, self.gate_up, plan, a, 8, *self.caps)
+                if lora is not None:
+                    a = self._situ_terms(lora, x, plan, 8, gids)
+                else:
+                    a = torch.empty(t * k, self._rows("gate_up") // 2, dtype=torch.float16, device=x.device)
+                    kernels.moe_mma_situ(x, k, self.gate_up, plan, a, 8, *self.caps)
             elif up_scale is not None:
                 h = torch.empty(t * k, self._rows("gate_up"), dtype=torch.float32, device=x.device)
                 self._project("gate_up", x, k, plan, 8, h, pair_weight=up_scale)
-                if lora is not None:
-                    lora.moe_terms(self, "gate_up", x, h, gids)
-                a = self.activation(h.half())
+                a = self.activation(h.half()) if lora is None else self._act_terms(lora, x, h, gids)
             else:
                 h = torch.empty(t * k, self._rows("gate_up"), dtype=torch.float16, device=x.device)
                 self._project("gate_up", x, k, plan, 8, h)
-                if lora is not None:
-                    lora.moe_terms(self, "gate_up", x, h, gids)
-                a = self.activation(h)
+                a = self.activation(h) if lora is None else self._act_terms(lora, x, h, gids)
             self._project("down", a, 1, plan, 8, y, pair_weight=pair_weight)
             if lora is not None:
                 lora.moe_terms(self, "down", a, y, gids, pair_weight=weights.reshape(-1).float().contiguous())
