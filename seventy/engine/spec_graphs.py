@@ -253,6 +253,10 @@ class SpecGraphs:
         self.copy_graphs: dict[tuple[int, int], tuple] = {}
         self.copy_wide: dict[tuple[int, int], tuple] = {}
         self.copy_lp: dict[tuple[int, int], tuple] = {}
+        self.lane_sets: dict[int, tuple[dict, dict, dict]] = {}
+        """Lane count -> its copy graphs with norm lanes (narrow, wide, logprob sets by key; LoraRuntime.lane_counts):
+        a step whose rows hold mixes with copies of norms that layers apply per mix replays the set of the fewest
+        lanes that hold those mixes (lora_lane_count of the packed step, LoraRuntime.lanes_for)."""
         self.penalties = cache.penalties(model.vocab_span)
         self.width = max_blocks_per_seq
         self.block = drafter.cfg.block
@@ -328,7 +332,9 @@ class SpecGraphs:
             ("bias_tok", (b, BIAS_SLOTS), torch.long, -1), ("bias_val", (b, BIAS_SLOTS), torch.float32, 0.0),
             ("ban", (b, BAN_SLOTS), torch.long, -1), ("ban_rows", (b,), torch.int32, 0),
         ] + ([("lora_entries", (b, 4), torch.int32, 0), ("lora_rows", (b * v,), torch.int32, 0),
-              ("lora_slot", (b * v,), torch.int32, -1)] if getattr(self, "lora", None) is not None else [])
+              ("lora_slot", (b * v,), torch.int32, -1), ("lora_lane_count", (1,), torch.int32, 0),
+              ("lora_lanes", (b,), torch.int32, self.lora.BASE_ROW)]
+             if getattr(self, "lora", None) is not None else [])
 
     def _inputs(self, key: tuple[int, int]) -> dict[str, torch.Tensor]:
         b = key[0]
@@ -485,6 +491,8 @@ class SpecGraphs:
                 variants.append(("copies", self.copy_graphs, self.copy_wide, self.copy_lp))
             for kind, narrow_set, wide_set, lp_set in variants:
                 self._capture_variant(key, x, kind, narrow_set, wide_set, lp_set, pool, side)
+            if self.copies:
+                self._capture_lanes(key, x, pool, side)
         torch.cuda.synchronize(self.device)
         torch.cuda.empty_cache()
         if self.copies:
@@ -494,11 +502,13 @@ class SpecGraphs:
 
     def _capture_variant(self, key: tuple[int, int], x: dict, kind: str | None, narrow_set: dict, wide_set: dict,
                          lp_set: dict, pool, side) -> None:
-        """The graphs of one variant of key (kind None: plain; "lora"; "copies": with the slot of each row) into
-        its sets (capture)."""
+        """The graphs of one variant of key (kind None: plain; "lora"; "copies": with the slot of each row; a lane
+        count: "copies" with that many norm lanes) into its sets (capture)."""
         b, v = key[0], step_rows(key[1])
+        lanes = kind if isinstance(kind, int) else 0
         tables = None if kind is None else self.lora.graph_step(
-            x["lora_entries"], x["lora_rows"], b, b * v, row_slot=x["lora_slot"] if kind == "copies" else None)
+            x["lora_entries"], x["lora_rows"], b, b * v, row_slot=x["lora_slot"] if kind not in ("lora",) else None,
+            lanes=x["lora_lanes"][:lanes] if lanes else None)
         for wide in self._sets():
             side.wait_stream(torch.cuda.current_stream(self.device))
             with torch.cuda.stream(side), self._lora(tables):
@@ -526,9 +536,21 @@ class SpecGraphs:
         if key not in narrow_set:
             narrow_set[key] = wide_set[key]
 
+    def _capture_lanes(self, key: tuple[int, int], x: dict, pool, side) -> None:
+        """The copy graphs of key with norm lanes, one variant per lane count of its bucket (LoraRuntime.lane_counts,
+        after the capture of the copy variant without lanes)."""
+        for g in self.lora.lane_counts(key[0]):
+            sets = self.lane_sets.setdefault(g, ({}, {}, {}))
+            self._capture_variant(key, x, g, *sets, pool, side)
+
+    def lane_counts(self, b: int) -> list[int]:
+        """The lane counts of the copy graphs of bucket b (lane_sets)."""
+        return sorted(g for g, sets in self.lane_sets.items() if any(k[0] == b for k in sets[0]))
+
     def capture_lora(self) -> None:
         """Capture the LoRA variants (and the copy variants when a loaded adapter holds copies) of every graph again,
         in the memory pool of the start, after the loaded adapters changed; the plain graphs stay."""
+        self.lane_sets = {}
         for sets in ((self.lora_graphs, self.lora_wide, self.lora_lp), (self.copy_graphs, self.copy_wide,
                                                                           self.copy_lp)):
             for s in sets:
@@ -541,6 +563,7 @@ class SpecGraphs:
             if self.copies:
                 self._capture_variant(key, x, "copies", self.copy_graphs, self.copy_wide, self.copy_lp, self.pool,
                                       side)
+                self._capture_lanes(key, x, self.pool, side)
         torch.cuda.synchronize(self.device)
         torch.cuda.empty_cache()
         if self.copies:
@@ -805,6 +828,10 @@ class SpecGraphs:
             views["lora_rows"][:] = lora_rows[: b * v]
             if "lora_slot" in views:
                 views["lora_slot"][:] = row_slots[: b * v]
+                if self.copies:
+                    lanes, slots = self.lora.lanes_for(row_slots[: b * v], self.lane_counts(b))
+                    views["lora_lane_count"][0] = lanes
+                    views["lora_lanes"][:lanes] = slots
         rebuilds = [(r["slot"], *r["rebuild"]) for r in rows if r.get("rebuild") is not None]
         return (b, option), len(rows), flat.tobytes(), self._table_updates(rows), rebuilds
 
@@ -864,8 +891,7 @@ class SpecGraphs:
             self.tables_sent[key] = sent
         graph.replay()
         result = {k: v[:n] for k, v in out.items() if k != "hidden"}
-        lp_set = (self.copy_lp if self._copy_step(views) else self.lora_lp if self._lora_step(views) else
-                  self.lp_graphs)
+        lp_set = self._step_sets(views)[2]
         if key in lp_set and bool(views["logprobs"][:n].any()):
             lp_graph, lp = lp_set[key]
             lp_graph.replay()
@@ -884,12 +910,21 @@ class SpecGraphs:
         """(graph, inputs, outputs) that a step of key replays: the whole-vocabulary graph when one of its n rows
         samples from the whole vocabulary (wide_temp > 0 in the packed views) or asks for logprobs, else the graph
         without that work. Every rank reads the same packed bytes, so all ranks replay the same graph."""
-        narrow_set, wide_set = ((self.copy_graphs, self.copy_wide) if self._copy_step(views) else
-                                (self.lora_graphs, self.lora_wide) if self._lora_step(views) else
-                                (self.graphs, self.wide_graphs))
+        narrow_set, wide_set, _ = self._step_sets(views)
         if key in wide_set and bool((views["wide_temp"][:n] > 0).any() or views["logprobs"][:n].any()):
             return wide_set[key]
         return narrow_set[key]
+
+    def _step_sets(self, views: dict) -> tuple[dict, dict, dict]:
+        """The (narrow, wide, logprob) graph sets that the packed step (host views) replays: the copy sets of its
+        lane count (lora_lane_count, 0: the copy sets without lanes) when it has rows of adapters with copies, else
+        the LoRA sets when it has adapter rows, else the plain sets."""
+        if self._copy_step(views):
+            lanes = int(views["lora_lane_count"][0])
+            return self.lane_sets[lanes] if lanes else (self.copy_graphs, self.copy_wide, self.copy_lp)
+        if self._lora_step(views):
+            return self.lora_graphs, self.lora_wide, self.lora_lp
+        return self.graphs, self.wide_graphs, self.lp_graphs
 
     def _copy_step(self, views: dict) -> bool:
         """Whether the packed step (host views) has rows of adapters with copies that the copy graphs take: then

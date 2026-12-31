@@ -215,6 +215,7 @@
 "seventy_qsa_attention_grouped": "float *, float *, const void *, const void *, const void *, const void *, const void *, int, const int *, int, const int *, int, const int *, int, int, int, int, int, int, int, float, int, int, cudaStream_t",
 "seventy_qsa_index_prep": "void *, void *, const float *, int64_t, const float *, const int *, const float *, const float *, int, int, int, int, float, float, cudaStream_t",
 "seventy_qsa_pool": "void *, const void *, void *, int, const int *, const int *, const int *, int, const int *, const int *, int, int, const float *, const float *, float, int, int, int, int, int, float, cudaStream_t",
+"seventy_qsa_pool_rows": "void *, const void *, void *, int, const int *, const int *, const int *, int, const int *, const int *, int, int, const float *, const int *, const float *, float, int, int, int, int, int, float, cudaStream_t",
 "seventy_qsa_prefill_scores": "float *, int64_t, const void *, int, const void *, int, int, float, cudaStream_t",
 "seventy_qsa_select": "int *, int, float *, int, const void *, int, const void *, const int *, int, const int *, const int *, int, int, int, int, int, int, cudaStream_t",
 "seventy_qsa_select_scores": "int *, int, const float *, int, const int *, const int *, int, int, int, int, int, cudaStream_t",

@@ -185,6 +185,7 @@ def test_modules_to_save_refusals():
                           _saved_header({"model.layers.0.input_layernorm.weight": [16], "model.norm.weight": [16]}), nm)
     assert sorted((p.place.module, p.place.kind) for p in plan.saved) == [("layers.0.input_layernorm", "norm"),
                                                                           ("norm", "norm")]
+    assert [lora.saved_bytes(p) for p in plan.saved] == [4 * (1 + lora.NORM_TABLE_ROWS) * 16] * 2
     with pytest.raises(lora.AdapterRefused, match="lm_head.weight is not a LoRA tensor"):
         lora.plan_peft({"r": 2, "lora_alpha": 2}, _saved_header({"lm_head.weight": [40, 16]}), nm)
     plan = lora.plan_peft({"r": 2, "lora_alpha": 2, "modules_to_save": ["embed_tokens"]},
@@ -1353,7 +1354,7 @@ def test_spec_graphs_capture_the_adapter_variants_again(monkeypatch):
 
     g = object.__new__(spec_graphs.SpecGraphs)
     marks = []
-    g.lora = SimpleNamespace(has_copies=lambda: True, mark_copy_graphs=marks.append)
+    g.lora = SimpleNamespace(has_copies=lambda: True, mark_copy_graphs=marks.append, lane_counts=lambda seqs: [])
     g.pool, g.device = "pool", torch.device("cpu")
     g.keys = lambda: [(1, 2), (2, 2)]
     plain = {(1, 2): ("g1", {"x": 1}, "o1"), (2, 2): ("g2", {"x": 2}, "o2")}
@@ -1379,6 +1380,53 @@ def test_spec_graphs_capture_the_adapter_variants_again(monkeypatch):
     got.clear()
     g.capture_lora()
     assert [k for _, _, k, _ in got] == ["lora", "lora"] and not g.copy_graphs and not g.copies
+
+
+def test_spec_graphs_capture_and_pick_the_norm_lane_variants(monkeypatch):
+    """SpecGraphs with adapters that hold copies of norms that layers apply per mix: capture_lora captures, after the
+    copy variant of each key, a copy variant per lane count of its bucket (LoraRuntime.lane_counts) into lane_sets;
+    pack writes the step's lane count and lane slots (LoraRuntime.lanes_for, from the slot of each verify row), and
+    the step replays the sets of that lane count (the copy sets without lanes at count 0)."""
+    from seventy import lora_runtime
+    from seventy.engine import spec_graphs
+
+    g = object.__new__(spec_graphs.SpecGraphs)
+    rt = object.__new__(lora_runtime.LoraRuntime)
+    rt.slot_lane = [s in (3, 5, 6) for s in range(lora_runtime.SLOTS)]
+    rt.has_copies, rt.mark_copy_graphs = (lambda: True), (lambda graphs: None)
+    rt.lane_counts = lambda seqs: [1, 2] if seqs >= 2 else [1]
+    rt.copy_slots = lambda: {3, 4, 5, 6}
+    g.lora, g.pool, g.device = rt, "pool", torch.device("cpu")
+    g.keys = lambda: [(1, 2), (2, 2)]
+    g.graphs, g.wide_graphs, g.lp_graphs = {(1, 2): ("g1", {"x": 1}, "o1"), (2, 2): ("g2", {"x": 2}, "o2")}, {}, {}
+    g.lora_graphs, g.lora_wide, g.lora_lp = {}, {}, {}
+    g.copy_graphs, g.copy_wide, g.copy_lp = {}, {}, {}
+    got = []
+
+    def variant(key, x, kind, narrow, wide, lp, pool, side):
+        got.append((key, kind))
+        narrow[key] = kind
+
+    g._capture_variant = variant
+    monkeypatch.setattr(spec_graphs.torch.cuda, "Stream", lambda device: None)
+    monkeypatch.setattr(spec_graphs.torch.cuda, "synchronize", lambda device=None: None)
+    monkeypatch.setattr(spec_graphs.torch.cuda, "empty_cache", lambda: None)
+    g.capture_lora()
+    assert got == [((2, 2), "lora"), ((2, 2), "copies"), ((2, 2), 1), ((2, 2), 2), ((1, 2), "lora"),
+                   ((1, 2), "copies"), ((1, 2), 1)]
+    assert g.lane_counts(2) == [1, 2] and g.lane_counts(1) == [1]
+    assert g.lane_sets[2][0] == {(2, 2): 2} and g.lane_sets[1][0] == {(1, 2): 1, (2, 2): 1}
+
+    def views(row_slots, lanes):
+        return {"lora_slot": np.array(row_slots, dtype=np.int32), "lora_lane_count": np.array([lanes], np.int32),
+                "lora_entries": np.zeros((2, 4), dtype=np.int32)}
+
+    assert rt.lanes_for([6, 6, 3, 3], [1, 2, 4]) == (2, [6, 3])
+    assert rt.lanes_for([5, 3, 6], [1, 2, 4]) == (4, [5, 3, 6, 5])
+    for row_slots, want in (([3, 3, 5, 5], (2, [3, 5])), ([4, 4, 6, 6], (1, [6])), ([4, 4, -1, -1], (0, []))):
+        assert rt.lanes_for(row_slots, g.lane_counts(2)) == want
+        narrow = g._step_sets(views(row_slots, want[0]))[0]
+        assert narrow is (g.lane_sets[want[0]][0] if want[0] else g.copy_graphs)
 
 
 def test_runner_loads_an_adapter_on_every_rank_or_on_none(monkeypatch):

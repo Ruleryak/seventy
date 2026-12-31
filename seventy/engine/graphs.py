@@ -67,13 +67,14 @@ class PackedInputs:
     buffers by one asynchronous copy. An event per host buffer keeps it from changing while its last copy can still
     run. With lora, the buffer also holds the step table of the LoRA kernels (b entries of int32 (slot, first, end, 0),
     16-byte aligned: the kernels read an entry as one int4) and its row list (b int32; seventy.lora_mix.step_entries);
-    with copies also the mix slot of each row (b int32: the copy graphs' LoraRuntime.graph_copy).
+    with copies also the mix slot of each row (b int32: the copy graphs' LoraRuntime.graph_copy) and the mix slot of
+    each norm lane (b int32: the copy graphs with norm lanes, LoraRuntime.lanes_for).
     """
 
     def __init__(self, b: int, device: torch.device, lora: bool = False, copies: bool = False):
         self.b = b
         self.lora_at = -(-40 * b // 16) * 16
-        size = self.lora_at + (24 if copies else 20) * b if lora else 40 * b
+        size = self.lora_at + (28 if copies else 20) * b if lora else 40 * b
         self.device_buffer = torch.zeros(size, dtype=torch.uint8, device=device)
         self.host = [torch.zeros(size, dtype=torch.uint8).pin_memory() for _ in range(2)]
         self.events = [torch.cuda.Event() for _ in range(2)]
@@ -111,6 +112,14 @@ class PackedInputs:
             return buffer[at : at + 4 * b].view(torch.int32)
         return buffer.numpy()[at : at + 4 * b].view(np.int32)
 
+    def lane_view(self, buffer: torch.Tensor):
+        """The mix slot of each norm lane (int32 [b], the first lanes of a graph's lane count) of a buffer of a bucket
+        with copies (device tensor or host array)."""
+        b, at = self.b, self.lora_at + 24 * self.b
+        if buffer.is_cuda:
+            return buffer[at : at + 4 * b].view(torch.int32)
+        return buffer.numpy()[at : at + 4 * b].view(np.int32)
+
     def next_host(self) -> tuple:
         """The numpy views of the next host buffer, once its last copy has run."""
         self.turn ^= 1
@@ -128,7 +137,10 @@ class DecodeGraphs:
     buckets holds the LoRA launches of every hooked Linear; a step with adapter rows replays it, a step without them
     replays the plain set, which holds no LoRA launch. When a loaded adapter holds whole copies (LoraRuntime.has_copies),
     a third set (copy_graphs) holds the LoRA launches and the copies too; a step with rows of such adapters replays it
-    (LoraRuntime.copy_slots)."""
+    (LoraRuntime.copy_slots). When those adapters hold copies of norms that layers apply per mix, each bucket also has
+    copy graphs with 1, 2, 4 .. norm lanes (lane_graphs, LoraRuntime.lane_counts); a step whose rows have such mixes
+    replays the one with the fewest lanes that hold them (LoraRuntime.lanes_for). They write their logits into the
+    logits of the bucket's copy graph."""
 
     def __init__(self, model, cache: ModelCache, device: torch.device, max_blocks_per_seq: int,
                  buckets: tuple[int, ...] = BUCKETS, lora=None):
@@ -136,6 +148,8 @@ class DecodeGraphs:
         self.lora = lora
         self.lora_graphs: dict[int, tuple[torch.cuda.CUDAGraph, torch.Tensor]] = {}
         self.copy_graphs: dict[int, tuple[torch.cuda.CUDAGraph, torch.Tensor]] = {}
+        self.lane_graphs: dict[tuple[int, int], torch.cuda.CUDAGraph] = {}
+        self.lane_counts: dict[int, list[int]] = {}
         self.copies = lora is not None and lora.has_copies()
         self.cache = cache
         self.device = device
@@ -180,6 +194,8 @@ class DecodeGraphs:
         the start, after the loaded adapters changed (seventy.engine.engine.Engine.load_lora); the plain set stays."""
         self.lora_graphs.clear()
         self.copy_graphs.clear()
+        self.lane_graphs.clear()
+        self.lane_counts.clear()
         self.copies = self.lora.has_copies()
         side = torch.cuda.Stream(self.device)
         for b in sorted(self.buckets, reverse=True):
@@ -190,7 +206,8 @@ class DecodeGraphs:
             self.lora.mark_copy_graphs("decode")
 
     def _capture_lora(self, b: int, pool, side) -> None:
-        """The LoRA graph of bucket b, and its copy graph when copies is set (capture)."""
+        """The LoRA graph of bucket b, and its copy graphs when copies is set (capture): the one without norm lanes,
+        then those with the lane counts that the runtime gives after it (lane_counts)."""
         static = self.graphs[b][1]
         pen = self.pen[b]
         args = (static, pen[:len(NEUTRAL)], *pen[len(NEUTRAL):])
@@ -211,6 +228,22 @@ class DecodeGraphs:
             with torch.cuda.graph(graph, pool=pool), self.lora.run(tables):
                 logits = self._body(*args)
             (self.copy_graphs if kind == "copies" else self.lora_graphs)[b] = (graph, logits)
+        if not self.copies:
+            return
+        counts = self.lane_counts[b] = self.lora.lane_counts(b)
+        shared = self.copy_graphs[b][1]
+        lanes = packed.lane_view(packed.device_buffer)
+        lanes.fill_(self.lora.BASE_ROW)
+        for g in counts:
+            tables = self.lora.graph_step(entries, rows, b, row_slot=row_slot, lanes=lanes[:g])
+            side.wait_stream(torch.cuda.current_stream(self.device))
+            with torch.cuda.stream(side), self.lora.run(tables):
+                self._body(*args)
+            torch.cuda.current_stream(self.device).wait_stream(side)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, pool=pool), self.lora.run(tables):
+                shared.copy_(self._body(*args))
+            self.lane_graphs[(b, g)] = graph
 
     def capture(self) -> None:
         """The graphs of every bucket, in one memory pool; the warm-ups use one side stream and the allocator's cache
@@ -359,8 +392,12 @@ class DecodeGraphs:
             entries, rows = packed.lora_host()
             e, r = step_entries(list(lora_slots) + [-1] * (b - n), b)
             entries[...], rows[...] = e, r[:b]
+        lanes = 0
         if use_copies:
             packed.slot_view(packed.host[packed.turn])[...] = list(lora_slots) + [-1] * (b - n)
+            lanes, slots = self.lora.lanes_for(lora_slots, self.lane_counts.get(b, []))
+            if lanes:
+                packed.lane_view(packed.host[packed.turn])[:lanes] = slots
         packed.send()
         slot_ids = tuple(p[2] for p in payload)
         width = max(self.slot_len[s] for s in slot_ids)
@@ -372,6 +409,8 @@ class DecodeGraphs:
             self._send_config(b, st, payload, width, *changed)
         if use_copies:
             graph, logits = self.copy_graphs[b]
+            if lanes:
+                graph = self.lane_graphs[(b, lanes)]
         elif use_lora:
             graph, logits = self.lora_graphs[b]
         graph.replay()

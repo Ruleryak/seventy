@@ -463,6 +463,10 @@ def plan_peft(config: dict, header: dict, names: NameMap) -> Plan:
     return Plan("peft", items, str(config.get("base_model_name_or_path") or ""), saved)
 
 
+NORM_TABLE_ROWS = 65
+"""Rows of the runtime's table of a norm weight that a layer applies per adapter mix (lora_runtime.LoraRuntime
+norm_tables: one per mix slot and the model's weight), FP32."""
+
 SAVED_KINDS = ("linear", "router", "embedding", "head")
 """The kinds of module whose whole copies an adapter can hold (Place.kind), besides norms (kind "norm": a weight of
 one dimension whose name ends in a norm's name; the runtime finds the model's norm, LoraRuntime.norm_sites)."""
@@ -973,7 +977,11 @@ def gpu_bytes(path: str | Path, family, raw: dict) -> int:
 
 def saved_bytes(p: PlannedSaved) -> int:
     """GPU bytes of a whole module copy when every row differs from the base (lora_runtime keeps the rows that
-    differ): FP16 values, FP32 for a router, and the bias."""
+    differ): FP16 values, FP32 for a router, and the bias. A norm copy: FP32 values and bias, and the most that the
+    runtime's norm table of that norm takes (NORM_TABLE_ROWS FP32 rows; only norms that a layer applies per mix get
+    one)."""
+    if p.place.kind == "norm":
+        return 4 * (1 + NORM_TABLE_ROWS) * (math.prod(p.saved.shape) + (p.saved.shape[0] if p.saved.bias else 0))
     size = 4 if p.place.kind == "router" else 2
     if not p.saved.key:
         return 4 * p.saved.shape[0]
