@@ -284,8 +284,8 @@ shape, and rows that other steps computed (the prefix cache).
     DSpark drafter on one V100 decodes 0 to 8 % faster at 1.5K to 24K tokens of context and 32 % faster at 100K.
   - GEMMs take the launch of 1 to 8 rows for every step: NVFP4 the 8 k ranges of that launch for any rows
     (`nvfp4_gemm_rows`; k below 512: launches of 8 rows), packed 16-bit weights the launch shape of 16 rows,
-    row-major 16-bit weights and FP32 routers `dense_rows` in launches of 8 rows (`kernels.dense_rows_parts`;
-    one V100: 1.2 to 1.9 times the cuBLAS time at 9 to 16 rows, up to 5 times at 64 rows), Qwen4's
+    row-major 16-bit weights and FP32 routers `dense_rows` in launches of 16 rows (`kernels.dense_rows_parts`;
+    one V100: up to 1.5 times the cuBLAS time at 9 to 16 rows, up to 3.8 times at 64 rows), Qwen4's
     hyper-connections the fused kernels in launches of 8 rows (FP16 and Q8_0 weights), the GDP decode kernel the
     split count of one sequence. Other cuBLAS products get 64 rows (`kernels.pad_rows`), and Qwen4's
     hyper-connection products in prompt steps run in launches of 256 rows (`mm_rows`).

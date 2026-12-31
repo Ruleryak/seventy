@@ -27,22 +27,22 @@ def _nan(m: int, n: int) -> torch.Tensor:
 
 @pytest.mark.parametrize("n,k", SHAPES)
 def test_each_row_gets_the_bits_it_gets_alone(n, k):
-    """For m = 1..8 rows (also x as a column slice of a wider tensor and out as a column slice), every row equals the
+    """For m = 1..16 rows (also x as a column slice of a wider tensor and out as a column slice), every row equals the
     row computed in a launch of its own, bit for bit; outputs are NaN before each launch."""
     from seventy.ops import kernels
 
     g = _gen(n + k)
     w = (torch.randn(n, k, generator=g) * 0.02).half().cuda()
-    wide = torch.randn(8, k + 24, generator=g).half().cuda()
+    wide = torch.randn(16, k + 24, generator=g).half().cuda()
     x = wide[:, 16 : 16 + k]
-    alone = torch.cat([kernels.dense_rows(x[r : r + 1], w, out=_nan(1, n)) for r in range(8)])
+    alone = torch.cat([kernels.dense_rows(x[r : r + 1], w, out=_nan(1, n)) for r in range(16)])
     assert not alone.isnan().any()
-    for m in range(1, 9):
+    for m in range(1, 17):
         got = kernels.dense_rows(x[:m], w, out=_nan(m, n))
         assert torch.equal(got.view(torch.int16), alone[:m].view(torch.int16)), m
         contiguous = kernels.dense_rows(x[:m].contiguous(), w)
         assert torch.equal(contiguous.view(torch.int16), alone[:m].view(torch.int16)), m
-    out = torch.full((8, n + 40), float("nan"), dtype=torch.float16, device="cuda")
+    out = torch.full((16, n + 40), float("nan"), dtype=torch.float16, device="cuda")
     kernels.dense_rows(x, w, out=out[:, 8 : 8 + n])
     assert torch.equal(out[:, 8 : 8 + n].view(torch.int16), alone.view(torch.int16))
     assert out[:, :8].isnan().all() and out[:, 8 + n :].isnan().all()
@@ -64,13 +64,13 @@ def test_product_matches_fp64(n, k):
 
 
 def test_fits_refuses_what_the_kernel_does_not_take(monkeypatch):
-    """dense_rows_fits: 1..8 FP16 rows on the weight's GPU, k % 8 == 0, unit column stride, 16-byte aligned rows, also
+    """dense_rows_fits: 1..16 FP16 rows on the weight's GPU, k % 8 == 0, unit column stride, 16-byte aligned rows, also
     in the row-invariant mode; dense_rows raises for a refused case."""
     from seventy.ops import kernels
 
     w = torch.zeros(64, 256, dtype=torch.float16, device="cuda")
-    x = torch.zeros(9, 256, dtype=torch.float16, device="cuda")
-    assert kernels.dense_rows_fits(x[:8], w) and kernels.dense_rows_fits(x[:1], w)
+    x = torch.zeros(17, 256, dtype=torch.float16, device="cuda")
+    assert kernels.dense_rows_fits(x[:16], w) and kernels.dense_rows_fits(x[:1], w)
     assert not kernels.dense_rows_fits(x, w)
     assert not kernels.dense_rows_fits(x[:0], w)
     assert not kernels.dense_rows_fits(x[:4].float(), w.float())
@@ -87,7 +87,7 @@ def test_fits_refuses_what_the_kernel_does_not_take(monkeypatch):
 
 def test_linear_takes_dense_rows_up_to_eight_rows(monkeypatch):
     """Linear with a row-major FP16 weight: 1..8 rows give the bits of dense_rows (into out too), 9 rows cuBLAS; in
-    the row-invariant mode 9 to 64 rows dense_rows in launches of 8 rows (dense_rows_parts), 65 rows cuBLAS."""
+    the row-invariant mode 9 to 64 rows dense_rows in launches of 16 rows (dense_rows_parts), 65 rows cuBLAS."""
     from seventy.model import layers
     from seventy.ops import kernels
 
@@ -108,7 +108,7 @@ def test_linear_takes_dense_rows_up_to_eight_rows(monkeypatch):
     monkeypatch.setattr(layers.F, "linear", lambda a, b: calls.append(a.shape[0]) or real(a, b))
     lin._product(x)
     monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
-    want = torch.cat([kernels.dense_rows(x[:8], lin.dense), kernels.dense_rows(x[8:], lin.dense)])
+    want = torch.cat([kernels.dense_rows(x[r : r + 1], lin.dense) for r in range(9)])
     assert torch.equal(lin._product(x).view(torch.int16), want.view(torch.int16))
     lin._product(torch.randn(65, 512, generator=g).half().cuda())
     assert calls == [9, 65]

@@ -127,9 +127,9 @@ Tested on four Tesla V100-PCIE-16GB GPUs (no NVLink):
 - Several streams of any model with `--exact-drafts`: each request gets the reply that it gets alone, with the
   drafter or without it, as above (Inkling 2: as alone with `--exact-drafts`). A prefill step then holds one prompt,
   a prompt reuses only cached prefixes that hold the rows it would compute itself, and the products of steps of 9 to
-  64 rows take longer (one V100): 16-bit weights (the 16-bit layers of Qwen4-35B-A3B NVFP4 and of 16-bit builds) 1.2
-  to 1.9 times at 9 to 16 rows and up to 5 times at 64 rows, NVFP4 weights up to 1.75 times, the output layer up to
-  1.36 times.
+  64 rows take longer (one V100): 16-bit weights (the 16-bit layers of Qwen4-35B-A3B NVFP4 and of 16-bit builds) up
+  to 1.5 times at 9 to 16 rows and up to 3.8 times at 64 rows, NVFP4 weights up to 1.75 times, the output layer up
+  to 1.36 times.
 - MiniCPM5 and Llama: "as without the drafter at the default settings" holds for plain steps in CUDA graphs. Below
   about 2,500 tokens of context, a plain step outside the graphs (`--no-cuda-graphs`, host-sampled requests) splits
   the keys in fewer parts.

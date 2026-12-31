@@ -1,11 +1,12 @@
 #include "common.cuh"
 
 /*
- * Products of 1 to 8 FP16 rows x with a row-major weight w (FP16, or FP32 for the FP32 routers of MoE layers)
+ * Products of 1 to 16 FP16 rows x with a row-major weight w (FP16, or FP32 for the FP32 routers of MoE layers)
  * (csrc/dense_rows.cu, seventy_dense_rows): out[r, c] = x[r, :] . w[c, :] with FP32 sums, written as FP16 (FP16
  * weights) or FP32 (FP32 weights). The order of the sums of an output follows k alone, so a row gets the same bits in a
  * launch of any number of rows (a decode step of one row and a speculative verify step of eight rows give a row the
- * same product):
+ * same product; 9 to 16 rows take the kernel of 16 rows, 2 columns per block, with the rows past m reading row
+ * m - 1 and not written):
  * - k is cut into chunks of 256 values; a block has W = min(8, ceil(chunks / 4)) warps (from k alone), and warp w takes
  *   the chunks w, w + W, w + 2W, ..., so the warps of a block read W x 256 contiguous values of a weight row at a time;
  * - lane l adds the 8 products of its 8 values of each chunk to its FP32 sum in the order of k (fused multiply-adds);
@@ -20,7 +21,7 @@ namespace {
 
 constexpr int kRowsChunk = 256;
 constexpr int kRowsMaxWarps = 8;
-constexpr int kRowsMax = 8;
+constexpr int kRowsMax = 16;
 constexpr int kRowsWarpChunks = 4;
 
 __device__ __forceinline__ void rows_unpack8(float (&f)[8], const uint4 &v) {
@@ -82,7 +83,7 @@ constexpr int rows_pow2(int v) { return v <= 1 ? 1 : 2 * rows_pow2((v + 1) / 2);
 template <int M, int C, typename T>
 __global__ void __launch_bounds__(kRowsMaxWarps * 32, 2)
     dense_rows_kernel(T *__restrict__ out, int64_t ldo, const half *__restrict__ x, int64_t ldx,
-                      const T *__restrict__ w, int n, int k) {
+                      const T *__restrict__ w, int m, int n, int k) {
   __shared__ float red[kRowsMaxWarps][M][C];
   const int warps = blockDim.x >> 5;
   const int warp = threadIdx.x >> 5;
@@ -106,7 +107,8 @@ __global__ void __launch_bounds__(kRowsMaxWarps * 32, 2)
 #pragma unroll
       for (int r = 0; r < M; ++r) {
         float xf[8];
-        rows_unpack8(xf, __ldg(reinterpret_cast<const uint4 *>(x + static_cast<int64_t>(r) * ldx + kk)));
+        const int row = (M <= 8 || r < m) ? r : m - 1;
+        rows_unpack8(xf, __ldg(reinterpret_cast<const uint4 *>(x + static_cast<int64_t>(row) * ldx + kk)));
 #pragma unroll
         for (int c = 0; c < C; ++c)
 #pragma unroll
@@ -125,7 +127,7 @@ __global__ void __launch_bounds__(kRowsMaxWarps * 32, 2)
   __syncthreads();
   for (int i = threadIdx.x; i < M * C; i += blockDim.x) {
     const int r = i / C, c = i % C;
-    if (col0 + c >= n) continue;
+    if (col0 + c >= n || (M > 8 && r >= m)) continue;
     float s = red[0][r][c];
     for (int v = 1; v < warps; ++v) s += red[v][r][c];
     rows_store(out + static_cast<int64_t>(r) * ldo + col0 + c, s);
@@ -133,11 +135,11 @@ __global__ void __launch_bounds__(kRowsMaxWarps * 32, 2)
 }
 
 template <int M, typename T>
-int dense_rows_launch(T *out, int64_t ldo, const half *x, int64_t ldx, const T *w, int n, int k, int warps,
+int dense_rows_launch(T *out, int64_t ldo, const half *x, int64_t ldx, const T *w, int m, int n, int k, int warps,
                       cudaStream_t stream) {
-  constexpr int C = M <= 4 ? 8 : 4;
+  constexpr int C = M <= 4 ? 8 : M <= 8 ? 4 : 2;
   const int blocks = (n + C - 1) / C;
-  dense_rows_kernel<M, C, T><<<blocks, warps * 32, 0, stream>>>(out, ldo, x, ldx, w, n, k);
+  dense_rows_kernel<M, C, T><<<blocks, warps * 32, 0, stream>>>(out, ldo, x, ldx, w, m, n, k);
   return launch_status();
 }
 
@@ -145,14 +147,15 @@ template <typename T>
 int dense_rows_any(T *out, int64_t ldo, const half *x, int64_t ldx, const T *w, int m, int n, int k, int warps,
                    cudaStream_t stream) {
   switch (m) {
-    case 1: return dense_rows_launch<1>(out, ldo, x, ldx, w, n, k, warps, stream);
-    case 2: return dense_rows_launch<2>(out, ldo, x, ldx, w, n, k, warps, stream);
-    case 3: return dense_rows_launch<3>(out, ldo, x, ldx, w, n, k, warps, stream);
-    case 4: return dense_rows_launch<4>(out, ldo, x, ldx, w, n, k, warps, stream);
-    case 5: return dense_rows_launch<5>(out, ldo, x, ldx, w, n, k, warps, stream);
-    case 6: return dense_rows_launch<6>(out, ldo, x, ldx, w, n, k, warps, stream);
-    case 7: return dense_rows_launch<7>(out, ldo, x, ldx, w, n, k, warps, stream);
-    default: return dense_rows_launch<8>(out, ldo, x, ldx, w, n, k, warps, stream);
+    case 1: return dense_rows_launch<1>(out, ldo, x, ldx, w, m, n, k, warps, stream);
+    case 2: return dense_rows_launch<2>(out, ldo, x, ldx, w, m, n, k, warps, stream);
+    case 3: return dense_rows_launch<3>(out, ldo, x, ldx, w, m, n, k, warps, stream);
+    case 4: return dense_rows_launch<4>(out, ldo, x, ldx, w, m, n, k, warps, stream);
+    case 5: return dense_rows_launch<5>(out, ldo, x, ldx, w, m, n, k, warps, stream);
+    case 6: return dense_rows_launch<6>(out, ldo, x, ldx, w, m, n, k, warps, stream);
+    case 7: return dense_rows_launch<7>(out, ldo, x, ldx, w, m, n, k, warps, stream);
+    case 8: return dense_rows_launch<8>(out, ldo, x, ldx, w, m, n, k, warps, stream);
+    default: return dense_rows_launch<16>(out, ldo, x, ldx, w, m, n, k, warps, stream);
   }
 }
 

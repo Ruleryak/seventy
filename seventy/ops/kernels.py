@@ -1235,8 +1235,8 @@ verify steps (and batches of other sizes) give the same tokens. These bits are t
 of one sequence at the default settings. The kernels give this for steps of 1 to ROW_INVARIANT_ROWS rows; the engine
 runs a decode step of more rows in parts of at most that many (seventy.engine.engine.step_parts). dense_gemm and
 dense_gemm_seg take the launch shape of 16 rows up to 64 rows, nvfp4_gemm the 8 k ranges of one row for every batch
-(seventy_nvfp4_gemm_rows), row-major 16-bit weights and FP32 routers dense_rows in launches of DENSE_ROWS rows
-(dense_rows_parts), the FP8 block GEMM the configuration of 8 rows (latent_moe.fp8_block_config), the GDP decode
+(seventy_nvfp4_gemm_rows), row-major 16-bit weights and FP32 routers dense_rows in launches of DENSE_ROWS_LAUNCH
+rows (dense_rows_parts), the FP8 block GEMM the configuration of 8 rows (latent_moe.fp8_block_config), the GDP decode
 kernel the split count of one sequence (gdp.ROW_INVARIANT_SPLITS); the attention of Inkling 2 Mini
 (seventy.ops.inkling.CANON_RANGES), of the Qwen3.5 family (canon_attention) and of heads of 128
 (attention_hd.decode_canon) takes key ranges from each row's own position (heads of 128 by default: each token as a
@@ -1295,33 +1295,36 @@ def pad_rows(x: torch.Tensor) -> torch.Tensor:
 
 
 DENSE_ROWS = 8
-"""Most rows of dense_rows: the rows of a speculative verify step of one sequence (DFlash2 and DSpark blocks of 8,
-MTP drafts plus the anchor)."""
+"""Most rows of the products that take dense_rows at the default settings: the rows of a speculative verify step of
+one sequence (DFlash2 and DSpark blocks of 8, MTP drafts plus the anchor). cuBLAS is faster above."""
+DENSE_ROWS_LAUNCH = 16
+"""Most rows of one dense_rows launch (the row-invariant mode runs more rows in launches of this many,
+dense_rows_parts: one V100, Qwen4 and Qwen3.8-27B shapes, 0.62 to 0.95 of the time of launches of 8 rows)."""
 
 
 def dense_rows_fits(x: torch.Tensor, w: torch.Tensor) -> bool:
     """Whether dense_rows takes x [m, k] times the row-major weight w [n, k]: x FP16 and w FP16 or FP32 on the same
-    GPU, 1 <= m <= DENSE_ROWS, k a multiple of 8, w contiguous, x with unit column stride and a row stride that is a
-    multiple of 8, both 16-byte aligned (dense_rows_parts: up to ROW_INVARIANT_ROWS rows in launches of DENSE_ROWS)."""
+    GPU, 1 <= m <= DENSE_ROWS_LAUNCH, k a multiple of 8, w contiguous, x with unit column stride and a row stride
+    that is a multiple of 8, both 16-byte aligned (dense_rows_parts: more rows in launches of DENSE_ROWS_LAUNCH)."""
     if not (x.is_cuda and w.is_cuda and x.dtype == torch.float16 and w.dtype in (torch.float16, torch.float32)):
         return False
     if x.dim() != 2 or w.dim() != 2 or x.device != w.device:
         return False
     m, k = x.shape
     ldx = x.stride(0) if m > 1 else k
-    return (0 < m <= DENSE_ROWS and w.shape[1] == k and k % 8 == 0 and w.is_contiguous() and x.stride(1) == 1
+    return (0 < m <= DENSE_ROWS_LAUNCH and w.shape[1] == k and k % 8 == 0 and w.is_contiguous() and x.stride(1) == 1
             and ldx % 8 == 0 and x.data_ptr() % 16 == 0 and w.data_ptr() % 16 == 0)
 
 
 def dense_rows(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
-    """x [m, k] times w^T for a row-major weight w [n, k] and 1 <= m <= DENSE_ROWS rows (dense_rows_fits), FP32 sums
-    (seventy_dense_rows): an FP16 weight gives FP16 out [m, n], an FP32 weight (an FP32 MoE router) FP32 out with the
-    sums of x.float() @ w.T. out: a tensor of that dtype with unit column stride to write into. The order of each
+    """x [m, k] times w^T for a row-major weight w [n, k] and 1 <= m <= DENSE_ROWS_LAUNCH rows (dense_rows_fits), FP32
+    sums (seventy_dense_rows): an FP16 weight gives FP16 out [m, n], an FP32 weight (an FP32 MoE router) FP32 out with
+    the sums of x.float() @ w.T. out: a tensor of that dtype with unit column stride to write into. The order of each
     output's sums follows k alone, so each row gets the same bits in a launch of any number of rows: a plain decode
     step and a speculative verify step of one sequence give a row the same product (cuBLAS takes another kernel for 1
     and for 8 rows, so its rows differ in the last bits)."""
     if not dense_rows_fits(x, w):
-        raise ValueError("dense_rows takes FP16 x [1..8, k] and a contiguous FP16 or FP32 weight [n, k] on one GPU, "
+        raise ValueError("dense_rows takes FP16 x [1..16, k] and a contiguous FP16 or FP32 weight [n, k] on one GPU, "
                          "k % 8 == 0")
     m, k = x.shape
     n = w.shape[0]
@@ -1338,24 +1341,24 @@ def dense_rows(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor | None = None
 
 def dense_rows_parts(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor | None:
     """dense_rows of x [m, k] for 1 to DENSE_ROWS rows, and in the row-invariant mode (ROW_INVARIANT) for up to
-    ROW_INVARIANT_ROWS rows in launches of DENSE_ROWS rows: each row gets the bits of a 1-row product at the default
-    settings (a decode step of one sequence). None when dense_rows does not take x and w (a contiguous copy of x is
-    tried first). out: as dense_rows."""
+    ROW_INVARIANT_ROWS rows in launches of DENSE_ROWS_LAUNCH rows: each row gets the bits of a 1-row product at the
+    default settings (a decode step of one sequence). None when dense_rows does not take x and w (a contiguous copy
+    of x is tried first). out: as dense_rows."""
     m = x.shape[0]
     if not 0 < m <= (ROW_INVARIANT_ROWS if ROW_INVARIANT else DENSE_ROWS):
         return None
-    head = x[:DENSE_ROWS]
+    head = x[:DENSE_ROWS_LAUNCH]
     if not dense_rows_fits(head, w):
         x = x.contiguous()
-        head = x[:DENSE_ROWS]
+        head = x[:DENSE_ROWS_LAUNCH]
         if not dense_rows_fits(head, w):
             return None
-    if m <= DENSE_ROWS:
+    if m <= DENSE_ROWS_LAUNCH:
         return dense_rows(x, w, out=out)
     if out is None:
         out = torch.empty(m, w.shape[0], dtype=w.dtype, device=x.device)
-    for r in range(0, m, DENSE_ROWS):
-        dense_rows(x[r : r + DENSE_ROWS], w, out=out[r : r + DENSE_ROWS])
+    for r in range(0, m, DENSE_ROWS_LAUNCH):
+        dense_rows(x[r : r + DENSE_ROWS_LAUNCH], w, out=out[r : r + DENSE_ROWS_LAUNCH])
     return out
 
 
