@@ -31,9 +31,11 @@ is the reference for the code layout, the model families, the numerics and the m
   measured tokens per second, with a margin before it changes. The tokens per sequence leave out sequences that a
   token limit or a stop token cuts in the step, and the step after a prefill step gives no time (it runs slower
   whatever its option). Every 32 steps a recheck measures another option again: in speculative steps the plain step
-  only while it can change the choice (`PLAIN_LEAD`, `PLAIN_DRIFT`); in plain steps the k-th recheck since the bucket
-  went into plain steps weighs at least 1 / (k + 1) in the average. Larger batches replay plain decode graphs. Requests
-  that the graphs do not take verify on the host (`seventy:spec_host_steps_total` counts them by reason).
+  only while it can change the choice (`PLAIN_LEAD`, `PLAIN_DRIFT`). When a bucket goes into plain steps, the average
+  of tokens per sequence starts a plain mean again in which the old average counts as one step, so the k-th recheck
+  weighs at least 1 / (k + 1); the mean goes on after the switch back until it holds 100 sequences. Larger batches
+  replay plain decode graphs. Requests that the graphs do not take verify on the host
+  (`seventy:spec_host_steps_total` counts them by reason).
 - PyTorch gives tensors, the caching allocator, cuBLAS, NCCL and CUDA graphs.
 
 ## Code layout
