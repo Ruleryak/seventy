@@ -408,8 +408,11 @@ The planner and the engine use one memory model. Per GPU:
   through page-locked staging; one `cuMemcpyBatchAsync` per plan (driver entry point, CUDA 12.8 or later; a loop
   elsewhere, `SEVENTY_BATCH_COPY=0`). Only the arrays that the products read are copied. The first layer's copy for
   the next prompt step starts at the end of the step; the next step plans it again with the new slots
-  (`moe.restage_plan`). The snapshot of the slots waits for the filler's pending fills (a ring of 16) and stays when
-  no fill was published since. The latent MoE (no prefill stage) reads an expert of a valid slot from the slot, the
+  (`moe.restage_plan`) before its layers are queued (`moe.prefill_pass`, `PrefillStage.begin`), so the patch copies
+  run during the work before the first layer. The snapshot of the slots waits for the current stream and the
+  filler's fills (`seventy_expert_pool_sync`; a ring of 16), not for the copy stream, and stays when no fill was
+  published since. A copy writes the pointer tables of its layer and bank only when the snapshot or the plan changed
+  (`PrefillStage._tables_current`). The latent MoE (no prefill stage) reads an expert of a valid slot from the slot, the
   others from the store (`LatentMoE._pool_tables`).
 - Expert disk tier (`--expert-disk`, `seventy/model/expert_disk.py`): a share of the offloaded experts stays in the
   GGUF files; a host cache holds the rest. Before each step a host function writes the needed experts into a shared
