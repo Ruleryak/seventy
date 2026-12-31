@@ -989,21 +989,20 @@ def verify_attention(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, 
     return out
 
 
-VERIFY_CANON = 40
-"""Most key ranges per row of the row-invariant attention of heads of 128 (attention_hd.decode_canon)."""
 CANON_MIN_RANGES = 16
-"""Fewest key ranges per row of canon_attention (canon_ranges)."""
+"""Fewest key ranges per row of the row-invariant attention (canon_ranges)."""
 
 
 def canon_ranges(hkv: int, device: torch.device) -> int:
-    """Most key ranges per row of canon_attention on device for hkv KV heads per GPU: the SMs per KV head (at least
-    CANON_MIN_RANGES), so that one sequence takes about one block per SM at long contexts. The kernel takes a block per
-    range up to that many blocks, and its ranges are powers of 2 of 64-key tiles, so a row has between half of this
-    and this many ranges. The value depends on the GPU and the model's KV heads per GPU only, so it is the same in
-    every step of an engine. On one V100, one sequence, against verify_attention (plain / 8-token steps): 27B layout
-    on 4 GPUs (6 query heads, 1 KV head, 80 ranges) 0.84 / 0.99 at 2K, 1.06 / 1.16 at 32K, 1.18 / 1.27 at 128K (40
-    ranges: 2.11 / 2.28 at 128K); 2 GPUs (2 KV heads, 40 ranges) 0.96..1.31; 1 GPU (4 KV heads, 20 ranges)
-    1.01..1.35."""
+    """Most key ranges per row of the row-invariant attention (canon_attention, attention_hd.decode_canon) on device
+    for hkv KV heads per GPU: the SMs per KV head (at least CANON_MIN_RANGES), so that one sequence takes about one
+    block per SM at long contexts (the kernels take a block per range up to that many blocks; a long row has this
+    many ranges or one less, csrc/verify_int8.cuh verify_canon_level). The value depends on the GPU and the model's KV
+    heads per GPU only, so it is the same in every step of an engine. On one V100, one sequence, canon_attention
+    against verify_attention (plain / 8-token steps): 27B layout on 4 GPUs (6 query heads, 1 KV head, 80 ranges)
+    0.76 / 0.92 at 2K, 0.95 / 1.07 at 32K, 0.99 / 1.07 at 128K (40 ranges as powers of 2 of tiles: 2.11 / 2.28 at
+    128K); 2 GPUs (2 KV heads, 40 ranges) 0.90..1.00 / 1.04..1.09; 1 GPU (4 KV heads, 20 ranges) 0.97..1.00 /
+    1.02..1.14."""
     return max(CANON_MIN_RANGES, _sm_count(device) // max(1, hkv))
 _canon_groups: dict = {}
 

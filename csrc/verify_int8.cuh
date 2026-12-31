@@ -25,16 +25,9 @@ int launch_verify_int8(float *partial_o, float *partial_ml, const half *q, const
                        int num_seqs, int block_size, int hq, int hkv, int splits, int min_split_keys, float scale,
                        cudaStream_t stream, int max_context = 0x7fffffff, int canon = 0);
 
-/* The 64-key tiles per range of a row with `tiles` tiles in the row-invariant mode: at most canon ranges. */
-__host__ __device__ inline int verify_canon_tiles(int tiles, int canon) {
-  int r = 2;
-  while ((tiles + r - 1) / r > canon) r <<= 1;
-  return r;
-}
-
 /*
- * The 64-key tiles per range of a row with `tiles` tiles in the row-invariant attention of heads of 256
- * (seventy_verify_attention_canon): the fewest, at least 2, that give at most canon ranges, so a long row has canon
+ * The 64-key tiles per range of a row with `tiles` tiles in the row-invariant attention (seventy_verify_attention_canon,
+ * seventy_decode_attention_hd_canon): the fewest, at least 2, that give at most canon ranges, so a long row has canon
  * ranges or one less. The rows of a sequence in a step differ by less than a tile, so they take at most two values.
  */
 __host__ __device__ inline int verify_canon_level(int tiles, int canon) {

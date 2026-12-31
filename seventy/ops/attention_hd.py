@@ -179,11 +179,11 @@ def decode_canon(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v_ca
                  block_tables: torch.Tensor, query_start: torch.Tensor, context_lens: torch.Tensor, max_query_len: int,
                  scale: float, k_scale: torch.Tensor, v_scale: torch.Tensor, gated: bool = True) -> torch.Tensor:
     """decode in the row-invariant mode (kernels.ROW_INVARIANT; seventy_decode_attention_hd_canon): a row gets the
-    same bits in a step of any number of rows and sequences (plain and verify steps), at most kernels.VERIFY_CANON
+    same bits in a step of any number of rows and sequences (plain and verify steps), at most kernels.canon_ranges
     key ranges per row. INT8 caches only (canon_fits)."""
     t, hq, d = q.shape
     hkv, block_size = k_cache.shape[2], k_cache.shape[1]
-    canon = kernels.VERIFY_CANON
+    canon = kernels.canon_ranges(hkv, q.device)
     ws = torch.empty(t * hq * canon * 130, dtype=torch.float32, device=q.device)
     out = torch.empty(t, hq * d, dtype=torch.float16, device=q.device)
     check("decode_attention_hd_canon", lib().seventy_decode_attention_hd_canon(
