@@ -695,3 +695,59 @@ def test_whole_module_copies_of_the_runtime():
     with pytest.raises(lora.AdapterRefused, match="has 100 tokens, but the model's vocabulary has 96"):
         rt.add(lora.Adapter("v", Path("v"), "peft", "", [], "3",
                             [lora.SavedWeight("embed_tokens", "embedding", rn(100, hidden), None, "v")]))
+
+
+def test_terms_of_ranks_above_one_part():
+    """A term of rank 300 (above lora_mix.PART_RANK) on a projection of two sources becomes two parts per source (256
+    and 44 ranks), the slot layout grows to hold LORA_STACK x those parts, and the step adds the term's product as
+    the FP64 reference does; a stack with a plain adapter of rank 8 on the same projection adds both."""
+    from seventy import lora_runtime
+    from seventy.model.layers import LoraSite
+
+    hidden = 64
+    model, _ = _term_model(hidden, 96, (0, 96), 4)
+    q = LoraSite()
+    q.row_map = [("model.layers.0.self_attn.q_proj", 0, 24, 0), ("model.layers.0.self_attn.k_proj", 0, 8, 24)]
+    q.module_rows, q.cols = {"model.layers.0.self_attn.q_proj": 24, "model.layers.0.self_attn.k_proj": 8}, None
+    model.q = q
+    g = torch.Generator().manual_seed(13)
+
+    def rn(*shape, scale=0.05):
+        return torch.randn(*shape, generator=g) * scale
+
+    big = [lora.Term("layers.0.self_attn.q_proj", "linear", "", rn(300, hidden), rn(24, 300), 0.5),
+           lora.Term("layers.0.self_attn.k_proj", "linear", "", rn(300, hidden), rn(8, 300), 0.25)]
+    small = [lora.Term("layers.0.self_attn.q_proj", "linear", "", rn(8, hidden, scale=0.2), rn(24, 8), 2.0)]
+    rt = lora_runtime.LoraRuntime(model, "model.", hidden, DEV)
+    site = rt.layout.by_id[id(q)]
+    assert site.capacity == lora_mix.LORA_STACK * 2
+    rt.add(lora.Adapter("big", Path("big"), "peft", "", big, "0"))
+    rt.add(lora.Adapter("small", Path("small"), "peft", "", small, "1"))
+    assert [p.rank for p in rt.adapters["big"].parts[site.index]] == [256, 44, 256, 44]
+    assert site.capacity == lora_mix.LORA_STACK * 4 and rt.parts.numel() == (
+        lora_runtime.SLOTS * rt.layout.stride * kernels.LORA_PART_DTYPE.itemsize)
+    rt.write(0, (("big", 1.0),))
+    rt.write(1, (("big", 0.5), ("small", 1.0)))
+    slots = [0, -1, 1, 0, 1]
+    x = half(len(slots), hidden, seed=70)
+    y = half(len(slots), 32, seed=71)
+    y0 = y.clone()
+    with rt.run(rt.eager_step(slots)):
+        q.add_terms(x, y)
+    torch.cuda.synchronize()
+
+    def h(t):
+        return t.half().double()
+
+    xd = x.double().cpu()
+    ref = y0.double().cpu()
+    for t, s in enumerate(slots):
+        if s < 0:
+            continue
+        w = 1.0 if s == 0 else 0.5
+        ref[t, :24] += w * 0.5 * (xd[t] @ h(big[0].a).T) @ h(big[0].b).T
+        ref[t, 24:] += w * 0.25 * (xd[t] @ h(big[1].a).T) @ h(big[1].b).T
+        if s == 1:
+            ref[t, :24] += 2.0 * (xd[t] @ h(small[0].a).T) @ h(small[0].b).T
+    assert torch.allclose(y.double().cpu(), ref, rtol=2e-3, atol=2e-3)
+    assert torch.equal(y[1], y0[1])

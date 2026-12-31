@@ -110,11 +110,32 @@ def test_scale_rules():
     ("lora_bias", True, "lora_bias"), ("bias", "all", "bias: all"), ("fan_in_fan_out", True, "Conv1D"),
     ("init_lora_weights", "pissa", "pissa"), ("layer_replication", [[0, 2]], "layer_replication"),
     ("use_bdlora", {"x": 1}, "BD-LoRA"), ("use_qalora", True, "QALoRA"), ("kasa_config", {"x": 1}, "KaSA"),
-    ("arrow_config", {"x": 1}, "Arrow"), ("r", 512, "ranks 1 to 256"), ("rank_pattern", {"q_proj": 0}, "q_proj"),
+    ("arrow_config", {"x": 1}, "Arrow"), ("r", 4096, "ranks 1 to 2048"), ("rank_pattern", {"q_proj": 0}, "q_proj"),
 ])
 def test_config_refusals(field, value, words):
     with pytest.raises(lora.AdapterRefused, match=words.replace("(", r"\(")):
         lora.read_settings({"r": 8, "lora_alpha": 16, field: value})
+
+
+def test_ranks_above_one_part_are_read():
+    """Ranks up to 2048 (the u columns of one mix on a projection) are read; the runtime splits them into parts."""
+    assert lora.read_settings({"r": 512, "lora_alpha": 16, "rank_pattern": {"q_proj": 2048}}).rank("q_proj") == 2048
+
+
+def test_expert_terms_above_one_part_split_by_rank():
+    """lora_runtime.expert_parts makes parts of at most lora_mix.PART_RANK ranks of an expert term of rank 300: A
+    rows and B columns of each part in order, for the experts of the rank."""
+    from seventy import lora_runtime
+
+    moe = SimpleNamespace(e0=1, e1=3)
+    site = SimpleNamespace(moe=moe, module="layers.0.mlp.experts", geometry=[("down", 8, 0, 16)])
+    a, b = rnd(4, 300, 8), rnd(4, 16, 300)
+    parts = lora_runtime.expert_parts(site, {("layers.0.mlp.experts", "down"):
+                                             lora.Term("layers.0.mlp.experts", "experts", "down", a, b, 0.5)}, "cpu")
+    assert [(p.rank, tuple(p.a.shape), tuple(p.b_rows.shape)) for p in parts] == [(256, (2, 256, 8), (2, 16, 256)),
+                                                                                (44, (2, 44, 8), (2, 16, 44))]
+    assert torch.equal(parts[1].a.float(), a[1:3, 256:].half().float())
+    assert torch.equal(parts[1].b_rows[1].float(), b[2, :, 256:].half().float())
 
 
 def test_config_accepts_safe_inits():
@@ -502,7 +523,7 @@ def _runtime_bytes(adapter: lora.Adapter) -> int:
     sites = [SimpleNamespace(index=i, linear=SimpleNamespace(row_map=[(t.module, 0, t.b.shape[0], 0)],
                                                              module_rows={t.module: t.b.shape[0]}))
              for i, t in enumerate(adapter.terms)]
-    rt.layout = SimpleNamespace(sites=sites)
+    rt.layout = SimpleNamespace(sites=sites, fit=lambda parts: False)
     rt.prefix, rt.device, rt.adapters, rt.site_groups = "", torch.device("cpu"), {}, {}
     rt.host = lora_host.HostExperts(rt)
     return rt.add(adapter).nbytes

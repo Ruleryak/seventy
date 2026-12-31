@@ -27,8 +27,8 @@ import torch
 
 from . import lora as lora_io
 from .lora_host import HostExperts
-from .lora_mix import (LORA_STACK, LORA_U_COLS, LinearPart, SlotLayout, find_linears, linear_parts, stack_key,
-                       step_entries)
+from .lora_mix import (LORA_STACK, LORA_U_COLS, PART_RANK, LinearPart, SlotLayout, find_linears, linear_parts,
+                       stack_key, step_entries)
 from .model import layers
 from .ops import kernels
 
@@ -102,8 +102,9 @@ def expert_sites(moe, prefix: str) -> list[ExpertSite]:
 def expert_parts(site: ExpertSite, terms: dict, device) -> list[LinearPart]:
     """The parts of one adapter on an expert site: A FP16 [local experts, rank, in] and B rows FP16 [local experts, n,
     rank padded to 4] of the experts e0 .. e1 - 1 of the layer, whatever format the experts have (the geometry
-    comes from the layer). terms maps (module, part) to the adapter's "experts" Terms. AdapterRefused when a term
-    does not fit the experts' shapes."""
+    comes from the layer). terms maps (module, part) to the adapter's "experts" Terms; a term of a rank above
+    lora_mix.PART_RANK takes several parts, as linear_parts makes them. AdapterRefused when a term does not fit the
+    experts' shapes."""
     moe = site.moe
     out = []
     for part, k, y_col, n in site.geometry:
@@ -114,10 +115,12 @@ def expert_parts(site: ExpertSite, terms: dict, device) -> list[LinearPart]:
                 term.a.shape[0] < moe.e1:
             raise lora_io.AdapterRefused(f"{site.module}.{part}: expert terms of shape {tuple(term.a.shape)} and "
                                          f"{tuple(term.b.shape)} do not fit experts of {k} inputs and {n} outputs")
-        a = term.a[moe.e0:moe.e1].to(device=device, dtype=torch.float16).contiguous()
-        b = torch.stack([kernels.lora_b_rows(term.b[e].to(device=device, dtype=torch.float16))
-                         for e in range(moe.e0, moe.e1)])
-        out.append(LinearPart(a, b, term.rank, y_col, n, term.scale))
+        for k0 in range(0, term.rank, PART_RANK):
+            k1 = min(k0 + PART_RANK, term.rank)
+            a = term.a[moe.e0:moe.e1, k0:k1].to(device=device, dtype=torch.float16).contiguous()
+            b = torch.stack([kernels.lora_b_rows(term.b[e, :, k0:k1].to(device=device, dtype=torch.float16))
+                             for e in range(moe.e0, moe.e1)])
+            out.append(LinearPart(a, b, k1 - k0, y_col, n, term.scale))
     return out
 
 
@@ -297,6 +300,8 @@ class LoraRuntime:
                 raise lora_io.AdapterRefused(f"The adapter holds a whole copy of {saved.module}, but the model has no "
                                              f"module {saved.module}.")
         res.nbytes += sum(c.nbytes() for c in res.copies.values())
+        if self.layout.fit(res.parts):
+            self._new_tables()
         if host:
             self._pin(res)
             for part, a, b_rows in res.host:
@@ -311,6 +316,19 @@ class LoraRuntime:
         for i, parts in res.parts.items():
             self.site_groups[i] = max(self.site_groups.get(i, 0), sum((p.rank + 7) // 8 for p in parts))
         return res
+
+    def _new_tables(self) -> None:
+        """New slot tables after the layout grew (SlotLayout.fit): zero parts and heads of the new size, and no slot
+        holds a mix (the next steps write their mixes again)."""
+        n = len(self.layout.sites)
+        self.parts = torch.zeros(SLOTS * self.layout.stride * kernels.LORA_PART_DTYPE.itemsize, dtype=torch.uint8,
+                                 device=self.device)
+        self.heads = torch.zeros(SLOTS * n * 2, dtype=torch.int32, device=self.device)
+        for s, mix in enumerate(self.slot_mix):
+            if mix is not None:
+                self.slot_of.pop(mix, None)
+                self.slot_mix[s] = None
+                self.host.drop(s)
 
     def _place_saved(self, saved: lora_io.SavedWeight, res: Resident, device) -> bool:
         """Put a whole module copy of an adapter on the sites of its module (res.copies): the rows that differ from the

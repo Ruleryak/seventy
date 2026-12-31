@@ -37,8 +37,9 @@ from pathlib import Path
 
 import numpy as np
 
-MAX_RANK = 256
-"""The highest rank that seventy applies: the FP32 u tile of the kernels holds 256 values per row."""
+MAX_RANK = 2048
+"""The highest rank that seventy applies: the u columns of one mix on one projection (lora_mix.LORA_U_COLS); a term of
+more than 256 ranks runs as several parts (lora_mix.PART_RANK)."""
 CONFIG = "adapter_config.json"
 WEIGHTS = "adapter_model.safetensors"
 PICKLE = "adapter_model.bin"
