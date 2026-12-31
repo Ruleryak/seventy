@@ -120,8 +120,8 @@ def nvfp4_gemm_rows(x: torch.Tensor, w: GemmWeight, out: torch.Tensor | None = N
 
 def nvfp4_lora_fits(w: GemmWeight, m: int) -> bool:
     """Whether a product of m rows with the weight w can run the LoRA shrink in its own launch (nvfp4_gemm_lora): up
-    to 64 rows, and k of at least 512 outside the row-invariant mode (the kernels of nvfp4_gemm for those rows)."""
-    return 0 < m <= 64 and (ROW_INVARIANT or w.k // 64 >= 8)
+    to 64 rows and k of at least 512 (the kernels of nvfp4_gemm for those rows, also in the row-invariant mode)."""
+    return 0 < m <= 64 and w.k // 64 >= 8
 
 
 def nvfp4_gemm_lora(x: torch.Tensor, w: GemmWeight, lora: "LoraGemm", out: torch.Tensor | None = None
