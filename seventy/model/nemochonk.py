@@ -475,6 +475,21 @@ class DSAMixer:
                 return qkv, index_q
         return self.qkv(x), self.index_q(normed)
 
+    def index_keys(self, kernel, index_q: torch.Tensor, kw: torch.Tensor, slots: torch.Tensor,
+                   index_cache: torch.Tensor, index_scales: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """kernel.index_prep (seventy.ops.dsa) of the step's rows: (q8, w), and the indexer keys of kw into
+        index_cache and index_scales at slots; in a LoRA step whose adapters hold copies of k_norm
+        (ops.NORM_HOOK.norm_groups) again on the rows of each such mix with its weight and bias."""
+        d = self.index_dim
+        q8, w = kernel.index_prep(index_q, kw[:, :d], kw[:, d:], *self.k_norm, slots, index_cache, index_scales,
+                                  self.index_eps)
+        for rows, (kn, kb) in (ops.NORM_HOOK.norm_groups(self.k_norm) if ops.NORM_HOOK is not None else ()):
+            part = kw.index_select(0, rows)
+            q8[rows], w[rows] = kernel.index_prep(index_q.index_select(0, rows), part[:, :d], part[:, d:], kn, kb,
+                                                  slots.index_select(0, rows), index_cache, index_scales,
+                                                  self.index_eps)
+        return q8, w
+
     def __call__(self, x: torch.Tensor, step: StepInput, cache: ModelCache, layer: int) -> torch.Tensor:
         t, d = x.shape[0], self.head_dim
         qkv, index_q = self.projections(x)
@@ -488,14 +503,7 @@ class DSAMixer:
         kernel = self.kernel_ops(x, index_scales)
         if kernel is not None:
             slots = step.kv_slots_t.int()
-            q8, w = kernel.index_prep(index_q, kw[:, : self.index_dim], kw[:, self.index_dim :], *self.k_norm, slots,
-                                      index_cache, index_scales, self.index_eps)
-            for rows, (kn, kb) in (ops.NORM_HOOK.norm_groups(self.k_norm) if ops.NORM_HOOK is not None else ()):
-                q8[rows], w[rows] = kernel.index_prep(index_q.index_select(0, rows),
-                                                      kw.index_select(0, rows)[:, : self.index_dim],
-                                                      kw.index_select(0, rows)[:, self.index_dim :], kn, kb,
-                                                      slots.index_select(0, rows), index_cache, index_scales,
-                                                      self.index_eps)
+            q8, w = self.index_keys(kernel, index_q, kw, slots, index_cache, index_scales)
             hd = self.heads * d
             q = kernel.kv_prep(qkv[:, :hd], qkv[:, hd : hd + d], qkv[:, hd + d :], slots, k_cache, v_cache, k_scale,
                                v_scale)

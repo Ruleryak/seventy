@@ -164,6 +164,8 @@ SIGNATURES = {
     "seventy_attention_combine": (_I32, [_P, _P, _P, _I32, _I32, _I32, _I32, _P]),
     "seventy_qsa_pool": (_I32, [_P, _P, _P, _I32, _P, _P, _P, _I32, _P, _P, _I32, _I32, _P, _P, _F32, _I32, _I32,
                                 _I32, _I32, _I32, _F32, _P]),
+    "seventy_qsa_pool_rows": (_I32, [_P, _P, _P, _I32, _P, _P, _P, _I32, _P, _P, _I32, _I32, _P, _P, _P, _F32, _I32,
+                                     _I32, _I32, _I32, _I32, _F32, _P]),
     "seventy_qsa_index_prep": (_I32, [_P, _P, _P, _I64, _P, _P, _P, _P, _I32, _I32, _I32, _I32, _F32, _F32, _P]),
     "seventy_rope_cos_sin": (_I32, [_P, _P, _P, _I64, _P, _P, _F32, _I32, _I32, _P]),
     "seventy_qsa_select_scores": (_I32, [_P, _I32, _P, _I32, _P, _P, _I32, _I32, _I32, _I32, _I32, _P]),

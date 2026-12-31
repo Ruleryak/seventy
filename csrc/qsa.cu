@@ -54,13 +54,16 @@ __device__ __forceinline__ int seq_of(const int *query_start, int num_seqs, int 
   return b;
 }
 
+/* kRows: k_norm holds one weight of kIdx values per row of a table, and norm_rows[t] is the table row of token t (LoRA
+ * copies of the indexer's key norm, applied per adapter mix); else one weight for every token. */
+template <bool kRows>
 __global__ void __launch_bounds__(kIdx) qsa_pool_kernel(half *pooled, const half *raw, const half *ring, int ring_len,
                                                         const int *state_slots, const int *positions,
                                                         const int *block_tables, int table_width,
                                                         const int *query_start, const int *context_lens,
-                                                        int num_seqs, const float *k_norm, const float *inv_freq,
-                                                        float rope_scale, int s1, int s2, int rotary_dim, int c,
-                                                        int block_size, float eps) {
+                                                        int num_seqs, const float *k_norm, const int *norm_rows,
+                                                        const float *inv_freq, float rope_scale, int s1, int s2,
+                                                        int rotary_dim, int c, int block_size, float eps) {
   __shared__ float scratch[32];
   __shared__ float vals[kIdx];
   const int t = blockIdx.x, d = threadIdx.x;
@@ -80,7 +83,8 @@ __global__ void __launch_bounds__(kIdx) qsa_pool_kernel(half *pooled, const half
   }
   const float mean = __half2float(__float2half_rn(sum / c));
   const float ss = block_sum(mean * mean, scratch);
-  vals[d] = __half2float(__float2half_rn(mean * rsqrtf(ss / kIdx + eps) * k_norm[d]));
+  const float *norm = kRows ? k_norm + static_cast<int64_t>(norm_rows[t]) * kIdx : k_norm;
+  vals[d] = __half2float(__float2half_rn(mean * rsqrtf(ss / kIdx + eps) * norm[d]));
   __syncthreads();
   const int half_rot = rotary_dim / 2;
   const int64_t slot0 = static_cast<int64_t>(table[j0 / block_size]) * block_size + j0 % block_size;
@@ -1257,26 +1261,58 @@ SEVENTY_API int seventy_qsa_prefill_scores(float *scores, int64_t ld, const void
   return launch_status();
 }
 
-SEVENTY_API int seventy_qsa_pool(void *pooled, const void *raw, void *ring, int ring_len, const int *state_slots,
-                                 const int *positions, const int *block_tables, int table_width,
-                                 const int *query_start, const int *context_lens, int num_seqs, int tokens,
-                                 const float *k_norm, const float *inv_freq, float rope_scale, int s1, int s2,
-                                 int rotary_dim, int compress, int block_size, float eps, cudaStream_t stream) {
-  using namespace seventy;
+namespace seventy {
+namespace {
+
+int qsa_pool_launch(void *pooled, const void *raw, void *ring, int ring_len, const int *state_slots,
+                    const int *positions, const int *block_tables, int table_width, const int *query_start,
+                    const int *context_lens, int num_seqs, int tokens, const float *k_norm, const int *norm_rows,
+                    const float *inv_freq, float rope_scale, int s1, int s2, int rotary_dim, int compress,
+                    int block_size, float eps, cudaStream_t stream) {
   if (pooled == nullptr || raw == nullptr || ring == nullptr || positions == nullptr || state_slots == nullptr ||
       tokens < 0 || num_seqs < 1 || compress < 1 || block_size % compress || rotary_dim > kIdx ||
       ring_len < compress)
     return SEVENTY_ERR_INVALID_ARGUMENT;
   if (tokens == 0) return SEVENTY_OK;
-  qsa_pool_kernel<<<tokens, kIdx, 0, stream>>>(static_cast<half *>(pooled), static_cast<const half *>(raw),
-                                               static_cast<const half *>(ring), ring_len, state_slots, positions,
-                                               block_tables, table_width, query_start, context_lens, num_seqs,
-                                               k_norm, inv_freq, rope_scale, s1, s2, rotary_dim, compress, block_size,
-                                               eps);
+  if (norm_rows != nullptr)
+    qsa_pool_kernel<true><<<tokens, kIdx, 0, stream>>>(
+        static_cast<half *>(pooled), static_cast<const half *>(raw), static_cast<const half *>(ring), ring_len,
+        state_slots, positions, block_tables, table_width, query_start, context_lens, num_seqs, k_norm, norm_rows,
+        inv_freq, rope_scale, s1, s2, rotary_dim, compress, block_size, eps);
+  else
+    qsa_pool_kernel<false><<<tokens, kIdx, 0, stream>>>(
+        static_cast<half *>(pooled), static_cast<const half *>(raw), static_cast<const half *>(ring), ring_len,
+        state_slots, positions, block_tables, table_width, query_start, context_lens, num_seqs, k_norm, nullptr,
+        inv_freq, rope_scale, s1, s2, rotary_dim, compress, block_size, eps);
   qsa_ring_kernel<<<dim3(8, num_seqs), kIdx, 0, stream>>>(static_cast<half *>(ring), ring_len,
                                                           static_cast<const half *>(raw), state_slots, query_start,
                                                           context_lens);
   return launch_status();
+}
+
+}  // namespace
+}  // namespace seventy
+
+SEVENTY_API int seventy_qsa_pool(void *pooled, const void *raw, void *ring, int ring_len, const int *state_slots,
+                                 const int *positions, const int *block_tables, int table_width,
+                                 const int *query_start, const int *context_lens, int num_seqs, int tokens,
+                                 const float *k_norm, const float *inv_freq, float rope_scale, int s1, int s2,
+                                 int rotary_dim, int compress, int block_size, float eps, cudaStream_t stream) {
+  return seventy::qsa_pool_launch(pooled, raw, ring, ring_len, state_slots, positions, block_tables, table_width,
+                                  query_start, context_lens, num_seqs, tokens, k_norm, nullptr, inv_freq, rope_scale,
+                                  s1, s2, rotary_dim, compress, block_size, eps, stream);
+}
+
+SEVENTY_API int seventy_qsa_pool_rows(void *pooled, const void *raw, void *ring, int ring_len,
+                                      const int *state_slots, const int *positions, const int *block_tables,
+                                      int table_width, const int *query_start, const int *context_lens, int num_seqs,
+                                      int tokens, const float *k_norm, const int *norm_rows, const float *inv_freq,
+                                      float rope_scale, int s1, int s2, int rotary_dim, int compress, int block_size,
+                                      float eps, cudaStream_t stream) {
+  if (norm_rows == nullptr) return SEVENTY_ERR_INVALID_ARGUMENT;
+  return seventy::qsa_pool_launch(pooled, raw, ring, ring_len, state_slots, positions, block_tables, table_width,
+                                  query_start, context_lens, num_seqs, tokens, k_norm, norm_rows, inv_freq,
+                                  rope_scale, s1, s2, rotary_dim, compress, block_size, eps, stream);
 }
 
 SEVENTY_API int seventy_rope_cos_sin(float *cos_out, float *sin_out, const int64_t *positions, int64_t pos_ld,

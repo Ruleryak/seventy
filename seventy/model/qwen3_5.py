@@ -468,6 +468,15 @@ class Qwen35TextModel:
                 out[f"layers.{i}.linear_attn.norm"] = (mixer.norm, 0.0)
         return out
 
+    def lora_output_norms(self) -> list[str]:
+        """The norms of lora_norms whose copies apply to the norm's output (ops.norm_copies, LoraRuntime.norm): the
+        input, post-attention and final norms; the others (q/k norms, the Gated DeltaNet norm) apply per adapter mix
+        with norm tables. None for a subclass with its own forward (its lora_norms gives none either)."""
+        if type(self).forward is not Qwen35TextModel.forward:
+            return []
+        return ["norm"] + [f"layers.{i}.{n}" for i in range(len(self.layers))
+                           for n in ("input_layernorm", "post_attention_layernorm")]
+
     def lora_sites(self, hidden: int, vocab: int) -> None:
         """The LoRA sites of the token embedding (hidden rows; an adapter's A covers the vocab tokens) and of this
         rank's span of the output head (vocab_span of the vocab rows), for the adapters' embedding and head terms."""

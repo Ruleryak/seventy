@@ -3445,18 +3445,27 @@ def qsa_pool(pooled: torch.Tensor, raw: torch.Tensor, ring: torch.Tensor, state_
              positions: torch.Tensor, block_tables: torch.Tensor, query_start_t: torch.Tensor,
              context_lens_t: torch.Tensor, tokens: int, k_norm: torch.Tensor, inv_freq: torch.Tensor,
              section: tuple[int, int, int], rotary_dim: int, compress: int, block_size: int, eps: float,
-             rope_scale: float = 1.0) -> None:
+             rope_scale: float = 1.0, norm_rows: torch.Tensor | None = None) -> None:
     """The pooled keys of the blocks that the step's new tokens complete, from the step's raw keys FP16 [tokens,
     128] and the sequences' rings FP16 [slots, ring_len, 128]; then the rings take the step's raw keys
-    (seventy_qsa_pool)."""
+    (seventy_qsa_pool). norm_rows: k_norm is a table of key norm weights FP32 [rows, 128] and token t takes row
+    norm_rows[t] (int32 [tokens]; seventy_qsa_pool_rows: the bits of a launch with that row as the weight)."""
     _expect(raw, "raw", torch.float16)
     bt = block_tables.contiguous()
     raw = raw.contiguous()
-    check("qsa_pool", lib().seventy_qsa_pool(
-        pooled.data_ptr(), raw.data_ptr(), ring.data_ptr(), ring.shape[1], state_slots_t.data_ptr(),
-        positions.data_ptr(), bt.data_ptr(), bt.shape[1], query_start_t.data_ptr(), context_lens_t.data_ptr(),
-        context_lens_t.numel(), tokens, k_norm.data_ptr(), inv_freq.data_ptr(), rope_scale, section[1], section[2],
-        rotary_dim, compress, block_size, eps, _stream(raw)))
+    args = (pooled.data_ptr(), raw.data_ptr(), ring.data_ptr(), ring.shape[1], state_slots_t.data_ptr(),
+            positions.data_ptr(), bt.data_ptr(), bt.shape[1], query_start_t.data_ptr(), context_lens_t.data_ptr(),
+            context_lens_t.numel(), tokens, k_norm.data_ptr())
+    tail = (inv_freq.data_ptr(), rope_scale, section[1], section[2], rotary_dim, compress, block_size, eps,
+            _stream(raw))
+    if norm_rows is None:
+        check("qsa_pool", lib().seventy_qsa_pool(*args, *tail))
+        return
+    _expect(norm_rows, "norm_rows", torch.int32)
+    _expect(k_norm, "k_norm", torch.float32)
+    if norm_rows.numel() < tokens or k_norm.shape[-1] != 128 or not k_norm.is_contiguous():
+        raise ValueError("qsa_pool: norm_rows needs a row per token and k_norm a contiguous [rows, 128] table")
+    check("qsa_pool", lib().seventy_qsa_pool_rows(*args, norm_rows.contiguous().data_ptr(), *tail))
 
 
 def rope_cos_sin(positions: torch.Tensor, axis: torch.Tensor, inv_freq: torch.Tensor, scale: float

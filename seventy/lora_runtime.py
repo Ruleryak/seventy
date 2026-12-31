@@ -36,6 +36,8 @@ from .ops import kernels
 SLOTS = 64
 """Mix slots of a rank: at most this many different mixes run at once."""
 
+assert lora_io.NORM_TABLE_ROWS == SLOTS + 1
+
 SMALL_STEP = 16
 """Graph steps of up to this many rows take expand units of 8 rows (a mix's B is read at most twice)."""
 
@@ -190,11 +192,17 @@ class CopyStep:
     rows: torch.Tensor
     coef: dict[str, torch.Tensor]
     groups: list = field(default_factory=list)
-    """The rows of each mix: [(rows int64 on the device, {adapter: its weight in the mix}, the rows as a list)]
-    (norm_groups, norm_rows). None in a graph step."""
+    """The rows of each mix: [(rows int64 on the device, {adapter: its weight in the mix}, the mix slot of its first
+    row)] (norm_groups). None in a graph step."""
     mask: torch.Tensor | None = None
     present: dict[str, torch.Tensor] = field(default_factory=dict)
     """Graph steps: per adapter, whether a row of the step has it (bool scalar on the device)."""
+    lanes: list = field(default_factory=list)
+    """Graph steps: the norm lanes of the step (LoraRuntime.graph_copy): [(rows int64 [rows of the step]: the rows
+    of the lane's mix slot, then its first row again; the slot int64 [1])]."""
+    norm_index: torch.Tensor | None = None
+    """The row of each step row in the norm tables (int32 on the device: its mix slot, SLOTS without a mix;
+    LoraRuntime.row_norms), made once per step."""
 
     def keep(self, rows_mask: torch.Tensor | None, new: torch.Tensor, old: torch.Tensor) -> torch.Tensor:
         """new where an eager step would change the values (graph steps: rows_mask, [rows] or broadcastable), else
@@ -282,6 +290,9 @@ class StepTables:
     _slot_rows: torch.Tensor | None = None
     row_slot: torch.Tensor | None = None
     """A graph step of a copy graph: the mix slot of each row (int32 on the device, a static input of the graph)."""
+    lanes: torch.Tensor | None = None
+    """A graph step of a copy graph with norm lanes: the mix slot of each lane (int32 [lanes] on the device, a
+    static input of the graph; LoraRuntime.lanes_for)."""
 
     def slot_rows(self) -> torch.Tensor:
         """The mix slot of each row as an int32 device tensor (graph steps: row_slot; eager steps: made once per
@@ -313,9 +324,17 @@ class LoraRuntime:
     """The graph sets ("decode", "spec") that hold copy graphs (variants with the whole copies; mark_copy_graphs)."""
     graph_copies: frozenset[str] | set[str] = frozenset()
     """The adapters with copies that the copy graphs take (those loaded at their capture)."""
-    eager_norms: frozenset[int] | set[int] = frozenset()
-    """ids of the norm weights whose copies apply in launches on the rows of each mix (norm_groups, norm_rows):
-    steps with copies of them run outside the graphs."""
+    norm_tables: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+    """id of a norm weight that sites apply per mix (norm_groups, row_norms) and that a loaded adapter holds a copy of
+    -> (the weight, its table FP32 [SLOTS + 1, *shape]): row s holds the weight of slot s's mix (_mix_norm; the weight
+    itself when the mix holds no copy of it, and in row SLOTS). Made at the first step that applies the norm (outside
+    a capture), written with each slot (_write_copy_slot)."""
+    BASE_ROW = SLOTS
+    """The row of the norm tables that holds the model's own weights (rows without a mix; the lanes of a capture)."""
+    lane_norms: frozenset[int] | set[int] = frozenset()
+    """ids of the norm weights whose copies apply in launches on the rows of each mix (norm_groups), recorded by the
+    captures of the copy graphs: steps with rows of mixes that hold copies of them replay the copy graphs with norm
+    lanes (lane_counts, lanes_for)."""
     base_weight = None
     """base_weight(name, r0, r1) -> the FP32 rows [r0, r1) of a checkpoint module of the base model (its full name,
     without .weight), or None when the checkpoint has no such dense weight (FP16, BF16 or FP32): add keeps the rows of
@@ -333,6 +352,12 @@ class LoraRuntime:
         self.layout = SlotLayout(linears + experts)
         self.layout_hidden = hidden
         self.norm_sites = model.lora_norms() if hasattr(model, "lora_norms") else {}
+        outputs = model.lora_output_norms() if hasattr(model, "lora_output_norms") else ()
+        self.output_norms = frozenset(id(self.norm_sites[n][0]) for n in outputs if n in self.norm_sites)
+        """ids of the norm weights whose copies apply to the norm's output (LoraRuntime.norm): they take no norm
+        table."""
+        self.norm_numel: dict[int, int] = {}
+        """id of a norm weight or bias that a loaded adapter holds a copy of -> its number of values."""
         vision = getattr(model, "vision", None)
         self.vision_modules = vision.lora_modules() if hasattr(vision, "lora_modules") else {}
         self.expert_sites = {(id(s.linear.moe), s.linear.proj): s for s in self.layout.sites
@@ -378,12 +403,24 @@ class LoraRuntime:
         self.expert_keep: dict[int, list[torch.Tensor]] = {}
         self._unions: dict[tuple, tuple] = {}
         self._rows: dict[int, torch.Tensor] = {}
+        self.slot_lane = [False] * SLOTS
+        """Per mix slot, whether its mix holds a copy of a norm of lane_norms (lanes_for)."""
 
     def nbytes(self) -> int:
         """GPU bytes of the tables and workspaces (without the adapters)."""
         return sum(t.numel() * t.element_size() for t in (self.parts, self.heads, self.u, self.ws, self.tickets,
                                                           self.side_u, self.side_ws, self.side_tickets)
-                   if t is not None)
+                   if t is not None) + self.norm_table_bytes()
+
+    def norm_table_bytes(self) -> int:
+        """GPU bytes of the norm tables of the loaded adapters' norm copies (norm_tables): made at first use, counted
+        from the load (each norm with a copy that does not apply to the norm's output, output_norms)."""
+        return sum(4 * (SLOTS + 1) * self.norm_numel.get(i, 0) for i in self.norm_ids if i not in self.output_norms)
+
+    def room(self) -> int:
+        """GPU bytes of the budget for the adapters' parts and copies: the budget less the norm tables (which stay in
+        GPU memory while their adapters are loaded)."""
+        return self.budget - self.norm_table_bytes()
 
     def add(self, adapter: lora_io.Adapter, host: bool = False) -> Resident:
         """Place adapter's parts on this rank's Linears (FP16 A and B rows in GPU memory; host: in pinned host memory,
@@ -483,6 +520,11 @@ class LoraRuntime:
         if coef.size:
             self.slot_coef[slot].copy_(torch.from_numpy(coef))
         self.slot_any[slot] = bool(any(n in self.copy_names for n, _ in mix or ()))
+        if self.norm_tables:
+            copies = self._copy_mix(mix)
+            for weight, table in self.norm_tables.values():
+                table[slot].copy_(self._mix_norm(weight, copies))
+        self.slot_lane[slot] = bool(self.lane_norms) and self._lane_mix(mix)
         keep = []
         for index, (tabs, scales) in self.expert_tables.items():
             tabs[slot].zero_()
@@ -714,51 +756,97 @@ class LoraRuntime:
         w = w.to(weight.device)
         if not torch.equal(w, weight):
             res.norms[id(weight)] = w
+            self.norm_numel[id(weight)] = weight.numel()
         bias = more[1] if len(more) > 1 else None
         if bias is not None and saved.bias is not None:
             b = saved.bias.float() if span is None else saved.bias.float()[span[0]:span[1]]
             b = b.to(bias.device)
             if not torch.equal(b, bias):
                 res.norms[id(bias)] = b
+                self.norm_numel[id(bias)] = bias.numel()
+
+    def _copy_mix(self, mix: tuple | None) -> dict[str, float]:
+        """The adapters of mix (a stack of (adapter, weight), or None) that hold copies, with the sum of their weights
+        in it, by name (the order of the sums of _mix_norm)."""
+        out: dict[str, float] = {}
+        for n, w in mix or ():
+            res = self.adapters.get(n)
+            if res is not None and res.holds_copies():
+                out[n] = out.get(n, 0.0) + float(w)
+        return dict(sorted(out.items()))
+
+    def _mix_norm(self, weight: torch.Tensor, copies: dict[str, float]) -> torch.Tensor:
+        """The norm weight that a mix gives the model's norm weight weight (copies: _copy_mix of the mix): (1 - sum
+        of w_i) W + sum of w_i copy_i in FP32 over its adapters i with a copy of W; W itself where none has one. At
+        weight 1 of one adapter it is the copy as it is."""
+        hits = [(c, self.adapters[n].norms[id(weight)]) for n, c in copies.items()
+                if id(weight) in self.adapters[n].norms]
+        if not hits:
+            return weight
+        acc = weight.float() * (1.0 - sum(c for c, _ in hits))
+        for c, copy in hits:
+            acc = acc + c * copy
+        return acc
+
+    def _lane_mix(self, mix: tuple | None) -> bool:
+        """Whether mix holds an adapter with a copy of a norm of lane_norms."""
+        return any(n in self.adapters and not self.lane_norms.isdisjoint(self.adapters[n].norms)
+                   for n, _ in mix or ())
+
+    def _table(self, weight: torch.Tensor) -> torch.Tensor:
+        """The norm table of the model's norm weight weight (norm_tables), made at its first use. A capture finds
+        it made: the warm-up run before each capture makes it."""
+        entry = self.norm_tables.get(id(weight))
+        if entry is not None:
+            return entry[1]
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("a LoRA norm table was not made before the CUDA graph capture")
+        table = torch.empty(SLOTS + 1, *weight.shape, dtype=torch.float32, device=weight.device)
+        table.copy_(weight.float().expand_as(table))
+        for s, mix in enumerate(self.slot_mix):
+            if mix is not None:
+                table[s].copy_(self._mix_norm(weight, self._copy_mix(mix)))
+        self.norm_tables = {**self.norm_tables, id(weight): (weight, table)}
+        return table
 
     def norm_groups(self, weights: tuple) -> list[tuple[torch.Tensor, list[torch.Tensor]]]:
         """For a norm launch that applies the norm weights weights (the model's) to the step's rows: the rows of each
-        mix whose adapters hold a copy of one of them, with the weights that mix gives each: (1 - sum of w_i) W + sum
-        of w_i copy_i in FP32 over the mix's adapters i with a copy of W (W itself where none has one). A launch on
-        those rows with those weights gives the norm with the copies (linear in the weight); at weight 1 of one adapter
-        the weight is the copy as it is. [] when no row of the step needs it (also outside eager copy steps)."""
+        mix whose adapters hold a copy of one of them, with the weight that the mix gives each (_mix_norm, from the
+        norm tables: the same values in eager steps and in graphs). A launch on those rows with those weights gives
+        the norm with the copies (linear in the weight). [] when no row of the step needs it (also outside copy
+        steps). A graph step gives its norm lanes instead (graph_copy): each lane's rows (the rows of one mix slot,
+        then its first row again) with that slot's weights; a launch on a lane's rows gives its rows the bits of the
+        eager launch on that mix's rows (the sites' launches are row-wise, and a repeated row gets its own values
+        again). A lane of a slot without copies of these weights takes the model's weights, and repeats the
+        step's values of its rows."""
         st = self.step
         cs = st.copy if st is not None else None
-        if cs is not None and cs.mask is not None:
-            self.eager_norms = set(self.eager_norms) | {id(w) for w in weights}
-            return []
         if cs is None or not any(id(w) in self.norm_ids for w in weights):
             return []
+        tables = [self._table(w) if id(w) in self.norm_ids else None for w in weights]
+        if cs.mask is not None:
+            self.lane_norms = set(self.lane_norms) | {id(w) for w in weights if id(w) in self.norm_ids}
+            return [(rows, [w if t is None else t.index_select(0, s).view(w.shape) for w, t in zip(weights, tables)])
+                    for rows, s in cs.lanes]
         out = []
-        for rows, mix, _ in cs.groups:
-            eff, hit = [], False
-            for w in weights:
-                copies = [(c, self.adapters[n].norms[id(w)]) for n, c in mix.items()
-                          if id(w) in self.adapters[n].norms]
-                if not copies:
-                    eff.append(w)
-                    continue
-                hit = True
-                acc = w.float() * (1.0 - sum(c for c, _ in copies))
-                for c, copy in copies:
-                    acc = acc + c * copy
-                eff.append(acc)
-            if hit:
-                out.append((rows, eff))
+        for rows, mix, slot in cs.groups:
+            if any(id(w) in self.adapters[n].norms for w in weights for n in mix):
+                out.append((rows, [w if t is None else t[slot] for w, t in zip(weights, tables)]))
         return out
 
-    def norm_rows(self, weights: tuple) -> list[tuple[torch.Tensor, list[int], list[torch.Tensor]]]:
-        """norm_groups with the host list of each group's rows: [(rows, rows as a list, weights)]."""
-        groups = self.norm_groups(weights)
-        if not groups:
-            return []
-        host = {id(rows): ts for rows, _, ts in self.step.copy.groups}
-        return [(rows, host[id(rows)], eff) for rows, eff in groups]
+    def row_norms(self, weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """For a launch that takes a norm weight per row: (the norm table of the model's norm weight weight, FP32
+        [SLOTS + 1, *shape]; the table row of each row of the step, int32 [rows]: its mix slot, SLOTS for rows
+        without a mix), in eager steps and in graph steps alike. None when no loaded adapter holds a copy of it or
+        the step is no copy step."""
+        st = self.step
+        cs = st.copy if st is not None else None
+        if cs is None or id(weight) not in self.norm_ids:
+            return None
+        if cs.norm_index is None:
+            s = st.slot_rows()[:st.total]
+            cs.norm_index = torch.where(s >= 0, s, torch.full_like(s, SLOTS))
+        return self._table(weight), cs.norm_index
 
     def norm(self, weight: torch.Tensor, out: torch.Tensor, norm_of) -> None:
         """The whole copies of the norm whose weight is weight, in out (the norm's output for the step's rows): the
@@ -866,15 +954,15 @@ class LoraRuntime:
     def spare(self) -> int:
         """GPU bytes that the budget keeps free beside the adapters in GPU memory, for the adapters that come in from
         host memory and those that load while the engine runs (the engine leaves them out of the KV cache): the budget
-        less the bytes in GPU memory."""
-        return max(0, self.budget - self.gpu_bytes())
+        less the bytes in GPU memory and the norm tables (room)."""
+        return max(0, self.room() - self.gpu_bytes())
 
     def fits(self, mixes) -> bool:
         """Whether mixes can run in one step: at most SLOTS mixes, and their adapters fit the GPU budget together."""
         live = {m for m in mixes if m}
         names = {n for m in live for n, _ in m}
         return len(live) <= SLOTS and (self.budget is None or
-                                       sum(self.adapters[n].nbytes for n in names) <= self.budget)
+                                       sum(self.adapters[n].nbytes for n in names) <= self.room())
 
     def profile_stack(self) -> tuple:
         """The adapter stack of the start's profile run (Engine._measure_reserve), so that the measured activation
@@ -884,7 +972,7 @@ class LoraRuntime:
 
         out, used = [], 0
         for name, res in sorted(self.adapters.items(), key=lambda kv: -kv[1].nbytes):
-            if res.on_gpu and len(out) < LORA_STACK and (self.budget is None or used + res.nbytes <= self.budget):
+            if res.on_gpu and len(out) < LORA_STACK and (self.budget is None or used + res.nbytes <= self.room()):
                 out.append((name, 1.0))
                 used += res.nbytes
         return tuple(out)
@@ -932,9 +1020,10 @@ class LoraRuntime:
         if self.budget is None:
             return []
         want = sum(self.adapters[n].nbytes for n in needed)
-        if want > self.budget:
-            raise ValueError(f"the adapters of one step need {want} bytes; the LoRA budget is {self.budget}")
-        free = self.budget - self.gpu_bytes()
+        if want > self.room():
+            raise ValueError(f"the adapters of one step need {want} bytes; the LoRA budget is {self.budget} "
+                             f"({self.norm_table_bytes()} of them for norm tables)")
+        free = self.room() - self.gpu_bytes()
         need = sum(self.adapters[n].nbytes for n in needed if not self.adapters[n].on_gpu)
         out = []
         for a in sorted((a for a in self.adapters.values() if a.on_gpu and a.name not in needed),
@@ -1098,7 +1187,7 @@ class LoraRuntime:
                 for i, w in weights[n].items():
                     c[i] = w
                 coef[n] = put(c)
-        groups = [(put(np.asarray(ts, dtype=np.int64)), dict(mix), ts) for mix, ts in by_mix.items()]
+        groups = [(put(np.asarray(ts, dtype=np.int64)), dict(mix), row_slots[ts[0]]) for mix, ts in by_mix.items()]
         return CopyStep(put(np.asarray(rows, dtype=np.int64)), coef, groups)
 
     def start_of(self, name: str, prompt: list[int]) -> int:
@@ -1118,6 +1207,7 @@ class LoraRuntime:
         rest = list(self.adapters.values())
         self.copy_sites = {i for a in rest for i in a.copies}
         self.norm_ids = {i for a in rest for i in a.norms}
+        self.norm_tables = {i: t for i, t in self.norm_tables.items() if i in self.norm_ids}
         self.expert_copy_sites = {i for a in rest for i in a.experts}
         self.site_groups = {}
         for a in rest:
@@ -1165,18 +1255,18 @@ class LoraRuntime:
 
     def graph_key(self) -> tuple:
         """What the adapter graphs capture of the loaded adapters: the slot tables' tensor, the sites with terms, the
-        adapters with copies, the expert sites with copies and whether norm copies apply. A load whose key is not
+        adapters with copies, the expert sites with copies and the norms with copies. A load whose key is not
         covered by the key of the capture (graphs_cover) needs the adapter graphs captured again."""
         return (id(self.parts), frozenset(i for i, g in self.site_groups.items() if g), tuple(self.copy_names),
-                frozenset(self.expert_copy_sites), bool(self.norm_ids))
+                frozenset(self.expert_copy_sites), frozenset(self.norm_ids))
 
     @staticmethod
     def graphs_cover(captured: tuple | None, key: tuple) -> bool:
         """Whether adapter graphs captured with graph_key captured run the adapters of graph_key key: the same slot
-        tables, no new site with terms, the same adapters with copies, no new expert site with copies and no norm
-        copies that the capture left out."""
+        tables, no new site with terms, the same adapters with copies, no new expert site with copies and no new norm
+        with copies (the captures make the norm tables and the norm lanes of the norms that have copies)."""
         return captured is not None and key[0] == captured[0] and key[1] <= captured[1] and key[2] == captured[2] \
-            and key[3] <= captured[3] and (captured[4] or not key[4])
+            and key[3] <= captured[3] and key[4] <= captured[4]
 
     def has_copies(self) -> bool:
         """Whether a loaded adapter holds whole copies, trainable tokens, added values or norm copies (the graph sets
@@ -1186,15 +1276,14 @@ class LoraRuntime:
     def copies_in(self, mixes, graphs: str = "decode") -> bool:
         """Whether a mix of mixes (stacks of (adapter, weight)) holds an adapter with whole module copies that the
         copy graphs of the graph set graphs ("decode" or "spec") do not take: the engine runs the steps of such rows
-        outside the CUDA graphs. The copy graphs take the adapters loaded at their capture, except copies of norms
-        that apply per mix (eager_norms)."""
+        outside the CUDA graphs. The copy graphs take the adapters loaded at their capture, with their norm copies
+        (norm lanes)."""
         for m in mixes:
             for n, _ in m or ():
                 res = self.adapters.get(n)
                 if res is None or not res.holds_copies():
                     continue
-                if graphs not in self.copy_graphs or n not in self.graph_copies or \
-                        not self.eager_norms.isdisjoint(res.norms):
+                if graphs not in self.copy_graphs or n not in self.graph_copies:
                     return True
         return False
 
@@ -1202,6 +1291,35 @@ class LoraRuntime:
         """A graph set (graphs: "decode" or "spec") captured its copy graphs with the adapters loaded now."""
         self.copy_graphs = set(self.copy_graphs) | {graphs}
         self.graph_copies = set(self.copy_names)
+        self.slot_lane = [self._lane_mix(mix) for mix in self.slot_mix]
+
+    def lane_counts(self, seqs: int) -> list[int]:
+        """The norm lane counts of the copy graphs of a bucket of seqs sequences, after the capture of its copy graph
+        without lanes: [] when no loaded adapter holds a copy of a norm of lane_norms, else 1, 2, 4 .. and the most
+        mixes that seqs sequences can have (min(seqs, SLOTS)). A step replays the graph of the fewest lanes that hold
+        its mixes with such copies (lanes_for)."""
+        if self.lane_norms.isdisjoint(self.norm_ids):
+            return []
+        top, g, out = min(seqs, SLOTS), 1, []
+        while g < top:
+            out.append(g)
+            g *= 2
+        return out + [top]
+
+    def lanes_for(self, row_slots, counts: list[int]) -> tuple[int, list[int]]:
+        """(the lane count of the copy graph that a step replays, the mix slot of each of its lanes) for the mix slot
+        of each row of the step (row_slots, -1: none) and the lane counts of its bucket (lane_counts): the slots
+        whose mixes hold a copy of a norm of lane_norms, in row order, then the first of them again in the lanes
+        that are left (a lane repeats its launches with the same values). (0, []) when no row has such a slot."""
+        seen: list[int] = []
+        for s in row_slots:
+            s = int(s)
+            if s >= 0 and self.slot_lane[s] and s not in seen:
+                seen.append(s)
+        if not seen or not counts:
+            return 0, []
+        g = next(c for c in counts if c >= len(seen))
+        return g, seen + [seen[0]] * (g - len(seen))
 
     def copy_slots(self) -> set[int]:
         """The mix slots whose mixes hold an adapter with copies that the copy graphs take (a step with such rows
@@ -1210,19 +1328,21 @@ class LoraRuntime:
                 any(n in self.graph_copies for n, _ in mix)}
 
     def graph_step(self, entries: torch.Tensor, rows: torch.Tensor, n: int, total: int | None = None,
-                   row_slot: torch.Tensor | None = None) -> StepTables:
+                   row_slot: torch.Tensor | None = None, lanes: torch.Tensor | None = None) -> StepTables:
         """The step tables of a graph of up to n sequences and total rows (default n): entries and rows are its static
         device views (packed inputs); the split shrink with the shared u and workspace. row_slot: the static mix slot
-        of each row (int32 [total]) of a copy graph: its run context makes the step's CopyStep from it (graph_copy)."""
+        of each row (int32 [total]) of a copy graph: its run context makes the step's CopyStep from it (graph_copy).
+        lanes: the static mix slot of each norm lane (int32 [lanes]) of a copy graph with norm lanes."""
         total = n if total is None else total
         self.reserve_rows(total)
         return StepTables(entries, rows, n, True, self.u, total, 8 if total <= SMALL_STEP else 32, self.side_u,
-                          row_slot=row_slot)
+                          row_slot=row_slot, lanes=lanes)
 
     def graph_copy(self, st: StepTables) -> CopyStep:
         """The CopyStep of a copy graph's step from its static row_slot, in device operations only (a graph captures
-        them): every row, each copy adapter's weight per row from slot_coef, the mask of rows whose mixes hold copies
-        and whether each adapter has a row."""
+        them): every row, each copy adapter's weight per row from slot_coef, the mask of rows whose mixes hold copies,
+        whether each adapter has a row, and the norm lanes: per lane, the rows of its slot in row order, then its
+        first row again up to the step's rows (a static shape)."""
         rs = st.row_slot[:st.total]
         valid = rs >= 0
         at = rs.clamp(min=0).long()
@@ -1234,7 +1354,18 @@ class LoraRuntime:
             coef[n], present[n] = c, (c != 0).any()
         if st.total not in self._rows:
             self._rows[st.total] = torch.arange(st.total, dtype=torch.int64, device=self.device)
-        return CopyStep(self._rows[st.total], coef, None, mask, present)
+        every = self._rows[st.total]
+        lanes = []
+        if st.lanes is not None:
+            t, rs64 = st.total, rs.long()
+            for g in range(st.lanes.numel()):
+                s = st.lanes[g:g + 1].long()
+                m = rs64 == s
+                pos = torch.cumsum(m, 0) - 1
+                buf = torch.zeros(t + 1, dtype=torch.int64, device=self.device)
+                buf.scatter_(0, torch.where(m, pos, torch.full_like(pos, t)), every)
+                lanes.append((torch.where(every < m.sum(), buf[:t], buf[:1]), s))
+        return CopyStep(every, coef, None, mask, present, lanes=lanes)
 
     def _present(self, cs: CopyStep, names) -> torch.Tensor | None:
         """Graph steps: whether one of the adapters names has a row in the step (bool on the device); None in eager
@@ -1670,11 +1801,13 @@ def load(runtime: LoraRuntime, model_path: str, name: str, path: str) -> Residen
         raise lora_io.AdapterRefused(f"an adapter named {name} is loaded already")
     raw = families.folder_config(Path(model_path)) or {}
     res = runtime.add(lora_io.read(path, families.for_raw(raw), raw, name=name), host=True)
-    if res.nbytes > runtime.budget:
+    if res.nbytes > runtime.room():
+        need = res.nbytes + runtime.norm_table_bytes()
         runtime.remove(name)
-        raise lora_io.AdapterRefused(f"the adapter needs {res.nbytes / 2**20:.1f} MiB of GPU memory on each GPU; the "
+        need -= runtime.norm_table_bytes()
+        raise lora_io.AdapterRefused(f"the adapter needs {need / 2**20:.1f} MiB of GPU memory on each GPU; the "
                                      f"engine keeps {runtime.budget / 2**20:.1f} MiB for adapters (--lora-memory)")
-    if runtime.gpu_bytes() + res.nbytes <= runtime.budget:
+    if runtime.gpu_bytes() + res.nbytes <= runtime.room():
         runtime._to_gpu(name)
     if runtime.device.type == "cuda":
         torch.cuda.synchronize(runtime.device)
@@ -1704,13 +1837,15 @@ def start(model, model_path: str, modules: list[tuple[str, str]], hidden: int, d
             res = runtime.add(lora_io.read(path, family, raw, name=name), host=budget is not None)
         except lora_io.AdapterRefused as e:
             raise lora_io.AdapterRefused(f"adapter {name}: {e}") from e
-        if budget is not None and res.nbytes > budget:
-            raise lora_io.AdapterRefused(f"adapter {name} needs {res.nbytes / 2**20:.1f} MiB of GPU memory; the "
+        need = res.nbytes + runtime.norm_table_bytes()
+        if budget is not None and need > budget:
+            raise lora_io.AdapterRefused(f"adapter {name} needs {need / 2**20:.1f} MiB of GPU memory; the "
                                          f"adapter memory (--lora-memory) is {budget / 2**20:.1f} MiB")
+    runtime.budget = budget
     if budget is not None:
         for res in sorted(runtime.adapters.values(), key=lambda a: -a.nbytes):
-            if runtime.gpu_bytes() + res.nbytes <= budget:
+            if runtime.gpu_bytes() + res.nbytes <= runtime.room():
                 runtime._to_gpu(res.name)
-    runtime.budget = runtime.gpu_bytes() if budget is None else budget
+    runtime.budget = runtime.gpu_bytes() + runtime.norm_table_bytes() if budget is None else budget
     torch.cuda.synchronize(runtime.device)
     return runtime

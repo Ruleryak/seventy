@@ -985,6 +985,10 @@ class QwenFamily(Family):
             return 0
         return exp_mtp_pass_bytes(cfg, rows, tp)
 
+    def lora_output_norm(self, module: str) -> bool:
+        """The input, post-attention and final norms of the Qwen decoder (Qwen35TextModel.lora_output_norms)."""
+        return module == "norm" or module.rsplit(".", 1)[-1] in ("input_layernorm", "post_attention_layernorm")
+
     def lora_names(self, raw: dict):
         """The LoRA names of the Qwen models: the Hugging Face module names (prefix model.language_model. or model.),
         the GGUF names of gguf.GGUFCheckpoint, the experts in all three layouts, the MTP layer (mtp.layers.0), and the

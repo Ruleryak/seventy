@@ -1060,16 +1060,6 @@ def test_hyper_connection_norm_copies(tmp_path, rows):
     assert torch.equal(got[0][plain], base[0][plain]) and torch.equal(got[1][plain], base[1][plain])
 
 
-def test_sequence_parts_of_norm_copies():
-    """seq_parts splits a step's sequences by the mixes of their rows (the k_layernorm copies of the indexer's pooled
-    keys): each mix's sequences with their token rows, then the sequences without copies."""
-    from seventy.model.qwen4_exp import seq_parts
-
-    step = SimpleNamespace(query_start=[0, 2, 3, 6, 7])
-    groups = [(None, [0, 1, 6], ("w1",)), (None, [2], ("w2",))]
-    assert seq_parts(step, groups) == [([0, 3], [0, 1, 6], ("w1",)), ([1], [2], ("w2",)), ([2], [3, 4, 5], None)]
-
-
 def test_nano_and_inkling_norm_copies():
     """Copies of Mistral 5 Nano's read norms (_read_copies: the read again from the updated streams with the mix's
     weight), of its latent MoE norm (LatentMoE._norm_copies) and of Inkling 2's embedding norm (_embed_norm): the
@@ -1122,6 +1112,564 @@ def test_nano_and_inkling_norm_copies():
         assert torch.equal(embed[r], ik.rms(raw[r:r + 1], f32=(1e-5, embed_w))[0][0])
 
 
+def test_norm_tables_count_against_the_adapter_memory(monkeypatch):
+    """The norm tables of copies of norms that layers apply per mix (65 FP32 rows each, made at first use) count
+    against the adapter memory from the load: LoraRuntime.norm_table_bytes, room, spare and fits leave them out of
+    the budget, copies of norms that apply to the norm's output (lora_output_norms) take none, a load whose tables do
+    not fit beside its parts is refused and leaves nothing, and an unload frees them."""
+    from seventy import families, lora_runtime
+
+    model, _ = _term_model(64, 96, (0, 96), 4)
+    w_out, w_q = (torch.rand(64, generator=gen(221), device=DEV) + 0.5 for _ in range(2))
+    model.lora_norms = lambda: {"layers.0.input_layernorm": (w_out, 0.0), "layers.0.self_attn.q_norm": (w_q, 0.0)}
+    model.lora_output_norms = lambda: ["layers.0.input_layernorm"]
+    adapters = {n: lora.Adapter(n, Path(n), "peft", "", [], n, [lora.SavedWeight(
+        m, "norm", torch.randn(64, generator=torch.Generator().manual_seed(i)), None, n) for m in mods])
+        for i, (n, mods) in enumerate((("o", ["layers.0.input_layernorm"]),
+                                       ("q", ["layers.0.input_layernorm", "layers.0.self_attn.q_norm"])))}
+    monkeypatch.setattr(lora, "read", lambda path, family, raw, name=None: adapters[name])
+    monkeypatch.setattr(families, "folder_config", lambda path: {})
+    monkeypatch.setattr(families, "for_raw", lambda raw: None)
+    table = 4 * 65 * 64
+    rt = lora_runtime.LoraRuntime(model, "model.", 64, DEV, budget=table + 100)
+    lora_runtime.load(rt, "/path/to/model", "o", "/path/to/o")
+    assert rt.norm_table_bytes() == 0 and rt.spare() == rt.budget
+    lora_runtime.load(rt, "/path/to/model", "q", "/path/to/q")
+    assert rt.norm_table_bytes() == table and rt.room() == rt.budget - table and rt.spare() == 100
+    assert rt.fits([(("q", 1.0),)])
+    rt.write(0, (("q", 0.5),))
+    with rt.run(rt.eager_step([0])):
+        groups = rt.norm_groups((w_q,))
+    assert len(groups) == 1 and rt.norm_table_bytes() == sum(t.numel() * 4 for _, t in rt.norm_tables.values())
+    rt.remove("q")
+    assert rt.norm_table_bytes() == 0 and not rt.norm_tables and rt.spare() == rt.budget
+    rt.budget = table - 1
+    with pytest.raises(lora.AdapterRefused, match="needs .* MiB of GPU memory"):
+        lora_runtime.load(rt, "/path/to/model", "q", "/path/to/q")
+    assert "q" not in rt.adapters and rt.norm_table_bytes() == 0
+
+def _lane_runtime(norms: dict, copies: dict):
+    """_norm_runtime (adapter "n": slot 0 at weight 1, slot 1 at weight 0.5), and adapter "o" in slot 2 at weight 1
+    with a copy of the norm "other", which only the other site (a row-wise product x * weight, its rows of each lane
+    from norm_groups) applies: in a step, the rows of slot 2 take norm lanes with the model's weights at the sites
+    under test. Returns (runtime, other site)."""
+    from seventy import ops
+
+    other = (torch.rand(64, generator=gen(97), device=DEV) + 0.5)
+    rt = _norm_runtime(dict(norms, other=(other, 0.0)), copies)
+    rt.add(lora.Adapter("o", Path("o"), "peft", "", [], "9",
+                        [lora.SavedWeight("other", "norm", other.cpu() + 0.25, None, "o")]))
+    rt.write(2, (("o", 1.0),))
+
+    def other_site(x):
+        out = x * other
+        for rows, (w,) in (ops.NORM_HOOK.norm_groups((other,)) if ops.NORM_HOOK is not None else ()):
+            out[rows] = x.index_select(0, rows) * w
+        return out
+
+    return rt, other_site
+
+
+def _lanes_against_eager(rt, seqs: int, body, slot_sets: list, per_seq: int = 1) -> None:
+    """Capture body (no arguments, outputs {name: tensor}; it resets every state that it changes) in a copy graph step
+    of seqs sequences of per_seq rows without norm lanes, then with each lane count of rt.lane_counts(seqs). For each
+    list of sequence slots of slot_sets: the replay of the graph that the step takes (LoraRuntime.lanes_for; its
+    outputs poisoned with NaN first) gives the eager step's outputs bit for bit, and the graph without lanes does not
+    for at least one list (it leaves out the norm copies of the sites)."""
+    total = seqs * per_seq
+    entries = torch.zeros(seqs, 4, dtype=torch.int32, device=DEV)
+    rows = torch.zeros(total, dtype=torch.int32, device=DEV)
+    slot = torch.full((total,), -1, dtype=torch.int32, device=DEV)
+    lanes = torch.full((seqs,), rt.BASE_ROW, dtype=torch.int32, device=DEV)
+    graphs = {}
+
+    def capture(g):
+        tables = rt.graph_step(entries, rows, seqs, total, row_slot=slot, lanes=lanes[:g] if g else None)
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side), rt.run(tables):
+            body()
+        torch.cuda.current_stream().wait_stream(side)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph), rt.run(tables):
+            graphs[g] = (graph, body())
+
+    capture(0)
+    counts = rt.lane_counts(seqs)
+    assert counts and counts[0] == 1 and counts[-1] == min(seqs, 64)
+    for g in counts:
+        capture(g)
+    rt.mark_copy_graphs("decode")
+
+    def replay(g, row_slots):
+        slot.copy_(torch.tensor(row_slots, dtype=torch.int32))
+        graph, out = graphs[g]
+        for t in out.values():
+            if t.is_floating_point():
+                t.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        return {k: v.clone() for k, v in out.items()}
+
+    differs = False
+    for seq_slots in slot_sets:
+        row_slots = [s for s in seq_slots for _ in range(per_seq)]
+        g, lane_slots = rt.lanes_for(row_slots, counts)
+        lane_slots_of_step = {s for s in seq_slots if s >= 0 and rt.slot_lane[s]}
+        assert g == (next(c for c in counts if c >= len(lane_slots_of_step)) if lane_slots_of_step else 0), seq_slots
+        lanes[:g].copy_(torch.tensor(lane_slots, dtype=torch.int32))
+        got = replay(g, row_slots)
+        with rt.run(rt.eager_step(row_slots)):
+            want = {k: v.clone() for k, v in body().items()}
+        torch.cuda.synchronize()
+        for k in want:
+            assert torch.equal(got[k], want[k]), (k, seq_slots)
+        plain = replay(0, row_slots)
+        differs |= any(not torch.equal(plain[k], want[k]) for k in want)
+    assert differs
+
+
+SLOT_SETS = [[0, -1, 1, 0], [2, 0, -1, 2], [1, 1, 1, 1], [0, 1, 2, -1], [-1, -1, 2, -1]]
+"""Sequence slots of the lane tests: two mixes with copies, a mix whose copy is of another site's norm (slot 2),
+one mix, three mixes (four lanes, one of them again), and slot 2 alone."""
+
+
+def test_q_and_k_norm_copies_in_the_copy_graphs():
+    """Copies of q_norm and k_norm (AttentionLayer._norm_copies after attn_prep) inside a copy graph with norm lanes:
+    the queries and the keys and values in the cache of every row have the eager step's bits."""
+    from seventy import ops
+    from seventy.model.qwen3_5 import AttentionLayer
+
+    g = torch.Generator().manual_seed(141)
+    hq, hkv, d, t, nblk, bs = 2, 1, 256, 4, 4, 8
+    qkv = (torch.randn(t, (2 * hq + 2 * hkv) * d, generator=g)).half().to(DEV)
+    pos = torch.arange(50, 50 + t, dtype=torch.int64, device=DEV).expand(3, t).contiguous()
+    inv = (1.0 / (1e7 ** (torch.arange(0, 64, 2).float() / 64))).to(DEV)
+    qn, kn = (torch.rand(d, generator=g) + 0.5).to(DEV), (torch.rand(d, generator=g) + 0.5).to(DEV)
+    cq, ck = torch.randn(d, generator=g) * 0.3, torch.randn(d, generator=g) * 0.3
+    slots = torch.tensor([3, 9, 17, 30], dtype=torch.int32, device=DEV)
+    layer = object.__new__(AttentionLayer)
+    layer.q_norm, layer.k_norm, layer.inv_freq, layer.section = qn, kn, inv, (11, 11, 10)
+    layer.heads, layer.kv_heads, layer.eps, layer.rope_scale = hq, hkv, 1e-6, 1.0
+    rt, other_site = _lane_runtime({"layers.0.self_attn.q_norm": (qn, 1.0), "layers.0.self_attn.k_norm": (kn, 1.0)},
+                                   {"layers.0.self_attn.q_norm": cq, "layers.0.self_attn.k_norm": ck})
+    step = SimpleNamespace(positions=pos, kv_slots_t=slots)
+    cache = SimpleNamespace(k={0: torch.zeros(nblk, bs, hkv, d, dtype=torch.float16, device=DEV)},
+                            v={0: torch.zeros(nblk, bs, hkv, d, dtype=torch.float16, device=DEV)})
+    xo = torch.randn(t, 64, generator=g).to(DEV)
+
+    def body():
+        cache.k[0].zero_()
+        cache.v[0].zero_()
+        q = kernels.attn_prep(qkv, qn, kn, pos, inv, (11, 11, 10), slots, cache.k[0], cache.v[0], hq, hkv, 1e-6)
+        if ops.NORM_HOOK is not None:
+            layer._norm_copies(q, qkv, step, cache, 0, None, None)
+        return {"q": q, "k": cache.k[0], "v": cache.v[0], "other": other_site(xo)}
+
+    _lanes_against_eager(rt, t, body, SLOT_SETS)
+
+
+@pytest.mark.parametrize("tokens", [1, 3])
+def test_gated_deltanet_norm_copies_in_the_copy_graphs(tokens):
+    """Copies of the Gated DeltaNet norm inside a copy graph with norm lanes (the recurrent path: a launch per lane
+    without a commit, then the step's launch; tokens 3: the verify rows of a speculative step, one mix per
+    sequence): the output of every row and the states have the eager step's bits."""
+    from seventy.model.qwen3_5 import GatedDeltaNetLayer
+
+    g = torch.Generator().manual_seed(143 + tokens)
+    hk, hv, d, seqs = 2, 4, 128, 4
+    conv_dim = 2 * hk * d + hv * d
+    width = conv_dim + hv * d + 2 * hv
+    t = seqs * tokens
+    y = (torch.randn(t, width, generator=g) * 0.5).half().to(DEV)
+    norm = (1.0 + torch.randn(d, generator=g) * 0.1).to(DEV)
+    copy = torch.randn(d, generator=g) * 0.2
+    m = object.__new__(GatedDeltaNetLayer)
+    m.hk, m.hv, m.dk, m.dv, m.own, m.tiled_out, m.gdn_index = hk, hv, d, d, None, 0, 0
+    m.conv_weight = (torch.randn(conv_dim, 4, generator=g) * 0.3).to(DEV)
+    m.a_log = (torch.randn(hv, generator=g) * 0.5).to(DEV)
+    m.dt_bias = (torch.randn(hv, generator=g) * 0.5).to(DEV)
+    m.norm, m.eps, m.sigmoid_gate = norm, 1e-6, False
+    m.in_proj = lambda x, out=None: y
+    m.out_proj = lambda o: o
+    conv0 = (torch.randn(5, conv_dim, 3, generator=g) * 0.5).half().to(DEV)
+    state0 = (torch.randn(5, hv, d, d, generator=g) * 0.05).to(DEV)
+    cache = SimpleNamespace(conv={0: conv0.clone()}, state={0: state0.clone()})
+
+    def i32(xs):
+        return torch.tensor(xs, dtype=torch.int32, device=DEV)
+
+    step = SimpleNamespace(max_query_len=tokens, query_start_t=i32([s * tokens for s in range(seqs + 1)]),
+                           context_lens_t=i32([5, 0, 7, 2]), state_slots_t=i32([2, 0, 3, 4]),
+                           query_start=[s * tokens for s in range(seqs + 1)], context_lens=[5, 0, 7, 2],
+                           state_slots=[2, 0, 3, 4])
+    rt, other_site = _lane_runtime({"layers.0.linear_attn.norm": (norm, 0.0)}, {"layers.0.linear_attn.norm": copy})
+    x = torch.zeros(t, 8, device=DEV)
+    xo = torch.randn(t, 64, generator=g).to(DEV)
+
+    def body():
+        cache.conv[0].copy_(conv0)
+        cache.state[0].copy_(state0)
+        out = m(x, step, cache, 0, None, None)
+        return {"out": out, "state": cache.state[0], "conv": cache.conv[0], "other": other_site(xo)}
+
+    _lanes_against_eager(rt, seqs, body, SLOT_SETS, per_seq=tokens)
+
+
+def test_hyper_connection_norm_copies_in_the_copy_graphs(tmp_path):
+    """Copies of a Qwen4 hyper-connection norm (hc_call) inside a copy graph with norm lanes: the output and the
+    injection weights of every row have the eager step's bits."""
+    from safetensors.torch import save_file
+
+    from seventy.checkpoint import Checkpoint
+    from seventy.model import qwen4_exp
+
+    hc, hidden, rank, rows = 4, 1024, 64, 6
+    g = torch.Generator().manual_seed(151)
+    save_file({"m.hc_norm.weight": (torch.randn(hc * hidden, generator=g) * 0.1).bfloat16(),
+               "m.input_mix_weight_down.weight": (torch.randn(rank, hc * hidden, generator=g) * 0.01).bfloat16(),
+               "m.input_mix_weight_up.weight": (torch.randn(hc * hidden, rank, generator=g) * 0.2).bfloat16(),
+               "m.block_inject_weight.weight": (torch.randn(hc, hc * hidden, generator=g) * 0.01).bfloat16()},
+              str(tmp_path / "model.safetensors"))
+    cfg = SimpleNamespace(exp=SimpleNamespace(hc_count=hc), hidden_size=hidden, rms_norm_eps=1e-6)
+    m = qwen4_exp.HyperConnection(cfg, Checkpoint(tmp_path), "m", torch.float16, DEV)
+    copy = torch.randn(hc * hidden, generator=g) * 0.2
+    rt, other_site = _lane_runtime({"layers.0.attn_hyper_connection.hc_norm": (m.norm, 1.0)},
+                                   {"layers.0.attn_hyper_connection.hc_norm": copy})
+    h = torch.randn(rows, hc * hidden, generator=g).to(DEV)
+    xo = torch.randn(rows, 64, generator=g).to(DEV)
+
+    def body():
+        x, inject = qwen4_exp.hc_call(m, h)
+        return {"x": x, "inject": inject, "other": other_site(xo)}
+
+    _lanes_against_eager(rt, rows, body, [s + [-1, 0] for s in SLOT_SETS])
+
+
+def test_nano_and_inkling_norm_copies_in_the_copy_graphs():
+    """Copies of Mistral 5 Nano's read norms (_read_copies), of its latent MoE norm (LatentMoE.normalize) and of
+    Inkling 2's embedding norm (_embed_norm) inside a copy graph with norm lanes: every row has the eager step's
+    bits."""
+    from seventy.model.inkling2 import Inkling2TextModel
+    from seventy.model.latent_moe import LatentMoE
+    from seventy.model.nemochonk import NemoChonkTextModel
+
+    g = torch.Generator().manual_seed(161)
+    hidden, t = 256, 4
+    read_w, latent_w, embed_w = ((1 + torch.randn(hidden, generator=g) * 0.1).to(DEV) for _ in range(3))
+    names = ("layers.0.attention_norm", "layers.0.routed_expert_norm", "embed_norm")
+    copies = {n: torch.randn(hidden, generator=g) * 0.2 for n in names}
+    rt, other_site = _lane_runtime({"layers.0.attention_norm": (read_w, 0.0),
+                                    "layers.0.routed_expert_norm": (latent_w, 0.0), "embed_norm": (embed_w, 0.0)},
+                                   copies)
+    nano = object.__new__(NemoChonkTextModel)
+    nano.cfg, nano.dtype, nano.par = SimpleNamespace(rms_norm_eps=1e-5), torch.float16, SimpleNamespace(size=1)
+    moe = object.__new__(LatentMoE)
+    moe.norm, moe.top_k, moe.spec = latent_w, 2, SimpleNamespace(eps=1e-5)
+    ink = object.__new__(Inkling2TextModel)
+    ink.fast, ink.ic, ink.embed_norm = True, SimpleNamespace(rms_norm_eps=1e-5), embed_w
+    streams0 = torch.randn(t, 3, hidden, generator=g).to(DEV)
+    streams = streams0.clone()
+    factors = torch.tensor([0.5, 0.3, 0.2], device=DEV)
+    sums = torch.randn(t, hidden, generator=g).to(DEV)
+    raw = torch.randn(t, hidden, generator=g).to(DEV)
+    xo = torch.randn(t, 64, generator=g).to(DEV)
+
+    def body():
+        streams.copy_(streams0)
+        read = nano.streams_op(streams, None, [(factors, read_w)])[0]
+        return {"read": read, "latent": moe.normalize(sums), "embed": ink._embed_norm(raw), "other": other_site(xo)}
+
+    _lanes_against_eager(rt, t, body, SLOT_SETS)
+
+
+def _qsa_pool_inputs(seqs: int, seed: int):
+    """Inputs of kernels.qsa_pool for seqs decode rows that each complete a pooled block (compress 4, blocks of 16,
+    rings of 8 keys): (pooled, raw, ring, state slots, positions, block tables, query starts, context lengths,
+    inv_freq) on the GPU."""
+    g = torch.Generator().manual_seed(seed)
+    c, bs, nblk = 4, 16, 2 * seqs + 1
+    ctx = [4 * (k + 1) - 1 + 4 * (k % 3) for k in range(seqs)]
+    tables = torch.tensor([[2 * k + 1, 2 * k + 2] for k in range(seqs)], dtype=torch.int32)
+    return (torch.zeros(nblk * bs // c, 128, dtype=torch.float16, device=DEV),
+            (torch.randn(seqs, 128, generator=g) * 2).half().to(DEV),
+            (torch.randn(seqs + 1, 8, 128, generator=g) * 2).half().to(DEV),
+            torch.arange(1, seqs + 1, dtype=torch.int32, device=DEV),
+            torch.randint(0, 500, (nblk * bs * 3,), generator=g, dtype=torch.int32).to(DEV),
+            tables.to(DEV), torch.arange(seqs + 1, dtype=torch.int32, device=DEV),
+            torch.tensor(ctx, dtype=torch.int32, device=DEV),
+            (1.0 / (1e4 ** (torch.arange(0, 64, 2).float() / 64))).to(DEV))
+
+
+def test_qsa_pool_takes_a_key_norm_per_row():
+    """kernels.qsa_pool with norm_rows (seventy_qsa_pool_rows: a table of key norm weights and a table row per
+    token) gives each token's pooled key the bits of a launch with its row as the weight, and the rings the bits of
+    any launch."""
+    seqs = 5
+    g = torch.Generator().manual_seed(171)
+    table = (torch.rand(3, 128, generator=g) + 0.5).to(DEV)
+    idx = [2, 0, 1, 2, 1]
+    tabs, lens = _qsa_pool_inputs(seqs, 172)[5], _qsa_pool_inputs(seqs, 172)[7]
+
+    def run(weight, norm_rows=None):
+        pooled, raw, ring, slots, pos, tabs_, starts, lens_, inv = _qsa_pool_inputs(seqs, 172)
+        kernels.qsa_pool(pooled, raw, ring, slots, pos, tabs_, starts, lens_, seqs, weight, inv, (11, 11, 10), 64, 4,
+                         16, 1e-6, norm_rows=norm_rows)
+        torch.cuda.synchronize()
+        return pooled, ring
+
+    got, got_ring = run(table, torch.tensor(idx, dtype=torch.int32, device=DEV))
+    for r in range(3):
+        want, want_ring = run(table[r])
+        assert torch.equal(got_ring, want_ring)
+        rows = []
+        for t in range(seqs):
+            j0 = int(lens[t]) + 1 - 4
+            if idx[t] == r:
+                rows.append(int(tabs[t, j0 // 16]) * 4 + (j0 % 16) // 4)
+        assert rows and want[rows].abs().sum() > 0 and torch.equal(got[rows], want[rows]), r
+
+
+def test_indexer_key_norm_copies_in_the_copy_graphs():
+    """Copies of the Qwen4 indexer's key norm through LoraRuntime.row_norms and qsa_pool's per-row weights (as
+    ExpAttention._kernels runs them) inside a copy graph with norm lanes: the pooled keys and the rings have the
+    eager step's bits."""
+    from seventy import ops
+
+    seqs = 4
+    g = torch.Generator().manual_seed(181)
+    kn = (torch.rand(128, generator=g) + 0.5).to(DEV)
+    rt, other_site = _lane_runtime({"layers.0.self_attn.indexer.k_layernorm": (kn, 0.0)},
+                                   {"layers.0.self_attn.indexer.k_layernorm": torch.randn(128, generator=g) * 0.3})
+    pooled0, raw, ring0, slots, pos, tabs, starts, lens, inv = _qsa_pool_inputs(seqs, 182)
+    pooled, ring = pooled0.clone(), ring0.clone()
+    xo = torch.randn(seqs, 64, generator=g).to(DEV)
+
+    def body():
+        pooled.copy_(pooled0)
+        ring.copy_(ring0)
+        rows = ops.NORM_HOOK.row_norms(kn) if ops.NORM_HOOK is not None else None
+        kernels.qsa_pool(pooled, raw, ring, slots, pos, tabs, starts, lens, seqs, kn if rows is None else rows[0],
+                         inv, (11, 11, 10), 64, 4, 16, 1e-6, norm_rows=None if rows is None else rows[1])
+        return {"pooled": pooled, "ring": ring, "other": other_site(xo)}
+
+    _lanes_against_eager(rt, seqs, body, SLOT_SETS)
+
+
+def test_indexer_query_norm_copies_in_the_copy_graphs():
+    """Copies of the Qwen4 indexer's query norm (Indexer.query_copies after prep, as ExpAttention._kernels runs
+    them) inside a copy graph with norm lanes: the queries of every row have the eager step's bits."""
+    from seventy import ops
+    from seventy.model.qwen4_exp import Indexer
+
+    g = torch.Generator().manual_seed(191)
+    heads, hidden, t = 2, 128, 4
+    ind = object.__new__(Indexer)
+    w16 = (torch.randn((heads + 1) * 128, hidden, generator=g) * 0.05).half().to(DEV)
+    ind.heads, ind.dim, ind.eps, ind.scale = heads, 128, 1e-6, 1.0
+    ind.proj16, ind.proj = kernels.DenseWeight(w16), SimpleNamespace(dense=w16)
+    ind.q_norm = (torch.rand(128, generator=g) + 0.5).to(DEV)
+    rt, other_site = _lane_runtime({"layers.0.self_attn.indexer.q_layernorm": (ind.q_norm, 0.0)},
+                                   {"layers.0.self_attn.indexer.q_layernorm": torch.randn(128, generator=g) * 0.3})
+    x = torch.randn(t, hidden, generator=g).half().to(DEV)
+    cos, sin = torch.rand(t, 32, generator=g).to(DEV), torch.rand(t, 32, generator=g).to(DEV)
+    xo = torch.randn(t, 64, generator=g).to(DEV)
+
+    def body():
+        iq, raw = ind.prep(x, cos, sin)
+        if ops.NORM_HOOK is not None:
+            ind.query_copies(iq, x, cos, sin)
+        return {"iq": iq, "raw": raw, "other": other_site(xo)}
+
+    _lanes_against_eager(rt, t, body, SLOT_SETS)
+
+
+def test_ple_norm_copies_in_the_copy_graphs():
+    """Copies of the three norms of a Qwen4 PLE block (PLE.gates with PLE.norm_groups, as PLE._gpu_call runs them)
+    inside a copy graph with norm lanes: the gated and normed values of every row have the eager step's bits."""
+    from seventy.model.qwen4_exp import PLE
+
+    g = torch.Generator().manual_seed(193)
+    hc, hidden, t = 4, 256, 4
+    m = object.__new__(PLE)
+    m.hc, m.eps = hc, 1e-6
+    m.norm_key, m.norm_query, m.norm_conv = ((torch.rand(hc * hidden, generator=g) + 0.5).to(DEV) for _ in range(3))
+    names = ("layers.0.ple.norm_key", "layers.0.ple.norm_query", "layers.0.ple.norm_conv")
+    rt, other_site = _lane_runtime(dict(zip(names, ((m.norm_key, 0.0), (m.norm_query, 0.0), (m.norm_conv, 0.0)))),
+                                   {n: torch.randn(hc * hidden, generator=g) * 0.3 for n in names[::2]})
+    key = torch.randn(t, hc * hidden, generator=g).half().to(DEV)
+    value = torch.randn(t, hidden, generator=g).half().to(DEV)
+    h = torch.randn(t, hc * hidden, generator=g).to(DEV)
+    xo = torch.randn(t, 64, generator=g).to(DEV)
+
+    def body():
+        gated, normed = m.gates(key, value, h, m.norm_groups())
+        return {"gated": gated, "normed": normed, "other": other_site(xo)}
+
+    _lanes_against_eager(rt, t, body, SLOT_SETS)
+
+
+@pytest.mark.parametrize("tokens", [1, 3])
+def test_gated_deltaproduct_norm_copies_in_the_copy_graphs(tokens):
+    """Copies of Mistral 5 Nano's GDP output norm (GDPMixer.__call__ on the kernels: a launch per lane without a
+    commit, then the step's launch) inside a copy graph with norm lanes: the output of every row and the states have
+    the eager step's bits."""
+    from seventy.model.nemochonk import GDPMixer
+    from seventy.ops import gdp_reference as R
+
+    g = torch.Generator().manual_seed(197 + tokens)
+    heads, seqs = 4, 4
+    lo = R.GdpLayout(heads)
+    m = object.__new__(GDPMixer)
+    m.heads, m.steps, m.dk, m.dv, m.eps, m.lower, m.layout = heads, lo.nh, lo.dk, lo.dv, 1e-5, None, None
+    m.conv_weight = (torch.randn(lo.conv, 4, generator=g) * 0.3).to(DEV)
+    m.a_log = (torch.randn(heads, generator=g) * 0.5).to(DEV)
+    m.dt_bias = (torch.randn(heads, generator=g) * 0.5).to(DEV)
+    m.norm = (1.0 + torch.randn(heads * lo.dv, generator=g) * 0.1).to(DEV)
+    t = seqs * tokens
+    y = (torch.randn(t, lo.width, generator=g) * 0.5).half().to(DEV)
+    m.in_proj = lambda x, out=None: y
+    m.out_proj = lambda o: o
+    conv0 = (torch.randn(5, lo.conv, 3, generator=g) * 0.5).half().to(DEV)
+    state0 = (torch.randn(5, heads, lo.dv, lo.dk, generator=g) * 0.05).to(DEV)
+    conv, state = conv0.clone(), state0.clone()
+    cache = SimpleNamespace(state_groups={"gdp_conv": SimpleNamespace(views=lambda: {0: conv}),
+                                          "gdp": SimpleNamespace(views=lambda: {0: state})})
+
+    def i32(xs):
+        return torch.tensor(xs, dtype=torch.int32, device=DEV)
+
+    step = SimpleNamespace(max_query_len=tokens, query_start_t=i32([s * tokens for s in range(seqs + 1)]),
+                           context_lens_t=i32([5, 0, 7, 2]), state_slots_t=i32([2, 0, 3, 4]),
+                           query_start=[s * tokens for s in range(seqs + 1)], context_lens=[5, 0, 7, 2],
+                           state_slots=[2, 0, 3, 4])
+    rt, other_site = _lane_runtime({"layers.0.mixer.o_norm": (m.norm, 0.0)},
+                                   {"layers.0.mixer.o_norm": torch.randn(heads * lo.dv, generator=g) * 0.2})
+    x = torch.zeros(t, 8, device=DEV)
+    xo = torch.randn(t, 64, generator=g).to(DEV)
+
+    def body():
+        conv.copy_(conv0)
+        state.copy_(state0)
+        out = m(x, step, cache, 0)
+        return {"out": out, "state": state, "conv": conv, "other": other_site(xo)}
+
+    _lanes_against_eager(rt, seqs, body, SLOT_SETS, per_seq=tokens)
+
+
+def test_nano_indexer_norm_copies_in_the_copy_graphs():
+    """Copies of Mistral 5 Nano's indexer norms inside a copy graph with norm lanes: the query input layer norm
+    (DSAMixer.projections) and the key norm of the indexer keys (DSAMixer.index_keys: the queries, the weights and
+    the FP8 keys and scales in the cache) of every row have the eager step's bits."""
+    from seventy.model.nemochonk import DSAMixer
+    from seventy.ops import dsa
+
+    g = torch.Generator().manual_seed(199)
+    t, hidden, nblk, bs = 4, 256, 2, 16
+    m = object.__new__(DSAMixer)
+    m.index_dim, m.index_eps = 128, 1e-6
+    m.q_norm = ((1 + torch.randn(hidden, generator=g) * 0.2).to(DEV), (torch.randn(hidden, generator=g) * 0.1).to(DEV))
+    m.k_norm = ((1 + torch.randn(128, generator=g) * 0.2).to(DEV), (torch.randn(128, generator=g) * 0.1).to(DEV))
+    proj = type("Proj", (), {"block": None, "__call__": lambda self, v: v})
+    m.qkv, m.index_q = proj(), proj()
+    norms = {"layers.0.attention.indexer.q_input_norm": (m.q_norm[0], 0.0, None, m.q_norm[1]),
+             "layers.0.attention.indexer.k_norm": (m.k_norm[0], 0.0, None, m.k_norm[1])}
+    rt, other_site = _lane_runtime(norms, {"layers.0.attention.indexer.q_input_norm":
+                                           torch.randn(hidden, generator=g) * 0.3,
+                                           "layers.0.attention.indexer.k_norm": torch.randn(128, generator=g) * 0.3})
+    x = torch.randn(t, hidden, generator=g).half().to(DEV)
+    q_raw = torch.randn(t, 512, generator=g).half().to(DEV)
+    kw = torch.randn(t, 132, generator=g).half().to(DEV)
+    slots = torch.tensor([3, 17, 9, 30], dtype=torch.int32, device=DEV)
+    idx_k = torch.zeros(nblk, bs, 128, dtype=torch.uint8, device=DEV)
+    idx_s = torch.zeros(nblk, bs, dtype=torch.float32, device=DEV)
+    xo = torch.randn(t, 64, generator=g).to(DEV)
+
+    def body():
+        idx_k.zero_()
+        idx_s.zero_()
+        _, normed = m.projections(x)
+        q8, w = m.index_keys(dsa, q_raw, kw, slots, idx_k, idx_s)
+        return {"normed": normed, "q8": q8, "w": w, "idx_k": idx_k, "idx_s": idx_s, "other": other_site(xo)}
+
+    _lanes_against_eager(rt, t, body, SLOT_SETS)
+
+
+def test_inkling_gate_norm_copies_in_the_copy_graphs():
+    """Copies of Inkling 2's input and MLP norms inside its message gates (_gates_copies: the attention inputs' three
+    gates, then the MLP gate) inside a copy graph with norm lanes: the gated inputs of every row have the eager step's
+    bits."""
+    from seventy.model.inkling2 import Inkling2TextModel
+
+    g = torch.Generator().manual_seed(211)
+    hidden, rank, t = 256, 16, 4
+    norms = tuple((1 + torch.randn(hidden, generator=g) * 0.1).to(DEV) for _ in range(4))
+    down = torch.randn(4, rank, 2 * hidden, generator=g) * 0.05
+    fg = torch.randn(4, 2, hidden, rank, generator=g) * 0.2
+    layer = SimpleNamespace(in_norms=norms[:3], mlp_norm=norms[3], gate_norms=torch.stack(norms),
+                            gate_down16=down.bfloat16().to(DEV), gate_fg16=fg.bfloat16().to(DEV),
+                            gate_down=down.bfloat16().float().to(DEV),
+                            gate_fg=fg.bfloat16().float().reshape(4, 2 * hidden, rank).to(DEV))
+    ink = object.__new__(Inkling2TextModel)
+    ink.ic = SimpleNamespace(rms_norm_eps=1e-5)
+    names = ("layers.0.q_input_norm", "layers.0.k_input_norm", "layers.0.v_input_norm", "layers.0.mlp_norm")
+    rt, other_site = _lane_runtime({n: (w, 0.0) for n, w in zip(names, norms)},
+                                   {n: torch.randn(hidden, generator=g) * 0.3 for n in names[1:]})
+    x = torch.randn(4, t, hidden, generator=g).to(DEV)
+    msg = torch.randn(4, t, hidden, generator=g).to(DEV)
+    xo = torch.randn(t, 64, generator=g).to(DEV)
+
+    def body():
+        inputs = ink._gates_copies(layer, slice(0, 3), x[:3], msg[:3])
+        mlp = ink._gates_copies(layer, slice(3, 4), x[3:], msg[3:])
+        return {"inputs": inputs, "mlp": mlp, "other": other_site(xo)}
+
+    _lanes_against_eager(rt, t, body, SLOT_SETS)
+
+
+def test_inkling_block_norm_copies_in_the_copy_graphs():
+    """Copies of Inkling 2's input, MLP and final norms with the launches of Inkling2TextModel._layer_fast and
+    _forward_fast (inkling_model.rms of a first layer, inkling_model.mix over the block states with the attention
+    queries of a global layer, the MLP query and the final query, each again on the rows of each norm lane) inside a
+    copy graph with norm lanes: every row has the eager step's bits."""
+    from seventy.model.inkling2 import _groups, _rows
+    from seventy.ops import inkling_model as ik
+
+    g = torch.Generator().manual_seed(213)
+    hidden, t, eps = 256, 4, 1e-5
+    w_first, w_q, w_k, w_v, w_mlp, w_final = ((1 + torch.randn(hidden, generator=g) * 0.1).to(DEV) for _ in range(6))
+    names = ("layers.0.attn_norm", "layers.1.q_input_norm", "layers.1.k_input_norm", "layers.1.v_input_norm",
+             "layers.1.mlp_norm", "norm")
+    weights = (w_first, w_q, w_k, w_v, w_mlp, w_final)
+    rt, other_site = _lane_runtime({n: (w, 0.0) for n, w in zip(names, weights)},
+                                   {n: torch.randn(hidden, generator=g) * 0.3 for n in names[::2] + names[1:2]})
+    cur = torch.randn(t, hidden, generator=g).to(DEV)
+    states = torch.randn(3, t, hidden, generator=g).to(DEV)
+    attn_query, mlp_query, final_query = (torch.randn(q, hidden, generator=g).to(DEV) for q in (3, 1, 1))
+    in_norms = (w_q, w_k, w_v)
+    xo = torch.randn(t, 64, generator=g).to(DEV)
+
+    def body():
+        first = ik.rms(cur, None, (eps, w_first))[1]
+        for rows, (w,) in _groups((w_first,)):
+            first[rows] = ik.rms(cur.index_select(0, rows), None, (eps, w))[1]
+        x16 = ik.mix(states, cur, attn_query, torch.stack(in_norms), mixed=False, norm_eps=eps, query_major=True)[1]
+        for rows, eff in _groups(in_norms):
+            x16[:, rows] = ik.mix(_rows(states, rows), cur.index_select(0, rows), attn_query, torch.stack(eff),
+                                  mixed=False, norm_eps=eps, query_major=True)[1]
+        m16 = ik.mix(states, cur, mlp_query, w_mlp, mixed=False, norm_eps=eps)[1][:, 0]
+        for rows, (w,) in _groups((w_mlp,)):
+            m16[rows] = ik.mix(_rows(states, rows), cur.index_select(0, rows), mlp_query, w, mixed=False,
+                               norm_eps=eps)[1][:, 0]
+        fin = ik.mix(states, cur, final_query, w_final, mixed=False, norm_eps=eps)[1][:, 0]
+        for rows, (w,) in _groups((w_final,)):
+            fin[rows] = ik.mix(_rows(states, rows), cur.index_select(0, rows), final_query, w, mixed=False,
+                               norm_eps=eps)[1][:, 0]
+        return {"first": first, "x16": x16, "m16": m16, "final": fin, "other": other_site(xo)}
+
+    _lanes_against_eager(rt, t, body, SLOT_SETS)
+
+
 class _GraphMoe:
     """A MoE layer as the LoRA runtime sees it, for the copy graph test: 6 experts of 16 inputs, 8 gate and 8 up
     outputs and 16 down outputs, top 2, the weights it computes with (lora_dense)."""
@@ -1145,8 +1693,9 @@ def test_whole_copies_in_a_cuda_graph(row_invariant, monkeypatch):
     projection, the embedding and the head, added values, a norm copy (ops.rms_norm) and whole copies of routed
     experts, beside LoRA terms of another adapter, captured once and replayed with the mix slot of each row: the rows
     get the eager step's values (its bits in the row-invariant mode; the expert copies always, they take one sum order
-    per pick), and the rows without copies keep their bits. A replay with other slots follows them. Adapters with
-    copies of norms of launches per mix (norm_groups) are recorded in eager_norms by the capture."""
+    per pick), and the rows without copies keep their bits. A replay with other slots follows them. The norms of
+    launches per mix (norm_groups) that adapters hold copies of are recorded in lane_norms by the capture, and the
+    copy graphs then take those adapters too (norm lanes)."""
     from seventy import lora_runtime, ops
     from seventy.model.layers import LoraSite
 
@@ -1241,9 +1790,9 @@ def test_whole_copies_in_a_cuda_graph(row_invariant, monkeypatch):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph), rt.run(tables):
         captured = body()
-    assert id(w_group) in rt.eager_norms and rt.copies_in([mixes[2]])
+    assert id(w_group) in rt.lane_norms and rt.copies_in([mixes[2]])
     rt.mark_copy_graphs("decode")
-    assert rt.copies_in([(("gn", 1.0),)]) and not rt.copies_in([mixes[2]])
+    assert not rt.copies_in([(("gn", 1.0),)]) and not rt.copies_in([mixes[2]])
     assert not rt.copies_in([mixes[0], mixes[3]]) and rt.copies_in([mixes[0]], "spec")
     assert rt.copy_slots() == {0, 1, 2}
     for slots in ([0, -1, 1, 2, 3, 0], [3, 2, -1, -1, 1, 1]):
@@ -1285,6 +1834,73 @@ class _GraphStub:
         logits = torch.mm(x, self.w.T, out_dtype=torch.float32)
         self.q.add_terms(x, logits)
         return logits, {}
+
+
+class _NormGraphStub(_GraphStub):
+    """_GraphStub whose rows go through a norm-like site first: x * weight in FP32 (the model's norm "layers.0.norm"),
+    and in a LoRA step the rows of each mix with copies of it from norm_groups (the norm lanes in a copy graph)."""
+
+    def __init__(self):
+        super().__init__()
+        self.norm = (torch.rand(64, generator=gen(93), device=DEV) + 0.5)
+
+    def lora_norms(self):
+        return {"layers.0.norm": (self.norm, 0.0)}
+
+    def forward(self, step, cache):
+        from seventy import ops
+
+        x = self.emb[step.token_ids]
+        y = (x.float() * self.norm).half()
+        for rows, (w,) in (ops.NORM_HOOK.norm_groups((self.norm,)) if ops.NORM_HOOK is not None else ()):
+            y[rows] = (x.index_select(0, rows).float() * w).half()
+        return torch.mm(y, self.w.T, out_dtype=torch.float32), {}
+
+
+def test_norm_copies_in_the_decode_graphs(monkeypatch):
+    """An adapter with a copy of a norm that the model applies per mix (norm_groups), loaded while the engine runs:
+    its norm is new to the captured graphs (graph_key), so DecodeGraphs.capture_lora captures the copy graphs again
+    with norm lanes (1, 2, 4 .. per bucket: LoraRuntime.lane_counts), and steps of one, two and three mixes with the
+    copy replay the graph of their lane count (the copy graph's logits) with the eager step's bits; the rows without
+    an adapter keep the plain graph's bits, and the copy runs no step outside the graphs (copies_in)."""
+    from seventy import families, lora_runtime
+    from seventy.engine.graphs import DecodeGraphs
+    from test_penalties import _StubCache
+
+    stub = _NormGraphStub()
+    copy = stub.norm.cpu() + torch.randn(64, generator=torch.Generator().manual_seed(94)) * 0.3
+    adapters = {"n": lora.Adapter("n", Path("n"), "peft", "", [], "0",
+                                  [lora.SavedWeight("layers.0.norm", "norm", copy, None, "n")])}
+    monkeypatch.setattr(lora, "read", lambda path, family, raw, name=None: adapters[name])
+    monkeypatch.setattr(families, "folder_config", lambda path: {})
+    monkeypatch.setattr(families, "for_raw", lambda raw: None)
+    dev = torch.device(DEV)
+    rt = lora_runtime.LoraRuntime(stub, "model.", 64, DEV)
+    rt.budget = 1 << 20
+    graphs = DecodeGraphs(stub, _StubCache(), dev, 4, buckets=(1, 2, 4), lora=rt)
+    graphs.capture()
+    captured = rt.graph_key()
+    lora_runtime.load(rt, "/path/to/model", "n", "/path/to/n")
+    assert not rt.graphs_cover(captured, rt.graph_key())
+    graphs.capture_lora()
+    assert set(graphs.lane_graphs) == {(1, 1), (2, 1), (2, 2), (4, 1), (4, 2), (4, 4)}
+    assert not rt.copies_in([(("n", 0.5),)]) and not rt.copies_in([(("n", 1.0),)], "decode")
+    updates = [graphs.table_updates([(s, [0], (f"r{s}", 0)) for s in range(4)])]
+    for mixes in ([(("n", 1.0),), (), (("n", 0.5),), (("n", 1.0),)], [(), (("n", 0.25),)],
+                  [(("n", 1.0),), (("n", 0.5),), (("n", 0.25),), ()], [(("n", 0.75),)]):
+        slots, ops_ = rt.slots_for(list(mixes))
+        rt.apply_ops(ops_)
+        tokens = [5, 9, 13, 21][:len(mixes)]
+        payload = [(tok, i, i, 0, 1.0, 0.0, 1.0) for i, tok in enumerate(tokens)]
+        got = graphs.run(payload, updates.pop() if updates else [], lora_slots=slots).clone()
+        st = SimpleNamespace(token_ids=torch.tensor(tokens, device=dev))
+        with rt.run(rt.eager_step(slots)):
+            want = stub.forward(st, None)[0]
+        plain = stub.forward(st, None)[0]
+        torch.cuda.synchronize()
+        assert torch.equal(got, want), mixes
+        for i, m in enumerate(mixes):
+            assert torch.equal(got[i], plain[i]) != bool(m), (mixes, i)
 
 
 def test_adapters_load_and_unload_with_the_decode_graphs(monkeypatch):

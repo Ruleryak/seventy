@@ -463,6 +463,10 @@ def plan_peft(config: dict, header: dict, names: NameMap) -> Plan:
     return Plan("peft", items, str(config.get("base_model_name_or_path") or ""), saved)
 
 
+NORM_TABLE_ROWS = 65
+"""Rows of the runtime's table of a norm weight that a layer applies per adapter mix (lora_runtime.LoraRuntime
+norm_tables: one per mix slot and the model's weight), FP32."""
+
 SAVED_KINDS = ("linear", "router", "embedding", "head")
 """The kinds of module whose whole copies an adapter can hold (Place.kind), besides norms (kind "norm": a weight of
 one dimension whose name ends in a norm's name; the runtime finds the model's norm, LoraRuntime.norm_sites)."""
@@ -964,16 +968,21 @@ def gpu_bytes(path: str | Path, family, raw: dict) -> int:
         if any(_by_values(e) for e in groups):
             fetch = _np_fetch(file, plan, g)
             total += sum(_value_gpu_bytes(e, fetch) for e in groups if _by_values(e))
-        total += sum(saved_bytes(p) for p in plan.saved)
+        total += sum(saved_bytes(p, p.place.kind == "norm" and family.lora_output_norm(p.place.module))
+                     for p in plan.saved)
         if len(_GPU_BYTES) >= 64:
             _GPU_BYTES.clear()
         _GPU_BYTES[key] = total
     return _GPU_BYTES[key]
 
 
-def saved_bytes(p: PlannedSaved) -> int:
+def saved_bytes(p: PlannedSaved, output: bool = False) -> int:
     """GPU bytes of a whole module copy when every row differs from the base (lora_runtime keeps the rows that
-    differ): FP16 values, FP32 for a router, and the bias."""
+    differ): FP16 values, FP32 for a router, and the bias. A norm copy: FP32 values and bias, and its norm table
+    (NORM_TABLE_ROWS FP32 rows) unless the copy applies to the norm's output (output: Family.lora_output_norm)."""
+    if p.place.kind == "norm":
+        rows = 1 + (0 if output else NORM_TABLE_ROWS)
+        return 4 * rows * (math.prod(p.saved.shape) + (p.saved.shape[0] if p.saved.bias else 0))
     size = 4 if p.place.kind == "router" else 2
     if not p.saved.key:
         return 4 * p.saved.shape[0]

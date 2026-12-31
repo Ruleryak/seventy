@@ -65,7 +65,7 @@ def runtime_for(cpu, experts: int, k: int, dim: int, width: int, gated: bool, se
                                            device=dev),
                          heads=torch.zeros(64 * len(layout.sites) * 2, dtype=torch.int32, device=dev))
     rt.host = HostExperts(rt)
-    rt.copy_names, rt.expert_keep = [], {}
+    rt.copy_names, rt.expert_keep, rt.norm_tables, rt.lane_norms, rt.slot_lane = [], {}, {}, frozenset(), [False] * 64
     rt.slot_coef = torch.zeros(64, 0, dtype=torch.float32, device=dev)
     rt.slot_any = torch.zeros(64, dtype=torch.bool, device=dev)
     rt.expert_tables = {i: (torch.zeros(64, 8, dtype=torch.int64, device=dev),

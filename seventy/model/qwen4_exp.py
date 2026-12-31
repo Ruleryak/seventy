@@ -609,6 +609,24 @@ class PLE:
         staging = [pinned.empty((cap * hl, row_bytes)) for _, row_bytes in g["stage"]]
         return dict(cap=cap, ids_host=pinned.empty((cap, heads), dtype=torch.int64), sids=sids, staging=staging)
 
+    def norm_groups(self) -> list:
+        """In a LoRA step whose adapters hold copies of the block's norms (norm_key, norm_query, norm_conv): the rows
+        of each such mix with its three norm weights (ops.NORM_HOOK.norm_groups), else []."""
+        return ops.NORM_HOOK.norm_groups((self.norm_key, self.norm_query, self.norm_conv)) \
+            if ops.NORM_HOOK is not None else []
+
+    def gates(self, key16: torch.Tensor, value16: torch.Tensor, h: torch.Tensor, groups: list) -> tuple:
+        """(gated, normed) of kernels.ple_gate for the step's rows (FP16 keys and values), then for the rows of each
+        group of groups (norm_groups) with its norm weights."""
+        from ..ops import kernels
+
+        gated, normed = kernels.ple_gate(key16, value16, h, self.norm_key, self.norm_query, self.norm_conv, self.hc,
+                                         self.eps)
+        for rows, (wk, wq, wc) in groups:
+            gated[rows], normed[rows] = kernels.ple_gate(key16.index_select(0, rows), value16.index_select(0, rows),
+                                                         h.index_select(0, rows), wk, wq, wc, self.hc, self.eps)
+        return gated, normed
+
     def _gpu_call(self, h: torch.Tensor, step: StepInput, cache: ModelCache, index: int,
                   par: Parallel | None, stash: list | None = None, shard=None) -> torch.Tensor:
         """shard (sequence-parallel prefill): (r0, r1, gather) when h holds only the rows r0 .. r1 - 1 of this rank
@@ -642,15 +660,9 @@ class PLE:
         else:
             emb = part
         key16, value16 = g["key"](emb), g["value"](emb)
-        groups = (ops.NORM_HOOK.norm_groups((self.norm_key, self.norm_query, self.norm_conv))
-                  if ops.NORM_HOOK is not None and shard is None else [])
+        groups = self.norm_groups() if shard is None else []
         if shard is None and key16.dtype == torch.float16 and value16.dtype == torch.float16:
-            gated, normed = kernels.ple_gate(key16, value16, h, self.norm_key, self.norm_query, self.norm_conv,
-                                             self.hc, self.eps)
-            for rows, (wk, wq, wc) in groups:
-                gated[rows], normed[rows] = kernels.ple_gate(key16.index_select(0, rows),
-                                                             value16.index_select(0, rows), h.index_select(0, rows),
-                                                             wk, wq, wc, self.hc, self.eps)
+            gated, normed = self.gates(key16, value16, h, groups)
             groups = []
         elif key16.dtype == torch.float16 and value16.dtype == torch.float16:
             r0, r1, gather = shard
@@ -865,44 +877,10 @@ class Indexer:
         return out
 
 
-def seq_parts(step: StepInput, groups: list) -> list[tuple[list[int], list[int], object]]:
-    """The sequences of a step split by the norm copies of their rows: [(sequence indices, their token rows, the
-    weights of norm_rows or None for the sequences without copies)]. A sequence's rows share one mix."""
-    starts = step.query_start
-    owner = {}
-    for b in range(len(starts) - 1):
-        for r in range(starts[b], starts[b + 1]):
-            owner[r] = b
-    parts, taken = [], set()
-    for _, ts, eff in groups:
-        seqs = sorted({owner[r] for r in ts})
-        taken.update(seqs)
-        parts.append((seqs, [r for b in seqs for r in range(starts[b], starts[b + 1])], eff))
-    rest = [b for b in range(len(starts) - 1) if b not in taken]
-    if rest:
-        parts.append((rest, [r for b in rest for r in range(starts[b], starts[b + 1])], None))
-    return parts
-
-
 class ExpAttention:
     """Gated full attention with the QSA indexer. On the GPU (head size 256), the QSA kernels (_kernels). Elsewhere
     (the reference path), each query attends to the tokens Indexer.selected gives, in chunks of QUERY_CHUNK queries
     over the gathered keys and values (PyTorch), with the raw indexer keys per token in the cache."""
-
-    def _pool_copies(self, pool, raw: torch.Tensor, step: StepInput, groups: list) -> None:
-        """The indexer's pooled keys and rings with copies of k_layernorm (groups: norm_rows): pool (qsa_pool of
-        the layer) on each part of the step's sequences (seq_parts) with its norm weight, the model's for the
-        sequences without copies (a block's pooled key and a ring depend on their own sequence only)."""
-        import itertools
-
-        dev = raw.device
-        for seqs, rows, eff in seq_parts(step, groups):
-            idx = torch.tensor(seqs, device=dev)
-            counts = [step.query_start[b + 1] - step.query_start[b] for b in seqs]
-            starts = torch.tensor([0, *itertools.accumulate(counts)], dtype=torch.int32, device=dev)
-            pool(raw.index_select(0, torch.tensor(rows, device=dev)), self.indexer.k_norm if eff is None else eff[0],
-                 step.state_slots_t.index_select(0, idx), step.block_tables.index_select(0, idx), starts,
-                 step.context_lens_t.index_select(0, idx), len(rows))
 
     def __init__(self, cfg: TextConfig, ckpt: Checkpoint, p: str, par: Parallel, dtype, device, keep_dense):
         self.attn = AttentionLayer(cfg, ckpt, p, par, dtype, device, keep_dense)
@@ -947,22 +925,18 @@ class ExpAttention:
         a, e = self.attn, self.cfg.exp
         t = x.shape[0]
 
-        def pool(raw, k_norm, slots_t, tables, starts, lens, tokens):
-            kernels.qsa_pool(cache.pooled[layer], raw, cache.idx_ring[layer], slots_t, cache.positions, tables, starts,
-                             lens, tokens, k_norm, a.inv_freq, a.section, self.cfg.rotary_dim, e.indexer_compress,
-                             cache.block_size, self.indexer.eps, rope_scale=a.rope_scale)
-
         def index():
             iq, raw = self.indexer.prep(x, cos, sin)
             hook = ops.NORM_HOOK
+            rows = None
             if hook is not None:
                 self.indexer.query_copies(iq, x, cos, sin)
-                groups = hook.norm_rows((self.indexer.k_norm,))
-                if groups:
-                    self._pool_copies(pool, raw, step, groups)
-                    return iq
-            pool(raw, self.indexer.k_norm, step.state_slots_t, step.block_tables, step.query_start_t,
-                 step.context_lens_t, t)
+                rows = hook.row_norms(self.indexer.k_norm)
+            kernels.qsa_pool(cache.pooled[layer], raw, cache.idx_ring[layer], step.state_slots_t, cache.positions,
+                             step.block_tables, step.query_start_t, step.context_lens_t, t,
+                             self.indexer.k_norm if rows is None else rows[0], a.inv_freq, a.section,
+                             self.cfg.rotary_dim, e.indexer_compress, cache.block_size, self.indexer.eps,
+                             rope_scale=a.rope_scale, norm_rows=None if rows is None else rows[1])
             return iq
 
         side = None
@@ -1217,8 +1191,8 @@ class Qwen4ExpTextModel(Qwen35TextModel):
     def lora_norms(self) -> dict[str, tuple[torch.Tensor, float]]:
         """The norms whose whole copies LoRA adapters can hold (Qwen35TextModel.lora_norms): the hyper-connection
         norms of each layer and of the final mix (hc_call), the attention q/k norms (ExpAttention: attn_prep again on
-        the adapter rows), the indexer's q_layernorm (Indexer.query_copies) and k_layernorm (_pool_copies), the Gated
-        DeltaNet norm and the PLE norms (PLE._gpu_call)."""
+        the adapter rows), the indexer's q_layernorm (Indexer.query_copies) and k_layernorm (qsa_pool with a weight
+        per row, LoraRuntime.row_norms), the Gated DeltaNet norm and the PLE norms (PLE.gates)."""
         out = {"hyper_connection_mixer.hc_norm": (self.mixer.norm, 1.0)}
         for i, layer in enumerate(self.layers):
             p = f"layers.{i}"
