@@ -149,9 +149,10 @@ class ModelRunner:
 
     def _vision(self, image: torch.Tensor, lora: tuple) -> torch.Tensor:
         """The vision tower's embeddings of image, with the terms of the adapter stack lora on its projections
-        (LoraRuntime.vision_terms) when it has any."""
+        (LoraRuntime.vision_terms) when it has any; the launches of a prompt step (kernels.prompt_launches)."""
         terms = self.lora.vision_terms(lora) if self.lora is not None and lora else None
-        return self.model.vision.encode(image, lora=terms) if terms else self.model.vision.encode(image)
+        with kernels.prompt_launches():
+            return self.model.vision.encode(image, lora=terms) if terms else self.model.vision.encode(image)
 
     def release(self, keys: list[str]) -> None:
         if keys:
@@ -238,15 +239,17 @@ class ModelRunner:
             return None
         return self._slots([mix_at(w.request.params, w.start + i) for w in work for i in range(w.count)])
 
-    def run(self, work: list[Work], capture: bool = False) -> torch.Tensor:
+    def run(self, work: list[Work], capture: bool = False, prompt: bool = False) -> torch.Tensor:
         """FP32 logits for the rows each work item asked for ("last": its last token, "all": every token), in order.
-        With capture (speculative decoding), the drafter's context features of every row are kept."""
+        With capture (speculative decoding), the drafter's context features of every row are kept. prompt: a prefill
+        step (kernels.prompt_launches)."""
         payload = self.payload(work)
         rows = self._lora_rows(work)
-        self._send(("step", payload, capture, rows))
+        self._send(("step", payload, capture, rows, prompt))
         self._release_features()
         step = build_step(payload, self.cache.block_size, self.device, self.images)
-        with prompt_step(step), self._lora_step(rows, payload):
+        launches = kernels.prompt_launches() if prompt else contextlib.nullcontext()
+        with launches, prompt_step(step), self._lora_step(rows, payload):
             logits, cap = self.model.forward(step, self.cache, capture=self.layers if capture else ())
         self._feats = torch.cat([cap[i] for i in self.layers], dim=-1) if capture else None
         self._run_step = step if capture else None
@@ -269,10 +272,12 @@ class ModelRunner:
             return contextlib.nullcontext()
         return self.lora.run(self.lora.eager_step(rows, _head_slots(payload, rows)) if rows is not None else None)
 
-    def run_payload(self, payload, capture: bool, rows: list[int] | None = None) -> None:
+    def run_payload(self, payload, capture: bool, rows: list[int] | None = None, prompt: bool = False) -> None:
+        """A worker's side of run()."""
         self._release_features()
         step = build_step(payload, self.cache.block_size, self.device, self.images)
-        with prompt_step(step), self._lora_step(rows, payload):
+        launches = kernels.prompt_launches() if prompt else contextlib.nullcontext()
+        with launches, prompt_step(step), self._lora_step(rows, payload):
             _, cap = self.model.forward(step, self.cache, capture=self.layers if capture else ())
         self._feats = torch.cat([cap[i] for i in self.layers], dim=-1) if capture else None
         self._run_step = step if capture else None

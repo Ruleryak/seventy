@@ -197,9 +197,9 @@ def test_q8_hyper_connection_is_closer_to_fp64_than_fp16_weights(hidden, rank):
 @pytest.mark.parametrize("hidden,rank", [(HIDDEN, RANK), (2048, 256)])
 def test_q8_hyper_connection_rows_do_not_depend_on_the_step_in_row_invariant_mode(monkeypatch, hidden, rank):
     """model.qwen4_exp.HyperConnection on GGUF Q8_0 weights in the row-invariant mode (kernels.ROW_INVARIANT): each
-    row gets the same bits (block input and injection weights) alone and in steps of 2 to 64 rows; the rows of
-    prompt steps of 65 to 599 rows are the bits of the same rows in a step of 600 rows; and the values match FP64
-    from the exact weights as closely as the default path's."""
+    row gets the same bits (block input and injection weights) alone and in steps of 2 to 64 rows, the bits of a
+    1-row step at the default settings; the rows of prompt steps of 65 to 599 rows are the bits of the same rows in a
+    step of 600 rows; and the values match FP64 from the exact weights as closely as the default path's."""
     from seventy.model import qwen4_exp
     from seventy.ops import kernels
 
@@ -218,6 +218,11 @@ def test_q8_hyper_connection_rows_do_not_depend_on_the_step_in_row_invariant_mod
     assert hc._q8(ckpt, "p", "cuda", True)
     h = (torch.randn(600, d, generator=g) * 3).cuda()
     alone = [hc(h[j : j + 1]) for j in range(64)]
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", False)
+    for j in (0, 9, 63):
+        x, w = hc(h[j : j + 1])
+        assert torch.equal(x, alone[j][0]) and torch.equal(w, alone[j][1]), j
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
     for rows in (2, 3, 5, 8, 9, 16, 17, 31, 32, 33, 40, 63, 64):
         x, w = hc(h[:rows])
         for j in range(rows):

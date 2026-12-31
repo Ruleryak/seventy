@@ -90,7 +90,9 @@ class EngineConfig:
     """--exact-drafts: decode and verify steps of one sequence take the row-invariant attention
     (kernels.EXACT_ATTENTION in every rank), so that a drafter keeps the tokens of decoding without it for one stream
     also on the models whose default attention splits the keys by the step (Qwen3.5-family full attention, heads of
-    128, Inkling 2)."""
+    128, Inkling 2). On a model that the row-invariant mode covers (Family.row_invariant_gap), also the decode and
+    verify steps of several streams (kernels.ROW_INVARIANT with kernels.PROMPT_DEFAULT: one prompt per prefill step,
+    prompt steps with the default launches), so that a request gets the tokens that it gets alone."""
 
 
 @dataclass
@@ -123,6 +125,25 @@ def context_positions(start: int, count: int, marks: list[int], window: int) -> 
         else:
             keep.update(range(max(start, m - window), m))
     return sorted(keep)
+
+
+def exact_drafts_mode(exact: bool, gap) -> str | None:
+    """Sets the kernel settings of --exact-drafts in this process (the workers take them from rank 0):
+    kernels.EXACT_ATTENTION = exact; with exact on a model that the row-invariant mode covers (gap(): the family's
+    row_invariant_gap, None) also kernels.ROW_INVARIANT and kernels.PROMPT_DEFAULT, so that the decode and verify steps
+    of several streams give each row the bits of a decode step of one sequence and the prompt steps keep the default
+    launches. SEVENTY_ROW_INVARIANT=1 (--repeatable) keeps its own mode. Settings that an earlier engine of this process
+    set for the option are cleared first. Returns a notice when the option covers one stream only, else None."""
+    if kernels.PROMPT_DEFAULT:
+        kernels.ROW_INVARIANT = kernels.PROMPT_DEFAULT = False
+    kernels.EXACT_ATTENTION = bool(exact)
+    if not exact or kernels.ROW_INVARIANT:
+        return None
+    why = gap()
+    if why is not None:
+        return f"--exact-drafts covers one stream on this model ({why})"
+    kernels.ROW_INVARIANT = kernels.PROMPT_DEFAULT = True
+    return None
 
 
 def step_parts(work: list, graphs: bool = True, rows: int = 0) -> list[list]:
@@ -496,7 +517,10 @@ class Engine:
         if config.vision_precision not in family.vision_precisions:
             raise ValueError(f"the vision tower of {family.display_name} models runs in "
                              f"{' or '.join(family.vision_precisions)}, not {config.vision_precision}")
-        kernels.EXACT_ATTENTION = bool(config.exact_drafts)
+        notice = exact_drafts_mode(config.exact_drafts, lambda: family.row_invariant_gap(self.model_config,
+                                                                                        config.kv_dtype))
+        if notice:
+            print(f"seventy: {notice}", flush=True)
         gap = family.row_invariant_gap(self.model_config, config.kv_dtype) if kernels.ROW_INVARIANT else None
         if gap is not None:
             raise ValueError(f"SEVENTY_ROW_INVARIANT=1 does not cover this model: {gap}. Unset it to run the model.")
@@ -536,6 +560,7 @@ class Engine:
                                             memory_limit=config.gpu_memory_limit, ngram_mode=ngram,
                                             row_invariant=kernels.ROW_INVARIANT,
                                             exact_attention=kernels.EXACT_ATTENTION,
+                                            prompt_default=kernels.PROMPT_DEFAULT,
                                             lora_modules=config.lora_modules,
                                             lora_budget=self._lora_budget(config)))
                 p.start()
@@ -577,6 +602,9 @@ class Engine:
             why = row_invariant_scope(start_streams(config.max_num_seqs),
                                       family.row_invariant_tokens(self.model_config),
                                       self.drafter.cfg.block if self.drafter is not None else None)
+            if why is not None and kernels.PROMPT_DEFAULT:
+                raise ValueError(f"--exact-drafts does not cover these settings: {why}. Leave it off or change "
+                                 "them.")
             if why is not None:
                 raise ValueError(f"SEVENTY_ROW_INVARIANT=1 does not cover these settings: {why}. Unset it or "
                                  "change them.")
@@ -1233,7 +1261,7 @@ class Engine:
         if plan.prefill:
             self._encode_images(plan.prefill)
             kernels.defer_host_work(plan.host_work)
-            logits = self.runner.run(plan.prefill, capture=self.drafter is not None)
+            logits = self.runner.run(plan.prefill, capture=self.drafter is not None, prompt=True)
             if self.drafter is not None:
                 self._prefill_context(plan.prefill)
             kernels.run_host_work()

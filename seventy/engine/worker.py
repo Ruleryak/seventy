@@ -130,8 +130,8 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
                 expert_profile: str | None = None, vision: bool = True, loop: tuple[str, int] | None = None, *,
                 vision_precision: str = "fp16", expert_compute: str | None = None, expert_disk: float = 0.0,
                 memory_limit: int | None = None, ngram_mode: str | None = None,
-                row_invariant: bool | None = None, exact_attention: bool = False, lora_modules: tuple | None = None,
-                lora_budget: int | None = None) -> None:
+                row_invariant: bool | None = None, exact_attention: bool = False, prompt_default: bool = False,
+                lora_modules: tuple | None = None, lora_budget: int | None = None) -> None:
     """A tensor-parallel worker: rank of size, on device_name. utilization and memory_limit
     (--gpu-memory-utilization, --gpu-memory) set the memory cap of its GPU (distributed.memory_cap), which it holds
     from the start (distributed.hold_cap) and again before the KV cache and after the CUDA graphs (the "budget" and
@@ -139,7 +139,8 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
     the row-invariant mode of rank 0 (kernels.ROW_INVARIANT, which an engine in the same process as its caller can
     get without SEVENTY_ROW_INVARIANT); every rank takes it, so the ranks run the same kernels and collectives (a
     rank without it skipped the start's all-to-all of load_shard, and rank 0 waited for it forever). None: the
-    worker's own setting (SEVENTY_ROW_INVARIANT). exact_attention: kernels.EXACT_ATTENTION of rank 0 (--exact-drafts).
+    worker's own setting (SEVENTY_ROW_INVARIANT). exact_attention, prompt_default: kernels.EXACT_ATTENTION and
+    kernels.PROMPT_DEFAULT of rank 0 (--exact-drafts).
     lora_modules: the LoRA adapters of the engine (EngineConfig), which every rank reads and places itself
     (seventy.lora_runtime.start) within lora_budget GPU bytes (its KV budget leaves out the budget's spare,
     LoraRuntime.spare)."""
@@ -155,6 +156,7 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
         if row_invariant is not None:
             kernels.ROW_INVARIANT = row_invariant
         kernels.EXACT_ATTENTION = exact_attention
+        kernels.PROMPT_DEFAULT = prompt_default
         if expert_compute is not None:
             cpu_experts.COMPUTE = expert_compute
         if device.type == "cuda":

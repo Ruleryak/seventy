@@ -1,7 +1,8 @@
 """kernels.dense_rows (row-major FP16 weight, 1 to 8 rows): each row gets the bits that it gets alone in a launch of any
 number of rows (the property that makes a speculative verify step give the tokens of plain decode steps), the product
 is within FP32 rounding of FP64, and Linear takes it for its row-major FP16 weights in steps of up to DENSE_ROWS rows
-(cuBLAS above, and in the row-invariant mode, whose products take one padded cuBLAS shape)."""
+(cuBLAS above; in the row-invariant mode up to ROW_INVARIANT_ROWS rows in launches of DENSE_ROWS, dense_rows_parts,
+so that each row gets the bits of a 1-row product at the default settings)."""
 
 import pytest
 import torch
@@ -63,8 +64,8 @@ def test_product_matches_fp64(n, k):
 
 
 def test_fits_refuses_what_the_kernel_does_not_take(monkeypatch):
-    """dense_rows_fits: 1..8 FP16 rows on the weight's GPU, k % 8 == 0, unit column stride, 16-byte aligned rows;
-    never in the row-invariant mode; dense_rows raises for a refused case."""
+    """dense_rows_fits: 1..8 FP16 rows on the weight's GPU, k % 8 == 0, unit column stride, 16-byte aligned rows, also
+    in the row-invariant mode; dense_rows raises for a refused case."""
     from seventy.ops import kernels
 
     w = torch.zeros(64, 256, dtype=torch.float16, device="cuda")
@@ -78,15 +79,15 @@ def test_fits_refuses_what_the_kernel_does_not_take(monkeypatch):
     assert not kernels.dense_rows_fits(x[:4].t().contiguous().t(), w)
     assert not kernels.dense_rows_fits(x[:4].cpu(), w.cpu())
     monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
-    assert not kernels.dense_rows_fits(x[:4], w)
+    assert kernels.dense_rows_fits(x[:4], w) and not kernels.dense_rows_fits(x, w)
     monkeypatch.setattr(kernels, "ROW_INVARIANT", False)
     with pytest.raises(ValueError):
         kernels.dense_rows(x, w)
 
 
 def test_linear_takes_dense_rows_up_to_eight_rows(monkeypatch):
-    """Linear with a row-major FP16 weight: 1..8 rows give the bits of dense_rows (into out too), 9 rows cuBLAS;
-    in the row-invariant mode the padded cuBLAS product."""
+    """Linear with a row-major FP16 weight: 1..8 rows give the bits of dense_rows (into out too), 9 rows cuBLAS; in
+    the row-invariant mode 9 to 64 rows dense_rows in launches of 8 rows (dense_rows_parts), 65 rows cuBLAS."""
     from seventy.model import layers
     from seventy.ops import kernels
 
@@ -107,8 +108,36 @@ def test_linear_takes_dense_rows_up_to_eight_rows(monkeypatch):
     monkeypatch.setattr(layers.F, "linear", lambda a, b: calls.append(a.shape[0]) or real(a, b))
     lin._product(x)
     monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
-    lin._product(x[:3])
-    assert calls == [9, kernels.ROW_INVARIANT_ROWS]
+    want = torch.cat([kernels.dense_rows(x[:8], lin.dense), kernels.dense_rows(x[8:], lin.dense)])
+    assert torch.equal(lin._product(x).view(torch.int16), want.view(torch.int16))
+    lin._product(torch.randn(65, 512, generator=g).half().cuda())
+    assert calls == [9, 65]
+
+
+@pytest.mark.parametrize("n,k", [(12352, 2048), (2048, 4096), (37, 8)])
+def test_row_invariant_rows_get_the_bits_of_a_default_one_row_product(monkeypatch, n, k):
+    """In the row-invariant mode (the decode and verify steps of several streams with --exact-drafts, and
+    --repeatable), Linear's row-major FP16 weight and an FP32 router give every row of a step of 1 to 64 rows the bits
+    of the same row in a 1-row product at the default settings (outputs NaN before each launch)."""
+    from seventy.model import layers
+    from seventy.ops import kernels
+
+    g = _gen(n + 3 * k)
+    lin = layers.Linear.__new__(layers.Linear)
+    lin.dense = (torch.randn(n, k, generator=g) * 0.02).half().cuda()
+    lin.gguf = lin.gemm = lin.packed = lin.block = lin.fp8 = lin.fp8_tail = None
+    lin.rot_input = None
+    lin.out_features = n
+    router = (torch.randn(n, k, generator=g) * 0.02).cuda()
+    x = torch.randn(64, k, generator=g).half().cuda()
+    plain = torch.cat([lin._product(x[r : r + 1]) for r in range(64)])
+    logits = torch.cat([kernels.router_rows(x[r : r + 1], router) for r in range(64)])
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
+    for m in (2, 8, 9, 16, 17, 33, 64):
+        got = lin._product(x[:m], _nan(m, n))
+        assert torch.equal(got.view(torch.int16), plain[:m].view(torch.int16)), m
+        assert torch.equal(kernels.router_rows(x[:m], router), logits[:m]), m
+    assert kernels.router_rows(torch.randn(65, k, generator=g).half().cuda(), router) is None
 
 
 @pytest.mark.parametrize("n,k", [(12352, 2048), (2048, 4096), (8240, 5120)])
@@ -154,8 +183,8 @@ def test_linear_takes_dense_rows_for_a_strided_x_and_any_out():
 @pytest.mark.parametrize("n,k", [(256, 2048), (1, 2048), (512, 4096), (128, 3072)])
 def test_fp32_router_rows_get_the_bits_they_get_alone(n, k):
     """kernels.router_rows (FP32 routers that FP16 does not hold exactly): FP32 logits of FP16 x, each row with the bits
-    of the row alone for 1..8 rows, within FP32 rounding of x.float() @ w.T; None for 9 rows, other dtypes and in the
-    row-invariant mode."""
+    of the row alone for 1..8 rows, within FP32 rounding of x.float() @ w.T; None for 9 rows (outside the
+    row-invariant mode) and other dtypes."""
     from seventy.ops import kernels
 
     g = _gen(n + 7 * k)
@@ -173,7 +202,7 @@ def test_fp32_router_rows_get_the_bits_they_get_alone(n, k):
 
 def test_moe_logits_of_an_fp32_router_take_router_rows(monkeypatch):
     """MoE._logits with an FP32 router and shared-expert gate (no exact FP16 gates): 1..8 rows on router_rows (each row
-    as alone), more rows and the row-invariant mode on the padded cuBLAS product."""
+    as alone), more rows on the cuBLAS product."""
     from seventy.model import moe
     from seventy.ops import kernels
 

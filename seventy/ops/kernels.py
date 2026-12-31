@@ -145,12 +145,22 @@ def nvfp4_gemm_lora(x: torch.Tensor, w: GemmWeight, lora: "LoraGemm", out: torch
 
 def nvfp4_gemm(x: torch.Tensor, w: GemmWeight, splits: int | None = None, warps: int | None = None,
                out: torch.Tensor | None = None, workspace: torch.Tensor | None = None) -> torch.Tensor:
+    """FP16 x [m, k] times the NVFP4 weight w: FP16 [m, n]. splits, warps: the launch (default nvfp4_gemm_config). In
+    the row-invariant mode (ROW_INVARIANT) a row of up to 64 gets the bits of a 1-row product: nvfp4_gemm_rows for k
+    of at least 512 (the 8 k ranges of the default kernel of 1 to 8 rows), else launches of up to 8 rows (whose
+    configuration is that of 1 row)."""
     _expect(x, "x", torch.float16)
     m, k = x.shape
     if k != w.k:
         raise ValueError(f"x has k = {k}, the weight has k = {w.k}")
     if ROW_INVARIANT and 0 < m <= 64 and splits is None and warps is None:
-        return nvfp4_gemm_rows(x, w, out)
+        if w.k // 64 >= 8:
+            return nvfp4_gemm_rows(x, w, out)
+        if m > 8:
+            out = torch.empty(m, w.n, dtype=torch.float16, device=x.device) if out is None else out
+            for r in range(0, m, 8):
+                nvfp4_gemm(x[r : r + 8], w, out=out[r : r + 8], workspace=workspace)
+            return out
     auto_splits, auto_warps = nvfp4_gemm_config(w, m, x.device)
     splits = auto_splits if splits is None else splits
     warps = auto_warps if warps is None else warps
@@ -1219,13 +1229,16 @@ def _tile_counters(device: torch.device, tiles: int) -> torch.Tensor:
 
 
 ROW_INVARIANT = os.environ.get("SEVENTY_ROW_INVARIANT", "0") == "1"
-"""Row-invariant mode (SEVENTY_ROW_INVARIANT=1): each row of a decode or verify step gets the same bits in a step of
-any number of rows and sequences, so that plain steps and verify steps (and batches of other sizes) give the same
-tokens. The kernels give this for steps of 1 to ROW_INVARIANT_ROWS rows; the engine runs a decode step of more rows
-in parts of at most that many (seventy.engine.engine.step_parts). dense_gemm and dense_gemm_seg take the launch shape of 16 rows up to 64 rows, nvfp4_gemm one k
-split for every batch (seventy_nvfp4_gemm_rows), the FP8 block GEMM the configuration of 8 rows
-(latent_moe.fp8_block_config), the GDP decode kernel a fixed split count (gdp.ROW_INVARIANT_SPLITS); the attention of
-Inkling 2 Mini (seventy.ops.inkling.CANON_RANGES), of the Qwen3.5 family (canon_attention) and of heads of 128
+"""Row-invariant mode (SEVENTY_ROW_INVARIANT=1, --repeatable; also --exact-drafts, see EXACT_ATTENTION): each row of
+a decode or verify step gets the same bits in a step of any number of rows and sequences, so that plain steps and
+verify steps (and batches of other sizes) give the same tokens. These bits are the bits of the row in a decode step
+of one sequence at the default settings. The kernels give this for steps of 1 to ROW_INVARIANT_ROWS rows; the engine
+runs a decode step of more rows in parts of at most that many (seventy.engine.engine.step_parts). dense_gemm and
+dense_gemm_seg take the launch shape of 16 rows up to 64 rows, nvfp4_gemm the 8 k ranges of one row for every batch
+(seventy_nvfp4_gemm_rows), row-major 16-bit weights and FP32 routers dense_rows in launches of DENSE_ROWS rows
+(dense_rows_parts), the FP8 block GEMM the configuration of 8 rows (latent_moe.fp8_block_config), the GDP decode
+kernel the split count of one sequence (gdp.ROW_INVARIANT_SPLITS); the attention of Inkling 2 Mini
+(seventy.ops.inkling.CANON_RANGES), of the Qwen3.5 family (canon_attention) and of heads of 128
 (attention_hd.decode_canon) takes key ranges from each row's own position (heads of 128 by default: each token as a
 plain step, attention_hd.decode_tokens; SEVENTY_HD_ROW_INVARIANT=ranges: decode_canon); the Inkling 2 message gates
 take the fused kernels up to 64 tokens; a prefill step holds the prompt of one request (Scheduler single_prefill). The
@@ -1236,18 +1249,35 @@ costs speed at some shapes."""
 ROW_INVARIANT_ROWS = 64
 """Most rows of a step that the row-invariant mode covers (ROW_INVARIANT)."""
 EXACT_ATTENTION = False
-"""Decode and verify steps of one sequence take the attention of the row-invariant mode also outside it
-(invariant_attention): canon_attention for the full attention of the Qwen3.5 family, attention_hd's
-ROW_INVARIANT_ATTENTION for heads of 128, inkling.CANON_RANGES for Inkling 2. Their default attention splits the keys
-by the step, so a verify row can get other bits than its plain row; with this setting a drafter keeps the tokens of
-one stream on those models too. The engine sets it in every rank from EngineConfig.exact_drafts (--exact-drafts).
-Off by default: slower at some contexts (canon_ranges)."""
+"""--exact-drafts (EngineConfig.exact_drafts), set in every rank. Decode and verify steps of one sequence take the
+attention of the row-invariant mode (invariant_attention): canon_attention for the full attention of the Qwen3.5
+family, attention_hd's ROW_INVARIANT_ATTENTION for heads of 128, inkling.CANON_RANGES for Inkling 2. Their default
+attention splits the keys by the step, so a verify row can get other bits than its plain row; with this setting a
+drafter keeps the tokens of one stream on those models too. For a model that the row-invariant mode covers, the engine
+also sets ROW_INVARIANT with PROMPT_DEFAULT (several streams). Off by default: slower at some contexts
+(canon_ranges) and with several streams."""
+PROMPT_DEFAULT = False
+"""Prompt steps take the default launches (prompt_launches) also in the row-invariant mode: set with --exact-drafts.
+The decode and verify steps then give each row the bits of a decode step of one sequence at the default settings
+(ROW_INVARIANT), and a prompt step (the chunk of one request, Scheduler single_prefill) the bits of the same chunk at
+the default settings, so a request gets the tokens that it gets alone at the default settings."""
+
+
+@contextlib.contextmanager
+def prompt_launches():
+    """The launches of a prompt step: those of the default settings inside with PROMPT_DEFAULT (row_variant), else
+    unchanged."""
+    if not PROMPT_DEFAULT:
+        yield
+        return
+    with row_variant():
+        yield
 
 
 def invariant_attention(seqs: int = 1) -> bool:
     """Whether a decode or verify step of seqs sequences takes the row-invariant attention: in the row-invariant mode
-    (ROW_INVARIANT) always, with EXACT_ATTENTION for one sequence (several streams keep the default attention: their
-    other kernels change a row's bits with the step anyway). Both off inside row_variant."""
+    (ROW_INVARIANT) always, with EXACT_ATTENTION for one sequence (with several streams --exact-drafts sets
+    ROW_INVARIANT where the mode covers the model). Both off inside row_variant."""
     return ROW_INVARIANT or (EXACT_ATTENTION and seqs <= 1)
 
 
@@ -1272,10 +1302,8 @@ MTP drafts plus the anchor)."""
 def dense_rows_fits(x: torch.Tensor, w: torch.Tensor) -> bool:
     """Whether dense_rows takes x [m, k] times the row-major weight w [n, k]: x FP16 and w FP16 or FP32 on the same
     GPU, 1 <= m <= DENSE_ROWS, k a multiple of 8, w contiguous, x with unit column stride and a row stride that is a
-    multiple of 8, both 16-byte aligned, and outside the row-invariant mode (ROW_INVARIANT), whose products of up to
-    ROW_INVARIANT_ROWS rows take one cuBLAS shape (pad_rows)."""
-    if ROW_INVARIANT or not (x.is_cuda and w.is_cuda and x.dtype == torch.float16
-                             and w.dtype in (torch.float16, torch.float32)):
+    multiple of 8, both 16-byte aligned (dense_rows_parts: up to ROW_INVARIANT_ROWS rows in launches of DENSE_ROWS)."""
+    if not (x.is_cuda and w.is_cuda and x.dtype == torch.float16 and w.dtype in (torch.float16, torch.float32)):
         return False
     if x.dim() != 2 or w.dim() != 2 or x.device != w.device:
         return False
@@ -1308,13 +1336,36 @@ def dense_rows(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor | None = None
     return out
 
 
-def router_rows(x: torch.Tensor, router: torch.Tensor) -> torch.Tensor | None:
-    """Router logits FP32 [m, E] of FP16 x [m, H] and an FP32 router [E, H] on dense_rows for 1 to DENSE_ROWS rows
-    (a decode or verify step: each row with the bits it gets alone), else None (the caller's product)."""
-    if ROW_INVARIANT or router.dtype != torch.float32 or not x.is_cuda or not 0 < x.shape[0] <= DENSE_ROWS:
+def dense_rows_parts(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor | None:
+    """dense_rows of x [m, k] for 1 to DENSE_ROWS rows, and in the row-invariant mode (ROW_INVARIANT) for up to
+    ROW_INVARIANT_ROWS rows in launches of DENSE_ROWS rows: each row gets the bits of a 1-row product at the default
+    settings (a decode step of one sequence). None when dense_rows does not take x and w (a contiguous copy of x is
+    tried first). out: as dense_rows."""
+    m = x.shape[0]
+    if not 0 < m <= (ROW_INVARIANT_ROWS if ROW_INVARIANT else DENSE_ROWS):
         return None
-    xr = x if dense_rows_fits(x, router) else x.contiguous()
-    return dense_rows(xr, router) if dense_rows_fits(xr, router) else None
+    head = x[:DENSE_ROWS]
+    if not dense_rows_fits(head, w):
+        x = x.contiguous()
+        head = x[:DENSE_ROWS]
+        if not dense_rows_fits(head, w):
+            return None
+    if m <= DENSE_ROWS:
+        return dense_rows(x, w, out=out)
+    if out is None:
+        out = torch.empty(m, w.shape[0], dtype=w.dtype, device=x.device)
+    for r in range(0, m, DENSE_ROWS):
+        dense_rows(x[r : r + DENSE_ROWS], w, out=out[r : r + DENSE_ROWS])
+    return out
+
+
+def router_rows(x: torch.Tensor, router: torch.Tensor) -> torch.Tensor | None:
+    """Router logits FP32 [m, E] of FP16 x [m, H] and an FP32 router [E, H] on dense_rows (dense_rows_parts: 1 to
+    DENSE_ROWS rows, in the row-invariant mode up to ROW_INVARIANT_ROWS; a decode or verify step: each row with the
+    bits it gets alone), else None (the caller's product)."""
+    if router.dtype != torch.float32 or not x.is_cuda:
+        return None
+    return dense_rows_parts(x, router)
 
 
 def by_token_count(fn, q: torch.Tensor, qkv: torch.Tensor, block_tables: torch.Tensor, query_start: list[int],

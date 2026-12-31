@@ -246,30 +246,29 @@ class HyperConnection:
         return kernels.hc_combine(u, n, self.hc), inject
 
     def _call_q8_invariant(self, h: torch.Tensor):
-        """_call_q8 in the row-invariant mode (kernels.ROW_INVARIANT), where each row gets the same bits in every
-        step. Up to kernels.ROW_INVARIANT_ROWS rows: seventy_hc_norm, seventy_hc_down_q8_mma in one launch and
-        seventy_hc_up_q8_mma in launches of up to HC_Q8_UP_ROWS rows (a row of these kernels does not depend on the
-        other rows of the launch). More rows (prompt steps): cuBLAS on the dequantized weights in launches of
-        HC_LAUNCH_ROWS rows (mm_rows)."""
+        """_call_q8 in the row-invariant mode (kernels.ROW_INVARIANT), where each row gets the bits of a 1-row step
+        (the fused kernels of HC_Q8_FUSED_ROWS rows, whose rows do not depend on the other rows of the launch). Up to
+        kernels.ROW_INVARIANT_ROWS rows: the fused kernels in launches of up to HC_Q8_FUSED_ROWS rows. More rows
+        (prompt steps): cuBLAS on the dequantized weights in launches of HC_LAUNCH_ROWS rows (mm_rows)."""
         from ..ops import kernels
 
         first, up = self.q8
         rows = h.shape[0]
+        if rows <= kernels.ROW_INVARIANT_ROWS:
+            parts = []
+            for r in range(0, rows, HC_Q8_FUSED_ROWS):
+                part = h[r : r + HC_Q8_FUSED_ROWS]
+                s, inject, rs = kernels.hc_down_q8(part, self.norm, first, self.used, self.rank, self.hc, self.eps,
+                                                   self.work)
+                parts.append((kernels.hc_up_combine_q8(s, up, part, self.norm, rs, self.hc), inject))
+            inject = None if parts[0][1] is None else torch.cat([p[1] for p in parts])
+            return (parts[0][0] if len(parts) == 1 else torch.cat([p[0] for p in parts])), inject
         n = kernels.hc_norm(h, self.norm, self.hc, self.eps)
-        if rows > kernels.ROW_INVARIANT_ROWS:
-            w1 = kernels.hc_q8_dequant(first, self.k, -(-self.used // 32) * 32)
-            s, inject = kernels.hc_act(mm_rows(n, w1.T), self.rank, self.hc, self.used > self.rank)
-            del w1
-            u = mm_rows(s, kernels.hc_q8_dequant(up, self.rank, up.shape[0]).T)
-            return kernels.hc_combine(u, n, self.hc), inject
-        s = torch.empty(rows, self.rank, dtype=torch.float16, device=h.device)
-        inject = torch.empty(rows, self.hc, dtype=torch.float32, device=h.device) if self.used > self.rank else None
-        kernels.hc_down_q8_mma(n, first, self.used, self.rank, self.hc, self.work, s, inject)
-        x = torch.empty(rows, self.hidden, dtype=torch.float16, device=h.device)
-        for a in range(0, rows, HC_Q8_UP_ROWS):
-            b = min(rows, a + HC_Q8_UP_ROWS)
-            kernels.hc_up_q8_mma(s[a:b], up, n[a:b], self.hc, x[a:b])
-        return x, inject
+        w1 = kernels.hc_q8_dequant(first, self.k, -(-self.used // 32) * 32)
+        s, inject = kernels.hc_act(mm_rows(n, w1.T), self.rank, self.hc, self.used > self.rank)
+        del w1
+        u = mm_rows(s, kernels.hc_q8_dequant(up, self.rank, up.shape[0]).T)
+        return kernels.hc_combine(u, n, self.hc), inject
 
     def __call__(self, h: torch.Tensor):
         """(block input [T, hidden] (FP16 on the GPU, FP32 on the CPU), injection weights [T, hc] FP32 or None) of the
