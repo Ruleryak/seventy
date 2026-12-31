@@ -423,6 +423,17 @@ The planner and the engine use one memory model. Per GPU:
   so the output does not depend on which experts the pool holds. The store keeps a copy of each expert of the pool
   (the CPU computes an expert at once when it leaves the pool). `auto` takes `Family.cpu_expert_pool_default` (GGUF)
   and `Family.cpu_expert_pool_nvfp4_default` (NVFP4, MXFP4). With the disk tier a layer has no pool.
+- One host copy (`SEVENTY_EXPERT_CACHE_COPY=single`, `ExpertPool(single=True)`): the store holds the experts outside
+  the slots plus `memory.CACHE_COPY_SPARES` spare store slots, and its slot table moves. A fill request marks the
+  leaving expert LEAVING (still a GPU hit) and the incoming one PENDING (the CPU computes it). The filler copies the
+  leaving expert from its slot into a spare store slot, publishes it, then marks the slot RETIRING (no hit); the
+  next classify of the layer, which runs after every kernel that read the slot, publishes the second phase, and the
+  filler copies the incoming expert in. Its old store slot is freed when the layer's classify clock is 2 past its
+  value after the fill (the CPU call of a classify ends before the next classify starts); a free leaves the entry
+  of an expert that left the GPU again (compare-and-swap). Classify takes an evicting fill only with a free spare.
+  The prefill stage reads store positions and base tables from the slot table at each snapshot; Nano's prompt steps
+  (no stage) build their tables from it after one wait for the filler per prompt step (`moe.stageless_sync`). Host
+  copies of an expert that only a slot holds (LoRA whole copies) come from the slot.
 - Prefill with the pool (`PrefillStage`): the pointer tables come from the host plan and go to the GPU with the copy
   through page-locked staging; one `cuMemcpyBatchAsync` per plan (driver entry point, CUDA 12.8 or later; a loop
   elsewhere, `SEVENTY_BATCH_COPY=0`). Only the arrays that the products read are copied. The first layer's copy for
