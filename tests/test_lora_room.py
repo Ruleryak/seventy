@@ -284,3 +284,33 @@ def test_rooms_leave_out_the_work_that_runs_whole():
     assert rt.eager_room == rt.graph_room == 10**6 - 512_000
     rt.plan_room(("p",), 10**5, 1000, 64)
     assert rt.eager_room == 0 and rt.graph_room == 50_000 - 32_768
+
+
+def test_vision_terms_of_adapters_loaded_later_run_in_row_ranges():
+    """LoraRuntime.vision_terms gives the eager room with the terms of adapters loaded while the engine runs
+    (vision.ROOM), and vision.lora_terms then adds them in row ranges whose temporaries fit it: each range gets the
+    products of its rows (within FP32 rounding of the whole product), and no room keeps one product of all rows."""
+    from seventy.lora_runtime import LoraRuntime
+    from seventy.model import vision
+
+    g = torch.Generator().manual_seed(97)
+    x = (torch.randn(1000, 64, generator=g) * 0.5).half().cuda()
+    a = (torch.randn(8, 64, generator=g) * 0.1).half().cuda()
+    b = (torch.randn(32, 8, generator=g) * 0.1).half().cuda()
+    rt = object.__new__(LoraRuntime)
+    rt.adapters = {"v": SimpleNamespace(vision={"p": [(a, b, 2.0, 4)]})}
+    rt.eager_room = None
+    whole_terms = rt.vision_terms((("v", 0.5),))
+    assert whole_terms == {"p": [(a, b, 1.0, 4)]}
+    rt.eager_room = 4 * (a.numel() + b.numel()) + 100 * 4 * (64 + 8 + 96)
+    ranged_terms = rt.vision_terms((("v", 0.5),))
+    assert ranged_terms[vision.ROOM] == rt.eager_room
+    y0 = (torch.randn(1000, 40, generator=g) * 0.1).half().cuda()
+    whole = vision.lora_terms(whole_terms, "p", x, y0.clone())
+    ranged = vision.lora_terms(ranged_terms, "p", x, y0.clone())
+    want = y0.clone()
+    for r0 in range(0, 1000, 100):
+        want[r0:r0 + 100, 4:36] += (1.0 * ((x[r0:r0 + 100].float() @ a.float().T) @ b.float().T)).half()
+    assert torch.equal(ranged, want)
+    torch.testing.assert_close(ranged, whole, rtol=1e-3, atol=1e-3)
+    assert not torch.equal(whole, y0)

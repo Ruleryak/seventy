@@ -693,9 +693,10 @@ The planner and the engine use one memory model. Per GPU:
   (`StepTables.ranged`: the shrink moves to `finish`, each range with its own step tables, `_range_tables`, and a u of
   its rows; the ranges are powers of two, so sites share their tables) and the terms of routed experts and of the
   GPU expert pool (ranges of out rows: the picks outside the range become -1, and the kernels take u from the range's
-  first row, `row0`). The launches are row-wise, so in the row-invariant mode every row gets the bits of the whole
-  step; otherwise the cuBLAS products of whole copies can sum a range in another order, as they do for steps of other
-  row counts. Without adapters loaded later both rooms are None and every launch group runs on all rows. The cost
+  first row, `row0`), and the vision tower's terms (`vision.lora_terms`, with the room in `vision_terms`). The
+  launches are row-wise, so in the row-invariant mode every row gets the bits of the whole step; otherwise the cuBLAS
+  products of whole copies (and of vision terms) can sum a range in another order, as they do for steps of other row
+  counts. Without adapters loaded later both rooms are None and every launch group runs on all rows. The cost
   is one read of a copy's values per range: a Qwen3.8-27B `q_proj` copy (12,288 columns) in a 2,048-row step on one
   V100 took 19.6 ms in 33 ranges against 9.7 ms. The adapter graphs are captured again on every rank
   (`capture_lora`, in the start's memory pool; the plain graphs stay) when `LoraRuntime.graph_key` is not covered

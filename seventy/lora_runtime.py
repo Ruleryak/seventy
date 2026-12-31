@@ -711,12 +711,17 @@ class LoraRuntime:
     def vision_terms(self, mix: tuple) -> dict | None:
         """The terms of the adapters of mix (a request's stack of (adapter, weight)) on the vision tower, for the
         tower's encode (seventy.model.vision.lora_terms): {product: [(A, B, scale x weight, first output column)]} in
-        stack order, or None when none has such terms."""
-        out: dict[str, list] = {}
+        stack order, or None when none has such terms; with eager_room set (adapters loaded while the engine runs),
+        also {vision.ROOM: eager_room}: the terms then run in row ranges that fit it."""
+        from .model import vision
+
+        out: dict = {}
         for name, weight in mix:
             res = self.adapters.get(name)
             for product, terms in (res.vision.items() if res is not None else ()):
                 out.setdefault(product, []).extend((a, b, s * float(weight), at) for a, b, s, at in terms)
+        if out and self.eager_room is not None:
+            out[vision.ROOM] = self.eager_room
         return out or None
 
     def _place_experts(self, saved: lora_io.SavedWeight, res: Resident) -> bool:

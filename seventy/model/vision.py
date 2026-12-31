@@ -58,12 +58,26 @@ class LoraShard:
     row_scale: torch.Tensor | None = None
 
 
+ROOM = "room"
+"""The key of LoraRuntime.vision_terms' dict that holds the GPU bytes that the terms of one product may take
+(adapters loaded while the engine runs); without it the terms run on all rows at once."""
+
+
 def lora_terms(lora: dict | None, product: str, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     """y (the product of the rows x, FP16 or FP32) plus the LoRA terms of lora {product: [(A FP16 [r, in], B FP16
     [out, r], scale times the mix weight, first output column)]} (LoraRuntime.vision_terms): scale (x A^T) B^T in FP32
-    on the term's columns, in place. Returns y."""
+    on the term's columns, in place. With lora[ROOM], in row ranges of the most rows whose temporaries fit it (per
+    row: x in FP32, A and B in FP32 once, x A^T, and three rows of the term's columns). Returns y."""
+    room = (lora or {}).get(ROOM)
     for a, b, s, at in (lora or {}).get(product, ()):
-        y[:, at:at + b.shape[0]] += (s * ((x.float() @ a.float().T) @ b.float().T)).to(y.dtype)
+        rows = x.shape[0]
+        if room is not None:
+            fixed = 4 * (a.numel() + b.numel())
+            rows = max(1, (room - fixed) // (4 * (x.shape[1] + a.shape[0] + 3 * b.shape[0])))
+        af, bf = a.float(), b.float()
+        for r0 in range(0, x.shape[0], rows):
+            r1 = min(r0 + rows, x.shape[0])
+            y[r0:r1, at:at + b.shape[0]] += (s * ((x[r0:r1].float() @ af.T) @ bf.T)).to(y.dtype)
     return y
 
 
