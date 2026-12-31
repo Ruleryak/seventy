@@ -502,7 +502,10 @@ def test_out_of_memory_in_the_profile_run_stops_with_the_options(monkeypatch):
 
 def test_profile_prompts_fill_the_prefill_budget_with_prompts_that_fit_the_context():
     """The profile run's prompts: the prefill budget in one prompt with prompt_logprobs (at most the chunk) and the
-    rest; with a context shorter than the budget, prompts of the longest length, as many as the streams take."""
+    rest; with a context shorter than the budget, prompts of the longest length, as many as the streams take. The
+    scheduler runs at most as many prompts in a step as the streams: when the prompts are more, a step of the most
+    rows that the streams can take follows (one stream: one prompt of the whole budget, as one request without
+    prompt_logprobs makes)."""
     from seventy.engine.engine import profile_prompts
 
     assert profile_prompts(8192, 262144, 8, 512) == [512, 7680]
@@ -510,6 +513,14 @@ def test_profile_prompts_fill_the_prefill_budget_with_prompts_that_fit_the_conte
     assert profile_prompts(8192, 2048, 8, 512) == [512, 2047, 2047, 2047, 1539]
     assert profile_prompts(8192, 512, 4, 512) == [511, 511, 511, 511]
     assert profile_prompts(8192, 2, 1, 512) == [1]
+    assert profile_prompts(8192, 262144, 1, 512) == [512, 8192]
+    assert profile_prompts(8192, 4097, 2, 512) == [512, 4096, 4096, 4096]
+    assert profile_prompts(8192, 2048, 2, 512) == [512, 2047, 2047, 2047]
+    for streams in (1, 2, 3, 8):
+        for context in (2, 600, 2048, 4097, 8192, 262144):
+            sizes = profile_prompts(8192, context, streams, 512)
+            steps = [sum(sizes[i:i + streams]) for i in range(0, len(sizes), streams)]
+            assert max(steps) == min(8192, streams * (context - 1)), (streams, context, sizes)
     assert profile_prompts(8192, 262144, 8, 512, single=True) == [512, 8192]
     assert profile_prompts(8192, 2048, 8, 512, single=True) == [512, 2047]
 
