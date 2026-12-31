@@ -19,7 +19,7 @@ from seventy.checkpoint import Checkpoint
 from seventy.config import load_config, parse_config
 from seventy.lora_mix import linear_parts
 from seventy.model.minicpm5 import GatedAttention
-from seventy.panel import models, planner
+from seventy.panel import guided, models, planner
 from seventy.panel.supervisor import Settings
 from seventy.parallel import Parallel
 from test_families import qwen_dense
@@ -184,3 +184,34 @@ def test_the_start_page_takes_the_adapter_kv_format_while_adapters_are_picked():
     pill = re.search(r'\{ id: "kv_cache_dtype".*?\n  \} \},', js, re.S).group(0)
     assert "const lk = loraKv(s, d), ok = lk ? [lk] : d.kv_dtypes" in pill and "lk || s.kv_cache_dtype" in pill
     assert "if (loraKv(out, d)) out.kv_cache_dtype = d.lora_kv;" in js
+
+
+def test_guided_plans_every_choice_with_the_picked_adapters_and_their_kv_format(monkeypatch):
+    """The Start page sends the picked adapters with the Guided profile (lora, not a slot): normalize keeps the paths,
+    derive takes the model's KV format for adapters (details.lora_kv) and every plan of every choice counts the
+    adapters, so the choices show the tokens that the start will have. Without adapters nothing changes."""
+    seen = []
+
+    def fake_plan(s, inv, profiles=None, probes=None):
+        seen.append((list(s.lora_modules), s.kv_cache_dtype))
+        return {"ok": True, "errors": [], "kv_tokens": 1 << 20, "max_model_len": 4096}
+
+    monkeypatch.setattr(guided, "plan", fake_plan)
+    monkeypatch.setattr(guided, "offload_share", lambda s, *a, **k: (0.0, fake_plan(s, None)))
+    monkeypatch.setattr(guided, "count_gpus", lambda inv, n: list(range(n)))
+    inv = type("Inv", (), {"gpus": [0, 1]})()
+    details = {"gpu_counts": [1, 2], "kv_dtypes": ["int8", "fp16"], "kv_default": "int8", "lora_kv": "fp16",
+               "max_context": 4096}
+    base = {"model": "/path/to/model", "gpus": 1, "use": "chat", "priority": "balanced", "think": "normal"}
+    assert guided.normalize({**base, "lora": ["/a", 3]}, details, inv)["lora"] == ["/a"]
+    assert guided.normalize(base, details, inv)["lora"] == []
+    out = guided.choices({**base, "lora": ["/a"]}, details, inv)
+    assert out["derived"]["kv_cache_dtype"] == "fp16" and "lora_modules" not in out["derived"]
+    assert all(r["derived"]["kv_cache_dtype"] == "fp16" for rows in out["slots"].values() for r in rows
+               if r.get("derived"))
+    assert seen and all(entry == (["/a"], "fp16") for entry in seen)
+    seen.clear()
+    plain = guided.choices({**base, "lora": []}, details, inv)
+    assert plain["derived"]["kv_cache_dtype"] == "int8" and all(entry[0] == [] for entry in seen)
+    assert guided.kv_format("exact", details) == "fp16" and guided.kv_format("balanced", details, True) == "fp16"
+    assert guided.kv_format("balanced", {**details, "lora_kv": None}, True) == "int8"

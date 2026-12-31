@@ -324,6 +324,7 @@ function setValue(key, value, quiet) {
   if (key === "draft_model") START.cpuDrafterOff = false;
   if (same(value, START.base[key])) delete START.over[key]; else START.over[key] = value;
   if (!quiet) schedulePlan();
+  if (key === "lora_modules" && START.profile) loadGuided().then(() => { if (guidedFresh()) { renderStart(); schedulePlan(); } });
 }
 function setValues(values) { for (const [k, v] of Object.entries(values)) setValue(k, v, true); schedulePlan(); }
 
@@ -1215,7 +1216,8 @@ let guidedSeq = 0, guidedAbort = null;
    recalculated: the page shows the user's choice at once and the numbers of the earlier profile dimmed). */
 function guidedFresh() {
   const g = START.guided;
-  return !!g && !!START.profile && SLOTS.every((k) => k === "gpus" ? g.profile.gpus === START.profile.gpus : g.profile[k] === START.profile[k]);
+  return !!g && !!START.profile && SLOTS.every((k) => k === "gpus" ? g.profile.gpus === START.profile.gpus : g.profile[k] === START.profile[k])
+    && same(g.profile.lora || [], pickedAdapters(S()));
 }
 async function loadGuided() {
   const m = curModel() || targets().find((x) => x.path === (START.profile && START.profile.model));
@@ -1225,7 +1227,7 @@ async function loadGuided() {
   guidedAbort = new AbortController();
   START.guidedError = null;
   let g;
-  try { g = await api("/api/guided", { body: { profile: { ...START.profile, model: m.path } }, signal: guidedAbort.signal }); }
+  try { g = await api("/api/guided", { body: { profile: { ...START.profile, model: m.path, lora: pickedAdapters({ ...S(), model: m.path }) } }, signal: guidedAbort.signal }); }
   catch (e) { if (e.name !== "AbortError" && seq === guidedSeq) START.guidedError = e.message; return; }
   if (seq !== guidedSeq) return;
   START.guidedError = null;
