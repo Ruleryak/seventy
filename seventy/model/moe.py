@@ -583,6 +583,28 @@ def staged_part(stack, count: int) -> None:
     stack.host_index = {e: i for e, i in stack.host_index.items() if i < count}
 
 
+def prompt_rows(m: int, width: int, hidden: int, dtype, device, copy: bool = False) -> tuple:
+    """(gate and up rows [m, width] of dtype, their copy in [gate | up] order FP16 [m, width] (copy: interleaved
+    rows, Inkling2MoE.activation) or None, down rows FP32 [m, hidden]) of the m (token, expert) pairs of a prompt
+    step's expert products (MoE._large, MoE._gguf_call, Inkling2MoE._large), as views of one buffer: the first two
+    side by side, the down rows over both. The caller writes the down rows only after the activation has read the
+    first two (the same stream). The step then holds the larger of the two stages, not their sum.
+
+    Before, each stage had a tensor of its own. Other tensors of a prompt step took parts of the memory that these
+    tensors gave back, and with the pool at its limit (a KV cache that fills the GPU), the FP32 down rows (the
+    largest) did not fit: the allocator gave its cached memory back and mapped it again. Inkling 2 Mini on one GPU,
+    --expert-offload 0.5, a prompt of 8,192 tokens: 1,045 MiB in each MoE layer (288 MiB of gate and up rows, 288
+    MiB of their copy, 144 MiB of activation, 576 MiB of down rows), 2.66 GiB mapped for 2.26 GiB allocated, and
+    10 to 23 such retries in a prompt, about 35 ms each."""
+    size = torch.empty((), dtype=dtype).element_size()
+    first = -(-m * width * size // 256) * 256
+    second = m * width * 2 if copy else 0
+    rows = torch.empty(max(first + second, m * hidden * 4), dtype=torch.uint8, device=device)
+    h = rows[: m * width * size].view(dtype).view(m, width)
+    order = rows[first : first + second].view(torch.float16).view(m, width) if second else None
+    return h, order, rows[: m * hidden * 4].view(torch.float32).view(m, hidden)
+
+
 def pool_of(m) -> "expert_pool.ExpertPool | None":
     """The GPU expert pool of a MoE layer (cpu_pool of MoE and Inkling2MoE, pool of the latent MoE), or None."""
     from ..ops import expert_pool
@@ -2163,7 +2185,8 @@ class MoE:
         kernels.gguf_int8_swiglu_config; gguf_int8: llama.cpp's int8 kernels): gate and up on the fused kernel
         (kernels.gguf_gemv_swiglu) or into the two halves of one row, SwiGLU, down with the pair weights, moe_finish;
         prefill on the exact tiled kernel (gguf_moe_gemm) with slots of 64 pairs in plan order (moe_plan_large, as
-        _large), or (other types) one expert at a time, dequantized to FP16, on cuBLAS."""
+        _large; the gate and up rows and the down rows share one buffer: prompt_rows), or (other types) one expert
+        at a time, dequantized to FP16, on cuBLAS."""
         from ..ops import kernels
 
         t, k, n = x.shape[0], self.top_k, self.cfg.num_experts
@@ -2244,16 +2267,15 @@ class MoE:
             gp = self.gguf_ptrs
             ptrs = ((self.stage_ptrs[bank][0][0], self.stage_ptrs[bank][0][1], self.stage_ptrs[bank][1][0])
                     if bank is not None else (gp.get("gate"), gp.get("up"), gp.get("down")))
-            h = torch.empty(m, 2 * gw.shape[1], dtype=torch.float16, device=x.device)
+            h, _, y = prompt_rows(m, 2 * gw.shape[1], dw.shape[1], torch.float16, x.device)
             kernels.gguf_moe_gemm(x, gw, gkind, hidden, h[:, : gw.shape[1]], plan, row_div=k, compact=2, ptrs=ptrs[0])
             kernels.gguf_moe_gemm(x, uw, ukind, hidden, h[:, gw.shape[1] :], plan, row_div=k, compact=2, ptrs=ptrs[1])
             lora = expert_lora(self)
             if lora is not None:
                 lora.moe_terms(self, "gate_up", x, h, ids, prow=rows)
             a = ops.silu_mul(h)
-            y = torch.empty(m, dw.shape[1], dtype=torch.float32, device=x.device)
-            kernels.gguf_moe_gemm(a, dw, dkind, width, y, plan, pair_weight=weights.reshape(-1),
-                                  compact=3, ptrs=ptrs[2])
+            kernels.gguf_moe_gemm(a, dw, dkind, width, y, plan, pair_weight=weights.reshape(-1), compact=3,
+                                  ptrs=ptrs[2])
             if lora is not None:
                 lora.moe_terms(self, "down", a, y, ids, prow=rows, pair_weight=weights.reshape(-1))
             if bank is not None:
@@ -2493,8 +2515,9 @@ class MoE:
     def _large(self, x: torch.Tensor, norm: tuple | None = None):
         """More than SMALL_TOKENS tokens on the GPU (prefill) with repacked NVFP4 experts or FP8 experts
         (FP8_PREFILL grouped): the same grouped expert products as _small with slots of 64 (NVFP4) or 16 (FP8)
-        pairs, on rows in plan order (only this rank's pairs; one host synchronization for their number). FP16
-        experts (BF16 checkpoints) take _loop: cuBLAS per expert."""
+        pairs, on rows in plan order (only this rank's pairs; one host synchronization for their number); the gate
+        and up rows and the down rows share one buffer (prompt_rows). FP16 experts (BF16 checkpoints) take _loop:
+        cuBLAS per expert."""
         from ..ops import kernels
 
         k = self.top_k
@@ -2509,13 +2532,12 @@ class MoE:
         m = max(1, int(local))
         bank = MoE._prompt_bank(self, ids)
         ptrs = self.stage_ptrs[bank] if bank is not None else (None, None)
-        h = torch.empty(m, self.gate_up.n, dtype=torch.float16, device=x.device)
+        h, _, y = prompt_rows(m, self.gate_up.n, x.shape[1], torch.float16, x.device)
         self._experts(x, k, self.gate_up, plan, per, h, compact=2, ptrs=ptrs[0])
         lora = LORA_HOOK.runtime
         if lora is not None:
             lora.moe_terms(self, "gate_up", x, h, ids, prow=rows)
         a = ops.silu_mul(h)
-        y = torch.empty(m, x.shape[1], dtype=torch.float32, device=x.device)
         self._experts(a, 1, self.down, plan, per, y, pair_weight=weights.reshape(-1), compact=3, ptrs=ptrs[1])
         if lora is not None:
             lora.moe_terms(self, "down", a, y, ids, prow=rows, pair_weight=weights.reshape(-1))
@@ -3530,15 +3552,8 @@ class Inkling2MoE:
 
     def _large(self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
         """More than SMALL_TOKENS tokens with repacked NVFP4 experts or GGUF experts of the exact kernels: slots of 64
-        pairs in plan order. A .scale factor (gguf_scale) applies in FP32 to each pair's product, as in _small.
-
-        One buffer (_prompt_rows) holds the gate and up rows and their copy in [gate | up] order (interleaved rows).
-        After the activation, the FP32 rows of the down products use the same buffer: the step holds the larger of
-        the two, not their sum. Before, an 8,192-token prompt step of Inkling 2 Mini on one GPU held 1,045 MiB in
-        each layer for its expert products, in three blocks of 288 to 576 MiB. Other tensors of the step took parts
-        of the memory that these blocks gave back. With the pool at its limit (a KV cache that fills the GPU), the
-        576 MiB of the down rows then did not fit: the allocator gave its cached memory back and mapped it again,
-        10 to 23 times in a prompt, about 35 ms each time."""
+        pairs in plan order. A .scale factor (gguf_scale) applies in FP32 to each pair's product, as in _small. The
+        gate and up rows, their [gate | up] copy and the down rows share one buffer (prompt_rows)."""
         from ..ops import kernels
 
         k = self.top_k
@@ -3551,8 +3566,8 @@ class Inkling2MoE:
         ptrs = self.stage_ptrs[bank] if bank is not None else (None, None)
         lora = expert_lora(self)
         scaled = "gate_up" in self.gguf_scale
-        h, order, y = self._prompt_rows(m, self._rows("gate_up"), x.shape[1],
-                                        torch.float32 if scaled else torch.float16, x.device)
+        h, order, y = prompt_rows(m, self._rows("gate_up"), x.shape[1], torch.float32 if scaled else torch.float16,
+                                  x.device, copy=self.interleaved)
         if scaled:
             self._project("gate_up", x, k, plan, 64, h, pair_weight=self._pair_scale("gate_up", ids), compact=2,
                           ptrs=ptrs[0])
@@ -3569,19 +3584,6 @@ class Inkling2MoE:
         if bank is not None:
             self.stage.release(self, bank)
         return kernels.moe_finish(y, ids, k, self.e0, self.e1, None, None, rows=rows)
-
-    def _prompt_rows(self, m: int, width: int, hidden: int, dtype, device) -> tuple:
-        """(gate and up rows [m, width] of dtype, their copy in [gate | up] order FP16 [m, width] or None without
-        interleaved rows, down rows FP32 [m, hidden]) of a prompt step's m pairs (_large), as views of one buffer: the
-        first two side by side, the down rows over both. The caller writes the down rows only after the activation
-        has read the first two (the same stream)."""
-        size = torch.empty((), dtype=dtype).element_size()
-        first = -(-m * width * size // 256) * 256
-        second = m * width * 2 if self.interleaved else 0
-        rows = torch.empty(max(first + second, m * hidden * 4), dtype=torch.uint8, device=device)
-        h = rows[: m * width * size].view(dtype).view(m, width)
-        order = rows[first : first + second].view(torch.float16).view(m, width) if second else None
-        return h, order, rows[: m * hidden * 4].view(torch.float32).view(m, hidden)
 
     def _dense(self, which: str, e: int, dtype, arrays: list | None = None) -> torch.Tensor:
         """Local expert e's weight of a projection [n, k] in dtype (an offloaded GGUF projection, _host_gguf: from
