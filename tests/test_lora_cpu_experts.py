@@ -21,6 +21,10 @@ if not (torch.cuda.is_available() and cpu_experts.cpu_supported()):
     pytestmark = [pytestmark, pytest.mark.skip(reason="needs a CUDA GPU and a CPU with the expert kernels' features")]
 
 RANK = 8
+GGUF_SPREAD = 2.0
+"""B spread of the adapter of the comparison test on the GGUF layers: their random blocks give outputs of about 1e3,
+so B values of 0.02 move the output by less than 4e-3 of its scale; 2.0 moves it clearly (the NVFP4 layers' outputs
+are smaller, 0.5 does it there)."""
 
 
 def _adapter(layer, seed: int, size: float) -> lora.Adapter:
@@ -87,7 +91,7 @@ def test_cpu_experts_take_expert_terms(case, offload, monkeypatch):
     if case.endswith("-pool") and offload == 1.0:
         pytest.skip("the pool takes slots from the GPU share of the experts")
     gpu, cpu, scale = _layers(case, offload, monkeypatch)
-    adapter = _adapter(cpu, 7, 0.02 if case.startswith("gguf") else 0.5)
+    adapter = _adapter(cpu, 7, GGUF_SPREAD if case.startswith("gguf") else 0.5)
     for tokens in (1, 5, 24, 150):
         x = _inputs(tokens, tokens + 3) * scale
         rows = [i % 3 != 1 for i in range(tokens)]
