@@ -39,27 +39,27 @@ fewer items, cost less there."""
 
 
 class ExpertSite:
-    """The routed experts of a MoE layer (seventy.model.moe.MoE) in one product, as a site of the slot tables: gate_up
-    (each adapter's gate part, then its up part, on the two halves of h) or down. module: the experts' name without
-    the text prefix (lora.Term.module of their terms)."""
+    """The routed experts of a MoE layer in one product, as a site of the slot tables: gate_up (the parts before the
+    activation: each adapter's gate part, then its up part, on the two halves of h; a layer without a gate has its
+    one part on h) or down. module: the experts' name without the text prefix (lora.Term.module of their terms);
+    geometry: [(part, inputs, first output column, outputs)] of the product, from the layer's lora_experts."""
 
-    def __init__(self, moe, proj: str, module: str):
-        self.moe, self.proj, self.module = moe, proj, module
-        self.row_map = [(module, "gate"), (module, "up")] if proj == "gate_up" else [(module, "down")]
+    def __init__(self, moe, proj: str, module: str, geometry: list[tuple[str, int, int, int]]):
+        self.moe, self.proj, self.module, self.geometry = moe, proj, module, geometry
+        self.row_map = [(module, part) for part, *_ in geometry]
         self.cols = None
 
 
 def find_moes(root) -> list:
-    """Every MoE layer (seventy.model.moe.MoE) reachable from a model object, once each, in the order of the walk."""
-    from .model.moe import MoE
-
+    """Every MoE layer reachable from a model object (an object whose class has lora_experts: seventy.model.moe.MoE
+    and its subclasses, Inkling2MoE), once each, in the order of the walk."""
     found, seen, stack = [], set(), [root]
     while stack:
         obj = stack.pop()
         if id(obj) in seen or isinstance(obj, (torch.Tensor, str, bytes, int, float, bool)) or obj is None:
             continue
         seen.add(id(obj))
-        if isinstance(obj, MoE):
+        if callable(getattr(type(obj), "lora_experts", None)):
             found.append(obj)
             continue
         if isinstance(obj, dict):
@@ -71,25 +71,30 @@ def find_moes(root) -> list:
     return found
 
 
+def expert_sites(moe, prefix: str) -> list[ExpertSite]:
+    """The two expert sites (gate_up, down) of a MoE layer whose checkpoint names start with prefix (the text prefix
+    of the model), from its lora_experts; none for a layer without routed experts on this rank."""
+    geometry = moe.lora_experts()
+    if geometry is None:
+        return []
+    module = geometry["module"][len(prefix):]
+    return [ExpertSite(moe, proj, module, geometry[proj]) for proj in ("gate_up", "down")]
+
+
 def expert_parts(site: ExpertSite, terms: dict, device) -> list[LinearPart]:
     """The parts of one adapter on an expert site: A FP16 [local experts, rank, in] and B rows FP16 [local experts, n,
-    rank padded to 4] of the experts e0 .. e1 - 1 of the layer. terms maps (module, part) to the adapter's "experts"
-    Terms. AdapterRefused when the layer computes its experts outside the GPU products that take the terms."""
-    from .model.moe import MoE
-
+    rank padded to 4] of the experts e0 .. e1 - 1 of the layer, whatever format the experts have (the geometry
+    comes from the layer). terms maps (module, part) to the adapter's "experts" Terms. AdapterRefused when a term
+    does not fit the experts' shapes."""
     moe = site.moe
     out = []
-    for _, part in site.row_map:
+    for part, k, y_col, n in site.geometry:
         term = terms.get((site.module, part))
         if term is None:
             continue
-        if type(moe) is not MoE or moe.gate_up.gemm is None or moe.down.gemm is None or moe.cpu is not None or \
-                moe.gguf is not None:
-            raise lora_io.AdapterRefused(f"{site.module}: adapters on routed experts run with the NVFP4 experts on the "
-                                         "GPU of the Qwen MoE layers, and this layer computes its experts another way")
-        inter = moe.gate_up.n // 2
-        k, n, y_col = {"gate": (moe.gate_up.gemm.k, inter, 0), "up": (moe.gate_up.gemm.k, inter, inter),
-                       "down": (moe.down.gemm.k, moe.down.n, 0)}[part]
+        if getattr(moe, "cpu", None) is not None:
+            raise lora_io.AdapterRefused(f"{site.module}: this layer computes routed experts on the CPU "
+                                         "(--expert-compute cpu), which takes no adapter terms yet")
         if tuple(term.a.shape[1:]) != (term.rank, k) or tuple(term.b.shape[1:]) != (n, term.rank) or \
                 term.a.shape[0] < moe.e1:
             raise lora_io.AdapterRefused(f"{site.module}.{part}: expert terms of shape {tuple(term.a.shape)} and "
@@ -147,8 +152,8 @@ class LoraRuntime:
         self.prefix = prefix
         linears = [lin for lin in find_linears(model)
                    if lin.row_map and all(m.startswith(f"{prefix}layers.") for m, *_ in lin.row_map)]
-        experts = [ExpertSite(m, proj, f"{m.prefix[len(prefix):]}.experts") for m in find_moes(model)
-                   if m.prefix.startswith(f"{prefix}layers.") for proj in ("gate_up", "down")]
+        experts = [site for m in find_moes(model) if m.prefix.startswith(f"{prefix}layers.")
+                   for site in expert_sites(m, prefix)]
         self.layout = SlotLayout(linears + experts)
         self.expert_sites = {(id(s.linear.moe), s.linear.proj): s for s in self.layout.sites
                              if isinstance(s.linear, ExpertSite)}
@@ -212,11 +217,8 @@ class LoraRuntime:
                 for p in parts:
                     res.nbytes += p.b_rows.numel() * 2 + (p.a.numel() * 2 if id(p.a) not in counted else 0)
                     counted.add(id(p.a))
-        experts = sorted(f"{m}.{part}" for m, part in expert_terms if (m, part) not in reached)
-        if experts:
-            raise lora_io.AdapterRefused(f"{experts[0]}: adapters on routed experts run with the NVFP4 experts on the "
-                                         "GPU of the Qwen MoE layers, and this model has none")
-        missing = sorted(str(key) for key in set(terms) | set(expert_terms) if key not in reached)
+        missing = sorted(key if isinstance(key, str) else ".".join(key)
+                         for key in set(terms) | set(expert_terms) if key not in reached)
         if missing:
             raise lora_io.AdapterRefused(f"{missing[0]}: no projection of this model takes this adapter term")
         if host:
@@ -498,12 +500,30 @@ class LoraRuntime:
                                  len(self.layout.sites), st.entries, st.n, st.rows, x, u, ws, tickets, blocks)
         return kernels.nvfp4_gemm_lora(xg, linear.gemm, lora, out), site
 
+    def expert_site(self, moe, proj: str) -> ExpertSite | None:
+        """The expert site of a MoE layer's product proj ("gate_up" or "down"), or None when the layer has none."""
+        site = self.expert_sites.get((id(moe), proj))
+        return None if site is None else site.linear
+
+    def expert_terms(self, moe) -> bool:
+        """Whether the step that runs now adds adapter terms on the routed experts of moe: a LoRA step or graph runs
+        and a loaded adapter has terms on one of its products. Adapters load at start, so the answer is the same for
+        every step of a start with adapter rows: a path can take its split form (the activation outside the product)
+        on it, also in a CUDA graph capture."""
+        if self.step is None:
+            return False
+        return any(self.site_groups.get(site.index, 0) > 0 for site in
+                   (self.expert_sites.get((id(moe), proj)) for proj in ("gate_up", "down")) if site is not None)
+
     def moe_terms(self, moe, proj: str, x: torch.Tensor, y: torch.Tensor, ids: torch.Tensor,
                   prow: torch.Tensor | None = None, pair_weight: torch.Tensor | None = None) -> None:
-        """Add the step's terms of adapters on the routed experts of moe to y (its gate_up product h, FP16, before
-        the activation; or its down product, FP32, with the pair weights): pair p = t top_k + j of token row t picks
-        expert ids[p]; its row of y is prow[p] (prompt plans) or p. x: the product's input (token rows for gate_up, the
-        rows of y for down). Nothing when no adapter of the step has such terms."""
+        """Add the step's terms of adapters on the routed experts of moe to y, the API of every expert format: proj
+        "gate_up": y is the product before the activation (FP16 or FP32, [gate | up] halves, or the one part of a
+        layer without a gate) and x the token rows of the step; proj "down": y is the product after it (FP32 with the
+        pair weights in, then pass the same pair_weight; or FP16 without them) and x its input rows (row = row of y).
+        Pair p = t top_k + j of token row t picks expert ids[p] (global; ids outside the layer's [e0, e1), -1
+        included, are skipped); its row of y is prow[p] (-1: none) or p. Nothing when no adapter of the step has such
+        terms."""
         site = self.expert_sites.get((id(moe), proj))
         st = self.step
         if site is None or st is None or not x.is_cuda or not self.site_groups.get(site.index):

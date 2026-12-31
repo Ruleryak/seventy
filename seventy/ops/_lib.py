@@ -155,6 +155,7 @@ SIGNATURES = {
                                        _I32, _P, _I64, _I32, _P]),
     "seventy_lora_moe_expand": (_I32, [_P, _I64, _P, _I64, _P, _I32, _P, _P, _I32, _I32, _I32, _P, _P, _I64, _P,
                                        _I64, _I32, _P, _I32, _I32, _P]),
+    "seventy_lora_act": (_I32, [_P, _I64, _P, _I64, _I64, _I32, _I32, _F32, _F32, _P]),
     "seventy_attention_combine": (_I32, [_P, _P, _P, _I32, _I32, _I32, _I32, _P]),
     "seventy_qsa_pool": (_I32, [_P, _P, _P, _I32, _P, _P, _P, _I32, _P, _P, _I32, _I32, _P, _P, _F32, _I32, _I32,
                                 _I32, _I32, _I32, _F32, _P]),

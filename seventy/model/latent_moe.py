@@ -872,11 +872,17 @@ class LatentMoE(moe.MoE):
                 plan = kernels.moe_plan(ids, self.e0, self.e1, 8, cache=self.cache)
         if lat is None:
             lat = self.latent(r)
+        lora = moe.expert_lora(self)
         if t <= SMALL_TOKENS:
-            a = torch.empty(t * k, self.gate_up.n, dtype=torch.float16, device=r.device)
-            latent_moe.moe_mma_act(lat, k, self.gate_up, plan, a, 8, s.clamp)
+            if lora is not None:
+                a = self._act_terms(lora, lat, plan, 8, ids)
+            else:
+                a = torch.empty(t * k, self.gate_up.n, dtype=torch.float16, device=r.device)
+                latent_moe.moe_mma_act(lat, k, self.gate_up, plan, a, 8, s.clamp)
             y = torch.empty(t * k, s.latent, dtype=torch.float32, device=r.device)
             latent_moe.moe_mma_act(a, 1, self.down, plan, y, 8, 0.0, pair_weight=weights.reshape(-1), act=0)
+            if lora is not None:
+                lora.moe_terms(self, "down", a, y, ids, pair_weight=weights.reshape(-1).float())
             return y, ids, None
         plan, rows, _ = kernels.moe_plan_large(ids, self.e0, self.e1, 64)
         if self.cache is not None:
@@ -886,14 +892,43 @@ class LatentMoE(moe.MoE):
         ptrs = self.stage_ptrs[bank] if bank is not None else (None, None)
         if bank is None and self.pool is not None:
             ptrs = self._pool_tables()
-        a = torch.empty(m, self.gate_up.n, dtype=torch.float16, device=r.device)
-        latent_moe.moe_mma_act(lat, k, self.gate_up, plan, a, 64, s.clamp, compact=2, ptrs=ptrs[0])
+        if lora is not None:
+            a = self._act_terms(lora, lat, plan, 64, ids, prow=rows, compact=2, ptrs=ptrs[0], m=m)
+        else:
+            a = torch.empty(m, self.gate_up.n, dtype=torch.float16, device=r.device)
+            latent_moe.moe_mma_act(lat, k, self.gate_up, plan, a, 64, s.clamp, compact=2, ptrs=ptrs[0])
         y = torch.empty(m, s.latent, dtype=torch.float32, device=r.device)
         latent_moe.moe_mma_act(a, 1, self.down, plan, y, 64, 0.0, pair_weight=weights.reshape(-1), compact=3,
                                ptrs=ptrs[1], act=0)
+        if lora is not None:
+            lora.moe_terms(self, "down", a, y, ids, prow=rows, pair_weight=weights.reshape(-1).float())
         if bank is not None:
             self.stage.release(self, bank)
         return y, ids, rows
+
+    def _act_terms(self, lora, lat: torch.Tensor, plan: tuple, per: int, ids: torch.Tensor,
+                   prow: torch.Tensor | None = None, compact: int = 0, ptrs=None, m: int | None = None
+                   ) -> torch.Tensor:
+        """The activated w1 rows (FP16 [m, expert_hidden], m = pairs by default) of the NVFP4/MXFP4 experts with the
+        step's adapter terms on the experts: the w1 product as moe_mma_act gives it before its clamped squared ReLU
+        (FP32, the same launch form: act 0 with unit pair weights), the terms (lora.moe_terms), then that activation
+        in the same FP32 math (kernels.lora_act), so rows without terms keep the bits of the fused launch."""
+        m = ids.numel() if m is None else m
+        h = torch.empty(m, self.gate_up.n, dtype=torch.float32, device=lat.device)
+        ones = torch.ones(ids.numel(), dtype=torch.float32, device=lat.device)
+        latent_moe.moe_mma_act(lat, self.top_k, self.gate_up, plan, h, per, 0.0, pair_weight=ones, compact=compact,
+                               ptrs=ptrs, act=0)
+        lora.moe_terms(self, "gate_up", lat, h, ids, prow=prow)
+        return kernels.lora_act(h, 1, self.spec.clamp)
+
+    def lora_experts(self) -> dict | None:
+        """The routed experts as LoRA sites (moe.MoE.lora_experts): w1 (no gate) on the latent input before the
+        clamped squared ReLU, w2 back to the latent width after it; None when this rank holds no expert."""
+        if self.e1 <= self.e0:
+            return None
+        s = self.spec
+        return {"module": f"{self.prefix}.experts", "gate_up": [("w1", s.latent, 0, s.expert_hidden)],
+                "down": [("w2", s.expert_hidden, 0, s.latent)]}
 
     def _pool_tables(self) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
         """The pointer tables (codes, scales) of gate_up and down for a prompt step without a prefill stage with the
@@ -932,8 +967,11 @@ class LatentMoE(moe.MoE):
             lat = self.latent(r)
             a = torch.empty(t * k, w1.shape[1], dtype=torch.float16, device=r.device)
             y = torch.empty(t * k, s.latent, dtype=torch.float32, device=r.device)
+            lora = moe.expert_lora(self)
             if self.gguf_int8_rows:
                 moe.gguf_int8_products(lat, w1, kind1, k1, a, plan, row_div=k)
+                if lora is not None:
+                    lora.moe_terms(self, "gate_up", lat, a, ids)
                 latent_moe.relu2_clamp(a, s.clamp, out=a)
                 moe.gguf_int8_products(a, w2, kind2, k2, y, plan, pair_weight=weights.reshape(-1))
             elif self.gguf_exact:
@@ -941,13 +979,19 @@ class LatentMoE(moe.MoE):
                 c1, c2 = ((kernels.gguf_int8_config(kind1, w1.shape[-2], k1, pairs),
                            kernels.gguf_int8_config(kind2, w2.shape[-2], k2, pairs)) if self.gguf_int8 else (0, 0))
                 kernels.gguf_gemv(lat, w1, kind1, k1, a, plan, row_div=k, ptrs=gp.get("w1"), int8=c1)
+                if lora is not None:
+                    lora.moe_terms(self, "gate_up", lat, a, ids)
                 latent_moe.relu2_clamp(a, s.clamp, out=a)
                 kernels.gguf_gemv(a, w2, kind2, k2, y, plan, pair_weight=weights.reshape(-1), ptrs=gp.get("w2"),
                                   int8=c2)
             else:
                 self._gguf_moe("w1", lat, k, plan, per, a)
+                if lora is not None:
+                    lora.moe_terms(self, "gate_up", lat, a, ids)
                 latent_moe.relu2_clamp(a, s.clamp, out=a)
                 self._gguf_moe("w2", a, 1, plan, per, y, pair_weight=weights.reshape(-1))
+            if lora is not None:
+                lora.moe_terms(self, "down", a, y, ids, pair_weight=weights.reshape(-1).float())
             return y, ids, None
         ids, weights = self.route(r)
         ids = ids.reshape(-1)
@@ -955,7 +999,10 @@ class LatentMoE(moe.MoE):
         lat = self.latent(r)
         if self.cache is not None:
             self.cache.count_prefill(ids, self.e0)
+        lora = moe.expert_lora(self)
         if not self.gguf_exact:
+            if lora is not None:
+                return self._dequantized_terms(lora, lat, ids, weights), ids, None
             return self._gguf_pairs_dequantized(lat, ids, weights), ids, None
         plan, rows, _ = kernels.moe_plan_large(ids, self.e0, self.e1, 64)
         m = ids.numel()
@@ -966,9 +1013,13 @@ class LatentMoE(moe.MoE):
             ptrs = self.pool.prefill_pointers(gp["w1"], gp["w2"])
         a = torch.empty(m, w1.shape[1], dtype=torch.float16, device=r.device)
         kernels.gguf_moe_gemm(lat, w1, kind1, k1, a, plan, row_div=k, compact=2, ptrs=ptrs[0])
+        if lora is not None:
+            lora.moe_terms(self, "gate_up", lat, a, ids, prow=rows)
         latent_moe.relu2_clamp(a, s.clamp, out=a)
         y = torch.empty(m, s.latent, dtype=torch.float32, device=r.device)
         kernels.gguf_moe_gemm(a, w2, kind2, k2, y, plan, pair_weight=weights, compact=3, ptrs=ptrs[1])
+        if lora is not None:
+            lora.moe_terms(self, "down", a, y, ids, prow=rows, pair_weight=weights.float())
         if bank is not None:
             self.stage.release(self, bank)
         return y, ids, rows
@@ -1041,6 +1092,23 @@ class LatentMoE(moe.MoE):
             h = latent_moe.relu2_clamp(h.contiguous(), s.clamp)
             out = torch.mm(h, self._expert_fp16("w2", e, arrays).T, out_dtype=torch.float32)
             y[pairs] = out * weights[pairs, None]
+        if bank is not None:
+            self.stage.release(self, bank)
+        return y
+
+    def _dequantized_terms(self, lora, lat: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+        """_gguf_pairs_dequantized with the step's adapter terms on the experts (moe.loop_terms): the same products of
+        each local expert on cuBLAS, the w1 terms before the clamped squared ReLU and the w2 terms after it; y FP32
+        [pairs, latent] (row = pair)."""
+        s = self.spec
+        bank = self._prompt_bank(ids)
+        arrays = self.stage.banks[bank] if bank is not None else None
+        rows, order, _ = moe.loop_terms(
+            self, lora, lat, ids, weights, lambda e, x: mm_fp16(x, self._expert_fp16("w1", e, arrays)),
+            lambda h: latent_moe.relu2_clamp(h, s.clamp),
+            lambda e, a: torch.mm(a, self._expert_fp16("w2", e, arrays).T, out_dtype=torch.float32))
+        y = torch.zeros(ids.numel(), s.latent, dtype=torch.float32, device=lat.device)
+        y[order] = rows
         if bank is not None:
             self.stage.release(self, bank)
         return y

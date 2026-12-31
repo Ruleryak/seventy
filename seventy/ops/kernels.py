@@ -1966,6 +1966,20 @@ def lora_moe_expand(parts: torch.Tensor, part0: int, parts_stride: int, heads: t
         None if pair_weight is None else pair_weight.data_ptr(), y.shape[1], blocks, _stream(u)))
 
 
+def lora_act(h: torch.Tensor, act: int, c1: float, c2: float = 0.0) -> torch.Tensor:
+    """FP16 [rows, n] of the activation that an expert product's epilogue applies, from its FP32 product h with LoRA
+    terms added (seventy_lora_act): the epilogue's math in its order, so rows without terms keep its bits. act 1:
+    relu(c1 tanh(h / c1))^2 of h [rows, n] (latent experts, moe_mma_act; c1 <= 0: relu(h)^2); act 2: SiTU-GLU of h
+    [rows, 2 n] = [gate | up] with the caps c1 and c2 (moe_mma_situ)."""
+    if h.dtype != torch.float32 or not h.is_cuda or h.dim() != 2 or h.stride(1) != 1:
+        raise ValueError("lora_act takes FP32 CUDA rows with unit column stride")
+    rows, n = h.shape[0], h.shape[1] // (2 if act == 2 else 1)
+    out = torch.empty(rows, n, dtype=torch.float16, device=h.device)
+    check("lora_act", lib().seventy_lora_act(out.data_ptr(), out.stride(0), h.data_ptr(), h.stride(0), rows, n, act,
+                                             c1, c2, _stream(h)))
+    return out
+
+
 def silu_mul(gate_up: torch.Tensor) -> torch.Tensor:
     """silu(gate) * up of FP16 [rows, 2 * inter] = [gate | up] -> FP16 [rows, inter]."""
     _expect(gate_up, "gate_up", torch.float16)
