@@ -662,6 +662,8 @@ def _plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes:
         errors.extend(cpu_experts_problems(cfg, s.model, tp, inv))
     if s.expert_cache not in memory.EXPERT_CACHES:
         errors.append(f"the GPU expert cache is one of {', '.join(memory.EXPERT_CACHES)}")
+    if s.expert_cache_copy not in memory.EXPERT_CACHE_COPIES:
+        errors.append(f"the GPU expert cache's host copies are one of {', '.join(memory.EXPERT_CACHE_COPIES)}")
     disk = s.expert_disk if offload else 0.0
     problem = memory.disk_problem(cfg, s.model, offload, disk, s.expert_compute)
     if problem:
@@ -697,9 +699,11 @@ def _plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes:
             weights, host_experts = memory.probe_weights(probe, offload, s.vision, mtp, s.mtp_experts,
                                                          families.of(cfg).prefill_banks,
                                                          visits=families.of(cfg).expert_visits(cfg), pool=pool,
-                                                         cpu_layers=on_cpu, pool_layers=on_pool)
+                                                         cpu_layers=on_cpu, pool_layers=on_pool,
+                                                         copy=s.expert_cache_copy)
         else:
-            gpu_total, host_experts = memory.offload_split(s.model, cfg, tp, offload, pool, on_cpu, on_pool)
+            gpu_total, host_experts = memory.offload_split(s.model, cfg, tp, offload, pool, on_cpu, on_pool,
+                                                           copy=s.expert_cache_copy)
             weights = memory.start_weights(cfg, gpu_total, tp, s.model, mtp, s.vision, offload)
         if s.draft_model and not mtp:
             weights += memory.drafter_gpu_bytes(memory.drafter_config(s.draft_model), cfg, tp,
@@ -756,10 +760,11 @@ def _plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes:
     })
     whole = memory.host_table_bytes(s.model)
     if measured or not (probes and probes.get(s.model, tp, weight_options(s))):
-        _, host_experts = memory.offload_split(s.model, cfg, tp, offload, pool, on_cpu, on_pool)
+        _, host_experts = memory.offload_split(s.model, cfg, tp, offload, pool, on_cpu, on_pool,
+                                               copy=s.expert_cache_copy)
     copies = 0
     if on_pool:
-        copies = (memory.offload_split(s.model, cfg, tp, offload, pool, on_cpu, on_pool)[1]
+        copies = (memory.offload_split(s.model, cfg, tp, offload, pool, on_cpu, on_pool, copy=s.expert_cache_copy)[1]
                   - memory.offload_split(s.model, cfg, tp, offload, pool, on_cpu)[1])
     disk_experts = staging = 0
     if disk:

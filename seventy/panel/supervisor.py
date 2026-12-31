@@ -80,6 +80,7 @@ class Settings:
     expert_profile: str | None = None
     expert_compute: str = "gpu"
     expert_cache: str = "auto"
+    expert_cache_copy: str = "both"
     expert_disk: float = 0.0
     expert_prefetch: int = 0
     yarn_factor: float | None = None
@@ -209,6 +210,8 @@ class Settings:
             cmd += ["--expert-compute", "cpu"]
             if self.expert_cache != "auto":
                 cmd += ["--expert-cache", self.expert_cache]
+            if self.expert_cache_copy != "both" and self.expert_cache != "off":
+                cmd += ["--expert-cache-copy", self.expert_cache_copy]
         if self.expert_offload > 0 and self.expert_disk > 0:
             cmd += ["--expert-disk", f"{self.expert_disk:g}"]
         if self.expert_offload > 0 and self.expert_prefetch:

@@ -452,7 +452,7 @@ The planner and the engine use one memory model. Per GPU:
   so the output does not depend on which experts the pool holds. The store keeps a copy of each expert of the pool
   (the CPU computes an expert at once when it leaves the pool). `auto` takes `Family.cpu_expert_pool_default` (GGUF)
   and `Family.cpu_expert_pool_nvfp4_default` (NVFP4, MXFP4). With the disk tier a layer has no pool.
-- One host copy (`SEVENTY_EXPERT_CACHE_COPY=single`, `ExpertPool(single=True)`): the store holds the experts outside
+- One host copy (`--expert-cache-copy single`, `ExpertPool(single=True)`): the store holds the experts outside
   the slots plus `memory.CACHE_COPY_SPARES` spare store slots, and its slot table moves. A fill request marks the
   leaving expert LEAVING (still a GPU hit) and the incoming one PENDING (the CPU computes it). The filler queues the
   leaving expert's copy from its slot into a spare store slot and takes the next request; when the copy is done it

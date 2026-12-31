@@ -297,6 +297,11 @@ The GPU computes them with the CPU's numerics, and host memory keeps a copy of e
 expert cache**): `auto` (default), `on` or `off`. `auto` turns it on for Mistral 5 Nano and the GGUF builds of
 Inkling 2 Mini, and off for the others, where some prompt sizes measured up to 1.1 % slower with it.
 
+`--expert-cache-copy` (panel: **Expert cache copies**): `both` (default) keeps a host copy of the cache's experts
+too; `single` keeps each expert in one place, host memory or the cache. With `single`, host memory holds the experts
+outside the cache and 6 spare experts per layer, and an expert that leaves the cache moves back to host memory. The
+replies are the same bits with both.
+
 One V100, `--expert-compute cpu`, prompt speed with the cache against without at 2K / 32K / 128K / 240K tokens.
 Decoding is faster with the cache in each of them:
 
@@ -311,7 +316,8 @@ Decoding is faster with the cache in each of them:
 Limits:
 
 - When the free host memory less 4 GiB does not hold the copies, the engine starts without the cache and says so.
-  The panel's plan does the same and shows the copies in its host memory figure.
+  The panel's plan does the same and shows the copies in its host memory figure. With `--expert-cache-copy single`
+  the copies are the 6 spare experts per layer.
 - With the experts of an NVFP4 or MXFP4 checkpoint (not a GGUF build), the cache keeps a second copy of the experts'
   FP32 row factors on the GPU: 0.26 GiB for Mistral's Nano checkpoint on one GPU. The panel's plan counts it.
 - Not with `--expert-disk`.

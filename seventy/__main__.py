@@ -258,6 +258,7 @@ def cmd_engine(args: argparse.Namespace) -> int:
     if args.gguf_int8:
         os.environ["SEVENTY_GGUF_INT8"] = "1"
     memory.set_expert_cache(args.expert_cache)
+    memory.set_expert_cache_copy(args.expert_cache_copy)
     if args.mtp_tokens is not None and not 1 <= args.mtp_tokens <= 7:
         print(f"seventy: the MTP drafter drafts 1 to 7 tokens per step, not {args.mtp_tokens} (--mtp-tokens)",
               file=sys.stderr)
@@ -520,7 +521,7 @@ def cmd_panel(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     """The command line of seventy: its subcommands and their options (the control panel's tests compare the engine
     options with the panel's settings)."""
-    from .memory import CPU_EXPERT_FLAGS, CPU_EXPERT_TYPES, EXPERT_CACHES
+    from .memory import CPU_EXPERT_FLAGS, CPU_EXPERT_TYPES, EXPERT_CACHE_COPIES, EXPERT_CACHES
 
     parser = argparse.ArgumentParser(prog="seventy", description=__doc__)
     parser.add_argument("--version", action="version", version=f"seventy {__version__}")
@@ -600,6 +601,11 @@ def build_parser() -> argparse.ArgumentParser:
                           "checkpoints, where some prompt sizes measured up to 1.1 %% slower with it. on or off: for "
                           "every model. Without enough free host memory for the copies, the engine starts without "
                           "the cache and says so")
+    eng.add_argument("--expert-cache-copy", choices=EXPERT_CACHE_COPIES, default="both",
+                     help="with the GPU expert cache: both (the default) keeps a copy of each expert of the cache in "
+                          "host memory too; single keeps one copy of each expert, in host memory or in the cache, "
+                          "and moves an expert to host memory when it leaves the cache (host memory for the experts "
+                          "outside the cache and 6 spare experts per layer). The replies are the same bits")
     eng.add_argument("--expert-prefetch", type=int, default=0, metavar="N",
                      help="with --expert-offload: before each decode step of up to 16 rows, copy the N (1 to 8) host "
                           "experts per MoE layer that the router of the layer two MoE layers before predicts into "
