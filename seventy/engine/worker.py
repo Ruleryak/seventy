@@ -176,10 +176,10 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
 
             drafter = make_drafter(draft_path, model_path, model, device, dtype, model.par)
         mtp = bool(draft_path) and draft_path.startswith("mtp:")
-        if lora_modules is not None:
+        if lora_modules is not None or lora_budget is not None:
             from .. import lora_runtime
 
-            lora = lora_runtime.start(model, model_path, list(lora_modules), cfg.text.hidden_size, device,
+            lora = lora_runtime.start(model, model_path, list(lora_modules or ()), cfg.text.hidden_size, device,
                                       lora_budget)
         upload.release()
         conn.send(("loaded", None))
@@ -268,6 +268,23 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
                 graphs.run(*msg[1:])
             elif msg[0] == "lora_ops":
                 runner.apply_lora(msg[1])
+            elif msg[0] == "lora_load":
+                from .. import lora as lora_io
+                from .. import lora_runtime
+
+                try:
+                    lora_runtime.load(lora, msg[3], msg[1], msg[2])
+                    conn.send(("lora_loaded", None))
+                except (lora_io.AdapterRefused, OSError, ValueError, RuntimeError) as e:
+                    conn.send(("lora_refused", str(e)))
+            elif msg[0] == "lora_unload":
+                lora.remove(msg[1])
+            elif msg[0] == "capture_lora":
+                if graphs is not None:
+                    graphs.capture_lora()
+                if runner.spec_graphs is not None:
+                    runner.spec_graphs.capture_lora()
+                conn.send(("captured", None))
             elif msg[0] == "copy":
                 cache.apply(msg[1])
             elif msg[0] == "encode_bcast":

@@ -489,7 +489,7 @@ class Engine:
         loop = (config.loop_adapter, config.loop_passes) if config.loop_adapter and config.loop_passes > 1 else None
         self.model_config = load_config(path, yarn_factor=config.yarn_factor, loop=loop)
         family = families.of(self.model_config)
-        with_lora = bool(config.lora_modules)
+        with_lora = bool(config.lora_modules) or config.lora_memory_gib is not None
         if config.kv_dtype is None:
             config.kv_dtype = family.start_kv_default(self.model_config, with_lora)
         problem = family.start_kv_problem(self.model_config, config.kv_dtype, with_lora)
@@ -586,16 +586,21 @@ class Engine:
         torch.cuda.synchronize()
         drafter_bytes = torch.cuda.memory_allocated(self.device) - weights
         self.lora = None
-        if config.lora_modules is not None:
+        self._leaving: set[str] = set()
+        self._loaded_later: set[str] = set()
+        self._lora_key = None
+        if config.lora_modules is not None or config.lora_memory_gib is not None:
             from .. import lora_runtime
 
             kv_note = f"; {family.display_name} models keep the KV cache in {family.lora_kv.upper()} with adapters" \
                 if family.lora_kv else ""
-            _stage("adapters", f"loading {len(config.lora_modules)} LoRA adapter(s){kv_note}")
-            self.lora = lora_runtime.start(self.model, str(path), list(config.lora_modules),
+            _stage("adapters", f"loading {len(config.lora_modules or ())} LoRA adapter(s){kv_note}")
+            self.lora = lora_runtime.start(self.model, str(path), list(config.lora_modules or ()),
                                            self.model_config.text.hidden_size, self.device, self._lora_budget(config))
-            _stage("adapters", f"{', '.join(self.lora.adapters)}: {self.lora.gpu_bytes() / 2**20:.1f} MiB and "
-                               f"{self.lora.nbytes() / 2**20:.1f} MiB of tables on the first GPU")
+            held = ", ".join(self.lora.adapters) or "no adapter yet"
+            _stage("adapters", f"{held}: {self.lora.gpu_bytes() / 2**20:.1f} MiB, room for "
+                               f"{self.lora.spare() / 2**20:.1f} MiB more, and {self.lora.nbytes() / 2**20:.1f} MiB "
+                               "of tables on the first GPU")
         upload.release()
         for conn, proc in zip(peers, self.workers):
             _expect(conn, "loaded", proc)
@@ -733,6 +738,7 @@ class Engine:
                                    draft_reach=getattr(self.drafter, "draft_reach", lambda: 0)())
         if getattr(self, "lora", None) is not None:
             self.scheduler.admit = self._lora_admit
+            self._lora_key = self.lora.graph_key()
         self.eos = tuple(self.model_config.text.eos_token_ids)
         self._ids = itertools.count()
         self.requests: dict[str, Request] = {}
@@ -1038,6 +1044,84 @@ class Engine:
         self.requests[rid] = r
         return rid
 
+    def load_lora(self, name: str, path: str) -> None:
+        """Load the LoRA adapter at path (a PEFT folder or a GGUF LoRA file on this host) as name while the engine
+        runs (POST /v1/load_lora_adapter): every rank reads and places it (lora_runtime.load), then the adapter graphs
+        are captured again on every rank when the ones of the start do not cover it (LoraRuntime.graphs_cover).
+        ValueError with the reason when it does not load; the engine is then as it was."""
+        from .. import lora as lora_io
+
+        if getattr(self, "lora", None) is None:
+            raise ValueError("this engine runs without LoRA adapters; start it with --lora-memory GIB (GPU memory for "
+                             "adapters that load while it runs) or with --lora-modules")
+        if name in self.lora.adapters or name in self._leaving:
+            raise ValueError(f"The lora adapter '{name}' has already been loaded.")
+        problem = families.of(self.model_config).start_kv_problem(self.model_config, self.config.kv_dtype, True)
+        if problem:
+            raise ValueError(problem)
+        try:
+            self.runner.lora_load(name, path, str(self.config.model))
+        except lora_io.AdapterRefused as e:
+            raise ValueError(f"adapter {name}: {e}") from e
+        rows = max(self.config.prefill_budget, self._graph_rows())
+        need = sum(self.lora.step_bytes(n, rows) for n in self._loaded_later | {name})
+        margin = self.memory.get("margin", memory.RESERVE_MARGIN) if isinstance(self.memory, dict) else \
+            memory.RESERVE_MARGIN
+        if need > margin:
+            self.runner.lora_unload(name)
+            raise ValueError(f"adapter {name}: the LoRA work of the adapters loaded while the engine runs needs up to "
+                             f"{need / 2**20:.0f} MiB beside a step of {rows} rows, more than the "
+                             f"{margin / 2**20:.0f} MiB that the engine keeps beside its measured steps; start the "
+                             "engine with this adapter (--lora-modules), which measures its work")
+        self._loaded_later.add(name)
+        self._lora_graphs()
+
+    def unload_lora(self, name: str) -> None:
+        """Unload the LoRA adapter name (POST /v1/unload_lora_adapter): new requests that name it are refused, and
+        lora_unloads unloads it once no request uses it. ValueError when no such adapter is loaded."""
+        if getattr(self, "lora", None) is None or name not in self.lora.adapters or name in self._leaving:
+            raise ValueError(f"The lora adapter '{name}' cannot be found.")
+        self._leaving.add(name)
+
+    def lora_unloads(self) -> list[str]:
+        """The adapters of unload_lora that no request uses any more: unloaded now on every rank (then the adapter
+        graphs are captured again when they read the adapter's copies)."""
+        done = []
+        for name in sorted(self._leaving):
+            if any(n == name for r in self.requests.values() for n, _ in r.params.lora or ()):
+                continue
+            self.runner.lora_unload(name)
+            self._leaving.discard(name)
+            self._loaded_later.discard(name)
+            done.append(name)
+        if done:
+            self._lora_graphs()
+        return done
+
+    def _graph_rows(self) -> int:
+        """The most rows of a step of the CUDA graphs (decode buckets; speculative buckets times their verify rows),
+        0 without graphs."""
+        from .spec_graphs import step_rows
+
+        runner = self.runner
+        decode = max(runner.graphs.buckets, default=0) if runner.graphs is not None else 0
+        spec = max((b * step_rows(o) for b, o in runner.spec_graphs.keys()), default=0) \
+            if runner.spec_graphs is not None else 0
+        return max(decode, spec)
+
+    def _lora_graphs(self) -> None:
+        """Capture the adapter graphs again on every rank when the loaded adapters need launches that they lack
+        (LoraRuntime.graph_key, graphs_cover)."""
+        key = self.lora.graph_key()
+        if self.runner.graphs is None and self.runner.spec_graphs is None:
+            self._lora_key = key
+            return
+        if self.lora.graphs_cover(self._lora_key, key):
+            return
+        _stage("adapters", "capturing the adapter graphs again")
+        self.runner.capture_lora()
+        self._lora_key = self.lora.graph_key()
+
     @staticmethod
     def _lora_budget(config: EngineConfig) -> int | None:
         """GPU bytes for LoRA adapters per rank (None: the start adapters' size)."""
@@ -1055,7 +1139,7 @@ class Engine:
         from ..lora_mix import LORA_STACK
 
         names = [n for n, _ in stack]
-        loaded = sorted(self.lora.adapters) if self.lora is not None else []
+        loaded = sorted(set(self.lora.adapters) - self._leaving) if self.lora is not None else []
         unknown = [n for n in names if n not in loaded]
         if unknown:
             raise ValueError(f"LoRA adapter {unknown[0]!r} is not loaded; loaded: {', '.join(loaded) or 'none'}")
@@ -1414,7 +1498,7 @@ class Engine:
                       or ("min_tokens" if len(ban) > BAN_SLOTS else None)
                       or ("stop_tokens" if len(stop) > STOP_SLOTS else None)
                       or ("lora_copies" if p.lora and getattr(self, "lora", None) is not None
-                          and self.lora.copies_in([p.lora]) else None))
+                          and self.lora.copies_in([p.lora], "spec") else None))
             if reason is not None:
                 self._host_step(reason)
                 return None
@@ -1473,8 +1557,8 @@ class Engine:
         """Count a speculative decode step that runs outside the CUDA graphs (the whole batch takes the host verify
         path), by the reason of the first sequence that needs it: "no_graph" (no graphs, or more sequences than the
         largest bucket), "drafts" (too few drafts), "logprobs", "logit_bias", "host_only" (sampling.host_only),
-        "sampling", "min_tokens", "stop_tokens" or "lora_copies" (an adapter with whole module copies,
-        LoraRuntime.copies_in) (/metrics: spec_host_steps_total)."""
+        "sampling", "min_tokens", "stop_tokens" or "lora_copies" (an adapter with whole module copies that the copy
+        graphs do not take, LoraRuntime.copies_in) (/metrics: spec_host_steps_total)."""
         steps = self.stats.setdefault("host_steps", {})
         steps[reason] = steps.get(reason, 0) + 1
 

@@ -40,7 +40,8 @@ class Engine:
     """What the stand-in engine got (prompts, params, request ids, aborts) and the reply it sends (reply: token ids,
     in steps of `step` tokens, `delay` seconds apart; finish: the last step's finish reason; logprobs: -0.5 for each
     token, -2.0 for token 0). prompt_delays: seconds that the chat prompt of a last message (by its text) takes;
-    running: the request ids whose replies run (a second one with the same id is refused, as by the engine client)."""
+    running: the request ids whose replies run (a second one with the same id is refused, as by the engine client).
+    lora_calls: the LoRA messages that the engine got (EngineClient.lora); lora_reasons: the refusal of each kind."""
 
     def __init__(self):
         self.prompts, self.params, self.rids, self.aborted = [], [], [], []
@@ -51,6 +52,8 @@ class Engine:
         self.prompt_logprobs = None
         self.prompt_delays: dict[str, float] = {}
         self.running: set[str] = set()
+        self.lora_calls: list[tuple] = []
+        self.lora_reasons: dict[str, str] = {}
 
 
 def make_app(tmp_path, monkeypatch, thinking: bool = False, max_model_len: int = 256, closing: bool = True,
@@ -123,6 +126,10 @@ def make_app(tmp_path, monkeypatch, thinking: bool = False, max_model_len: int =
 
         async def abort(self, rid):
             engine.aborted.append(rid)
+
+        async def lora(self, *msg):
+            engine.lora_calls.append(msg)
+            return engine.lora_reasons.get(msg[0])
 
         async def generate(self, prompt, params, rid, images=None, arrival=None):
             if rid in engine.running:

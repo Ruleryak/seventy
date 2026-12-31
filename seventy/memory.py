@@ -1267,12 +1267,12 @@ def lora_sizes(model: str | Path, adapters: list[str]) -> list[int]:
 def lora_adapter_bytes(model: str | Path, adapters: list[str], budget: int | None = None) -> int:
     """GPU bytes that the LoRA adapters at the paths adapters (--lora-modules) take on each GPU (lora_sizes), counted
     whole on every GPU, as loop_adapter_bytes counts (with tensor parallel a GPU holds a part of some of them), and
-    LORA_TABLE_BYTES; 0 without adapters. budget (--lora-memory in bytes): the GPU bytes that the start keeps for
-    the adapters, at most all of them (the others wait in host memory)."""
-    if not adapters:
+    LORA_TABLE_BYTES; 0 without adapters and budget. budget (--lora-memory in bytes): the GPU bytes that the start
+    keeps for the adapters, whole (the adapters that do not fit wait in host memory; adapters that load while the
+    engine runs take the room that the others leave)."""
+    if not adapters and budget is None:
         return 0
-    total = sum(lora_sizes(model, adapters))
-    return LORA_TABLE_BYTES + (total if budget is None else min(budget, total))
+    return LORA_TABLE_BYTES + (sum(lora_sizes(model, adapters)) if budget is None else budget)
 
 
 def lora_host_bytes(model: str | Path, adapters: list[str], budget: int | None, tp: int = 1,

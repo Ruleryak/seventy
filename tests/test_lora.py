@@ -641,6 +641,7 @@ def _runtime_bytes(adapter: lora.Adapter) -> int:
              for i, t in enumerate(adapter.terms)]
     rt.layout = SimpleNamespace(sites=sites, fit=lambda parts: False)
     rt.prefix, rt.device, rt.adapters, rt.site_groups = "", torch.device("cpu"), {}, {}
+    rt.copy_names, rt.expert_tables, rt._unions = [], {}, {}
     rt.host = lora_host.HostExperts(rt)
     return rt.add(adapter).nbytes
 
@@ -1108,6 +1109,42 @@ def test_cpu_expert_layers_get_host_copies_and_slot_tables():
     assert y.name == "y" and not rt.host.copies.get("missing")
 
 
+
+def test_cpu_expert_layers_take_whole_copies_of_experts():
+    """A whole copy of routed experts on a layer whose CPU computes the experts: the runtime keeps D (the copy less the
+    layer's weight) per local expert, the host side a host copy of it and a table of its addresses, and a mix slot
+    gets one part of rank 0 per adapter with a copy, after the LoRA parts, with the adapter's weight; the CPU step
+    then gets the step's buffers also without LoRA terms on the layer."""
+    from seventy import lora_runtime
+
+    class Dense(_Experts):
+        def lora_dense(self, proj, e):
+            return torch.full((16, 16) if proj == "gate_up" else (16, 8), float(e), dtype=torch.float32)
+
+    node = type("Node", (), {"__module__": "seventy.model.test"})
+    holder = node()
+    store = _CpuStore()
+    hosted = Dense("layers.0.mlp", 0, 4, cpu=store)
+    holder.layers = [hosted]
+    rt = lora_runtime.LoraRuntime(holder, "", 64, "cpu")
+    module = "layers.0.mlp.experts"
+    copy = torch.stack([torch.full((16, 16), float(e) + (0.5 if e in (1, 3) else 0.0)) for e in range(4)])
+    res = rt.add(lora.Adapter("c", Path("c"), "peft", "", [], "c",
+                              saved=[lora.SavedWeight(module, "experts", copy, None, "gu", part="gate_up")]))
+    gate_up = rt.layout.by_id[id(rt.expert_site(hosted, "gate_up"))].index
+    assert sorted(res.experts[gate_up]) == [1, 3]
+    table, host, n = rt.host.dense["c"][gate_up]
+    assert n == 16 and list(table[[0, 2]]) == [0, 0] and table[1] == host[1].data_ptr()
+    assert torch.equal(host[3].float(), torch.full((16, 16), 0.5))
+    rt.write(2, (("c", 0.75),))
+    (part,) = store.slots[2]
+    assert (part.down, part.col, part.n, part.rank, part.a, part.bt) == (0, 0, 16, 0, table.ctypes.data, None)
+    assert part.scale == pytest.approx(0.75)
+    rt.step = SimpleNamespace(slots=[2])
+    rt.host.buffers = SimpleNamespace(src=())
+    assert rt.host.step_buffers(hosted) is rt.host.buffers
+    rt.step = None
+
 def _runtime(budget, sizes):
     """A LoraRuntime without a GPU (slot and memory bookkeeping only): adapters of the given byte sizes, on the GPU."""
     from seventy import lora_runtime
@@ -1240,3 +1277,143 @@ def test_side_workspaces_serve_products_on_a_side_stream():
     with rt.side(), pytest.raises(RuntimeError, match="side workspaces"):
         rt._work(big)
     assert rt.eager_step([0, -1, 0]).side_u is rt.side_u
+
+
+def test_engine_loads_and_unloads_adapters_while_it_runs(monkeypatch):
+    """Engine.load_lora places an adapter on every rank (runner.lora_load) and captures the adapter graphs again only
+    when the loaded adapters need launches that they lack (LoraRuntime.graphs_cover); a refusal is a ValueError with
+    the reason, also the family's KV rule, a name that is loaded, and LoRA work of the adapters loaded while the
+    engine runs (LoraRuntime.step_bytes at the most rows of a step) above the measured margin of the reserve, which
+    unloads it again; an engine without a LoRA runtime says how to start one. unload_lora refuses new requests that
+    name the adapter at once (_lora_mix), and lora_unloads unloads it on every rank only once no request uses it."""
+    from seventy import lora_runtime
+    from seventy.engine import engine as engine_mod
+
+    calls = []
+    rt = SimpleNamespace(adapters={"a": None}, key=("t", frozenset({1}), (), frozenset(), False),
+                         graphs_cover=lora_runtime.LoraRuntime.graphs_cover,
+                         step_bytes=lambda n, rows: rows * (40 if n == "huge" else 1))
+    rt.graph_key = lambda: rt.key
+
+    def load(name, path, model):
+        if name == "big":
+            raise lora.AdapterRefused("the adapter needs 900.0 MiB of GPU memory on each GPU")
+        calls.append(("load", name, path))
+        rt.adapters[name] = None
+        rt.key = ("t", rt.key[1] | {2} if name == "b" else rt.key[1], rt.key[2], rt.key[3], rt.key[4])
+
+    def unload(name):
+        calls.append(("unload", name))
+        rt.adapters.pop(name)
+
+    runner = SimpleNamespace(lora_load=load, lora_unload=unload, capture_lora=lambda: calls.append("capture"),
+                             graphs=SimpleNamespace(buckets=(1, 128)), spec_graphs=None)
+    eng = object.__new__(engine_mod.Engine)
+    eng.lora, eng.runner, eng.requests, eng._leaving, eng._loaded_later = rt, runner, {}, set(), set()
+    eng._lora_key = rt.graph_key()
+    eng.config = SimpleNamespace(model="/path/to/model", kv_dtype="int8", prefill_budget=64)
+    eng.model_config, eng.memory = object(), {"margin": 4096}
+    kv = {"problem": None}
+    monkeypatch.setattr(engine_mod.families, "of", lambda cfg: SimpleNamespace(
+        start_kv_problem=lambda c, dtype, with_lora: kv["problem"]))
+    eng.load_lora("c", "/path/to/c")
+    assert calls == [("load", "c", "/path/to/c")]
+    eng.load_lora("b", "/path/to/b")
+    assert calls[-2:] == [("load", "b", "/path/to/b"), "capture"] and eng._lora_key == rt.key
+    with pytest.raises(ValueError, match="adapter big: the adapter needs 900.0 MiB"):
+        eng.load_lora("big", "/path/to/big")
+    with pytest.raises(ValueError, match="adapter huge: .* needs up to 0 MiB beside a step of 128 rows"):
+        eng.load_lora("huge", "/path/to/huge")
+    assert "huge" not in rt.adapters and calls[-1] == ("unload", "huge") and eng._loaded_later == {"b", "c"}
+    with pytest.raises(ValueError, match="The lora adapter 'b' has already been loaded"):
+        eng.load_lora("b", "/path/to/b")
+    kv["problem"] = "with LoRA adapters this Llama model takes only the KV cache format fp16"
+    with pytest.raises(ValueError, match="only the KV cache format fp16"):
+        eng.load_lora("d", "/path/to/d")
+    eng.requests = {"r1": SimpleNamespace(params=SimpleNamespace(lora=(("b", 1.0),))),
+                    "r2": SimpleNamespace(params=SimpleNamespace(lora=()))}
+    eng.unload_lora("b")
+    with pytest.raises(ValueError, match="LoRA adapter 'b' is not loaded"):
+        eng._lora_mix((("b", 1.0),))
+    with pytest.raises(ValueError, match="The lora adapter 'b' cannot be found"):
+        eng.unload_lora("b")
+    assert eng.lora_unloads() == [] and "b" in rt.adapters
+    del eng.requests["r1"]
+    assert eng.lora_unloads() == ["b"] and "b" not in rt.adapters and calls[-1] == ("unload", "b")
+    eng.lora = None
+    with pytest.raises(ValueError, match="start it with --lora-memory GIB"):
+        eng.load_lora("e", "/path/to/e")
+
+
+def test_spec_graphs_capture_the_adapter_variants_again(monkeypatch):
+    """SpecGraphs.capture_lora: the LoRA and copy variants of every graph are captured again with the inputs of the
+    plain graph of their key, in the start's pool, and the copy set only while a loaded adapter holds copies (then
+    the runtime learns that the spec copy graphs take its adapters); the plain set stays."""
+    from seventy.engine import spec_graphs
+
+    g = object.__new__(spec_graphs.SpecGraphs)
+    marks = []
+    g.lora = SimpleNamespace(has_copies=lambda: True, mark_copy_graphs=marks.append)
+    g.pool, g.device = "pool", torch.device("cpu")
+    g.keys = lambda: [(1, 2), (2, 2)]
+    plain = {(1, 2): ("g1", {"x": 1}, "o1"), (2, 2): ("g2", {"x": 2}, "o2")}
+    g.graphs, g.wide_graphs, g.lp_graphs = dict(plain), {}, {}
+    g.lora_graphs, g.lora_wide, g.lora_lp = {(1, 2): "old"}, {}, {}
+    g.copy_graphs, g.copy_wide, g.copy_lp = {(1, 2): "old"}, {}, {}
+    got = []
+
+    def variant(key, x, kind, narrow, wide, lp, pool, side):
+        got.append((key, x["x"], kind, pool))
+        narrow[key] = kind
+
+    g._capture_variant = variant
+    monkeypatch.setattr(spec_graphs.torch.cuda, "Stream", lambda device: None)
+    monkeypatch.setattr(spec_graphs.torch.cuda, "synchronize", lambda device=None: None)
+    monkeypatch.setattr(spec_graphs.torch.cuda, "empty_cache", lambda: None)
+    g.capture_lora()
+    assert got == [((2, 2), 2, "lora", "pool"), ((2, 2), 2, "copies", "pool"), ((1, 2), 1, "lora", "pool"),
+                   ((1, 2), 1, "copies", "pool")]
+    assert g.lora_graphs == {(1, 2): "lora", (2, 2): "lora"} and g.copy_graphs == {(1, 2): "copies", (2, 2): "copies"}
+    assert g.graphs == plain and marks == ["spec"] and g.copies
+    g.lora.has_copies = lambda: False
+    got.clear()
+    g.capture_lora()
+    assert [k for _, _, k, _ in got] == ["lora", "lora"] and not g.copy_graphs and not g.copies
+
+
+def test_runner_loads_an_adapter_on_every_rank_or_on_none(monkeypatch):
+    """ModelRunner.lora_load: every rank loads the adapter (rank 0 and the workers' lora_load messages); when one rank
+    refuses, every rank unloads it again and the first reason comes back; lora_unload and capture_lora reach every
+    rank."""
+    import pickle
+
+    from seventy import lora_runtime
+    from seventy.engine import runner as runner_mod
+
+    class Peer:
+        def __init__(self):
+            self.sent, self.replies = [], []
+
+        def send_bytes(self, data):
+            self.sent.append(pickle.loads(data))
+
+        def poll(self, timeout):
+            return True
+
+        def recv(self):
+            return self.replies.pop(0)
+
+    peer, loaded, removed = Peer(), [], []
+    r = object.__new__(runner_mod.ModelRunner)
+    r.peers, r.lora, r.graphs, r.spec_graphs = [peer], SimpleNamespace(remove=removed.append), None, None
+    monkeypatch.setattr(lora_runtime, "load", lambda rt, model, name, path: loaded.append(name))
+    peer.replies = [("lora_loaded", None)]
+    r.lora_load("a", "/path/to/a", "/path/to/model")
+    assert peer.sent == [("lora_load", "a", "/path/to/a", "/path/to/model")] and loaded == ["a"] and not removed
+    peer.replies = [("lora_refused", "the adapter needs 900.0 MiB of GPU memory on each GPU")]
+    with pytest.raises(lora.AdapterRefused, match="needs 900.0 MiB"):
+        r.lora_load("b", "/path/to/b", "/path/to/model")
+    assert peer.sent[-1] == ("lora_unload", "b") and removed == ["b"]
+    peer.replies = [("captured", None)]
+    r.capture_lora()
+    assert peer.sent[-1] == ("capture_lora",)

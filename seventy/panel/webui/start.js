@@ -67,7 +67,7 @@ Object.assign(TIPS, {
   model: ["Model", "The model to serve, from the models on this machine."],
   draft: ["Drafter", "A drafter guesses tokens ahead, so that each step can make several tokens."],
   lora: ["LoRA adapters", "Small add-on files that change how the model answers. A request uses one when it names it as its model."],
-  loramem: ["Adapter memory", "GPU memory kept for the adapters on each GPU. Adapters that do not fit wait in host memory until a request uses them."],
+  loramem: ["Adapter memory", "GPU memory kept for the adapters on each GPU, also for adapters that you load on Models while the engine runs. Adapters that do not fit wait in host memory until a request uses them."],
   gpus: ["GPUs", "The GPUs that the model runs on: more GPUs give more memory and faster replies."],
   host: ["Listen on", "Who can reach the API: this machine only, or every machine on the network."],
   port: ["API port", "The port of the API."],
@@ -162,7 +162,7 @@ const MXFP8_NA = "Only checkpoints with MXFP8 weights have this option.";
 function mxfp8Block(s, d) { return d.mxfp8_values ? null : MXFP8_NA; }
 /* The KV cache format that the model keeps while LoRA adapters are loaded (details.lora_kv: Family.lora_kv) when s
    picks adapters for it, else null: the start then takes only this format. */
-function loraKv(s, d) { return d.lora_kv && pickedAdapters(s).length ? d.lora_kv : null; }
+function loraKv(s, d) { return d.lora_kv && (pickedAdapters(s).length || (s.lora_memory !== null && s.lora_memory !== undefined && loraRoom(s).length)) ? d.lora_kv : null; }
 
 /* Why Repeatable replies cannot be on: the model's family has no row-invariant kernels for the chosen KV cache format
    (details.repeatable, Family.row_invariant_gap). The streams and drafter limits are plan errors. */
@@ -474,17 +474,19 @@ const FIELDS = [
     return [ctl];
   } },
   { id: "lora_memory", g: "model", label: "Adapter memory", tip: "loramem", render(s, d, set) {
-    const lp = loraPlanOf(pickedAdapters(s), START.plan, START.plannedBody), hand = s.lora_memory !== null && s.lora_memory !== undefined;
-    const why = !pickedAdapters(s).length ? "On with an adapter." : !lp ? "Shown when the plan of the adapters is ready." : "";
-    const all = lp ? Math.ceil(lp.all / 2 ** 20) : 1, least = lp ? Math.max(1, Math.ceil(lp.largest / 2 ** 20)) : 1;
-    const auto = lp ? `Room for every adapter (${(lp.all / 2 ** 20).toFixed(1)} MiB)` : "Room for every adapter";
+    const picked = pickedAdapters(s).length > 0, lp = loraPlanOf(s, START.plan, START.plannedBody), hand = s.lora_memory !== null && s.lora_memory !== undefined;
+    const why = !picked && !loraRoom(s).length ? "On with an adapter of this model on this machine (Models)." : !lp ? "Shown when the plan of the adapters is ready." : "";
+    const all = lp ? Math.ceil(lp.all / 2 ** 20) : 1, least = lp && picked ? Math.max(1, Math.ceil(lp.largest / 2 ** 20)) : 1;
+    const auto = !picked ? "None" : lp ? `Room for every adapter (${(lp.all / 2 ** 20).toFixed(1)} MiB)` : "Room for every adapter";
     const ctl = pillsEl([["auto", auto, why || null], ["hand", "Set by hand", why || null]], hand && !why ? "hand" : "auto",
       (v) => set("lora_memory", v === "hand" ? all / 1024 : null), "Adapter memory", { "data-key": "lora_memory" });
     const extra = sliderEl({ key: "loramem", label: "Adapter memory in MiB", min: least, max: Math.max(least, all), step: 1,
       value: hand ? Math.round(s.lora_memory * 1024) : all, format: (v) => `${v} MiB`, disabled: !!why || !hand,
       onInput: (v, live) => set("lora_memory", v / 1024, live) });
+    const note = picked ? (hand ? "The adapters that do not fit wait in host memory." : "")
+      : hand ? "Adapters load into this room on Models while the engine runs." : "No adapter loads while the engine runs.";
     return [el("div", { class: "stack tight" + (why ? " is-na" : ""), "data-planned": loraPlanKey(lp) }, ctl, extra),
-      why || (hand ? "The adapters that do not fit wait in host memory." : ""), { na: !!why }];
+      why || note, { na: !!why }];
   } },
   { id: "mtp_tokens", g: "model", label: "Draft tokens per step", tip: "mtp", render(s, d, set) {
     const why = mtpTokensBlock(s, d);
@@ -853,7 +855,8 @@ function body() {
   if (out.repeatable && repeatableBlock(out, d)) out.repeatable = false;
   if (out.exact_drafts && exactDraftsBlock(out, d)) out.exact_drafts = false;
   out.lora_modules = pickedAdapters(out);
-  if (!out.lora_modules.length) out.lora_memory = null;
+  out.lora_room = out.lora_modules.length ? [] : loraRoom(out);
+  if (!out.lora_modules.length && !out.lora_room.length) out.lora_memory = null;
   if (loraKv(out, d)) out.kv_cache_dtype = d.lora_kv;
   if (mtpTokensBlock(out, d)) out.mtp_tokens = null;
   if (mtpExpertsBlock(out, d)) out.mtp_experts = "model";
@@ -908,16 +911,20 @@ const PLAN_FIELDS = ["max_num_seqs", "lora_memory"];
 function planStale(id, s, node) {
   if (id !== "lora_memory") return s[id] === null || s[id] === undefined;
   const drawn = node.querySelector("[data-planned]");
-  return !drawn || drawn.dataset.planned !== loraPlanKey(loraPlanOf(pickedAdapters(s), START.plan, START.plannedBody));
+  return !drawn || drawn.dataset.planned !== loraPlanKey(loraPlanOf(s, START.plan, START.plannedBody));
 }
 /* The picked adapters of s that are adapters of its model on this machine (the ones that a start takes, body). */
 function pickedAdapters(s) { return (s.lora_modules || []).filter((p) => modelAdapters(s.model).some((a) => a.path === p)); }
-/* The adapter sizes of plan (plan.lora) when plannedBody, the settings it was made for, picks the adapters picked;
-   else null (a plan of other adapters, or none). */
-function loraPlanOf(picked, plan, plannedBody) {
+/* The adapters of s's model on this machine when s picks none: the ones that can load while the engine runs, whose
+   sizes the plan gives for Adapter memory (the plan body's lora_room). */
+function loraRoom(s) { return pickedAdapters(s).length ? [] : modelAdapters(s.model).map((a) => a.path); }
+/* The adapter sizes of plan (plan.lora) when plannedBody, the settings it was made for, picks the adapters that s
+   picks (or, with none, sizes the same adapters of the model); else null (a plan of other adapters, or none). */
+function loraPlanOf(s, plan, plannedBody) {
   if (!plan || !plan.lora || !plannedBody) return null;
   const key = (list) => JSON.stringify([...(list || [])].sort());
-  return key(JSON.parse(plannedBody).lora_modules) === key(picked) ? plan.lora : null;
+  const b = JSON.parse(plannedBody);
+  return key(b.lora_modules) === key(pickedAdapters(s)) && key(b.lora_room) === key(loraRoom(s)) ? plan.lora : null;
 }
 /* The adapter sizes of lp that the Adapter memory field shows, as a key ("" without sizes). */
 function loraPlanKey(lp) { return lp ? `${lp.all} ${lp.largest}` : ""; }
@@ -1325,7 +1332,7 @@ function valueText(id, s) {
     case "reasoning_effort": return thinkingMode() === "effort" ? v || `${(d.efforts || {}).default || "default"} (default)` : null;
     case "thinking_budget": return v ? fmt.int(v) : "no limit";
     case "expert_offload": return v > 0 ? `${Math.round(v * 100)} %` : "none";
-    case "lora_memory": return v === null || v === undefined ? "room for every adapter" : `${Math.round(v * 1024)} MiB`;
+    case "lora_memory": return v === null || v === undefined ? (pickedAdapters(s).length ? "room for every adapter" : "none") : `${Math.round(v * 1024)} MiB`;
     case "lora_modules": return (v || []).length ? v.map((p) => { const a = (START.models || []).find((m) => m.path === p); return a ? a.details.name : p.split("/").pop(); }).join(", ") : "none";
     default: return v === null || v === undefined ? "default" : String(v);
   }

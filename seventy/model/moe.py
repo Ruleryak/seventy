@@ -254,13 +254,13 @@ class ExpertStack:
         f = self.fp8
         if e in self.bank_index:
             values, scales = f.values[self.bank_index[e]], f.scales[self.bank_index[e]]
-        else:
+        elif stage is not None:
             i = self.host_index[e]
-            if stage is not None:
-                vb, sb = f.values.shape[1], f.scales.shape[1] * 4
-                values, scales = stage[0][i * vb : (i + 1) * vb], stage[1][i * sb : (i + 1) * sb]
-            else:
-                values, scales = (h[i].to(f.values.device) for h in self.host)
+            vb, sb = f.values.shape[1], f.scales.shape[1] * 4
+            values, scales = stage[0][i * vb : (i + 1) * vb], stage[1][i * sb : (i + 1) * sb]
+        else:
+            host, i = host_copy(self, e)
+            values, scales = (h[i].to(f.values.device) for h in host)
         return kernels.moe_fp8_dequant(values, scales, f.n, f.n_padded, f.k, f.scale_kind)
 
     def bank_weight(self, e: int, stage: torch.Tensor | None = None) -> torch.Tensor:
@@ -270,11 +270,12 @@ class ExpertStack:
         n, k = self.bank.shape[1:]
         if e in self.bank_index:
             return self.bank[self.bank_index[e]]
-        i = self.host_index[e]
         if stage is not None:
+            i = self.host_index[e]
             per = 2 * n * k
             return stage[i * per : (i + 1) * per].view(torch.float16).view(n, k)
-        return self.host[0][i].view(torch.float16).view(n, k).to(self.bank.device)
+        host, i = host_copy(self, e)
+        return host[0][i].view(torch.float16).view(n, k).to(self.bank.device)
 
     scale_group = 16
 
@@ -350,8 +351,8 @@ class ExpertStack:
         memory (which a pool slot may also hold)."""
         if e in self.bank_index:
             return self.gemm.wpk[self.bank_index[e]], self.gemm.wsc[self.bank_index[e]]
-        i = self.host_index[e]
-        return self.host[0][i], self.host[1][i]
+        host, i = host_copy(self, e)
+        return host[0][i], host[1][i]
 
     @property
     def n(self) -> int:
@@ -579,8 +580,18 @@ def staged_part(stack, count: int) -> None:
     first `count` experts: the size of the prefill stage's banks (store_order). store keeps the arrays of the whole
     store. Without any (count 0) the stack has no host arrays, and the layer no stage."""
     stack.store = stack.host
+    stack.store_index = dict(stack.host_index)
     stack.host = tuple(h[:count] for h in stack.host) if count > 0 else None
     stack.host_index = {e: i for e, i in stack.host_index.items() if i < count}
+
+
+def host_copy(stack, e: int) -> tuple[tuple, int]:
+    """(host arrays, row) of local expert e in host memory: its row of the staged part (stack.host, host_index), or
+    of the whole store for an expert past it (staged_part: the warm experts that the GPU expert pool takes first)."""
+    i = stack.host_index.get(e)
+    if i is not None:
+        return stack.host, i
+    return stack.store, stack.store_index[e]
 
 
 def pool_of(m) -> "expert_pool.ExpertPool | None":
@@ -2319,13 +2330,13 @@ class MoE:
         stack = self.gate_up if name in ("gate", "up") else self.down
         if e in stack.bank_index:
             return w[stack.bank_index[e]]
-        i = stack.host_index[e]
         if arrays is not None:
+            i = stack.host_index[e]
             per = math.prod(w.shape[1:])
             a = {"gate": 0, "up": 1, "down": 2}[name]
             return arrays[a][i * per : (i + 1) * per].view(w.shape[1:])
-        host = stack.host[0 if name in ("gate", "down") else 1]
-        return host[i].to(w.device)
+        host, i = host_copy(stack, e)
+        return host[0 if name in ("gate", "down") else 1][i].to(w.device)
 
     def _preference(self, p: str) -> list[int]:
         """This rank's local experts, the ones to keep in GPU memory first: by EXPERT_PROFILE for layer p (most used
@@ -3574,7 +3585,8 @@ class Inkling2MoE:
                 if e in stack.bank_index:
                     blocks = w[stack.bank_index[e]]
                 else:
-                    blocks = stack.host[0][stack.host_index[e]].to(w.device)
+                    host, i = host_copy(stack, e)
+                    blocks = host[0][i].to(w.device)
             values = kernels.gguf_dequant(blocks, kind, k)
             if which in self.gguf_scale:
                 values = values.float() * self.gguf_scale[which][e]

@@ -983,11 +983,16 @@ def saved_bytes(p: PlannedSaved) -> int:
 def cpu_expert_bytes(path: str | Path, family, raw: dict, layers: frozenset[int]) -> int:
     """Host bytes of the copies that the MoE layers whose CPU computes the experts (--expert-compute cpu; layers: their
     indices) keep of the adapter at path (seventy.lora_host): A and B of the routed-expert Terms in FP16, without the
-    rank padding of the GPU rows, for every expert. From the header."""
+    rank padding of the GPU rows, for every expert, and its whole copies of routed experts in FP16 (when every
+    expert's copy differs from the layer's weight). From the header."""
     if not layers:
         return 0
     _, _, plan, _, names = _opened(path, family, raw)
     total = 0
+    for p in plan.saved:
+        match = re.search(r"(?:^|\.)layers\.(\d+)\.", p.place.module)
+        if p.place.kind == "experts" and match is not None and int(match.group(1)) in layers and p.saved.key:
+            total += 2 * math.prod(p.saved.shape)
     for entries in plan.groups().values():
         item, place = entries[0]
         match = re.search(r"(?:^|\.)layers\.(\d+)\.", place.module)

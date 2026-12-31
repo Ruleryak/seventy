@@ -534,14 +534,33 @@ The planner and the engine use one memory model. Per GPU:
   (`SlotLayout.fit`). The limit is 2048 u columns of one mix on one projection.
 - Whole copies (`modules_to_save`, `save_embedding_layers`, trainable tokens) and added values (lora_B's bias, trained
   biases) are `SiteCopy` entries of an adapter per site, with only the rows that differ from the base checkpoint
-  (`base_reader`: FP16, BF16 or FP32 weights; a quantized base counts every row). They apply in eager steps only
-  (`StepTables.copy`: the rows of such adapters and each adapter's weight per row); the engine runs decode and
-  speculative steps with such rows outside the CUDA graphs (`LoraRuntime.copies_in`, host-step reason
-  `lora_copies`). `finish` applies them before the LoRA expand: the copy's columns become (1 - w) base + w (x copy^T)
+  (`base_reader`: FP16, BF16 or FP32 weights; a quantized base counts every row). A step with rows of such adapters
+  has a `CopyStep` (`StepTables.copy`: the rows of such adapters and each adapter's weight per row). `finish` applies
+  them before the LoRA expand: the copy's columns become (1 - w) base + w (x copy^T)
   in FP32 (FP16 products with FP32 sums, FP32 for a router; one row per product in the row-invariant mode), so a row
   of one adapter at weight 1 gets the copy's product as it is; the embedding takes the copy's token rows; added
   values add w times their values. A copy of the embedding or the head with another vocabulary size is refused: a
   start has one vocabulary for the tokenizer, the sampler, the grammar tables and the drafters.
+- Copy graphs: when a loaded adapter holds copies (`LoraRuntime.has_copies`), the decode and speculative graph sets
+  capture a third set of every graph (`copy_graphs`) beside the plain and the LoRA sets, with the mix slot of each
+  row as a packed input (`PackedInputs.slot_view`, the spec field `lora_slot`). Its run context makes the step's
+  `CopyStep` in device operations (`LoraRuntime.graph_copy`): every row, each copy adapter's weight per row from the
+  per-slot table `slot_coef` (written with the slot), the mask of rows whose mixes hold copies and whether each
+  adapter has a row. The copy paths then change only the positions that an eager step changes (`CopyStep.keep`:
+  those rows, and the columns of the adapters that have a row), and `torch.unique` of the copy columns is kept per
+  site and adapters (`_union`), so the capture holds no wait for the device. A step whose rows' slots hold such
+  adapters replays the copy set (`LoraRuntime.copy_slots`); the plain and the LoRA sets do not change. The copy
+  graphs take the adapters loaded at their capture (`mark_copy_graphs`). Norms whose copies apply per mix (the
+  launches of `norm_groups` and `norm_rows`: attn_prep again, the no-commit Gated DeltaNet launches, the
+  hyper-connections, the indexer, Nano's reads, Inkling 2's norms) are recorded by the capture (`eager_norms`), and
+  `LoraRuntime.copies_in` sends the steps of adapters with copies of them, and of adapters that the copy graphs do
+  not take, to eager steps (host-step reason `lora_copies`). In the row-invariant mode a row gets the bits of an
+  eager step; otherwise the copy products of the bucket's rows take the cuBLAS kernels of that row count.
+- Copies of routed experts in steps of up to 64 rows (`COPY_PAIR_ROWS`) and in every graph step are per pick
+  (`_expert_copy_pairs`): `seventy_lora_pool_dense` with the per-slot tables of the copies (`expert_tables`: per
+  slot the address of each adapter's table of D addresses and its weight), so a row gets the same bits in a graph
+  and in an eager step, and does not depend on the other rows. Larger eager steps run one product per copied
+  expert.
 - Copies of norms: each text model lists the norms that take them (`lora_norms`: weight, offset, the rank's span, a
   layer norm's bias). In such a step `ops.NORM_HOOK` is the runtime, and the fused launches keep their bits for the
   other rows: the adapter rows get the norm with the mix's weights, (1 - w) W + w copy (every norm here is linear in
@@ -559,7 +578,7 @@ The planner and the engine use one memory model. Per GPU:
 - Copies of routed experts: the runtime keeps, per local expert, the copy less the weight that the layer computes
   with (`lora_dense`, dequantized), FP16, and `moe_terms` adds w (x D^T) to the picks of the adapter's rows of that
   expert (gate/up before the activation, down with the routing weight; `expert_addend` for the epilogue launches).
-  CPU-computed experts (`--expert-compute cpu`) refuse them: the CPU picks would not take them.
+  Layers whose CPU computes experts keep a host copy of D too (below).
 - Routed experts of every format (NVFP4, MXFP4, FP8, FP16/BF16, GGUF; resident, offloaded or staged on the GPU) take
   the same parts: each MoE class gives its experts' geometry (`lora_experts`: the parts of the gate/up product in
   [gate | up] order, or `w1` alone for Nano, and of the down product), and every GPU path calls
@@ -580,6 +599,24 @@ The planner and the engine use one memory model. Per GPU:
   joined and split parts take the tensor values, read with numpy) and `memory.LORA_TABLE_BYTES` (22 MiB of tables).
   The start's profile run applies the largest stack of adapters on the GPU (`LoraRuntime.profile_stack`), so the
   measured activation reserve holds the LoRA workspaces.
+- Loads and unloads while the engine runs (`POST /v1/load_lora_adapter`, `/v1/unload_lora_adapter`): the API
+  process resolves and checks the adapter from its header (as `--lora-modules`), then sends the engine process a
+  `lora_load` message; `Engine.load_lora` refuses a name that is loaded, an engine without a LoRA runtime and the
+  family's KV rule, then `ModelRunner.lora_load` places it on every rank (`lora_runtime.load`: pinned host memory
+  first, then the GPU when the budget has room; refused when it is larger than the budget; a refusal on one rank
+  unloads it on all). The start's profile run measured the steps without the adapters that load later, so
+  `LoraRuntime.step_bytes` bounds their work in a step of the most rows (the prefill budget or the largest graph
+  step): the shrink's u, and the largest temporaries of one site (copies, added values, norm and expert copies); a
+  load whose adapters loaded later need more together than the reserve's measured margin is unloaded again and
+  refused. The adapter graphs are captured again on every rank (`capture_lora`, in the start's memory
+  pool; the plain graphs stay) when `LoraRuntime.graph_key` is not covered by the key of the capture
+  (`graphs_cover`: the same slot tables, no new site with terms, the same adapters with copies, no new expert site
+  with copies, no norm copies that the capture left out): the LoRA graphs launch only on the sites that had terms
+  at their capture, and the copy graphs read the copies' tensors. `unload_lora` takes the adapter out of the names
+  that requests may use at once; `lora_unloads` (each pass of the engine loop) unloads it on every rank
+  (`LoraRuntime.remove`) once no request holds it. The API keeps the ids of the `lora` field: an unloaded adapter's
+  id stays free, a load takes the next one. The engine starts a LoRA runtime also with `--lora-memory` alone, and the
+  KV cache leaves out the whole budget less the adapters in GPU memory (`LoraRuntime.spare`), so loads find room.
 - `--lora-memory`: the adapters go to pinned host memory first, then the largest to the GPU while they fit (so the
   profile run gets the largest stack that fits). Each step moves idle adapters out, least recently used first, and
   its own adapters in. The pinned copies stay (the parts do not change): a move out copies and allocates nothing.
@@ -614,15 +651,14 @@ The planner and the engine use one memory model. Per GPU:
   take the W1 terms), so a step gives the same bits whatever the pool holds. The layer's GPU picks and prefill steps
   take the GPU terms. The slot tables of the CPU layers are written while the device is idle (a new mix is rare).
   The host-memory rule counts the copies (`lora.cpu_expert_bytes`).
-- Families: the engine applies adapters to the Qwen, Inkling 2 and Mistral 5 Nano families
-  (`lora.RUNTIME_FAMILIES`), where end-to-end runs match an FP32 reference of the terms. The other families have name
-  maps only, and the start refuses their adapters.
-- MiniCPM5 and the Llama family (MiniCPM5-2B, MiniCPM5-1B) stay out. Their kernels match the FP32 reference of each
-  term, but with the INT8 KV cache the log-probabilities move from the reference by 0.080 on MiniCPM5-15B (limit
-  0.05), and by 0.045 on MiniCPM5-1B, whose adapter moves them by only 0.152 (the check asks for 10 times that).
-  Differences of one unit in the last place change the INT8 rounding of keys and values: with an FP16 KV cache the
-  same runs move by 0.007 and 0.0008. MiniCPM5-2B passes (0.027; adapter 0.725), but its family is the one of
-  MiniCPM5-1B.
+- Whole copies of routed experts on those layers: `HostExperts` keeps a host copy of each local expert's D (FP16) and
+  a table of their addresses, and a slot gets one part of rank 0 per adapter with a copy, after the LoRA parts, with
+  the adapter's weight in the mix. The CPU kernel adds d = fma(w, x D_c, d) for each output c of a pick of a copied
+  expert (the dot product in the order of the shrink: x is the pick's input row on the W1 outputs, its hidden values
+  on the down outputs). The pool's picks take the same sums from the GPU D (`seventy_lora_pool_dense`, per-slot
+  tables of the copies, after `seventy_lora_pool_expand`; a down product takes the routing weight after the copies),
+  so the pool and the CPU give the same bits. The weights of experts that the pool takes first are read from the
+  whole host store (`moe.host_copy`; the prefill stage holds the others).
 - Inkling 2: steps of up to 64 rows compute q, k and v in one launch over the fused weight
   (`kernels.dense_gemm_seg`), so `Inkling2Attention.project` adds the terms of each side after that launch through
   `LORA_HOOK`, as `Linear.__call__` does for one product.

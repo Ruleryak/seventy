@@ -15,6 +15,11 @@
  * fma(u_j, b_j, dot) over j in order from 0. W1 terms (down 0) go to t [pairs, cols] (the caller fills it with -0.0
  * first: an output that no part holds keeps -0.0, which a computed term never is); down terms (down 1) to y = fma(w,
  * d, y) with the routing weight w of the pair.
+ *
+ * dense: the whole copies of routed experts (parts of rank 0 of the CPU tables, after the LoRA parts): for each copy
+ * of the pair's mix slot in stack order, d = fma(w, dot, d) with dot = x D_c (D: the copy less the layer's weight of
+ * the pair's expert, the shrink's sum order) and w the adapter's weight in the mix, from the LoRA d (0 where no part
+ * holds the output).
  */
 namespace seventy {
 namespace {
@@ -150,8 +155,93 @@ bool pool_job(PoolJob &job, const void *parts, int64_t parts_stride, const void 
   return true;
 }
 
+struct DenseJob {
+  const int *ids;
+  const int *row_slot;
+  const long long *tabs;
+  const float *scales;
+  const half *x;
+  int64_t x_ld;
+  float *d;
+  int64_t d_ld;
+  float *y;
+  int64_t y_ld;
+  const float *weight;
+  int pairs, top_k, e0, e1, rows, maxd, x_pairs, k, cols;
+};
+
+/* An item is (pair, two outputs); a warp takes an item, each half-warp one output, lane l the inputs i = l mod 16.
+   tabs [slot][maxd]: the address of an adapter's table of D addresses per local expert (0: none); a d of -0.0 is an
+   output that no LoRA part holds. */
+__global__ void __launch_bounds__(kPoolWarps * 32) lora_pool_dense_kernel(DenseJob job) {
+  const int warp = static_cast<int>(threadIdx.x) >> 5, lane = static_cast<int>(threadIdx.x) & 31;
+  const int l = lane & 15, side = lane >> 4;
+  const unsigned mask = side ? 0xffff0000u : 0x0000ffffu;
+  const int halves = (job.cols + 1) / 2;
+  const int64_t total = static_cast<int64_t>(job.pairs) * halves;
+  for (int64_t item = static_cast<int64_t>(blockIdx.x) * kPoolWarps + warp; item < total;
+       item += static_cast<int64_t>(gridDim.x) * kPoolWarps) {
+    const int p = static_cast<int>(item / halves);
+    const int col = static_cast<int>(item % halves) * 2 + side;
+    const int e = job.ids[p], t = p / job.top_k;
+    if (e < job.e0 || e >= job.e1 || t >= job.rows || col >= job.cols) continue;
+    const int slot = job.row_slot[t];
+    if (slot < 0) continue;
+    const half *x = job.x + static_cast<int64_t>(job.x_pairs ? p : t) * job.x_ld;
+    float *dp = job.d + static_cast<int64_t>(p) * job.d_ld + col;
+    float d = *dp;
+    const bool held = __float_as_uint(d) != 0x80000000u;
+    if (!held) d = 0.0f;
+    bool hit = false;
+    for (int a = 0; a < job.maxd; ++a) {
+      const long long tab = job.tabs[static_cast<int64_t>(slot) * job.maxd + a];
+      if (tab == 0) continue;
+      const half *D = reinterpret_cast<const half *const *>(tab)[e - job.e0];
+      if (D == nullptr) continue;
+      const half *row = D + static_cast<int64_t>(col) * job.k;
+      float acc = 0.0f;
+      for (int i = l; i < job.k; i += 16) acc = __fmaf_rn(__half2float(row[i]), __half2float(x[i]), acc);
+#pragma unroll
+      for (int o = 8; o > 0; o >>= 1) acc = __fadd_rn(acc, __shfl_down_sync(mask, acc, o, 16));
+      d = __fmaf_rn(job.scales[static_cast<int64_t>(slot) * job.maxd + a], acc, d);
+      hit = true;
+    }
+    if (l != 0) continue;
+    if (job.y == nullptr) {
+      if (hit) *dp = d;
+    } else if (hit || held) {
+      float *y = job.y + static_cast<int64_t>(p) * job.y_ld + col;
+      *y = __fmaf_rn(job.weight[p], d, *y);
+    }
+  }
+}
+
 }  // namespace
 }  // namespace seventy
+
+/*
+ * The whole copies of routed experts on the pool's picks (ids: global expert ids of the pool picks, -1 elsewhere), in
+ * the CPU expert kernels' order: row_slot int32 [rows], the mix slot of each token row (-1: none); tabs int64 [slots,
+ * maxd] and scales FP32 [slots, maxd], the copies of each slot (the address of a table of D addresses per local
+ * expert, FP16 D [cols, k]; 0: none) and their weights; x FP16 [.., x_ld] (token rows, or pair rows when x_pairs).
+ * d FP32 [pairs, d_ld]: the LoRA terms of the outputs (-0.0: none). y nullptr: d gets the terms with the copies; else
+ * y FP32 [pairs, y_ld] = fma(weight[p], d, y) where a part or a copy holds the output. blocks: the grid (1 to 65535).
+ */
+SEVENTY_API int seventy_lora_pool_dense(const int *ids, int pairs, int top_k, int e0, int e1, const int *row_slot,
+                                        int rows, const void *tabs, const float *scales, int maxd, const void *x,
+                                        int64_t x_ld, int x_pairs, int k, float *d, int64_t d_ld, int cols, float *y,
+                                        int64_t y_ld, const float *weight, int blocks, cudaStream_t stream) {
+  using namespace seventy;
+  if (ids == nullptr || row_slot == nullptr || tabs == nullptr || scales == nullptr || x == nullptr ||
+      d == nullptr || pairs < 0 || top_k < 1 || e1 <= e0 || rows < 0 || maxd < 1 || k < 1 || x_ld < k || cols < 1 ||
+      d_ld < cols || (y != nullptr && (weight == nullptr || y_ld < cols)) || blocks < 1 || blocks > 65535)
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  if (pairs == 0) return SEVENTY_OK;
+  DenseJob job{ids, row_slot, static_cast<const long long *>(tabs), scales, static_cast<const half *>(x), x_ld, d,
+               d_ld, y, y_ld, weight, pairs, top_k, e0, e1, rows, maxd, x_pairs != 0, k, cols};
+  lora_pool_dense_kernel<<<blocks, kPoolWarps * 32, 0, stream>>>(job);
+  return launch_status();
+}
 
 /*
  * u = x A of the pool's picks (ids: global expert ids of the pool picks, -1 elsewhere) for the parts of each step

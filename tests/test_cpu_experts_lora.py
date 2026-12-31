@@ -227,6 +227,100 @@ def test_latent_layer_with_adapters_matches_fp64(mode):
     del keep
 
 
+
+def copy_parts(experts: int, w1: int, seed: int, copied: tuple[int, ...]) -> tuple[list, list, dict]:
+    """Whole copies of routed experts as parts of rank 0: (LoRA parts of slot 0 of SLOTS (as adapters), the copies
+    [(target, weight, {expert: D FP16 [n, k]})], the tensors to keep). The first copy holds W1 and down of the experts
+    copied with weight 0.75, the second the down product of expert copied[0] alone with weight 0.5."""
+    gen = torch.Generator().manual_seed(seed)
+
+    def half(*shape):
+        return (torch.randn(*shape, generator=gen) * 0.02).half()
+
+    return [(0, 0.75, {e: half(w1, DIM) for e in copied}), (1, 0.75, {e: half(DIM, WIDTH) for e in copied}),
+            (1, 0.5, {copied[0]: half(DIM, WIDTH)})]
+
+
+def set_copies(layer, slot: int, lora_parts: list, copies: list, experts: int) -> list:
+    """Write the LoRA parts and then the copies (parts of rank 0 with a table of D addresses) into slot."""
+    keep, cols, structs = [], [0, 0], []
+    for target, col, n, a, b, scale in lora_parts:
+        bt = b.transpose(1, 2).contiguous()
+        keep += [a, bt]
+        structs.append(cpu_experts.LoraPart(a.data_ptr(), bt.data_ptr(), scale, target, col, n, a.shape[1],
+                                            cols[target]))
+        cols[target] += a.shape[1]
+    for target, weight, ds in copies:
+        table = np.zeros(experts, dtype=np.uint64)
+        for e, d in ds.items():
+            table[e] = d.data_ptr()
+        keep += [table, *ds.values()]
+        structs.append(cpu_experts.LoraPart(table.ctypes.data, None, weight, target, 0,
+                                            next(iter(ds.values())).shape[0], 0, 0))
+    layer.set_lora_slot(slot, structs)
+    return keep
+
+
+@pytest.mark.parametrize("mode", [cpu_experts.MODE_GGUF, cpu_experts.MODE_NVFP4])
+def test_gated_layer_with_expert_copies_matches_fp64(mode):
+    """Whole copies of routed experts on the CPU (parts of rank 0 after the LoRA parts): a pick of a copied expert in a
+    row of the slot gets w x D^T on its W1 outputs before the activation and w h D^T on its down outputs (with the
+    routing weight), beside the LoRA terms, against FP64 with the CPU's roundings; picks of other experts get the LoRA
+    terms alone; rows without the slot keep the bits of a call without LoRA inputs."""
+    experts, tokens, k, seed, copied = 6, 7, 4, 13, (1, 4)
+    layer = cpu_experts.CpuExpertLayer("Q8_0", "Q8_0", experts, DIM, WIDTH, 0.0, act=cpu_experts.ACT_SWIGLU,
+                                       gate_type="Q8_0", fused=cpu_experts.FUSED_ROWS, pairs=True, mode=mode)
+    gate, up, down = {}, {}, {}
+    for e in range(experts):
+        g = random_rows("Q8_0", WIDTH, DIM, seed + 3 * e)
+        u = random_rows("Q8_0", WIDTH, DIM, seed + 3 * e + 1)
+        d = random_rows("Q8_0", DIM, WIDTH, seed + 3 * e + 2)
+        layer.load([e], np.concatenate((g, u)), d)
+        gate[e], up[e], down[e] = fp64(g, "Q8_0"), fp64(u, "Q8_0"), fp64(d, "Q8_0")
+    lora_parts = adapters(experts, True, seed)[0]
+    copies = copy_parts(experts, 2 * WIDTH, seed, copied)
+    keep = set_copies(layer, 0, lora_parts, copies, experts)
+    gen = torch.Generator().manual_seed(seed)
+    x = (torch.randn(tokens, DIM, generator=gen) * 3.0 / (float(gate[0].std()) * DIM**0.5)).half()
+    ids = torch.stack([torch.randperm(experts, generator=gen)[:k] for _ in range(tokens)]).int()
+    weights = torch.rand(tokens, k, generator=gen)
+    row_slots = [(0, -1)[t % 2] for t in range(tokens)]
+    entries, rows = step_table(row_slots)
+    got = layer.run(x, ids, weights, lora=(entries, rows, None)).double()
+    plain = layer.run(x, ids, weights).double()
+    want = torch.zeros_like(got)
+    xd = x.double()
+    for i in range(tokens):
+        if row_slots[i] < 0:
+            continue
+        for j in range(k):
+            e = int(ids[i, j])
+            g, u = gate[e] @ xd[i], up[e] @ xd[i]
+            dw, cover = terms(lora_parts, e, xd[i], 0, 2 * WIDTH)
+            for target, w, ds in copies:
+                if target == 0 and e in ds:
+                    dw, cover = dw + w * (ds[e].double() @ xd[i]), torch.ones_like(cover)
+            if mode == cpu_experts.MODE_GGUF:
+                g, u = g.half().double(), u.half().double()
+                g = torch.where(cover[:WIDTH], (g + dw[:WIDTH]).half().double(), g)
+                u = torch.where(cover[WIDTH:], (u + dw[WIDTH:]).half().double(), u)
+            else:
+                g, u = g + dw[:WIDTH], u + dw[WIDTH:]
+            h = (g * torch.sigmoid(g) * u).half().double()
+            dd, _ = terms(lora_parts, e, h, 1, DIM)
+            for target, w, ds in copies:
+                if target == 1 and e in ds:
+                    dd = dd + w * (ds[e].double() @ h)
+            want[i * k + j] = float(weights[i, j]) * (down[e] @ h + dd)
+    lora_rows = torch.tensor([s >= 0 for s in row_slots]).repeat_interleave(k)
+    hits = torch.isin(ids.reshape(-1).long(), torch.tensor(copied)) & lora_rows
+    err = float((got[lora_rows] - want[lora_rows]).norm() / want[lora_rows].norm())
+    moved = float((plain[hits] - want[hits]).norm() / want[hits].norm())
+    assert hits.any() and err < 1e-4, f"relative error {err:.3e}"
+    assert moved > 100 * err, f"the copies move the picks by {moved:.3e} only"
+    assert torch.equal(got[~lora_rows], plain[~lora_rows])
+    del keep
+
 def test_slot_parts_outside_the_layer_are_refused():
     """A part whose outputs pass the layer's W1 columns or down rows is refused with a message."""
     layer = cpu_experts.CpuExpertLayer("Q8_0", "Q8_0", 2, DIM, WIDTH, 0.0, act=cpu_experts.ACT_SWIGLU,
@@ -241,7 +335,8 @@ def test_slot_parts_outside_the_layer_are_refused():
 
 def test_host_memory_counts_the_copies_of_the_cpu_expert_layers(tmp_path):
     """The host-memory rule (memory.lora_host_bytes) counts the CPU expert layers' copies of an adapter's routed-expert
-    terms (A and B in FP16, every expert) only for those layers, besides the pinned copies of --lora-memory."""
+    terms (A and B in FP16, every expert) and of its whole copies of routed experts (FP16) only for those layers,
+    besides the pinned copies of --lora-memory."""
     import json
 
     from safetensors.torch import save_file
@@ -275,3 +370,14 @@ def test_host_memory_counts_the_copies_of_the_cpu_expert_layers(tmp_path):
     pinned = memory.lora_host_bytes(str(model), [str(adapter)], 1 << 20, 2)
     assert pinned > 0 and memory.lora_host_bytes(str(model), [str(adapter)], 1 << 20, 2, frozenset({3})) == \
         pinned + layer
+    copies = tmp_path / "copies"
+    copies.mkdir()
+    (copies / "adapter_config.json").write_text(json.dumps({"r": 2, "lora_alpha": 4, "peft_type": "LORA",
+                                                            "modules_to_save": ["experts"]}))
+    save_file({"base_model.model.model.language_model.layers.1.mlp.experts.gate_up_proj": rnd(4, 16, 16),
+               "base_model.model.model.language_model.layers.1.mlp.experts.down_proj": rnd(4, 16, 8),
+               "base_model.model.model.language_model.layers.3.self_attn.q_proj.lora_A.weight": rnd(r, 16),
+               "base_model.model.model.language_model.layers.3.self_attn.q_proj.lora_B.weight": rnd(24, r)},
+              str(copies / "adapter_model.safetensors"))
+    assert lora.cpu_expert_bytes(str(copies), family, raw, frozenset({1})) == 2 * 4 * (16 * 16 + 16 * 8)
+    assert lora.cpu_expert_bytes(str(copies), family, raw, frozenset({3})) == 0

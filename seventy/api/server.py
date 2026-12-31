@@ -57,30 +57,34 @@ def sampling_settings(model_path: Path, given: dict, source: str = "auto") -> di
     return {**found, **{k: v for k, v in given.items() if v is not None}}
 
 
-def lora_request(body: dict, adapters: list[str]) -> tuple[tuple[tuple[str, float], ...], str | None]:
+def lora_request(body: dict, adapters: list[str | None]) -> tuple[tuple[tuple[str, float], ...], str | None]:
     """(the request's LoRA stack ((adapter name, scale), ...), the adapter that its model field names or None) for the
-    loaded adapters (in --lora-modules order: their ids). vLLM's form: a model field that names an adapter applies it
-    at scale 1. llama.cpp's form: the lora field, a list of {"id" or "name", "scale"} (a missing scale is 0, as in
-    llama.cpp; [] is the default stack, which is empty). An unknown id or name, a name given twice, more than LORA_STACK
-    adapters, or both forms in one request are refused (ValueError) with the reason."""
+    loaded adapters (adapters[i]: the adapter of id i, in load order: --lora-modules, then POST /v1/load_lora_adapter;
+    None for an id whose adapter was unloaded). vLLM's form: a model field that names an adapter applies it at scale 1.
+    llama.cpp's form: the lora field, a list of {"id" or "name", "scale"} (a missing scale is 0, as in llama.cpp; [] is
+    the default stack, which is empty). An unknown id or name, a name given twice, more than LORA_STACK adapters, or
+    both forms in one request are refused (ValueError) with the reason."""
     from ..lora_mix import LORA_STACK
 
-    named = body.get("model") if body.get("model") in adapters else None
+    model = body.get("model")
+    named = model if isinstance(model, str) and model in adapters else None
     given = body.get("lora")
     if given is None:
         return (((named, 1.0),) if named else ()), named
-    if given and not adapters:
-        raise ValueError("lora: this server has no LoRA adapters (start it with --lora-modules)")
+    if given and not any(adapters):
+        raise ValueError("lora: this server has no LoRA adapters (load one with POST /v1/load_lora_adapter, or start "
+                         "it with --lora-modules)")
     if named:
         raise ValueError(f"lora: the model field names the adapter {named} already; send the adapter in one of "
                          "the two fields")
     if not isinstance(given, list) or not all(isinstance(x, dict) for x in given):
         raise ValueError("lora must be a list of objects with an id or a name and a scale")
-    loaded = ", ".join(f"{i} = {n}" for i, n in enumerate(adapters)) or "none"
+    loaded = ", ".join(f"{i} = {n}" for i, n in enumerate(adapters) if n is not None) or "none"
     stack: dict[str, float] = {}
     for item in given:
         i, name, scale = item.get("id"), item.get("name"), item.get("scale", 0.0)
-        if i is not None and (isinstance(i, bool) or not isinstance(i, int) or not 0 <= i < len(adapters)):
+        if i is not None and (isinstance(i, bool) or not isinstance(i, int) or not 0 <= i < len(adapters)
+                              or adapters[i] is None):
             raise ValueError(f"lora: no adapter has the id {i!r} (loaded: {loaded})")
         if name is not None and name not in adapters:
             raise ValueError(f"lora: no adapter has the name {name!r} (loaded: {loaded})")
@@ -475,7 +479,9 @@ def create_app(config: ServerConfig) -> FastAPI:
     client = EngineClient(config.engine)
     invalid_calls = [0]
     max_len = config.engine.max_model_len
-    adapters = [name for name, _ in config.engine.lora_modules or ()]
+    adapters: list[str | None] = [name for name, _ in config.engine.lora_modules or ()]
+    adapter_paths: list[str | None] = [path for _, path in config.engine.lora_modules or ()]
+    lora_lock = asyncio.Lock()
     images_cfg = multimodal.ImageSettings.from_model(model_path)
     videos_cfg = multimodal.VideoSettings.from_model(model_path)
     media_tokens = multimodal.MediaTokens(model_cfg.image_token_id, model_cfg.video_token_id,
@@ -830,7 +836,7 @@ def create_app(config: ServerConfig) -> FastAPI:
         check_key(request)
         cards = [{"id": name, "object": "model", "created": 0, "owned_by": "seventy", "root": path,
                   "parent": config.served_model_name, "max_model_len": max_len}
-                 for name, path in config.engine.lora_modules or ()]
+                 for name, path in zip(adapters, adapter_paths) if name is not None]
         return {"object": "list", "data": [{"id": config.served_model_name, "object": "model", "created": 0,
                                             "owned_by": "seventy", "max_model_len": max_len}, *cards]}
 
@@ -838,7 +844,72 @@ def create_app(config: ServerConfig) -> FastAPI:
     async def lora_adapters(request: Request):
         check_key(request)
         return [{"id": i, "name": name, "path": path, "scale": 0.0, "task_name": "", "prompt_prefix": ""}
-                for i, (name, path) in enumerate(config.engine.lora_modules or ())]
+                for i, (name, path) in enumerate(zip(adapters, adapter_paths)) if name is not None]
+
+    @app.post("/v1/load_lora_adapter")
+    async def load_lora_adapter(request: Request):
+        """vLLM's runtime load: {"lora_name", "lora_path", "load_inplace"}; the adapter gets the next id."""
+        check_key(request)
+        body = await request.json()
+        name, path = body.get("lora_name"), body.get("lora_path")
+        if not name or not path or not isinstance(name, str) or not isinstance(path, str):
+            return error(400, "Both 'lora_name' and 'lora_path' must be provided.")
+        async with lora_lock:
+            if name in adapters and not body.get("load_inplace"):
+                return error(400, f"The lora adapter '{name}' has already been loaded. If you want to load the "
+                                  "adapter in place, set 'load_inplace' to True.")
+            if name == config.served_model_name:
+                return error(400, f"the adapter name {name} is the served model's name")
+            try:
+                resolved = await asyncio.to_thread(lora_file, path)
+            except ValueError as e:
+                return error(400, f"adapter {name}: {e}")
+            if name in adapters:
+                reason = await client.lora("lora_unload", name)
+                if reason is not None:
+                    return error(400, reason)
+                i = adapters.index(name)
+                adapters[i] = adapter_paths[i] = None
+            reason = await client.lora("lora_load", name, resolved)
+            if reason is not None:
+                return error(400, reason)
+            adapters.append(name)
+            adapter_paths.append(resolved)
+        return PlainTextResponse(f"Success: LoRA adapter '{name}' added successfully.")
+
+    @app.post("/v1/unload_lora_adapter")
+    async def unload_lora_adapter(request: Request):
+        """vLLM's runtime unload: {"lora_name"}; the requests that use the adapter finish first, new ones that name
+        it are refused."""
+        check_key(request)
+        body = await request.json()
+        name = body.get("lora_name")
+        if not name or not isinstance(name, str):
+            return error(400, "'lora_name' needs to be provided to unload a LoRA adapter.")
+        async with lora_lock:
+            if name not in adapters:
+                return error(404, f"The lora adapter '{name}' cannot be found.", "NotFoundError")
+            reason = await client.lora("lora_unload", name)
+            if reason is not None:
+                return error(400, reason)
+            i = adapters.index(name)
+            adapters[i] = adapter_paths[i] = None
+        return PlainTextResponse(f"Success: LoRA adapter '{name}' removed successfully.")
+
+    def lora_file(spec: str) -> str:
+        """The local path of an adapter that POST /v1/load_lora_adapter names (a PEFT folder, a GGUF LoRA file, or
+        a model ID: hub.resolve_lora, as --lora-modules), checked against the model from its header (lora.plan).
+        ValueError with the reason."""
+        from .. import lora
+        from ..hub import ModelNotFound, resolve_lora
+
+        try:
+            path = resolve_lora(spec)
+            raw = families.folder_config(model_path) or {}
+            lora.plan(path, families.for_raw(raw), raw)
+        except (ModelNotFound, lora.AdapterRefused, OSError) as e:
+            raise ValueError(str(e)) from e
+        return str(path)
 
     @app.post("/lora-adapters")
     async def lora_scales(request: Request):
@@ -848,7 +919,8 @@ def create_app(config: ServerConfig) -> FastAPI:
 
     def reply_model(body: dict) -> str:
         """The model field of a reply: the adapter that the request's model field names, else the served name."""
-        return body.get("model") if body.get("model") in adapters else config.served_model_name
+        model = body.get("model")
+        return model if isinstance(model, str) and model in adapters else config.served_model_name
 
     @app.post("/tokenize")
     async def tokenize(request: Request):

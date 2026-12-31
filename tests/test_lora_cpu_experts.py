@@ -107,6 +107,53 @@ def test_cpu_experts_take_expert_terms(case, offload, monkeypatch):
         assert change >= 20 * err and change > 4e-3 * top, (tokens, change, err, top)
 
 
+
+def _copies(layer, seed: int, size: float) -> lora.Adapter:
+    """An adapter with whole copies of the layer's routed experts (modules_to_save of fused experts: gate_up and down,
+    [experts, outputs, inputs]): the layer's weight plus FP16-exact changes of spread size times the weight's spread,
+    with experts 2 and 5 left as they are (they take no copy), and a term on every expert part."""
+    g = torch.Generator().manual_seed(seed)
+    module = layer.lora_experts()["module"]
+    saved = []
+    for proj in ("gate_up", "down"):
+        weights = []
+        for e in range(layer.e1 - layer.e0):
+            w = layer.lora_dense(proj, e).cpu()
+            if e not in (2, 5):
+                w = w + torch.randn(w.shape, generator=g) * float(w.std()) * size
+            weights.append(w.half())
+        saved.append(lora.SavedWeight(module, "experts", torch.stack(weights), None, proj, part=proj))
+    adapter = _adapter(layer, seed, 0.02)
+    adapter.saved = saved
+    return adapter
+
+
+@pytest.mark.parametrize("case", ["gguf", "nvfp4", "gguf-pool", "nvfp4-pool"])
+@pytest.mark.parametrize("offload", [1.0, 0.5])
+def test_cpu_experts_take_whole_copies_of_experts(case, offload, monkeypatch):
+    """Whole copies of routed experts with the CPU computing experts: decode steps of 1, 5 and 24 tokens and a prompt
+    step of 150 tokens; rows without the adapter keep the bits of the step without adapters; rows with it are within
+    2e-3 of the output scale of the GPU path with the same copies, whose change is 20 times that distance at least."""
+    from test_moe_cpu import _inputs
+
+    if case.endswith("-pool") and offload == 1.0:
+        pytest.skip("the pool takes slots from the GPU share of the experts")
+    gpu, cpu, scale = _layers(case, offload, monkeypatch)
+    adapter = _copies(cpu, 11, 0.5)
+    for tokens in (1, 5, 24, 150):
+        x = _inputs(tokens, tokens + 5) * scale
+        rows = [i % 3 != 1 for i in range(tokens)]
+        mask = torch.tensor(rows, device=x.device)
+        plain_cpu, plain_gpu = cpu(x).float(), gpu(x).float()
+        got = _with_terms(cpu, adapter, rows, x).float()
+        want = _with_terms(gpu, adapter, rows, x).float()
+        assert torch.equal(got[~mask], plain_cpu[~mask]), f"{tokens} tokens: rows without the adapter changed"
+        top = float(want.abs().max())
+        err = float((got[mask] - want[mask]).abs().max())
+        change = float((want[mask] - plain_gpu[mask]).abs().max())
+        assert err <= 2e-3 * top, (tokens, err, top)
+        assert change >= 20 * err and change > 4e-3 * top, (tokens, change, err, top)
+
 def test_cpu_rows_with_terms_do_not_depend_on_the_other_rows(monkeypatch):
     """Each row alone in a LoRA step gives the bits that it gets in a step of 12 rows with rows of the adapter and
     rows without (CPU picks, resident GPU picks and pool picks)."""

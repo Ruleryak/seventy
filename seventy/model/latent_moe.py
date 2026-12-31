@@ -1083,14 +1083,14 @@ class LatentMoE(moe.MoE):
             stack = self.gate_up if proj == "w1" else self.down
             if e in stack.bank_index:
                 raw = w[stack.bank_index[e]]
-            else:
+            elif arrays is not None:
                 i = stack.host_index[e]
-                if arrays is not None:
-                    per = math.prod(w.shape[1:]) * w.element_size()
-                    a = arrays[0 if proj == "w1" else 2]
-                    raw = a[i * per : (i + 1) * per].view(w.dtype).view(w.shape[1:])
-                else:
-                    raw = stack.host[0][i].view(w.dtype).view(w.shape[1:]).to(w.device)
+                per = math.prod(w.shape[1:]) * w.element_size()
+                a = arrays[0 if proj == "w1" else 2]
+                raw = a[i * per : (i + 1) * per].view(w.dtype).view(w.shape[1:])
+            else:
+                host, i = moe.host_copy(stack, e)
+                raw = host[0][i].view(w.dtype).view(w.shape[1:]).to(w.device)
             return raw if w.dtype == torch.float16 else kernels.gguf_dequant(raw, kind, k)
         return w[e] if w.dtype == torch.float16 else kernels.gguf_dequant(w[e], kind, k)
 

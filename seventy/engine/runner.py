@@ -182,7 +182,7 @@ class ModelRunner:
 
     def run_decode(self, work: list[Work]) -> torch.Tensor:
         """Decode work (one new token per sequence) through the CUDA graphs when a bucket fits and no request uses an
-        adapter with whole module copies (they apply outside the graphs: LoraRuntime.copies_in). self.penalized
+        adapter with whole module copies that the copy graphs do not take (LoraRuntime.copies_in). self.penalized
         tells, for each row, whether its logits already have its sampling penalties (the graphs apply them; rows that
         ask for logprobs keep the host path)."""
         if self.graphs is None or self.graphs.bucket(len(work)) is None or (
@@ -230,6 +230,48 @@ class ModelRunner:
     def apply_lora(self, ops: list[tuple]) -> None:
         """A worker's side of _slots: apply rank 0's slot operations."""
         self.lora.apply_ops(ops)
+
+    def lora_load(self, name: str, path: str, model_path: str) -> None:
+        """Load an adapter on every rank (lora_runtime.load); AdapterRefused with the first reason, after every
+        rank that loaded it unloaded it again."""
+        from .. import lora as lora_io
+        from .. import lora_runtime
+
+        self._send(("lora_load", name, path, model_path))
+        reason = None
+        try:
+            lora_runtime.load(self.lora, model_path, name, path)
+        except (lora_io.AdapterRefused, OSError, ValueError, RuntimeError) as e:
+            reason = str(e)
+        for p in self.peers:
+            if not p.poll(900):
+                raise RuntimeError("a tensor-parallel worker did not answer the adapter load")
+            reply = p.recv()
+            if reply[0] != "lora_loaded" and reason is None:
+                reason = str(reply[1])
+        if reason is not None:
+            self.lora_unload(name)
+            raise lora_io.AdapterRefused(reason)
+
+    def lora_unload(self, name: str) -> None:
+        """Unload an adapter on every rank (LoraRuntime.remove; no step uses it)."""
+        self._send(("lora_unload", name))
+        self.lora.remove(name)
+
+    def capture_lora(self) -> None:
+        """Capture the adapter graphs (the LoRA and copy sets of DecodeGraphs and SpecGraphs) again on every
+        rank."""
+        self._send(("capture_lora",))
+        if self.graphs is not None:
+            self.graphs.capture_lora()
+        if self.spec_graphs is not None:
+            self.spec_graphs.capture_lora()
+        for p in self.peers:
+            if not p.poll(900):
+                raise RuntimeError("a tensor-parallel worker did not finish capturing CUDA graphs")
+            reply = p.recv()
+            if reply[0] != "captured":
+                raise RuntimeError(f"a worker failed to capture CUDA graphs: {reply}")
 
     def _lora_rows(self, work: list[Work]) -> list[int] | None:
         """The LoRA slot of every row of an eager step (each token's mix, lora_runtime.mix_at: an activated LoRA from

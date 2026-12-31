@@ -1,8 +1,8 @@
 """LoRA terms of the routed experts with --expert-compute cpu and the GPU expert pool (seventy/lora_host.py,
 csrc/lora_pool.cu, csrc/cpu/cpu_experts.cpp): the pool's picks take the terms in the CPU kernels' order, so a step whose
 picks the pool computes in part gives the bits of the CPU computing all of them, with adapter stacks in mix slots and
-rows without an adapter beside them. The adapter parts go through the runtime's host side (HostExperts: host copies,
-slot tables, the step table posted in stream order)."""
+rows without an adapter beside them, also with whole copies of routed experts. The adapter parts go through the
+runtime's host side (HostExperts: host copies, slot tables, the step table posted in stream order)."""
 
 from types import SimpleNamespace
 
@@ -19,13 +19,15 @@ STACKS = {0: [(16, 1.0)], 5: [(8, 0.5), (5, 2.0)]}
 """Mix slot -> stack of (rank, weight)."""
 
 
-def runtime_for(cpu, experts: int, k: int, dim: int, width: int, gated: bool, seed: int):
+def runtime_for(cpu, experts: int, k: int, dim: int, width: int, gated: bool, seed: int, copies: bool = False):
     """A LoRA runtime of one MoE layer with a CPU store (the parts of its two expert sites as
     lora_runtime.LoraRuntime holds them: slot tables in GPU memory, a lora_host.HostExperts) with the adapters of
-    STACKS written into their slots. Returns (runtime, the layer)."""
+    STACKS written into their slots. copies: the first adapter of slot 0 also holds whole copies of experts 1, 4 and 6
+    (W1 and down: D FP16 in GPU memory, as Resident.experts), the second one of slot 5 a copy of the down product of
+    expert 4. Returns (runtime, the layer)."""
     from seventy.lora_host import HostExperts
     from seventy.lora_mix import LinearPart, SlotLayout
-    from seventy.lora_runtime import ExpertSite
+    from seventy.lora_runtime import ExpertSite, LoraRuntime
     from seventy.ops import kernels
 
     dev = torch.device("cuda")
@@ -51,13 +53,23 @@ def runtime_for(cpu, experts: int, k: int, dim: int, width: int, gated: bool, se
             down = [LinearPart(half(experts, r, width), b_rows(half(experts, dim, r)), r, 0, dim, 0.75)]
             down = down if i == 0 else []
             adapters[f"a{slot}{i}"] = SimpleNamespace(name=f"a{slot}{i}", parts={0: gate_up, 1: down} if down else
-                                                      {0: gate_up})
+                                                      {0: gate_up}, experts={})
+    if copies:
+        n_w1 = 2 * width if gated else width
+        adapters["a00"].experts = {0: {e: half(n_w1, dim) for e in (1, 4, 6)}, 1: {e: half(dim, width)
+                                                                                   for e in (1, 4, 6)}}
+        adapters["a51"].experts = {1: {4: half(dim, width)}}
     rt = SimpleNamespace(device=dev, layout=layout, adapters=adapters, step=None,
                          site_groups={i: 64 for i in range(len(layout.sites))},
                          parts=torch.zeros(64 * layout.stride * kernels.LORA_PART_DTYPE.itemsize, dtype=torch.uint8,
                                            device=dev),
                          heads=torch.zeros(64 * len(layout.sites) * 2, dtype=torch.int32, device=dev))
     rt.host = HostExperts(rt)
+    rt.copy_names, rt.expert_keep = [], {}
+    rt.slot_coef = torch.zeros(64, 0, dtype=torch.float32, device=dev)
+    rt.slot_any = torch.zeros(64, dtype=torch.bool, device=dev)
+    rt.expert_tables = {i: (torch.zeros(64, 8, dtype=torch.int64, device=dev),
+                            torch.zeros(64, 8, dtype=torch.float32, device=dev)) for i in range(len(layout.sites))}
     for res in adapters.values():
         rt.host.add(res)
     for slot, stack in STACKS.items():
@@ -68,6 +80,7 @@ def runtime_for(cpu, experts: int, k: int, dim: int, width: int, gated: bool, se
         n_sites = len(layout.sites)
         rt.heads[slot * n_sites * 2:(slot + 1) * n_sites * 2].copy_(torch.from_numpy(heads.reshape(-1)))
         rt.host.write(slot, mix)
+        LoraRuntime._write_copy_slot(rt, slot, mix)
     return rt, moe
 
 
@@ -81,8 +94,10 @@ def run_step(rt, moe, cpu, pool, x, ids, weights, scales, row_slots, relu2_rows=
     used = sorted({s for s in row_slots if s >= 0})
     entries, rows = step_entries(row_slots, max(1, len(used)))
     want = cpu.run(x, ids, weights, scales, lora=(torch.from_numpy(entries), torch.from_numpy(rows), None))
+    slot_rows = torch.tensor(row_slots, dtype=torch.int32, device=dev)
     rt.step = SimpleNamespace(entries=torch.from_numpy(entries).to(dev), rows=torch.from_numpy(rows).to(dev),
-                              n=entries.shape[0], total=t)
+                              n=entries.shape[0], total=t, slots=list(row_slots), slot_rows=lambda: slot_rows,
+                              row_slot=None)
     rt.host.begin(rt.step)
     cpu_ids = cpu.pick_ids(t, k)
     gids, pool_ids, plan = pool.classify(ids.reshape(-1).to(dev).contiguous(), cpu_ids, max_fills=0)
@@ -104,14 +119,15 @@ def run_step(rt, moe, cpu, pool, x, ids, weights, scales, row_slots, relu2_rows=
     return y.cpu(), want, pool_ids
 
 
-def check_splits(make, dim: int, gated: bool, scaled: bool, relu2_rows: bool = False, experts: int = 8, k: int = 4):
-    """Any split of the picks between the pool and the CPU gives the CPU's bits with adapter terms; the terms move
-    the adapter rows; rows without an adapter keep the bits of a step without LoRA inputs."""
+def check_splits(make, dim: int, gated: bool, scaled: bool, relu2_rows: bool = False, experts: int = 8, k: int = 4,
+                 copies: bool = False):
+    """Any split of the picks between the pool and the CPU gives the CPU's bits with adapter terms (and copies);
+    the terms move the adapter rows; rows without an adapter keep the bits of a step without LoRA inputs."""
     from test_expert_pool import same_bits
 
     for slots, warm in ((0, []), (3, [1, 4, 6]), (experts, list(range(experts)))):
         cpu, pool = make(slots, warm)
-        rt, moe = runtime_for(cpu, experts, k, dim, cpu.hidden, gated, seed=slots)
+        rt, moe = runtime_for(cpu, experts, k, dim, cpu.hidden, gated, seed=slots, copies=copies)
         for tokens in (1, 5, 20):
             gen = torch.Generator().manual_seed(tokens + slots)
             x = (torch.randn(tokens, dim, generator=gen) * 0.5).half()
@@ -144,3 +160,22 @@ def test_latent_pool_of_gguf_rows_gives_the_cpu_bits_with_adapters():
 
     check_splits(lambda slots, warm: make_layer("IQ2_XXS", "IQ2_XS", 8, list(range(8)), slots, warm, 4), LATENT,
                  False, False, relu2_rows=True)
+
+
+@pytest.mark.parametrize("case", ["swiglu-rows", "situ-fused-scaled", "situ-nvfp4-interleaved", "relu2-nvfp4g32"])
+def test_pool_and_cpu_give_the_same_bits_with_expert_copies(case):
+    """Whole copies of routed experts (parts of rank 0 after the LoRA parts on the CPU, kernels.lora_pool_dense on the
+    pool's picks): any split of the picks gives the CPU's bits."""
+    from test_expert_pool import DIM, GATED_CASES, gated_layer
+
+    act, _, _, _, scaled = GATED_CASES[case]
+    check_splits(lambda slots, warm: gated_layer(case, 8, slots, warm, 4), DIM, act != cpu_experts.ACT_RELU2, scaled,
+                 copies=True)
+
+
+def test_latent_pool_of_gguf_rows_gives_the_cpu_bits_with_expert_copies():
+    """The latent MoE of GGUF rows with whole copies of routed experts (relu2_rows)."""
+    from test_expert_pool import LATENT, make_layer
+
+    check_splits(lambda slots, warm: make_layer("IQ2_XXS", "IQ2_XS", 8, list(range(8)), slots, warm, 4), LATENT,
+                 False, False, relu2_rows=True, copies=True)

@@ -8,7 +8,7 @@ const MODELS = {
   tab: "recommended", family: null, instFamily: "all",
   catalog: null, list: null, inv: null, prefs: null, downloads: [], confirm: null, removePlans: {}, removeMode: "list", tables: {},
   notice: null, removing: false, readErrors: {},
-  plans: {}, errors: {}, checking: {}, updates: {},
+  plans: {}, errors: {}, checking: {}, updates: {}, loraBusy: {},
   find: { view: null, check: null, checkRepo: "", folder: null, folderPath: "", search: null, query: "", busy: null, error: null },
 };
 
@@ -382,10 +382,12 @@ function installedRow(m, list) {
   const rows = [];
   const saved = savedUse(m.path) ? el("span", { class: "badge acc", title: "The saved start settings use it." }, "In the saved start settings") : "";
   if (m.kind === "lora") {
-    rows.push(itemRow({ sub: true, name: d.name || short, tags: [el("span", { class: "badge acc" }, "Adapter"), m.ok ? el("span", { class: "badge ok" }, "Ready") : el("span", { class: "badge bad" }, "Cannot serve"), saved],
+    const live = engineAdapter(m);
+    rows.push(itemRow({ sub: true, name: d.name || short, tags: [el("span", { class: "badge acc" }, "Adapter"), m.ok ? el("span", { class: "badge ok" }, "Ready") : el("span", { class: "badge bad" }, "Cannot serve"), saved,
+      live ? el("span", { class: "badge ok", title: "The engine that runs has this adapter loaded." }, "In the engine") : ""],
       repo: m.name, about: m.ok ? aboutAdapter(d, list) : sentence(m.reasons.join(". ")),
       size: fmt.gb(m.size), span: "with its model", bad: !m.ok, extra: partLines(m),
-      action: el("div", { class: "acts" }, el("span", { class: "row" }, removeButton(m)), updateControl(m)) }));
+      action: el("div", { class: "acts" }, el("span", { class: "row" }, engineAdapterButton(m, live), removeButton(m)), updateControl(m)) }));
   } else if (m.kind === "drafter") {
     rows.push(itemRow({ sub: true, name: drafterLabel(d), tags: [m.ok ? el("span", { class: "badge ok" }, "Ready") : el("span", { class: "badge bad" }, "Cannot serve"), saved],
       repo: m.name, about: m.ok ? aboutDrafter(d, list) : sentence(m.reasons.join(". ")),
@@ -399,6 +401,35 @@ function installedRow(m, list) {
   } else rows.push(readyRow(m, list, short, repo, saved));
   if (MODELS.confirm === m.path) rows.push(confirmRow(m, short));
   return rows;
+}
+/* The running engine's entry of adapter m (GET /lora-adapters of the engine: id, name, path), or null. */
+function engineAdapter(m) {
+  return state && state.status.state === "ready" ? (state.adapters || []).find((a) => a.path === m.path) || null : null;
+}
+/* Why adapter m cannot load into or unload from the engine now, or "" (it can). */
+function engineAdapterBlock(m, live) {
+  const run = state && state.status.state === "ready" ? state.status.settings : null;
+  if (!run) return "Load and unload work while an engine runs.";
+  if (!m.ok) return "This adapter cannot serve.";
+  if (!live && !((m.details || {}).targets || []).includes(run.model)) return "The model of the engine that runs does not take this adapter.";
+  return "";
+}
+/* Load adapter m into the engine that runs, or unload it (the requests that use it finish first). */
+function engineAdapterButton(m, live) {
+  const busy = MODELS.loraBusy[m.path], why = busy ? "" : engineAdapterBlock(m, live);
+  const label = busy === "load" ? "Loading…" : busy === "unload" ? "Unloading…" : live ? "Unload from the engine" : "Load into the engine";
+  return el("button", { class: "btn small", type: "button", disabled: !!busy || !!why, title: why || null,
+    onclick: () => engineAdapterRun(m, live) }, label);
+}
+async function engineAdapterRun(m, live) {
+  MODELS.loraBusy[m.path] = live ? "unload" : "load";
+  renderModels();
+  try {
+    const r = await api(live ? "/api/lora/unload" : "/api/lora/load", { body: live ? { name: live.name } : { path: m.path } });
+    if (state) state.adapters = r.adapters;
+  } catch (e) { alert(`The adapter was not ${live ? "unloaded" : "loaded"}: ${e.message}`); }
+  delete MODELS.loraBusy[m.path];
+  renderModels();
 }
 /* Whether the saved start settings (or the engine that runs) use this folder as model or drafter. */
 function savedUse(path) {

@@ -268,8 +268,8 @@ def cmd_engine(args: argparse.Namespace) -> int:
     if args.gpu_memory is not None and args.gpu_memory <= 0:
         print("seventy: --gpu-memory is a memory size in GiB above 0", file=sys.stderr)
         return 1
-    if args.lora_memory is not None and (not args.lora_modules or args.lora_memory <= 0):
-        print("seventy: --lora-memory needs --lora-modules and a size in GiB above 0", file=sys.stderr)
+    if args.lora_memory is not None and args.lora_memory <= 0:
+        print("seventy: --lora-memory is a size in GiB above 0", file=sys.stderr)
         return 1
     if args.dense_q8:
         os.environ["SEVENTY_DENSE_Q8"] = "1"
@@ -390,7 +390,7 @@ def cmd_engine(args: argparse.Namespace) -> int:
     if problem:
         print(f"seventy: --lora-modules {problem}", file=sys.stderr)
         return 1
-    problem = _kv_problem(args.kv_cache_dtype, cfg, bool(lora_modules))
+    problem = _kv_problem(args.kv_cache_dtype, cfg, bool(lora_modules) or args.lora_memory is not None)
     if problem:
         print(f"seventy: --kv-cache-dtype {args.kv_cache_dtype}: {problem}", file=sys.stderr)
         return 1
@@ -631,7 +631,8 @@ def build_parser() -> argparse.ArgumentParser:
     eng.add_argument("--lora-memory", type=float, default=None, metavar="GIB",
                      help="GPU memory for the LoRA adapters on each GPU, in GiB (default: room for every adapter of "
                           "--lora-modules); the adapters that do not fit wait in host memory and move to the GPU "
-                          "when a request uses them")
+                          "when a request uses them. Adapters that POST /v1/load_lora_adapter loads while the engine "
+                          "runs take the room that it leaves (also without --lora-modules)")
     eng.add_argument("--repeatable", action="store_true",
                      help="the same reply to a seeded or greedy request whatever runs beside it (slower; off by "
                           "default)")
