@@ -29,7 +29,8 @@
  * Row-invariant mode (canon > 0, seventy_verify_attention_canon): a row's keys split into aligned ranges of
  * verify_canon_level(n) 64-key tiles, n the row's own tile count, so at most canon ranges. Grid x: canon blocks of
  * class 0 (the ranges of the sequence's last row) and canon of class 1 (those of its first row, when they differ: the
- * rows of a step cross a step of the level). A block writes the partial of its range for the rows of its class only, at index
+ * rows of a step cross a step of the level). A block writes the partial of its range for the rows of its class only
+ * (a window of rows, set once per block), at index
  * (range) of canon entries per row; with fewer blocks than ranges (about one block per SM over the sequences and KV
  * heads), block j of a class takes the ranges j, j + blocks, ... in turn. seventy_verify_attention_canon's combine
  * reads the row's own ranges in order. Each
