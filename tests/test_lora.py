@@ -736,7 +736,7 @@ def test_lora_sites_outside_linear_are_found_and_take_terms():
     """A product that does not run through Linear (layers.LoraSite: Mistral 5 Nano's projections and latent MoE) has
     Linear's row_map, module_rows and cols; find_linears takes it, and walks into one without rows (a Projection in
     its Linear form) to the Linear inside. The runtime launches nothing on a site that no loaded adapter has terms on,
-    and refuses routed-expert terms that no expert site takes with the reason."""
+    and refuses routed-expert terms that no expert site takes, naming the term."""
     from seventy import lora_mix, lora_runtime
     from seventy.model.layers import Linear, LoraSite, Source
 
@@ -761,8 +761,85 @@ def test_lora_sites_outside_linear_are_found_and_take_terms():
     assert rt.takes(site)
     expert = lora.Term("layers.0.experts", "experts", "w1", rnd(4, 2, 16), rnd(4, 8, 2, seed=2), 1.0)
     adapter = lora.Adapter("zh", Path("zh"), "peft", "", [expert], "0")
-    with pytest.raises(lora.AdapterRefused, match="layers.0.experts.w1: adapters on routed experts"):
+    with pytest.raises(lora.AdapterRefused, match="layers.0.experts.w1: no projection of this model takes"):
         rt.add(adapter)
+
+
+class _Experts:
+    """A MoE layer as the LoRA runtime sees it (lora_experts and the rank's experts e0 .. e1 - 1), whatever format its
+    experts have; cpu: the CPU store of --expert-compute cpu."""
+
+    def __init__(self, prefix: str, e0: int, e1: int, gate: bool = True, cpu=None):
+        self.prefix, self.e0, self.e1, self.top_k, self.cpu = prefix, e0, e1, 2, cpu
+        self.gate = gate
+
+    def lora_experts(self):
+        if self.gate:
+            return {"module": f"{self.prefix}.experts", "gate_up": [("gate", 16, 0, 8), ("up", 16, 8, 8)],
+                    "down": [("down", 8, 0, 16)]}
+        return {"module": f"{self.prefix}.experts", "gate_up": [("w1", 16, 0, 8)], "down": [("w2", 8, 0, 16)]}
+
+
+def test_expert_sites_follow_the_layer_geometry():
+    """Every MoE layer class gives its routed experts' geometry (lora_experts), so the runtime places expert terms of
+    any format: find_moes finds the layers below the model, gate and up go on the two halves of the gate/up product
+    (a layer without a gate has its one part there), the rank's experts e0 .. e1 - 1 take their slices of A and B,
+    and B rows are padded to a multiple of 4 ranks. Terms of another shape are refused with both shapes, and a layer
+    whose CPU computes the experts refuses them."""
+    from seventy import lora_runtime
+
+    node = type("Node", (), {"__module__": "seventy.model.test"})
+    holder = node()
+    qwen, nano = _Experts("model.layers.0.mlp", 1, 3), _Experts("model.layers.1", 0, 4, gate=False)
+    holder.layers = [{"mlp": qwen}, {"mlp": nano}]
+    assert lora_runtime.find_moes(holder) == [qwen, nano]
+    gate_up, down = lora_runtime.expert_sites(qwen, "model.")
+    assert gate_up.module == "layers.0.mlp.experts" and gate_up.row_map == [(gate_up.module, "gate"),
+                                                                              (gate_up.module, "up")]
+    terms = {(gate_up.module, p): lora.Term(gate_up.module, "experts", p, rnd(4, 3, k, seed=i), rnd(4, n, 3, seed=i),
+                                            0.5)
+             for i, (p, k, n) in enumerate((("gate", 16, 8), ("up", 16, 8), ("down", 8, 16)))}
+    gate, up = lora_runtime.expert_parts(gate_up, terms, "cpu")
+    assert (gate.y_col, gate.n, up.y_col, up.n, gate.rank) == (0, 8, 8, 8, 3)
+    assert torch.equal(gate.a.float(), terms[(gate_up.module, "gate")].a[1:3].half().float())
+    assert gate.b_rows.shape == (2, 8, 4) and torch.equal(gate.b_rows[:, :, 3], torch.zeros(2, 8, dtype=torch.half))
+    assert torch.equal(up.b_rows[1, :, :3].float(), terms[(gate_up.module, "up")].b[2].half().float())
+    (d,) = lora_runtime.expert_parts(down, terms, "cpu")
+    assert (d.y_col, d.n) == (0, 16)
+    (w1,) = [s.row_map for s in lora_runtime.expert_sites(nano, "model.")][:1]
+    assert w1 == [("layers.1.experts", "w1")]
+    bad = {(gate_up.module, "gate"): lora.Term(gate_up.module, "experts", "gate", rnd(4, 3, 12), rnd(4, 8, 3), 1.0)}
+    with pytest.raises(lora.AdapterRefused, match=r"layers.0.mlp.experts.gate: expert terms of shape \(4, 3, 12\)"):
+        lora_runtime.expert_parts(gate_up, bad, "cpu")
+    hosted = lora_runtime.expert_sites(_Experts("model.layers.0.mlp", 0, 4, cpu=object()), "model.")[0]
+    with pytest.raises(lora.AdapterRefused, match="computes routed experts on the CPU"):
+        lora_runtime.expert_parts(hosted, terms, "cpu")
+
+
+def test_runtime_places_expert_terms_and_reports_them_per_layer():
+    """The runtime holds an expert site per product of each layer, places an adapter's expert terms there, and
+    expert_terms(layer) holds only while a step runs and only for layers with terms (the paths that split a fused
+    launch decide on it, also in a CUDA graph capture)."""
+    from seventy import lora_runtime
+
+    node = type("Node", (), {"__module__": "seventy.model.test"})
+    holder = node()
+    with_terms, without = _Experts("layers.0.mlp", 0, 4), _Experts("layers.1.mlp", 0, 4)
+    holder.layers = [with_terms, without]
+    rt = lora_runtime.LoraRuntime(holder, "", 64, "cpu")
+    module = "layers.0.mlp.experts"
+    terms = [lora.Term(module, "experts", p, rnd(4, 2, k, seed=i), rnd(4, n, 2, seed=i), 1.0)
+             for i, (p, k, n) in enumerate((("gate", 16, 8), ("up", 16, 8), ("down", 8, 16)))]
+    res = rt.add(lora.Adapter("x", Path("x"), "peft", "", terms, "0"))
+    assert sorted(len(p) for p in res.parts.values()) == [1, 2]
+    assert rt.expert_site(with_terms, "gate_up").module == module and rt.expert_site(object(), "down") is None
+    assert not rt.expert_terms(with_terms)
+    rt.step = object()
+    assert rt.expert_terms(with_terms) and not rt.expert_terms(without)
+    rt.step = None
+    late = lora.Term("layers.2.mlp.experts", "experts", "down", rnd(4, 2, 8), rnd(4, 16, 2), 1.0)
+    with pytest.raises(lora.AdapterRefused, match="layers.2.mlp.experts.down: no projection"):
+        rt.add(lora.Adapter("y", Path("y"), "peft", "", [late], "1"))
 
 
 def _runtime(budget, sizes):

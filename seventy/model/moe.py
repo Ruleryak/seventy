@@ -1057,6 +1057,62 @@ def gguf_int8_takes(kind: str, k: int) -> bool:
     return kind in kernels.GGUF_MMVQ_TYPE_IDS and k % gguf.BLOCKS[kind][0] == 0 and k % 32 == 0
 
 
+def expert_lora(layer):
+    """The LoRA runtime (seventy.lora_runtime.LoraRuntime) when the step that runs now adds adapter terms on the
+    routed experts of layer (LoraRuntime.expert_terms), else None. Fixed for a start: a path takes its form with terms
+    on it, also in a CUDA graph capture; the plain graph set never has a runtime."""
+    lora = LORA_HOOK.runtime
+    return lora if lora is not None and lora.expert_terms(layer) else None
+
+
+def gate_up_terms(layer, lora, x: torch.Tensor, h: torch.Tensor, ids: torch.Tensor,
+                  prow: torch.Tensor | None = None) -> torch.Tensor:
+    """Add the step's adapter terms to the gate/up product h of a path whose own launch applies the activation in its
+    epilogue (lora.moe_terms) and return which rows of h they changed (bool [rows]): those rows take the activation
+    of h, the others keep the fused launch's output, so a row without terms keeps its bits beside rows with terms."""
+    before = h.clone()
+    lora.moe_terms(layer, "gate_up", x, h, ids, prow=prow)
+    return (h != before).any(dim=1)
+
+
+def loop_terms(layer, lora, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, up, act, down
+               ) -> tuple[torch.Tensor, torch.Tensor, list[int]]:
+    """The products of the one-expert-at-a-time paths (prefill on cuBLAS, GPU) with the step's adapter terms on the
+    routed experts: up(e, rows) the gate/up product FP16 of local expert e for its token rows, act the activation of
+    those rows (all experts at once), down(e, a) the down product (FP16 or FP32) of the activated rows. The gate/up
+    products of all local pairs go into one buffer in plan order (by local expert, then pair), the terms go in before
+    the activation and after the down product (lora.moe_terms), so each row gets the bits of the plain loop plus its
+    terms. Returns (y FP32 [local pairs, out] with the pair weights in, the pairs in that order, the pair count of each
+    local expert)."""
+    k = layer.top_k
+    flat = ids.reshape(-1).long()
+    local = flat - layer.e0
+    mine = torch.nonzero((local >= 0) & (local < layer.e1 - layer.e0)).reshape(-1)
+    order = mine[torch.argsort(local[mine], stable=True)]
+    counts = torch.bincount(local[order], minlength=layer.e1 - layer.e0).tolist()
+    prow = torch.full((flat.numel(),), -1, dtype=torch.int32, device=x.device)
+    prow[order] = torch.arange(order.numel(), dtype=torch.int32, device=x.device)
+    pw = weights.reshape(-1).float()
+    hs, start = [], 0
+    for e, c in enumerate(counts):
+        if c:
+            hs.append(up(e, x[order[start : start + c] // k]))
+            start += c
+    if not hs:
+        return x.new_zeros(0, x.shape[1], dtype=torch.float32), order, counts
+    h = torch.cat(hs).contiguous()
+    lora.moe_terms(layer, "gate_up", x, h, ids, prow=prow)
+    a = act(h).contiguous()
+    ys, start = [], 0
+    for e, c in enumerate(counts):
+        if c:
+            ys.append(down(e, a[start : start + c]).float() * pw[order[start : start + c], None])
+            start += c
+    y = torch.cat(ys).contiguous()
+    lora.moe_terms(layer, "down", a, y, ids, prow=prow, pair_weight=pw.contiguous())
+    return y, order, counts
+
+
 def gguf_int8_products(x: torch.Tensor, w: torch.Tensor, kind: str, k: int, out: torch.Tensor, plan: tuple,
                        row_div: int = 1, pair_weight: torch.Tensor | None = None, compact: int = 0,
                        ptrs: torch.Tensor | None = None) -> None:
@@ -2135,12 +2191,18 @@ class MoE:
             ids, weights, plan = self._route_plan(logits, 8)
             self._prefetch(x)
             y = torch.empty(t * k, dw.shape[1], dtype=torch.float32, device=x.device)
+            lora = expert_lora(self)
             if self.gguf_int8:
                 gp = self.gguf_ptrs
                 aq = kernels.gguf_gate_up(kernels.gguf_q8_1(x), gw, uw, gkind, hidden, plan, t * k, k,
                                           gate_ptrs=gp.get("gate"), up_ptrs=gp.get("up"))
+                a = None
+                if lora is not None:
+                    aq, a = self._int8_terms(lora, x, aq, ids, plan)
                 kernels.gguf_mmvq_rows(aq, dw, dkind, width, y, plan, pair_weight=weights.reshape(-1),
                                        ptrs=gp.get("down"))
+                if lora is not None:
+                    lora.moe_terms(self, "down", a, y, ids, pair_weight=weights.reshape(-1))
                 return kernels.moe_finish(y, ids, k, self.e0, self.e1, join(shared), gate, norm=norm)
             pairs = kernels.local_pairs(t, k, self.e1 - self.e0, n)
             c = ({m: kernels.gguf_int8_config(kind, w.shape[-2], kk, pairs) for m, (w, kind, kk) in self.gguf.items()}
@@ -2153,8 +2215,15 @@ class MoE:
                 kernels.gguf_gemv_swiglu(x, gw, uw, gkind, hidden, a, plan, row_div=k, gate_ptrs=gp.get("gate"),
                                          up_ptrs=gp.get("up"),
                                          variant=kernels.gguf_swiglu_variant(gkind, gw.shape[-2], hidden, pairs))
+                if lora is not None:
+                    h = torch.empty(t * k, 2 * gw.shape[1], dtype=torch.float16, device=x.device)
+                    kernels.gguf_gemv(x, gw, gkind, hidden, h[:, : gw.shape[1]], plan, row_div=k, ptrs=gp.get("gate"))
+                    kernels.gguf_gemv(x, uw, ukind, hidden, h[:, gw.shape[1] :], plan, row_div=k, ptrs=gp.get("up"))
+                    a = torch.where(gate_up_terms(self, lora, x, h, ids)[:, None], ops.silu_mul(h), a)
                 kernels.gguf_gemv(a, dw, dkind, width, y, plan, pair_weight=weights.reshape(-1), ptrs=gp.get("down"),
                                   int8=c.get("down", 0))
+                if lora is not None:
+                    lora.moe_terms(self, "down", a, y, ids, pair_weight=weights.reshape(-1))
                 return kernels.moe_finish(y, ids, k, self.e0, self.e1, join(shared), gate, norm=norm)
             h = torch.empty(t * k, 2 * gw.shape[1], dtype=torch.float16, device=x.device)
             if self.gguf_exact:
@@ -2163,12 +2232,20 @@ class MoE:
                                   int8=c.get("gate", 0))
                 kernels.gguf_gemv(x, uw, ukind, hidden, h[:, gw.shape[1] :], plan, row_div=k, ptrs=gp.get("up"),
                                   int8=c.get("up", 0))
-                kernels.gguf_gemv(ops.silu_mul(h), dw, dkind, width, y, plan, pair_weight=weights.reshape(-1),
+                if lora is not None:
+                    lora.moe_terms(self, "gate_up", x, h, ids)
+                a = ops.silu_mul(h)
+                kernels.gguf_gemv(a, dw, dkind, width, y, plan, pair_weight=weights.reshape(-1),
                                   ptrs=gp.get("down"), int8=c.get("down", 0))
             else:
                 kernels.gguf_moe(x, k, gw, gkind, hidden, plan, h[:, : gw.shape[1]])
                 kernels.gguf_moe(x, k, uw, ukind, hidden, plan, h[:, gw.shape[1] :])
-                kernels.gguf_moe(ops.silu_mul(h), 1, dw, dkind, width, plan, y, pair_weight=weights.reshape(-1))
+                if lora is not None:
+                    lora.moe_terms(self, "gate_up", x, h, ids)
+                a = ops.silu_mul(h)
+                kernels.gguf_moe(a, 1, dw, dkind, width, plan, y, pair_weight=weights.reshape(-1))
+            if lora is not None:
+                lora.moe_terms(self, "down", a, y, ids, pair_weight=weights.reshape(-1))
             return kernels.moe_finish(y, ids, k, self.e0, self.e1, join(shared), gate, norm=norm)
         if self.gguf_exact:
             logits, gate = self._logits(x)
@@ -2188,9 +2265,15 @@ class MoE:
             h = torch.empty(m, 2 * gw.shape[1], dtype=torch.float16, device=x.device)
             kernels.gguf_moe_gemm(x, gw, gkind, hidden, h[:, : gw.shape[1]], plan, row_div=k, compact=2, ptrs=ptrs[0])
             kernels.gguf_moe_gemm(x, uw, ukind, hidden, h[:, gw.shape[1] :], plan, row_div=k, compact=2, ptrs=ptrs[1])
+            lora = expert_lora(self)
+            if lora is not None:
+                lora.moe_terms(self, "gate_up", x, h, ids, prow=rows)
+            a = ops.silu_mul(h)
             y = torch.empty(m, dw.shape[1], dtype=torch.float32, device=x.device)
-            kernels.gguf_moe_gemm(ops.silu_mul(h), dw, dkind, width, y, plan, pair_weight=weights.reshape(-1),
+            kernels.gguf_moe_gemm(a, dw, dkind, width, y, plan, pair_weight=weights.reshape(-1),
                                   compact=3, ptrs=ptrs[2])
+            if lora is not None:
+                lora.moe_terms(self, "down", a, y, ids, prow=rows, pair_weight=weights.reshape(-1))
             if bank is not None:
                 self.stage.release(self, bank)
             return kernels.moe_finish(y, ids, k, self.e0, self.e1, shared, gate, rows=rows, norm=norm)
@@ -2209,6 +2292,23 @@ class MoE:
         if bank is None and self.disk_layer is not None:
             self.disk_tier.stage(self.disk_layer, ids32, None)
         arrays = self.stage.banks[bank] if bank is not None else None
+        lora = expert_lora(self) if x.is_cuda else None
+        if lora is not None:
+            dense = {m: (kind, kk) for m, (_, kind, kk) in self.gguf.items()}
+
+            def weight(m, e):
+                return kernels.gguf_dequant(self._gguf_blocks(m, e, arrays), *dense[m])
+
+            y, order, counts = loop_terms(
+                self, lora, x, ids, weights, lambda e, rows: torch.cat((rows @ weight("gate", e).T,
+                                                                       rows @ weight("up", e).T), dim=1),
+                ops.silu_mul, lambda e, a: a @ weight("down", e).T)
+            start = 0
+            for c in counts:
+                if c:
+                    out.index_add_(0, order[start : start + c] // k, y[start : start + c])
+                    start += c
+            counts = []
         start = 0
         for e, c in enumerate(counts):
             if not c:
@@ -2225,6 +2325,24 @@ class MoE:
         if bank is not None:
             self.stage.release(self, bank)
         return out.to(x.dtype)
+
+    def _int8_terms(self, lora, x: torch.Tensor, aq: torch.Tensor, ids: torch.Tensor, plan: tuple
+                    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The decode step of --gguf-int8 experts (gguf_int8: gate, up and SwiGLU in one launch, kernels.gguf_gate_up,
+        whose output aq is the Q8_1 blocks of the activated rows) with the step's adapter terms on the experts: gate
+        and up on the int8 products into the halves of h, the terms, SwiGLU; the rows that the terms changed take the
+        Q8_1 blocks of their activated row, the others keep aq. Returns (the Q8_1 rows for the down product, the
+        activated FP16 rows for the down terms)."""
+        from ..ops import kernels
+
+        (gw, gkind, hidden), (uw, ukind, _) = self.gguf["gate"], self.gguf["up"]
+        gp, inter = self.gguf_ptrs, gw.shape[1]
+        h = torch.empty(aq.shape[0], 2 * inter, dtype=torch.float16, device=x.device)
+        gguf_int8_products(x, gw, gkind, hidden, h[:, :inter], plan, row_div=self.top_k, ptrs=gp.get("gate"))
+        gguf_int8_products(x, uw, ukind, hidden, h[:, inter:], plan, row_div=self.top_k, ptrs=gp.get("up"))
+        changed = gate_up_terms(self, lora, x, h, ids)
+        a = ops.silu_mul(h)
+        return torch.where(changed[:, None], kernels.gguf_q8_1(a), aq), a
 
     def _gguf_blocks(self, name: str, e: int, arrays: list | None = None) -> torch.Tensor:
         """Local expert e's GGUF blocks [rows, bytes per row] of projection name: of the GPU stack, or with expert
@@ -2505,7 +2623,10 @@ class MoE:
     def _loop(self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
         """One dense product per picked local expert (prefill and the CPU): FP16 weights on cuBLAS (FP8 experts
         dequantized one expert at a time to their FP16 values). Offloaded 16-bit and FP8 stacks read the experts in
-        host memory from the layer's PrefillStage bank."""
+        host memory from the layer's PrefillStage bank. With adapter terms on the experts: loop_terms."""
+        lora = expert_lora(self) if x.is_cuda else None
+        if lora is not None:
+            return self._loop_terms(lora, x, ids, weights, out)
         t = x.shape[0]
         flat = ids.reshape(-1).long()
         token = torch.arange(t, device=x.device).repeat_interleave(self.top_k)
@@ -2532,6 +2653,26 @@ class MoE:
             self.stage.release(self, bank)
         return out
 
+    def _loop_terms(self, lora, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor,
+                    out: torch.Tensor) -> torch.Tensor:
+        """_loop with the step's adapter terms on the routed experts (loop_terms): the same products, then each
+        expert's rows into out in expert order, as _loop adds them."""
+        if self.cache is not None:
+            self.cache.count_prefill(ids.reshape(-1).long(), self.e0)
+        bank = self.stage.acquire(self) if self.stage is not None else None
+        arrays = self.stage.banks[bank] if bank is not None else None
+        y, order, counts = loop_terms(
+            self, lora, x, ids, weights, lambda e, rows: F.linear(rows, self._expert_weight(0, e, x.dtype, arrays)),
+            ops.silu_mul, lambda e, a: F.linear(a, self._expert_weight(1, e, x.dtype, arrays)))
+        start = 0
+        for c in counts:
+            if c:
+                out.index_add_(0, order[start : start + c] // self.top_k, y[start : start + c])
+                start += c
+        if bank is not None:
+            self.stage.release(self, bank)
+        return out
+
     def _expert_weight(self, j: int, e: int, dtype, arrays: list | None = None) -> torch.Tensor:
         """Local expert e's weight [n, k] in dtype of projection j (0: gate_up, 1: down). arrays: the four arrays of
         the layer's PrefillStage bank (the offloaded experts of gate_up and down, two arrays each, in host order) in a
@@ -2542,6 +2683,18 @@ class MoE:
         if stack.fp8 is not None:
             return stack.fp8_weight(e, (arrays[2 * j], arrays[2 * j + 1]) if arrays is not None else None).to(dtype)
         return stack.dense(e, dtype)
+
+    def lora_experts(self) -> dict | None:
+        """The routed experts of the layer as LoRA sites (seventy.lora_runtime.expert_sites), the same for every
+        expert format: the experts' module name, the parts of the gate/up product before the activation (gate on the
+        first half of its columns, up on the second) and the part of the down product, each (part, inputs, first
+        output column, outputs). None when this rank holds no expert of the layer."""
+        if self.e1 <= self.e0:
+            return None
+        hidden, inter = self.cfg.hidden_size, self.cfg.moe_intermediate_size
+        return {"module": f"{self.prefix}.experts",
+                "gate_up": [("gate", hidden, 0, inter), ("up", hidden, inter, inter)],
+                "down": [("down", inter, 0, hidden)]}
 
 
 ROUTE_EPS = 1e-20
@@ -3153,6 +3306,55 @@ class Inkling2MoE:
             return inkling_model.situ(gate_up, *self.caps)
         return situ_glu(gate_up, *self.caps)
 
+    def _halves(self, gate_up: torch.Tensor) -> torch.Tensor:
+        """gate/up rows in [gate | up] order: with alternating gate and up columns (interleaved) the columns are put in
+        that order (a copy), else gate_up itself."""
+        if not self.interleaved:
+            return gate_up
+        rows = gate_up.shape[0]
+        return gate_up.view(rows, -1, 2).transpose(1, 2).reshape(rows, -1)
+
+    def _act_terms(self, lora, x: torch.Tensor, h: torch.Tensor, ids: torch.Tensor,
+                   prow: torch.Tensor | None = None) -> torch.Tensor:
+        """activation(h) with the step's adapter terms on the experts added to the gate/up product h (FP16, or FP32
+        with the .scale factors in) before the activation (lora.moe_terms, in [gate | up] order): rows without terms
+        get the bits of activation(h)."""
+        h = self._halves(h).contiguous()
+        lora.moe_terms(self, "gate_up", x, h, ids, prow=prow)
+        h = h if h.dtype == torch.float16 else h.half()
+        if h.is_cuda and h.dim() == 2:
+            from ..ops import inkling_model
+
+            return inkling_model.situ(h, *self.caps)
+        return situ_glu(h, *self.caps)
+
+    def _situ_terms(self, lora, x: torch.Tensor, plan: tuple, per: int, ids: torch.Tensor) -> torch.Tensor:
+        """The activated rows of a decode step of interleaved NVFP4 experts (moe_mma_situ: gate, up and SiTU-GLU in
+        one launch) with the step's adapter terms on the experts: the same product in FP32 (the launch's sums times
+        the column factor, before its activation), the terms in [gate | up] order, then the launch's activation in the
+        same FP32 math (kernels.lora_act), so rows without terms keep the bits of moe_mma_situ."""
+        from ..ops import kernels, latent_moe
+
+        pairs = ids.numel()
+        h = torch.empty(pairs, self._rows("gate_up"), dtype=torch.float32, device=x.device)
+        ones = torch.ones(pairs, dtype=torch.float32, device=x.device)
+        latent_moe.moe_mma_act(x, self.top_k, self.gate_up, plan, h, per, 0.0, pair_weight=ones, act=0,
+                               wk_steps=max(1, min(8, self.gate_up.gemm.k // 64)))
+        h = self._halves(h).contiguous()
+        lora.moe_terms(self, "gate_up", x, h, ids)
+        return kernels.lora_act(h, 2, *self.caps)
+
+    def lora_experts(self) -> dict | None:
+        """The routed experts as LoRA sites (MoE.lora_experts): gate and up on the two halves of the gate/up columns
+        (a layer with alternating gate and up rows puts them in that order before the terms); None when this rank
+        holds no expert."""
+        if self.e1 <= self.e0:
+            return None
+        hidden, inter = self.router.shape[-1], self.width
+        return {"module": f"{self.prefix}.experts",
+                "gate_up": [("gate", hidden, 0, inter), ("up", hidden, inter, inter)],
+                "down": [("down", inter, 0, hidden)]}
+
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         """The MoE output [tokens, hidden] of FP16 (GPU) or FP32 (CPU) rows: FP16 from the grouped kernels (the sum of
         the picks in FP32, rounded once), else FP32."""
@@ -3234,23 +3436,29 @@ class Inkling2MoE:
                                                                    self.e0, self.e1, per, self.counter,
                                                                    eps=ROUTE_EPS, cache=self.cache)
         pairs = ids.numel()
+        lora = expert_lora(self)
         if self.interleaved and "gate_up" not in self.gguf and self.gate_up.gemm is not None:
-            a = torch.empty(pairs, self._rows("gate_up") // 2, dtype=torch.float16, device=x.device)
-            kernels.moe_mma_situ(x, k, self.gate_up, plan, a, per, *self.caps)
+            if lora is not None:
+                a = self._situ_terms(lora, x, plan, per, ids)
+            else:
+                a = torch.empty(pairs, self._rows("gate_up") // 2, dtype=torch.float16, device=x.device)
+                kernels.moe_mma_situ(x, k, self.gate_up, plan, a, per, *self.caps)
         elif "gate_up" in self.gguf_scale:
             h = torch.empty(pairs, self._rows("gate_up"), dtype=torch.float32, device=x.device)
             self._project("gate_up", x, k, plan, per, h, pair_weight=self._pair_scale("gate_up", ids),
                           tokens=x.shape[0])
-            a = self.activation(h.half())
+            a = self.activation(h.half()) if lora is None else self._act_terms(lora, x, h, ids)
         else:
             h = torch.empty(pairs, self._rows("gate_up"), dtype=torch.float16, device=x.device)
             self._project("gate_up", x, k, plan, per, h, tokens=x.shape[0])
-            a = self.activation(h)
+            a = self.activation(h) if lora is None else self._act_terms(lora, x, h, ids)
         y = torch.empty(pairs, x.shape[1], dtype=torch.float32, device=x.device)
         pair_weight = weights.reshape(-1).float()
         if "down" in self.gguf_scale:
             pair_weight = pair_weight * self._pair_scale("down", ids)
         self._project("down", a, 1, plan, per, y, pair_weight=pair_weight, tokens=x.shape[0])
+        if lora is not None:
+            lora.moe_terms(self, "down", a, y, ids, pair_weight=weights.reshape(-1).float())
         return kernels.moe_finish(y, ids, k, self.e0, self.e1, None, None)
 
     def _cpu_small(self, x: torch.Tensor) -> torch.Tensor:
@@ -3324,20 +3532,23 @@ class Inkling2MoE:
         m = max(1, int(local))
         bank = self._prompt_bank(ids)
         ptrs = self.stage_ptrs[bank] if bank is not None else (None, None)
+        lora = expert_lora(self)
         if "gate_up" in self.gguf_scale:
             h = torch.empty(m, self._rows("gate_up"), dtype=torch.float32, device=x.device)
             self._project("gate_up", x, k, plan, 64, h, pair_weight=self._pair_scale("gate_up", ids), compact=2,
                           ptrs=ptrs[0])
-            a = self.activation(h.half())
+            a = self.activation(h.half()) if lora is None else self._act_terms(lora, x, h, ids, prow=rows)
         else:
             h = torch.empty(m, self._rows("gate_up"), dtype=torch.float16, device=x.device)
             self._project("gate_up", x, k, plan, 64, h, compact=2, ptrs=ptrs[0])
-            a = self.activation(h)
+            a = self.activation(h) if lora is None else self._act_terms(lora, x, h, ids, prow=rows)
         y = torch.empty(m, x.shape[1], dtype=torch.float32, device=x.device)
         pair_weight = weights.reshape(-1).float()
         if "down" in self.gguf_scale:
             pair_weight = pair_weight * self._pair_scale("down", ids)
         self._project("down", a, 1, plan, 64, y, pair_weight=pair_weight, compact=3, ptrs=ptrs[1])
+        if lora is not None:
+            lora.moe_terms(self, "down", a, y, ids, prow=rows, pair_weight=weights.reshape(-1).float())
         if bank is not None:
             self.stage.release(self, bank)
         return kernels.moe_finish(y, ids, k, self.e0, self.e1, None, None, rows=rows)
@@ -3368,9 +3579,13 @@ class Inkling2MoE:
         return (self.gate_up if which == "gate_up" else self.down).dense(e, dtype)
 
     def _loop(self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
-        """One dense product per picked local expert (prefill of FP16 experts, and the CPU)."""
+        """One dense product per picked local expert (prefill of FP16 experts, and the CPU). With adapter terms on the
+        experts: _loop_terms."""
         if self.cache is not None:
             self.cache.count_prefill(ids, self.e0)
+        lora = expert_lora(self) if x.is_cuda else None
+        if lora is not None:
+            return self._loop_terms(lora, x, ids, weights, out)
         t = x.shape[0]
         flat = ids.reshape(-1).long()
         token = torch.arange(t, device=x.device).repeat_interleave(self.top_k)
@@ -3390,6 +3605,32 @@ class Inkling2MoE:
             y = F.linear(self.activation(h), self._dense("down", e, x.dtype, arrays))
             out.index_add_(0, rows, y.float() * weight[start : start + n, None])
             start += n
+        if bank is not None:
+            self.stage.release(self, bank)
+        return out
+
+    def _loop_terms(self, lora, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor,
+                    out: torch.Tensor) -> torch.Tensor:
+        """_loop with the step's adapter terms on the routed experts (loop_terms; the gate/up rows in [gate | up]
+        order for the terms): the same products, then each expert's rows into out in expert order, as _loop adds
+        them."""
+        bank = self._prompt_bank(ids)
+        arrays = self.stage.banks[bank] if bank is not None else None
+
+        def act(h):
+            from ..ops import inkling_model
+
+            return inkling_model.situ(h, *self.caps)
+
+        y, order, counts = loop_terms(
+            self, lora, x, ids, weights,
+            lambda e, rows: self._halves(F.linear(rows, self._dense("gate_up", e, x.dtype, arrays))), act,
+            lambda e, a: F.linear(a, self._dense("down", e, x.dtype, arrays)))
+        start = 0
+        for c in counts:
+            if c:
+                out.index_add_(0, order[start : start + c] // self.top_k, y[start : start + c])
+                start += c
         if bank is not None:
             self.stage.release(self, bank)
         return out

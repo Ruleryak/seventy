@@ -964,6 +964,15 @@ SEVENTY_API int seventy_lora_moe_expand(const void *parts, int64_t parts_stride,
                                         int cols, int blocks, cudaStream_t stream);
 
 /*
+ * The activation that an expert product's epilogue applies, for FP32 products with LoRA terms added (csrc/lora.cu):
+ * FP16 out [rows, n] from FP32 h [rows, h_ld], the same math in the same order as the epilogue, so rows without terms
+ * keep its bits. act 1: relu(c1 tanh(h / c1))^2 (seventy_moe_mma_act act 1; c1 <= 0: relu(h)^2); act 2: SiTU-GLU of
+ * the gate half g = h[:, c] and the up half u = h[:, n + c] (seventy_moe_mma_situ; c1, c2 the caps).
+ */
+SEVENTY_API int seventy_lora_act(void *out, int64_t out_ld, const float *h, int64_t h_ld, int64_t rows, int n, int act,
+                                 float c1, float c2, cudaStream_t stream);
+
+/*
  * The LoRA shrink in an NVFP4 GEMM's own launch (seventy_nvfp4_gemm_lora; csrc/lora.cuh, csrc/nvfp4_gemm.cu), for steps
  * of up to 64 rows: the first shrink_blocks blocks (front blocks) run the split shrink of seventy_lora_shrink (the same
  * tables: parts, heads, steps, src, dst; x FP16 [.., x_ld] the LoRA input of k values, u, ws [ceil(k / 1024)][ws_rows]

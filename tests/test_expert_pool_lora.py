@@ -30,7 +30,9 @@ def runtime_for(cpu, experts: int, k: int, dim: int, width: int, gated: bool, se
 
     dev = torch.device("cuda")
     moe = SimpleNamespace(cpu=cpu, top_k=k, e0=0, e1=experts)
-    sites = [ExpertSite(moe, "gate_up", "layers.0.mlp.experts"), ExpertSite(moe, "down", "layers.0.mlp.experts")]
+    w1 = [("gate", dim, 0, width), ("up", dim, width, width)] if gated else [("up", dim, 0, width)]
+    sites = [ExpertSite(moe, "gate_up", "layers.0.mlp.experts", w1),
+             ExpertSite(moe, "down", "layers.0.mlp.experts", [("down", width, 0, dim)])]
     layout = SlotLayout(sites)
     gen = torch.Generator().manual_seed(seed)
 
