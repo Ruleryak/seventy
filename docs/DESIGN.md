@@ -529,6 +529,12 @@ The planner and the engine use one memory model. Per GPU:
   of one adapter at weight 1 gets the copy's product as it is; the embedding takes the copy's token rows; added
   values add w times their values. A copy of the embedding or the head with another vocabulary size is refused: a
   start has one vocabulary for the tokenizer, the sampler, the grammar tables and the drafters.
+- Copies of norms: the model lists the norms that take them (`Qwen35TextModel.lora_norms`: the input, post-attention
+  and final norms that its own forward applies; none with a loop adapter). In such a step `ops.NORM_HOOK` is the
+  runtime; `ops.rms_norm`, the custom all-reduce norm of `Parallel.reduce_norm` and the fused norm of `MoE.__call__`
+  call `ops.norm_copies`, which recomputes the norm of the adapter rows with the copy (the same kernel on the norm's
+  input, after the residual sum) and combines as for products. The attention q/k norms (fused with RoPE and the KV
+  write), the Gated DeltaNet norm (fused with the recurrence) and the other families' norms take no copies.
 - Routed experts of every format (NVFP4, MXFP4, FP8, FP16/BF16, GGUF; resident, offloaded or staged on the GPU) take
   the same parts: each MoE class gives its experts' geometry (`lora_experts`: the parts of the gate/up product in
   [gate | up] order, or `w1` alone for Nano, and of the down product), and every GPU path calls

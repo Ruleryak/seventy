@@ -265,8 +265,9 @@ Limits:
   (FP16; FP32 for a router).
 - The start refuses, with the reason: DoRA, LoRA variants with other math (aLoRA, BD-LoRA, QALoRA, KaSA, Arrow) and
   other PEFT types than LoRA, initializations that change the base weights (PiSSA, OLoRA, CorDA, LoftQ), pickle files
-  (`adapter_model.bin`), copies of norms, and an adapter for another model (also a copy of the embedding or the
-  output head with another vocabulary size).
+  (`adapter_model.bin`), copies of norms other than the input, post-attention and final norms of Qwen3.8-27B,
+  MiniCPM5 and Llama models (without a loop adapter), and an adapter for another model (also a copy of the embedding
+  or the output head with another vocabulary size).
 
 ## GGUF checkpoints
 
