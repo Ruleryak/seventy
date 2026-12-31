@@ -417,7 +417,7 @@ def test_read_files(tmp_path):
 def _runtime_bytes(adapter: lora.Adapter) -> int:
     """The GPU bytes that LoraRuntime.add counts for adapter on one GPU whose Linears hold each module of its linear
     Terms whole."""
-    from seventy import lora_runtime
+    from seventy import lora_host, lora_runtime
 
     rt = object.__new__(lora_runtime.LoraRuntime)
     sites = [SimpleNamespace(index=i, linear=SimpleNamespace(row_map=[(t.module, 0, t.b.shape[0], 0)],
@@ -425,6 +425,7 @@ def _runtime_bytes(adapter: lora.Adapter) -> int:
              for i, t in enumerate(adapter.terms)]
     rt.layout = SimpleNamespace(sites=sites)
     rt.prefix, rt.device, rt.adapters, rt.site_groups = "", torch.device("cpu"), {}, {}
+    rt.host = lora_host.HostExperts(rt)
     return rt.add(adapter).nbytes
 
 
