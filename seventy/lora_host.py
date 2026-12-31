@@ -42,7 +42,8 @@ class HostExperts:
             self.site_of[(id(moe), target)] = site
         self.copies: dict[str, dict[int, list]] = {}
         """Adapter name -> {site index: [(A, B transposed) in host memory per part]}."""
-        self.buffers: cpu_experts.LoraStepBuffers | None = cpu_experts.LoraStepBuffers() if self.sites else None
+        self.buffers: cpu_experts.LoraStepBuffers | None = (cpu_experts.LoraStepBuffers()
+                                                            if self.sites and runtime.device.type == "cuda" else None)
 
     def add(self, res) -> None:
         """Make the host copies of an adapter's parts on the CPU layers (res: lora_runtime.Resident). A part whose A is
@@ -64,7 +65,7 @@ class HostExperts:
         reads the slot runs."""
         if not self.sites:
             return
-        torch.cuda.synchronize(self.runtime.device)
+        self._idle()
         for indices in self.by_moe.values():
             cpu = self.sites[indices[0]][0]
             parts, cols = [], [0, 0]
@@ -82,9 +83,14 @@ class HostExperts:
         """Clear slot in every CPU layer (after the device is done with it)."""
         if not self.sites:
             return
-        torch.cuda.synchronize(self.runtime.device)
+        self._idle()
         for indices in self.by_moe.values():
             self.sites[indices[0]][0].set_lora_slot(slot, [])
+
+    def _idle(self) -> None:
+        """Wait until the runtime's device has done all its work (the steps that read the slot tables)."""
+        if self.runtime.device.type == "cuda":
+            torch.cuda.synchronize(self.runtime.device)
 
     def begin(self, step) -> None:
         """A LoRA step starts (step: lora_runtime.StepTables), or ends (None)."""
