@@ -242,6 +242,30 @@ def test_lora_bias_and_trained_biases_are_read(tmp_path):
         lora.plan_peft({"r": 4, "lora_alpha": 8, "lora_bias": True}, header, nm)
 
 
+def test_biases_of_row_parallel_products_go_on_the_first_shard():
+    """An added bias (lora_B's or a trained one) and the bias of a whole copy of a row-parallel projection (an input
+    shard per rank, an all-reduce of the shards after it) go on the rank of the first input columns only."""
+    from seventy import lora_runtime
+    from seventy.model.layers import LoraSite
+
+    got = []
+    for cols in ((0, 8), (8, 16)):
+        node = type("Node", (), {"__module__": "seventy.model.test"})
+        model, site = node(), LoraSite()
+        site.row_map, site.module_rows, site.cols = [("model.layers.0.self_attn.o_proj", 0, 16, 0)], {}, cols
+        model.layers = [site]
+        rt = lora_runtime.LoraRuntime(model, "model.", 16, "cpu")
+        copy = lora.SavedWeight("layers.0.self_attn.o_proj", "linear", rnd(16, 16), rnd(16), "w")
+        rt.add(lora.Adapter("c", Path("c"), "peft", "", [], "0", [copy]))
+        term = lora.Term("layers.0.self_attn.o_proj", "linear", "", rnd(2, 16), rnd(16, 2), 2.0, bias=rnd(16))
+        rt.add(lora.Adapter("b", Path("b"), "peft", "", [term], "1"))
+        c, b = rt.adapters["c"].copies[0], rt.adapters["b"].copies.get(0)
+        got.append((torch.equal(c.bias, copy.bias), b is not None and torch.equal(b.add, 2.0 * term.bias)))
+        assert tuple(c.values.shape) == (16, 8) and torch.equal(c.values.float(), copy.weight[:, cols[0]:cols[1]].half()
+                                                                .float())
+    assert got == [(True, True), (False, False)]
+
+
 def test_unmapped_key_names_the_key():
     nm = names("qwen", QWEN)
     pairs = {"model.layers.0.self_attn.q_proj": (rnd(2, 16), rnd(48, 2)),

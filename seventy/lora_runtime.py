@@ -68,6 +68,13 @@ class ExpertSite:
         self.cols = None
 
 
+def first_shard(lin) -> bool:
+    """Whether a site's product holds the shard of the first input columns (or all of them): the shard that adds a
+    bias when the all-reduce after a row-parallel product sums the shards."""
+    cols = getattr(lin, "cols", None)
+    return cols is None or cols[0] == 0
+
+
 def find_moes(root) -> list:
     """Every MoE layer reachable from a model object (an object whose class has lora_experts: seventy.model.moe.MoE
     and its subclasses, Inkling2MoE), once each, in the order of the walk."""
@@ -405,7 +412,7 @@ class LoraRuntime:
                 cols.append(keep - r0 + off)
                 values.append(rows)
                 if saved.bias is not None:
-                    bias.append(saved.bias[keep])
+                    bias.append(saved.bias[keep] if first_shard(lin) else torch.zeros(keep.numel()))
             if values and sum(v.shape[0] for v in values):
                 dtype = torch.float32 if kind == "router" else torch.float16
                 res.copies.setdefault(site.index, SiteCopy(None, None)).replaced(
@@ -415,7 +422,8 @@ class LoraRuntime:
 
     def _place_bias(self, module: str, values: torch.Tensor, res: Resident, device) -> bool:
         """Put values (FP32 [rows of module]) that an adapter adds to the output of module on the sites of the module
-        (this rank's rows of each, SiteCopy.add); whether a site of this model has the module."""
+        (this rank's rows of each, SiteCopy.add; a site with an input shard: only the shard of the first columns, as
+        the all-reduce after it sums the shards); whether a site of this model has the module."""
         reached = False
         for site in self.layout.sites:
             lin = site.linear
@@ -428,6 +436,8 @@ class LoraRuntime:
                 if values.shape[0] < r1:
                     raise lora_io.AdapterRefused(f"The adapter's bias of {module} has {values.shape[0]} values, which "
                                                  "do not fit the model's module. The adapter is for another model.")
+                if not first_shard(lin):
+                    continue
                 copy = res.copies.setdefault(site.index, SiteCopy(None, None))
                 copy.added(torch.arange(off, off + r1 - r0).to(device), values[r0:r1].to(device, torch.float32))
         return reached
