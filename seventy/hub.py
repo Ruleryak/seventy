@@ -295,23 +295,62 @@ LORA_FILES = ("adapter_config.json", "adapter_model.safetensors")
 def resolve_lora(name: str) -> str:
     """The LoRA adapter for name (seventy.lora.adapter_file): a file or folder as it is; of a model ID, its snapshot
     folder in the Hugging Face cache when that holds adapter_config.json and adapter_model.safetensors, else these two
-    files downloaded and nothing else (an adapter repository can also hold large merged models)."""
+    files downloaded and nothing else (an adapter repository can also hold large merged models); of a repository of
+    GGUF LoRA files (lora_gguf_files), its one GGUF LoRA file, or with owner/name:FILE the file FILE (from the
+    cache, else downloaded alone)."""
     path = Path(name).expanduser()
     if path.exists():
         return str(path)
-    if not is_model_id(name):
+    named = gguf_name(name) if ":" in name else None
+    if not is_model_id(name) and named is None:
         raise ModelNotFound(f"the LoRA adapter {name!r} is not a file or folder, and it is not a model ID")
-    from huggingface_hub import hf_hub_download, try_to_load_from_cache
+    from huggingface_hub import HfApi, hf_hub_download, try_to_load_from_cache
 
+    if named is not None:
+        return _lora_file(*named)
     found = [try_to_load_from_cache(name, f) for f in LORA_FILES]
     if all(isinstance(f, str) for f in found):
         return str(Path(found[0]).parent)
+    try:
+        files = HfApi().list_repo_files(name)
+    except Exception as e:
+        raise ModelNotFound(f"cannot get the LoRA adapter {name} from the Hugging Face Hub: "
+                            f"{type(e).__name__}: {e}") from e
+    ggufs = lora_gguf_files(files)
+    if not all(f in files for f in LORA_FILES) and ggufs:
+        if len(ggufs) > 1:
+            raise ModelNotFound(f"{name} holds {len(ggufs)} GGUF LoRA files ({', '.join(ggufs)}); give one as "
+                                f"{name}:FILE")
+        return _lora_file(name, ggufs[0])
     try:
         hf_hub_download(name, LORA_FILES[0])
         return str(Path(hf_hub_download(name, LORA_FILES[1])).parent)
     except Exception as e:
         raise ModelNotFound(f"cannot get the LoRA adapter {name} from the Hugging Face Hub "
                             f"({' and '.join(LORA_FILES)}): {type(e).__name__}: {e}") from e
+
+
+def lora_gguf_files(files) -> list[str]:
+    """The GGUF files of a repository that are LoRA adapters by name ("lora" in the path, as llama.cpp's
+    convert_lora_to_gguf names them; not vision projectors), in name order."""
+    from .gguf import is_projector_name
+
+    return sorted(f for f in files if f.endswith(".gguf") and "lora" in f.lower() and not is_projector_name(f))
+
+
+def _lora_file(repo: str, file: str) -> str:
+    """The path of the GGUF LoRA file file of the repository repo: from the Hugging Face cache, else downloaded
+    alone."""
+    from huggingface_hub import hf_hub_download, try_to_load_from_cache
+
+    cached = try_to_load_from_cache(repo, file)
+    if isinstance(cached, str):
+        return cached
+    try:
+        return hf_hub_download(repo, file)
+    except Exception as e:
+        raise ModelNotFound(f"cannot get the LoRA adapter file {file} of {repo} from the Hugging Face Hub: "
+                            f"{type(e).__name__}: {e}") from e
 
 
 def adapter_name(name: str, path: str) -> str:

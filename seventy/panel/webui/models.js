@@ -161,7 +161,7 @@ async function loadModelsPage(full) {
 
 const fitKey = (e) => `${e.repo}|${e.variant || ""}`;
 function downloadOf(repo, variant) {
-  return MODELS.downloads.filter((d) => d.repo === repo && (!variant || (d.gguf && d.gguf.variant === variant))).slice(-1)[0];
+  return MODELS.downloads.filter((d) => d.repo === repo && (!variant || (d.gguf && d.gguf.variant === variant) || d.file === variant)).slice(-1)[0];
 }
 
 /* ---------- downloads ---------- */
@@ -189,7 +189,7 @@ async function startDownload(key, body, btn) {
 /* What a queued download waits for: another download of the same repository, which runs first. */
 function queuedText(d) {
   const ahead = MODELS.downloads.find((x) => x.id === d.after);
-  return `Queued: starts after ${ahead && ahead.gguf ? ahead.gguf.variant : "the download of this repository"}`;
+  return `Queued: starts after ${ahead && ahead.gguf ? ahead.gguf.variant : ahead && ahead.file ? ahead.file : "the download of this repository"}`;
 }
 function downloadAction(key, entry, size, body) {
   const d = downloadOf(entry.repo, entry.variant);
@@ -579,6 +579,19 @@ function ggufVariantRows(repo, d, off) {
   }
   return rows;
 }
+/* The GGUF LoRA files of an adapter repository's check: one row per file, each with its own Download. */
+function ggufAdapterRows(c, d) {
+  return (d.files || []).map((f) => {
+    const key = `${c.name}|${f.file}`;
+    const ok = !f.reasons.length;
+    const installed = MODELS.list.some((m) => m.kind === "lora" && m.name === c.name && (m.details || {}).file === f.file);
+    const action = installed ? el("span", { class: "badge ok" }, "On this machine")
+      : ok ? downloadAction(key, { repo: c.name, variant: f.file }, f.size, { repo: c.name, lora: true, file: f.file }) : "";
+    return itemRow({ name: f.file, tags: [el("span", { class: "badge acc" }, "Adapter")], bad: !ok,
+      about: (ok ? aboutRemoteAdapter(f) : sentence(f.reasons.join(". "))) + (MODELS.errors[key] ? ` ${MODELS.errors[key]}` : ""),
+      size: fmt.gb(f.size), span: ok ? "with its model" : "cannot start", action });
+  });
+}
 function checkRows(c) {
   const rows = [];
   const d = c.details || {};
@@ -590,6 +603,10 @@ function checkRows(c) {
     rows.push(itemRow({ sub: true, name: "What it is", about: sentence(ggufWhat(d)) + (c.reasons.length ? ` ${sentence(c.reasons.join(". "))}` : ""), extra: tablePills(c.name, d), span: "",
       fitNote: off ? fitOffLink() : undefined }));
     rows.push(...ggufVariantRows(c.name, d, off));
+    return rows;
+  }
+  if (c.kind === "lora" && d.format === "gguf") {
+    rows.push(...ggufAdapterRows(c, d));
     return rows;
   }
   const key = c.name;

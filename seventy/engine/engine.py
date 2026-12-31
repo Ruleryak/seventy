@@ -1401,7 +1401,8 @@ class Engine:
             reason = ("drafts" if len(r.draft) < k else not_eligible(p)
                       or ("min_tokens" if len(ban) > BAN_SLOTS else None)
                       or ("stop_tokens" if len(stop) > STOP_SLOTS else None)
-                      or ("lora_copies" if self.lora is not None and self.lora.copies_in([p.lora]) else None))
+                      or ("lora_copies" if p.lora and getattr(self, "lora", None) is not None
+                          and self.lora.copies_in([p.lora]) else None))
             if reason is not None:
                 self._host_step(reason)
                 return None
