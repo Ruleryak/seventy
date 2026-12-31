@@ -74,6 +74,7 @@ Tested on four Tesla V100-PCIE-16GB GPUs (no NVLink):
 | `--no-cuda-graphs` | | Runs without CUDA graphs (slower; to find problems). |
 | `--draft-model` | none | A DFlash2 or DSpark drafter, or `mtp`: the model's MTP layer (Inkling 2: its DSpark drafter). |
 | `--mtp-tokens` | `4` (`3` Qwen4 MoE and Mistral 5 Nano, `2` Inkling 2) | Drafts per step of the MTP drafter, 1 to 7. |
+| `--exact-drafts` | off | One stream gets the same reply with and without a drafter also on Qwen3.8-27B, MiniCPM5, Llama and Inkling 2 ([Drafters](#drafters)). |
 | `--mtp-experts` | `model` | GGUF builds of Qwen4-35B-A3B and Flash-Next: `q2_0` keeps the MTP layer's experts in 2 bits (~a quarter of the memory). |
 | `--expert-offload` | `0` | MoE models: the share of routed experts in host memory ([MOE.md](MOE.md#experts-in-host-memory)). |
 | `--expert-compute` | `gpu` | `cpu`: the CPU computes the experts in host memory in decode steps. |
@@ -118,9 +119,14 @@ Tested on four Tesla V100-PCIE-16GB GPUs (no NVLink):
 - Both choose by measured step times: to compare drafter counters of two runs, set both to `0`.
 - One stream of Qwen4-35B-A3B (NVFP4 or GGUF), Qwen3.8 Flash-Next or Mistral 5 Nano: a verify step gives each row
   the bits of a plain step, so the drafter does not change a greedy or seeded reply (not with `--gguf-int8`).
-- Other models, and several streams of any model: a plain step and a verify step can give a row other bits, so a
-  token can change where two candidates are almost equal. In a MoE model, the change can also come from two experts
-  that are almost equal inside the model, so a later token can change where its two best candidates are not close.
+- One stream of Qwen3.8-27B, MiniCPM5, Llama and Inkling 2 with `--exact-drafts`: the same. Qwen3.8-27B and MiniCPM5
+  then reply as without the drafter at the default settings, Inkling 2 as without the drafter with `--exact-drafts`.
+  The attention of their verify steps takes longer (one V100): Qwen3.8-27B up to 4 % (8-token steps, 15K to 82K
+  tokens), MiniCPM5 1.2 to 1.9 times, Inkling 2 1.1 to 2.1 times (and its plain steps up to 1.8 times).
+- Those four without `--exact-drafts`, and several streams of any model: a plain step and a verify step can give a
+  row other bits, so a token can change where two candidates are almost equal. In a MoE model, the change can also
+  come from two experts that are almost equal inside the model, so a later token can change where its two best
+  candidates are not close.
   `--repeatable` gives the same tokens from any steps.
 - Requests with more than 32 `logit_bias` entries, more than 32 stop tokens, `min_tokens` with more than 32 end
   and stop tokens, or host-sampled fields step outside the CUDA graphs, which is slower

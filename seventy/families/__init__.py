@@ -708,6 +708,12 @@ class Family:
         rows per KV head limit divided by the query heads per KV head), or None for no limit below 64 rows."""
         return None
 
+    def exact_drafts_changes(self, cfg) -> bool:
+        """Whether --exact-drafts (kernels.EXACT_ATTENTION) changes the attention of the model's decode and verify
+        steps: True when the default attention splits the keys by the step, so that a verify row can get other bits
+        than its plain row. False: a drafter keeps the reply of one stream at the default."""
+        return False
+
 
 _FAMILIES: list[Family] = []
 

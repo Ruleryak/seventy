@@ -38,6 +38,7 @@ Object.assign(TIPS, {
   nanofp8: ["Nano's 16-bit weights in FP8", "Stores the 16-bit weights of Mistral 5 Nano in FP8, in about 1.3 GB less GPU memory."],
   mxfp8rows: ["MXFP8 weights with one scale per row", "Uses one scale for each row of the MXFP8 weights instead of one for each 32 values."],
   repeatable: ["Repeatable replies", "A seeded or greedy request gets the same reply whatever else runs, a little slower."],
+  exact: ["Exact replies with a drafter", "One stream gets the same reply with and without a drafter. Its attention is up to 4 % slower on Qwen3.8-27B and up to 2.1 times slower on MiniCPM5 and Inkling 2."],
   int8: ["GGUF products with 8-bit activations", "Rounds the inputs of the GGUF experts to 8 bits, which is faster for some models."],
   yarn: ["Longer context with YaRN", "Lets the model read contexts longer than its own limit."],
   reserve: ["Activation reserve", "The GPU memory that the engine keeps free for its largest step."],
@@ -171,6 +172,14 @@ function repeatableBlock(s, d) {
   const gap = gaps[s.kv_cache_dtype];
   return gap ? `Not with the ${KV_LABELS[s.kv_cache_dtype] || s.kv_cache_dtype} KV cache of this model: ${gap}.` : null;
 }
+/* Why Exact replies with a drafter cannot be on: the model's drafters keep the reply without it (details.exact_drafts,
+   Family.exact_drafts_changes), or Repeatable replies (which take the same attention) are on. Without a drafter it
+   gives the reply that a start with a drafter and this setting gives. */
+function exactDraftsBlock(s, d) {
+  if (!d.exact_drafts) return "The drafters of this model keep the reply without it.";
+  if (s.repeatable) return "Repeatable replies include it.";
+  return null;
+}
 /* Why Draft tokens per step does not apply to settings s of the model with details d, or null. */
 function mtpTokensBlock(s, d) {
   if (!d.mtp) return "This model has no MTP layer.";
@@ -290,7 +299,7 @@ function modelDefaults(m) {
   const counts = (d.gpu_counts || []).filter((n) => n <= all);
   const n = counts.length ? defaultCount(m, counts) : Math.max(1, all);
   return {
-    model: m ? m.path : "", draft_model: d.default_drafter || null, mtp_tokens: null, mtp_experts: "model", gguf_int8: false, dense_q8: false, nano_fp8: false, mxfp8_rows: false, repeatable: false,
+    model: m ? m.path : "", draft_model: d.default_drafter || null, mtp_tokens: null, mtp_experts: "model", gguf_int8: false, dense_q8: false, nano_fp8: false, mxfp8_rows: false, repeatable: false, exact_drafts: false,
     ngram_table: "auto", gpus: firstGpus(n), max_model_len: null, max_num_seqs: null, gpu_memory_utilization: 1, prefill_budget: 8192,
     kv_cache_dtype: d.kv_default || "int8", host: "127.0.0.1", port: 8000, api_key: null, served_model_name: null, thinking: true,
     preserve_thinking: d.preserve !== false, max_image_pixels: null, max_images_per_request: 20, max_videos_per_request: 1,
@@ -669,6 +678,11 @@ const FIELDS = [
     return [switchEl({ "aria-labelledby": "lbl-repeatable", "data-key": "repeatable", disabled: why ? true : null }, s.repeatable && !why, (v) => set("repeatable", v)),
       why || "", { na: !!why }];
   } },
+  { id: "exact_drafts", g: "conv", label: "Exact replies with a drafter", tip: "exact", render(s, d, set) {
+    const why = exactDraftsBlock(s, d);
+    return [switchEl({ "aria-labelledby": "lbl-exact_drafts", "data-key": "exact_drafts", disabled: why ? true : null }, s.exact_drafts && !why, (v) => set("exact_drafts", v)),
+      why || "", { na: !!why }];
+  } },
   { id: "thinking", g: "think", label: "Thinking", tip: "thinking", render(s, d, set) {
     const mode = thinkingMode();
     if (mode === "effort" && d.efforts) {
@@ -837,6 +851,7 @@ function body() {
   if (out.nano_fp8 && nanoFp8Block(out, d)) out.nano_fp8 = false;
   if (out.mxfp8_rows && mxfp8Block(out, d)) out.mxfp8_rows = false;
   if (out.repeatable && repeatableBlock(out, d)) out.repeatable = false;
+  if (out.exact_drafts && exactDraftsBlock(out, d)) out.exact_drafts = false;
   out.lora_modules = pickedAdapters(out);
   if (!out.lora_modules.length) out.lora_memory = null;
   if (loraKv(out, d)) out.kv_cache_dtype = d.lora_kv;

@@ -265,8 +265,13 @@ shape, and rows that other steps computed (the prefix cache).
   exact GGUF kernels, QSA attention (fixed parts of 64 entries up to 8 rows), DSA attention (up to 64 rows), the
   peer-to-peer all-reduce (one block per row). The decode attention of heads of 256 (Qwen3.5-family full attention),
   of heads of 128 and of Inkling 2 splits the keys by the step, so on those models a verify row can differ from its
-  plain row; their row-invariant kernels below are slower at some contexts (`SEVENTY_EXACT_ATTENTION=1` takes them
-  in the default mode). FP32 MoE routers take `kernels.router_rows` (the kernel of `dense_rows` on FP32 weights).
+  plain row. `--exact-drafts` (`kernels.EXACT_ATTENTION`, steps of one sequence) takes their row-invariant kernels
+  below in the default mode; they are slower in some steps (`docs/ADVANCED.md`, Drafters). Plain steps of one
+  sequence of the Qwen3.5 family take `canon_attention` also by default (`qwen3_5.canon_step`: 0.77 to 0.89 of the
+  time of `verify_attention` on one V100 at the 27B layout on 4 GPUs), so with `--exact-drafts` a drafter keeps
+  the reply of the default settings; heads of 128 do the same in CUDA graphs (`decode_tokens` of one token is the
+  default decode launch of one sequence). FP32 MoE routers take `kernels.router_rows` (the kernel of `dense_rows` on
+  FP32 weights).
 - Row-invariant mode (`--repeatable`, `kernels.ROW_INVARIANT`) gives a row the same bits in
   any step of 1 to 64 rows, as a graph or a host step:
   - Attention splits a row's keys into aligned ranges sized by the row's own key count and merges them in order

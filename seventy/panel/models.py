@@ -348,6 +348,7 @@ def classify(raw: dict, where: str, name: str, size: int, tokenizer: bool, mtp: 
         **family.panel_details(cfg),
         "repeatable": {kv: family.row_invariant_gap(cfg, kv) for kv in family.kv_formats(cfg)},
         "repeatable_tokens": family.row_invariant_tokens(cfg),
+        "exact_drafts": family.exact_drafts_changes(cfg),
         "drafter_order": list(DRAFTER_ORDER.get(t.family, DEFAULT_DRAFTER_ORDER)),
         "kv_dtypes": list(family.kv_formats(cfg)), "kv_default": family.kv_dtype_default(cfg),
         "lora_kv": family.lora_kv,

@@ -135,6 +135,11 @@ class QwenFamily(Family):
         Qwen4-Exp's sparse attention in fixed parts, for each of its KV formats)."""
         return None
 
+    def exact_drafts_changes(self, cfg) -> bool:
+        """The full attention of the Qwen3.5 family (qwen3_5.AttentionLayer: verify_attention in verify steps); not
+        Qwen4-Exp (its sparse attention keeps a row's sums for 1 to 8 rows)."""
+        return cfg.text.exp is None
+
     def row_invariant_tokens(self, cfg) -> int | None:
         """kernels.canon_attention covers 64 rows per KV head."""
         return 64 // max(1, cfg.text.num_heads // cfg.text.num_kv_heads)

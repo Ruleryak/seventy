@@ -80,7 +80,7 @@ def canon_step(step: StepInput, n: int, group: int, int8: bool) -> bool:
     CANON_PLAIN_SEQS sequences."""
     if not (int8 and step.num_seqs > 0 and step.query_start[-1] == n * step.num_seqs and group * n <= 64):
         return False
-    return kernels.invariant_attention() or (n == 1 and step.num_seqs <= CANON_PLAIN_SEQS)
+    return kernels.invariant_attention(step.num_seqs) or (n == 1 and step.num_seqs <= CANON_PLAIN_SEQS)
 
 
 class AttentionLayer:
@@ -121,7 +121,7 @@ class AttentionLayer:
                                   step.kv_slots_t, cache.k[layer], cache.v[layer], self.heads, self.kv_heads, self.eps,
                                   ks, vs, rope_scale=self.rope_scale)
             n = step.max_query_len
-            invariant = kernels.invariant_attention()
+            invariant = kernels.invariant_attention(step.num_seqs)
             if canon_step(step, n, self.heads // self.kv_heads, ks is not None):
                 o = kernels.canon_attention(q, qkv, cache.k[layer], cache.v[layer], step.block_tables,
                                             step.query_start_t, step.context_lens_t, n, self.scale, ks, vs)

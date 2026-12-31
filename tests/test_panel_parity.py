@@ -38,7 +38,7 @@ def panel_options() -> set[str]:
     """The options that the panel's start commands pass, over settings that turn on every setting at least once."""
     every = Settings(
         model="/m", gpus=[0, 1], draft_model="mtp", mtp_tokens=3, mtp_experts="q2_0", gguf_int8=True, dense_q8=True,
-        nano_fp8=True, mxfp8_rows=True, repeatable=True, ngram_table="mapped", max_model_len=4096, max_num_seqs=4,
+        nano_fp8=True, mxfp8_rows=True, repeatable=True, exact_drafts=True, ngram_table="mapped", max_model_len=4096, max_num_seqs=4,
         gpu_memory_utilization=0.9, gpu_memory=12.0, prefill_budget=4096, kv_cache_dtype="fp16", host="0.0.0.0",
         port=8001, served_model_name="m", thinking=False, max_image_pixels=1 << 20, max_images_per_request=2,
         max_videos_per_request=0, cuda_graphs=False, vision_precision="fp32", expert_offload=0.5, expert_profile="/p",
@@ -69,17 +69,18 @@ def test_every_setting_has_a_control_on_a_page():
             assert re.search(r"\bgpu_size\b", page)
             continue
         assert re.search(rf"\b{name}\b", start), name
-    for key in ("nano_fp8", "mxfp8_rows", "repeatable"):
+    for key in ("nano_fp8", "mxfp8_rows", "repeatable", "exact_drafts"):
         assert f'id: "{key}"' in start and f'"data-key": "{key}"' in start, key
 
 
-def test_the_three_switches_pass_their_options_only_when_on():
-    """Nano's 16-bit weights in FP8, MXFP8 weights with one scale per row and Repeatable replies are off by
-    default, and each passes its engine option when on."""
-    plain = Settings(model="/m", gpus=[0]).command()
-    assert not {"--nano-fp8", "--mxfp8-rows", "--repeatable"} & set(plain)
-    for key, option in (("nano_fp8", "--nano-fp8"), ("mxfp8_rows", "--mxfp8-rows"), ("repeatable", "--repeatable")):
-        assert option in Settings(model="/m", gpus=[0], **{key: True}).command()
+def test_the_four_switches_pass_their_options_only_when_on():
+    """Nano's 16-bit weights in FP8, MXFP8 weights with one scale per row, Repeatable replies and Exact replies with a
+    drafter are off by default, and each passes its engine option when on."""
+    plain = Settings(model="/m", gpus=[0], draft_model="mtp").command()
+    assert not {"--nano-fp8", "--mxfp8-rows", "--repeatable", "--exact-drafts"} & set(plain)
+    for key, option in (("nano_fp8", "--nano-fp8"), ("mxfp8_rows", "--mxfp8-rows"), ("repeatable", "--repeatable"),
+                        ("exact_drafts", "--exact-drafts")):
+        assert option in Settings(model="/m", gpus=[0], draft_model="mtp", **{key: True}).command()
 
 
 def write_header(folder: Path, tensors: dict[str, tuple[str, list[int]]]) -> None:
