@@ -706,7 +706,7 @@ class Inkling2TextModel(Qwen35TextModel):
                                   log_scaling=(ic.log_alpha, ic.log_floor), commit=commit)
             if direct:
                 return ka.attention(q, kc, vc, ks, vs, qst, clt, rows, scale, rel, a.proj_t, sink, gate,
-                                    block_tables=step.block_tables)
+                                    block_tables=step.block_tables, token_rows=ka.step_token_rows(step, q.shape[0]))
             if attention_hd.fits(a.d):
                 return attention_hd.prefill_mma(q, kc, vc, step.block_tables, step.query_start, qst, clt, scale, ks,
                                                 vs, (gate, gate.stride(0), a.d, 0), sink, rel, a.proj_t)
@@ -718,7 +718,7 @@ class Inkling2TextModel(Qwen35TextModel):
             q, rel = ka.attn_prep(q_raw, r_raw, k_in, v_in, *common, kc, vc, ks, vs, qst, clt, sst, rows,
                                   ring=kc.shape[1], commit=commit)
             return ka.attention(q, kc, vc, ks, vs, qst, clt, rows, scale, rel, a.proj_t, sink, gate, window=ic.window,
-                                ring_slots=sst)
+                                ring_slots=sst, token_rows=ka.step_token_rows(step, q.shape[0], ring=True))
         t = q_raw.shape[0]
         chunk_k = torch.empty(t, a.hkv, a.d, dtype=kc.dtype, device=kc.device)
         chunk_v = torch.empty_like(chunk_k)

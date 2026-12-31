@@ -664,3 +664,65 @@ def test_window_kernel_paged_keeps_the_bits_of_the_mma_kernel(monkeypatch, lengt
         got[setting] = K.attention(*args, block_tables=c["tables"].cuda(), splits=splits, out=out, workspace=ws)
     assert not torch.isnan(got["1"].float()).any()
     assert torch.equal(got["1"], got["0"])
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("kv_dtype", ["int8", "fp16"])
+@pytest.mark.parametrize("window", [0, WINDOW])
+@pytest.mark.parametrize("seqs,n,ctx", [(1, 8, 40), (1, 8, 3000), (3, 8, 900), (2, 3, 20000), (4, 1, 700)])
+def test_row_invariant_steps_give_each_row_its_default_plain_step(monkeypatch, kv_dtype, window, seqs, n, ctx):
+    """In the row-invariant mode (several streams with --exact-drafts; with EXACT_ATTENTION also one stream's verify
+    steps) attention() takes the token form (token_attention): every row of a step of seqs sequences x n tokens has
+    the bits of the same row in a plain step of its sequence alone at the default settings (canon 0), on paged
+    (global) and ring (windowed) caches, INT8 and FP16. The layout of a step is made once (step_token_rows)."""
+    from types import SimpleNamespace
+
+    from seventy.ops import inkling as K
+    from seventy.ops import kernels
+
+    if not torch.cuda.is_available():
+        pytest.skip("needs a GPU")
+    g = torch.Generator().manual_seed(ctx + 7 * seqs + n + window)
+    hq, hkv, d, drel, bs = 24, 8, 128, 16, 16
+    i32 = lambda xs: torch.tensor(xs, dtype=torch.int32, device="cuda")  # noqa: E731
+    t = seqs * n
+    lens = [ctx + 13 * b for b in range(seqs)]
+    per = -(-(max(lens) + n) // bs)
+    shape = (seqs + 1, window + 64, hkv, d) if window else (seqs * per + 1, bs, hkv, d)
+    if kv_dtype == "int8":
+        k = torch.randint(-127, 128, shape, generator=g, dtype=torch.int8).cuda()
+        v = torch.randint(-127, 128, shape, generator=g, dtype=torch.int8).cuda()
+        ks = (torch.rand(shape[:-1], generator=g) * 0.2 + 0.02).cuda()
+        vs = (torch.rand(shape[:-1], generator=g) * 0.05 + 0.01).cuda()
+    else:
+        k, v = torch.randn(shape, generator=g).half().cuda(), torch.randn(shape, generator=g).half().cuda()
+        ks = vs = None
+    tables = None if window else torch.randperm(shape[0], generator=g)[: seqs * per].int().view(seqs, per).cuda()
+    ring = i32([1 + b for b in range(seqs)]) if window else None
+    q = (torch.randn(t, hq, d, generator=g) * 1.5).half().cuda()
+    rel = torch.randn(t, hq, drel, generator=g).cuda()
+    proj_t = (torch.randn(max(max(lens) + n, window) + 64, drel, generator=g) * 0.4).cuda()
+    side = (torch.randn(t, hq * d + hq + 5, generator=g) * 2).half().cuda()
+    gate, sink = side[:, : hq * d], side[:, hq * d : hq * d + hq]
+    sc = 1 / math.sqrt(d)
+    plain = []
+    for b in range(seqs):
+        for j in range(n):
+            r = b * n + j
+            plain.append(K.attention(q[r : r + 1], k, v, ks, vs, i32([0, 1]), i32([lens[b] + j]), 1, sc,
+                                     rel[r : r + 1], proj_t, sink[r : r + 1], gate[r : r + 1], window,
+                                     block_tables=None if window else tables[b : b + 1],
+                                     ring_slots=ring[b : b + 1] if window else None))
+    plain = torch.cat(plain)
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
+    qs = i32([n * b for b in range(seqs + 1)])
+    step = SimpleNamespace(num_seqs=seqs, max_query_len=n, query_start_t=qs, context_lens_t=i32(lens),
+                           state_slots_t=ring)
+    rows = K.step_token_rows(step, t, ring=bool(window))
+    if seqs == 1 and n == 1:
+        assert rows is None
+    else:
+        assert K.step_token_rows(step, t, ring=bool(window)) is rows
+    got = K.attention(q, k, v, ks, vs, qs, i32(lens), n, sc, rel, proj_t, sink, gate, window, block_tables=tables,
+                      ring_slots=ring, token_rows=rows)
+    assert torch.equal(got, plain)

@@ -167,7 +167,7 @@ def test_settings_beyond_the_mode_are_refused_at_start_with_the_reason():
     def cfg(heads, kv):
         return SimpleNamespace(text=SimpleNamespace(num_heads=heads, num_kv_heads=kv))
 
-    assert families.named("inkling2").row_invariant_tokens(cfg(24, 8)) == 10
+    assert families.named("inkling2").row_invariant_tokens(cfg(24, 8)) == 21
     assert families.named("qwen").row_invariant_tokens(cfg(24, 4)) == 10
     assert families.named("minicpm5").row_invariant_tokens(cfg(32, 2)) == 32
 

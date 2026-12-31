@@ -6,10 +6,9 @@ long one, above the prompt-snapshot length, ends its prefill one token early, so
 decode or verify row), each greedy, greedy with the log probability of each token, seeded at temperature 1, and greedy
 with a presence penalty of 1.5 (the penalties of a verify row count the drafts before it). Every token and every log
 probability must be equal in both starts. Models whose default attention splits the keys by the step (Qwen3.8-27B,
-Inkling 2 Mini, MiniCPM5) run the start with a drafter with --exact-drafts (EngineConfig.exact_drafts): Qwen3.8-27B and
-MiniCPM5 against a start without a drafter at the default settings (their plain steps of one sequence take the same
-attention), Inkling 2 Mini against a start without a drafter with --exact-drafts. The others run both starts at the
-default.
+Inkling 2 Mini, MiniCPM5) run the start with a drafter with --exact-drafts (EngineConfig.exact_drafts), against a start
+without a drafter at the default settings (their verify rows then get the bits of the default plain steps). The others
+run both starts at the default.
 
 Several streams, with --exact-drafts: a start with the drafter and the option runs the same requests alone and then
 together (four at a time, the other four added while the first four decode, so that prompt steps, plain steps and
@@ -38,9 +37,9 @@ pytestmark = [pytest.mark.gpu, pytest.mark.model, pytest.mark.slow,
 CASES = {"qwen27b": 4, "qwen4": 1, "qwen4gguf": 1, "flashnext": 4, "nano": 3, "inkling": 1, "minicpm5": 2,
          "minicpm5gguf": 1}
 """The cases and their default GPU counts (the README's commands)."""
-EXACT_DRAFTS = {"qwen27b": False, "inkling": True, "minicpm5": False, "minicpm5gguf": False}
+EXACT_DRAFTS = {"qwen27b": False, "inkling": False, "minicpm5": False, "minicpm5gguf": False}
 """The cases whose start with a drafter runs with --exact-drafts (EngineConfig.exact_drafts), and whether their start
-without a drafter runs with it too."""
+without a drafter runs with it too (none: the reference is the default settings)."""
 TOKENS = 128
 SEEDED = dict(temperature=1.0, top_k=0, seed=8191)
 PENALTY = dict(temperature=0.0, presence_penalty=1.5)

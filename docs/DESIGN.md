@@ -271,15 +271,21 @@ shape, and rows that other steps computed (the prefix cache).
   time of `verify_attention` on one V100 at the 27B layout on 4 GPUs), so with `--exact-drafts` a drafter keeps
   the reply of the default settings; heads of 128 do the same (`decode_tokens` of one token gives the bits of the
   default decode launch of one sequence, in CUDA graphs and outside them: the kernel takes a sequence's split count
-  from its own key count, and a merge of empty splits adds nothing). FP32 MoE routers take `kernels.router_rows` (the kernel of `dense_rows` on
-  FP32 weights).
+  from its own key count, and a merge of empty splits adds nothing), and Inkling 2 too (its verify rows run as
+  sequences of one token with the split count and block shape of a plain step: `inkling.token_attention`). FP32 MoE
+  routers take `kernels.router_rows` (the kernel of `dense_rows` on FP32 weights).
 - Row-invariant mode (`--repeatable`, `kernels.ROW_INVARIANT`) gives a row the same bits in
   any step of 1 to 64 rows, as a graph or a host step. These are the bits of the row in a decode step of one
   sequence at the default settings (the launches of 1 to 8 rows above, which keep a row's sums):
-  - Attention splits a row's keys into aligned ranges sized by the row's own key count and merges them in order
-    (`csrc/inkling.cu`, `csrc/verify_int8.cu`, `csrc/attention_hd_verify.cu`). Heads of 256 and 128 take the SMs
-    per KV head as the most ranges (`kernels.canon_ranges`) and the fewest whole 64-key tiles per range that give at
-    most that many (`verify_canon_level`), so one sequence fills the GPU.
+  - Heads of 256 split a row's keys into aligned ranges sized by the row's own key count and merge them in order
+    (`csrc/verify_int8.cu`): the SMs per KV head as the most ranges (`kernels.canon_ranges`) and the fewest whole
+    64-key tiles per range that give at most that many (`verify_canon_level`), so one sequence fills the GPU.
+  - Inkling 2 runs each row of a step as a sequence of one token with the split count and block shape of a plain
+    step of one sequence (`inkling.token_attention`, its layout made once per step: `step_token_rows`); the kernel
+    takes the ranges from those and the row's own key count, so a row gets the bits of the default plain step. One
+    V100, 8-token verify steps of one sequence: 1.3 to 2.0 times the default attention up to 32K tokens, 3.1 times
+    at 128K (each row reads its keys; the canon form, `canon` > 0, read them once but gave other bits than a plain
+    step: 1.1 to 2.0 times).
   - Heads of 128 run each new token of a verify step as a decode step of one token by default
     (`attention_hd.decode_tokens`; `SEVENTY_HD_ROW_INVARIANT=ranges` selects the key ranges): MiniCPM5 with its
     DSpark drafter on one V100 decodes 0 to 8 % faster at 1.5K to 24K tokens of context and 32 % faster at 100K.
@@ -303,9 +309,7 @@ shape, and rows that other steps computed (the prefix cache).
   row-invariant launches (the bits of a decode step of one sequence at the default settings); prompt steps and the
   vision tower take the default launches (`kernels.prompt_launches`, the prefill message tells the workers), and a
   prefill step holds the chunk of one request, cut as alone (`Scheduler.single_prefill`, `exact_reuse`). So each
-  request gets the tokens that it gets alone at the default settings. Inkling 2's plain steps take the row-invariant
-  attention with the option (its default plain split follows the step), so there the reference is a run alone with
-  the option.
+  request gets the tokens that it gets alone at the default settings.
 - More than 64 streams (both modes, with CUDA graphs): the largest decode graph holds 64 rows, so a decode step of
   more rows runs as whole parts of 64 rows on the graphs, the streams beyond the last whole part wait, and the ones
   that ran longest ago go first in the next step (`engine.step_parts`, `Request.ran`). Each part reads every weight,

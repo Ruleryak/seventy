@@ -30,8 +30,9 @@ PER_SEQUENCE_ROWS = 64
 """Steps with at most this many new tokens per sequence run the convolutions with one block per sequence, which also
 writes the state (decode and verify steps). Longer steps run one block per token and write the state after."""
 CANON_RANGES = 40
-"""Most key ranges per row in the row-invariant mode (canon of seventy_inkling_attention): at one sequence, about as
-many blocks as SMs for decode steps."""
+"""Most key ranges per row of the canon form of seventy_inkling_attention (canon > 0): at one sequence, about as many
+blocks as SMs for decode steps. The row-invariant mode takes the token form instead (token_attention), whose rows
+have the bits of the default plain step."""
 MIN_SPLIT_KEYS = 128
 
 
@@ -166,7 +167,8 @@ def attention(q: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, k_s
               block_tables: torch.Tensor | None = None, table_rows: torch.Tensor | None = None,
               ring_slots: torch.Tensor | None = None, chunk: tuple | None = None, splits: int | None = None,
               min_split_keys: int = MIN_SPLIT_KEYS, heads_per_block: int = 0, canon: int | None = None, *,
-              out: torch.Tensor | None = None, workspace: torch.Tensor | None = None) -> torch.Tensor:
+              out: torch.Tensor | None = None, workspace: torch.Tensor | None = None,
+              token_rows: tuple | None = None) -> torch.Tensor:
     """Gated attention output FP16 [T, Hq * 128] of q FP16 [T, Hq, 128], at most MAX_ROWS rows (Hq / Hkv times
     max_query_len) per sequence and KV head. Keys: the paged caches with block_tables (row table_rows[b], or b), or
     the ring of ring_slots[b] (k_cache [slots + 1, ring, Hkv, 128]); chunk = (k, v, k_scale, v_scale, start_t,
@@ -176,10 +178,12 @@ def attention(q: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, k_s
     layers with at least 12 rows per KV head or 7 sequences take one KV head per block by default: Inkling 2 Mini,
     window 1024, 4 to 16 tokens x 4 to 8 sequences and 1 token x 7 to 8 sequences: up to 41 % faster than
     heads_per_block_for, never slower). FP16 caches and chunk caches take no
-    scales (None). canon: the row-invariant mode with at most canon key ranges per row (0: off; None: CANON_RANGES
-    with kernels.invariant_attention for steps of at most 32 rows per KV head without chunk caches or table rows). out
+    scales (None). canon: the canon form with at most canon key ranges per row (0: off); None: the token form
+    (token_attention) with kernels.invariant_attention for steps of several rows or sequences without chunk caches,
+    table rows or given splits and block shape, else off. out
     (FP16 [T, Hq * 128]) and workspace (FP32, at least seventy_inkling_attention_workspace bytes): buffers for the
-    output and the split partials, made by the call when None."""
+    output and the split partials, made by the call when None. token_rows: token_rows of the step for the token form
+    (step_token_rows: once per step), made by the call when None."""
     _check_cache(k_cache, k_scale, v_scale)
     if chunk is not None:
         _check_cache(chunk[0], chunk[2], chunk[3])
@@ -202,8 +206,12 @@ def attention(q: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, k_s
     num_seqs = context_lens_t.numel()
     rows = hq // hkv * max_query_len
     if canon is None:
-        canon = (CANON_RANGES if kernels.invariant_attention(num_seqs) and rows <= 32 and chunk is None
-                 and table_rows is None else 0)
+        if (kernels.invariant_attention(num_seqs) and chunk is None and table_rows is None
+                and (num_seqs > 1 or max_query_len > 1) and splits is None and heads_per_block == 0):
+            return token_attention(q, k_cache, v_cache, k_scale, v_scale, query_start_t, context_lens_t, scale, rel,
+                                   proj_t, sink, gate, window, block_tables, ring_slots, min_split_keys, out=out,
+                                   rows=token_rows)
+        canon = 0
     if canon:
         heads_per_block = 1
         splits = 2 * (canon + 2)
@@ -239,6 +247,62 @@ def attention(q: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, k_s
     check("inkling_attention", code)
     kernels.run_host_work()
     return out
+
+
+def token_attention(q: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, k_scale: torch.Tensor,
+                    v_scale: torch.Tensor, query_start_t: torch.Tensor, context_lens_t: torch.Tensor, scale: float,
+                    rel: torch.Tensor | None = None, proj_t: torch.Tensor | None = None,
+                    sink: torch.Tensor | None = None, gate: torch.Tensor | None = None, window: int = 0,
+                    block_tables: torch.Tensor | None = None, ring_slots: torch.Tensor | None = None,
+                    min_split_keys: int = MIN_SPLIT_KEYS, *, out: torch.Tensor | None = None,
+                    rows: tuple | None = None) -> torch.Tensor:
+    """attention() of a decode or verify step in the row-invariant mode (and with --exact-drafts): each row (new token
+    j of sequence b) runs as a sequence of one token of its own in one launch (the table row or ring slot of b, the
+    keys before position context_lens[b] + j), with the key splits and block shape of a plain step of one sequence.
+    The kernel takes a sequence's ranges from those and its own key count, so every row gets the bits of its plain
+    step at the default settings, in a step of any rows and sequences. rows: token_rows of the step (made here when
+    None)."""
+    t = q.shape[0]
+    seq, lens, starts, ring = (rows if rows is not None else
+                               token_rows(query_start_t, context_lens_t, t, ring_slots))
+    if ring_slots is not None and ring is None:
+        ring = ring_slots[seq.long()].contiguous()
+    hkv = k_cache.shape[-2]
+    plain_rows = q.shape[1] // hkv
+    heads = 1 if window and plain_rows >= 12 else heads_per_block_for(1, hkv, plain_rows)
+    splits = attention_splits(1, hkv, q.device, heads)
+    return attention(q, k_cache, v_cache, k_scale, v_scale, starts, lens, 1, scale, rel, proj_t, sink, gate, window,
+                     block_tables=block_tables, table_rows=seq if block_tables is not None else None,
+                     ring_slots=ring if ring_slots is not None else None,
+                     splits=splits, min_split_keys=min_split_keys, heads_per_block=heads, canon=0, out=out)
+
+
+def token_rows(query_start_t: torch.Tensor, context_lens_t: torch.Tensor, t: int,
+               ring_slots: torch.Tensor | None = None) -> tuple:
+    """(sequence of each row, keys before each row, query starts of one row per sequence, ring slot of each row or
+    None), int32 on the GPU, of a step of t rows: the layout of token_attention, built on the GPU (CUDA graphs)."""
+    dev = context_lens_t.device
+    r = torch.arange(t, dtype=torch.int32, device=dev)
+    seq = torch.searchsorted(query_start_t[1:].contiguous(), r, right=True).to(torch.int32)
+    lens = (context_lens_t[seq.long()] + r - query_start_t[seq.long()]).to(torch.int32)
+    ring = ring_slots[seq.long()].contiguous() if ring_slots is not None else None
+    return seq, lens, torch.arange(t + 1, dtype=torch.int32, device=dev), ring
+
+
+def step_token_rows(step, t: int, ring: bool = False) -> tuple | None:
+    """token_rows of a decode or verify step of t rows (ring: with the ring slots of the step's state slots), made
+    once per step for all its layers (again inside a CUDA graph capture, so that the graph holds them); None when the
+    step takes no token form (kernels.invariant_attention off, or one sequence of one token)."""
+    if not kernels.invariant_attention(step.num_seqs) or (step.num_seqs <= 1 and step.max_query_len <= 1):
+        return None
+    capturing = step.context_lens_t.is_cuda and torch.cuda.is_current_stream_capturing()
+    key = (t, capturing, ring)
+    memo = getattr(step, "_ink_token_rows", None)
+    if memo is None:
+        memo = step._ink_token_rows = {}
+    if key not in memo:
+        memo[key] = token_rows(step.query_start_t, step.context_lens_t, t, step.state_slots_t if ring else None)
+    return memo[key]
 
 
 def prefill_groups(query_start: list[int], context_lens: list[int], group_tokens: int, device,
