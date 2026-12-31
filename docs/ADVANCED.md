@@ -265,15 +265,14 @@ Limits:
   `POST /lora-adapters` (seventy has no global scales). Adapters load only at start.
 - With `--lora-memory`, every adapter keeps a copy in host memory, and the size must hold the largest adapter. A
   move between host and GPU memory delays the steps of that moment.
-- With `--expert-compute cpu`, the CPU also computes the adapter terms of the routed experts that it computes. An
-  adapter with terms on the routed experts then takes host memory for them too (FP16, about its GPU size of those
-  layers). The start check and the panel's host memory count it.
+- With `--expert-compute cpu`, the CPU also computes the adapter terms and whole copies of the routed experts that
+  it computes. An adapter with terms or copies on the routed experts then takes host memory for them too (FP16, about
+  its GPU size of those layers). The start check and the panel's host memory count it.
 - Requests whose adapters hold whole copies, trainable tokens or biases run their steps outside the CUDA graphs
   (slower steps, for those requests only). A copy keeps only the rows that differ from the base checkpoint's FP16,
   BF16 or FP32 weights; on quantized base weights every row counts, and the copy takes its full size in GPU memory
   (FP16; FP32 for a router).
-- Whole copies of routed experts take the GPU memory of those experts in FP16 (the copy less the model's weight),
-  and do not run with `--expert-compute cpu`.
+- Whole copies of routed experts take the GPU memory of those experts in FP16 (the copy less the model's weight).
 - The start refuses, with the reason: DoRA, LoRA variants with other math (BD-LoRA, QALoRA, KaSA, Arrow) and
   other PEFT types than LoRA, initializations that change the base weights (PiSSA, OLoRA, CorDA, LoftQ), pickle files
   (`adapter_model.bin`), and an adapter for another model (also a copy of the embedding or the output head with

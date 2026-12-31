@@ -557,7 +557,7 @@ The planner and the engine use one memory model. Per GPU:
 - Copies of routed experts: the runtime keeps, per local expert, the copy less the weight that the layer computes
   with (`lora_dense`, dequantized), FP16, and `moe_terms` adds w (x D^T) to the picks of the adapter's rows of that
   expert (gate/up before the activation, down with the routing weight; `expert_addend` for the epilogue launches).
-  CPU-computed experts (`--expert-compute cpu`) refuse them: the CPU picks would not take them.
+  Layers whose CPU computes experts keep a host copy of D too (below).
 - Routed experts of every format (NVFP4, MXFP4, FP8, FP16/BF16, GGUF; resident, offloaded or staged on the GPU) take
   the same parts: each MoE class gives its experts' geometry (`lora_experts`: the parts of the gate/up product in
   [gate | up] order, or `w1` alone for Nano, and of the down product), and every GPU path calls
@@ -612,15 +612,14 @@ The planner and the engine use one memory model. Per GPU:
   take the W1 terms), so a step gives the same bits whatever the pool holds. The layer's GPU picks and prefill steps
   take the GPU terms. The slot tables of the CPU layers are written while the device is idle (a new mix is rare).
   The host-memory rule counts the copies (`lora.cpu_expert_bytes`).
-- Families: the engine applies adapters to the Qwen, Inkling 2 and Mistral 5 Nano families
-  (`lora.RUNTIME_FAMILIES`), where end-to-end runs match an FP32 reference of the terms. The other families have name
-  maps only, and the start refuses their adapters.
-- MiniCPM5 and the Llama family (MiniCPM5-2B, MiniCPM5-1B) stay out. Their kernels match the FP32 reference of each
-  term, but with the INT8 KV cache the log-probabilities move from the reference by 0.080 on MiniCPM5-15B (limit
-  0.05), and by 0.045 on MiniCPM5-1B, whose adapter moves them by only 0.152 (the check asks for 10 times that).
-  Differences of one unit in the last place change the INT8 rounding of keys and values: with an FP16 KV cache the
-  same runs move by 0.007 and 0.0008. MiniCPM5-2B passes (0.027; adapter 0.725), but its family is the one of
-  MiniCPM5-1B.
+- Whole copies of routed experts on those layers: `HostExperts` keeps a host copy of each local expert's D (FP16) and
+  a table of their addresses, and a slot gets one part of rank 0 per adapter with a copy, after the LoRA parts, with
+  the adapter's weight in the mix. The CPU kernel adds d = fma(w, x D_c, d) for each output c of a pick of a copied
+  expert (the dot product in the order of the shrink: x is the pick's input row on the W1 outputs, its hidden values
+  on the down outputs). The pool's picks take the same sums from the GPU D (`seventy_lora_pool_dense`, per-slot
+  tables of the copies, after `seventy_lora_pool_expand`; a down product takes the routing weight after the copies),
+  so the pool and the CPU give the same bits. The weights of experts that the pool takes first are read from the
+  whole host store (`moe.host_copy`; the prefill stage holds the others).
 - Inkling 2: steps of up to 64 rows compute q, k and v in one launch over the fused weight
   (`kernels.dense_gemm_seg`), so `Inkling2Attention.project` adds the terms of each side after that launch through
   `LORA_HOOK`, as `Linear.__call__` does for one product.

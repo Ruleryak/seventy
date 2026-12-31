@@ -2071,6 +2071,36 @@ def lora_pool_expand(parts: torch.Tensor, part0: int, parts_stride: int, heads: 
         y.shape[1], int(weight is not None), None if weight is None else weight.data_ptr(), blocks, _stream(u)))
 
 
+
+def lora_pool_dense(ids: torch.Tensor, top_k: int, e0: int, e1: int, row_slot: torch.Tensor, tabs: torch.Tensor,
+                    scales: torch.Tensor, x: torch.Tensor, x_pairs: bool, d: torch.Tensor,
+                    y: torch.Tensor | None = None, weight: torch.Tensor | None = None) -> None:
+    """The whole copies of routed experts on the GPU expert pool's picks in the order of the CPU expert kernels
+    (seventy_lora_pool_dense): ids int32 [pairs] (the pool picks' global expert ids, -1 elsewhere), row_slot int32
+    [rows] (each token row's mix slot, -1: none), tabs int64 and scales FP32 [slots, maxd] (each slot's copies: the
+    address of a table of D addresses per local expert, 0: none; the adapters' weights), x FP16 rows of k inputs (the
+    token rows, or the pair rows when x_pairs), d FP32 [pairs, outputs] (the LoRA terms, -0.0 where none). y None: d
+    gets the terms with the copies; else y FP32 [pairs, outputs] = fma(weight, d, y) where a term exists."""
+    for t, name in ((ids, "ids"), (row_slot, "row_slot")):
+        _int32(t, name)
+    if tabs.dtype != torch.int64 or scales.dtype != torch.float32 or tabs.shape != scales.shape or tabs.dim() != 2 \
+            or not tabs.is_contiguous() or not scales.is_contiguous():
+        raise ValueError("lora_pool_dense: tabs int64 and scales FP32 [slots, maxd]")
+    if x.dtype != torch.float16 or not x.is_cuda or x.stride(-1) != 1:
+        raise ValueError("lora_pool_dense: x must be FP16 CUDA rows")
+    for t, name in ((d, "d"), (y, "y")):
+        if t is not None and (t.dtype != torch.float32 or not t.is_cuda or t.dim() != 2 or t.stride(1) != 1):
+            raise ValueError(f"lora_pool_dense: {name} must be FP32 CUDA rows")
+    if y is not None and (weight is None or weight.dtype != torch.float32 or not weight.is_contiguous()):
+        raise ValueError("lora_pool_dense: y needs the FP32 routing weights")
+    pairs, cols = ids.numel(), d.shape[1]
+    blocks = max(1, min(-(-pairs * -(-cols // 2) // 4), 65535))
+    check("lora_pool_dense", lib().seventy_lora_pool_dense(
+        ids.data_ptr(), pairs, top_k, e0, e1, row_slot.data_ptr(), row_slot.numel(), tabs.data_ptr(),
+        scales.data_ptr(), tabs.shape[1], x.data_ptr(), x.stride(0), int(x_pairs), x.shape[1], d.data_ptr(),
+        d.stride(0), cols, None if y is None else y.data_ptr(), 0 if y is None else y.stride(0),
+        None if weight is None else weight.data_ptr(), blocks, _stream(d)))
+
 def lora_moe_expand(parts: torch.Tensor, part0: int, parts_stride: int, heads: torch.Tensor, head0: int,
                     heads_stride: int, steps: torch.Tensor, n_steps: int, rows: torch.Tensor, ids: torch.Tensor,
                     top_k: int, e0: int, e1: int, prow: torch.Tensor | None, u: torch.Tensor, y: torch.Tensor,

@@ -1108,6 +1108,42 @@ def test_cpu_expert_layers_get_host_copies_and_slot_tables():
     assert y.name == "y" and not rt.host.copies.get("missing")
 
 
+
+def test_cpu_expert_layers_take_whole_copies_of_experts():
+    """A whole copy of routed experts on a layer whose CPU computes the experts: the runtime keeps D (the copy less the
+    layer's weight) per local expert, the host side a host copy of it and a table of its addresses, and a mix slot
+    gets one part of rank 0 per adapter with a copy, after the LoRA parts, with the adapter's weight; the CPU step
+    then gets the step's buffers also without LoRA terms on the layer."""
+    from seventy import lora_runtime
+
+    class Dense(_Experts):
+        def lora_dense(self, proj, e):
+            return torch.full((16, 16) if proj == "gate_up" else (16, 8), float(e), dtype=torch.float32)
+
+    node = type("Node", (), {"__module__": "seventy.model.test"})
+    holder = node()
+    store = _CpuStore()
+    hosted = Dense("layers.0.mlp", 0, 4, cpu=store)
+    holder.layers = [hosted]
+    rt = lora_runtime.LoraRuntime(holder, "", 64, "cpu")
+    module = "layers.0.mlp.experts"
+    copy = torch.stack([torch.full((16, 16), float(e) + (0.5 if e in (1, 3) else 0.0)) for e in range(4)])
+    res = rt.add(lora.Adapter("c", Path("c"), "peft", "", [], "c",
+                              saved=[lora.SavedWeight(module, "experts", copy, None, "gu", part="gate_up")]))
+    gate_up = rt.layout.by_id[id(rt.expert_site(hosted, "gate_up"))].index
+    assert sorted(res.experts[gate_up]) == [1, 3]
+    table, host, n = rt.host.dense["c"][gate_up]
+    assert n == 16 and list(table[[0, 2]]) == [0, 0] and table[1] == host[1].data_ptr()
+    assert torch.equal(host[3].float(), torch.full((16, 16), 0.5))
+    rt.write(2, (("c", 0.75),))
+    (part,) = store.slots[2]
+    assert (part.down, part.col, part.n, part.rank, part.a, part.bt) == (0, 0, 16, 0, table.ctypes.data, None)
+    assert part.scale == pytest.approx(0.75)
+    rt.step = SimpleNamespace(slots=[2])
+    rt.host.buffers = SimpleNamespace(src=())
+    assert rt.host.step_buffers(hosted) is rt.host.buffers
+    rt.step = None
+
 def _runtime(budget, sizes):
     """A LoraRuntime without a GPU (slot and memory bookkeeping only): adapters of the given byte sizes, on the GPU."""
     from seventy import lora_runtime

@@ -257,6 +257,15 @@ class StepTables:
     head_slots: list[int] | None = None
     head: "StepTables | None" = None
     copy: CopyStep | None = None
+    slots: list[int] | None = None
+    """The mix slot of each row (-1: none) of an eager step (None in graph steps): slot_rows."""
+    _slot_rows: torch.Tensor | None = None
+
+    def slot_rows(self) -> torch.Tensor:
+        """The mix slot of each row as an int32 device tensor (made once per step, on the device of u)."""
+        if self._slot_rows is None:
+            self._slot_rows = torch.tensor(self.slots, dtype=torch.int32).to(self.u.device)
+        return self._slot_rows
 
 
 class LoraRuntime:
@@ -500,19 +509,14 @@ class LoraRuntime:
         """Put a whole copy of routed experts (fused: all experts of a projection; or one projection part of one
         expert) on the layer's expert site of that projection: for each local expert, the copy less the weight that
         the layer computes with (moe.lora_dense, dequantized), FP16 in GPU memory, counted in res.nbytes; an expert
-        whose copy equals the layer's weight takes none. Whether the model has the site. AdapterRefused when the copy
-        does not fit, and for a layer whose CPU computes experts (--expert-compute cpu: its picks would not take the
-        copy)."""
+        whose copy equals the layer's weight takes none (a layer whose CPU computes experts also keeps a host copy:
+        lora_host.HostExperts). Whether the model has the site. AdapterRefused when the copy does not fit."""
         proj = "down" if saved.part in ("down", "w2") else "gate_up"
         site = next((s for s in self.layout.sites if isinstance(s.linear, ExpertSite) and s.linear.proj == proj
                      and s.linear.module == saved.module), None)
         if site is None:
             return False
         moe, geometry = site.linear.moe, site.linear.geometry
-        if getattr(moe, "cpu", None) is not None:
-            raise lora_io.AdapterRefused(f"The adapter holds a whole copy of the routed experts {saved.module}; the "
-                                         "CPU computes experts of this layer (--expert-compute cpu), and its picks "
-                                         "do not take copies. Start with the experts computed on the GPU.")
         n_out, k_in = sum(n for *_, n in geometry), geometry[0][1]
         cols = next(((c, n) for part, _, c, n in geometry if part == saved.part), (0, n_out))
         experts = (range(moe.e0, moe.e1) if saved.expert is None
@@ -924,7 +928,7 @@ class LoraRuntime:
             entries, rows = entries.pin_memory(), rows.pin_memory()
         return StepTables(entries.to(self.device, non_blocking=pinned), rows.to(self.device, non_blocking=pinned),
                           len(used), split, u, len(row_slots), side_u=self.side_u if split else None,
-                          copy=self._copy_step(row_slots, pinned))
+                          copy=self._copy_step(row_slots, pinned), slots=list(row_slots))
 
     def _copy_step(self, row_slots: list[int], pinned: bool = False) -> CopyStep | None:
         """The CopyStep of rows whose row t uses slot row_slots[t], or None when no row's mix holds an adapter with

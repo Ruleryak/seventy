@@ -53,7 +53,9 @@
  * table order: d = fma(scale, dot, d). The W1 terms join the products before the activation (mode 0: the FP16
  * product plus d, rounded to FP16 again; mode 1: the FP32 product plus d), the down terms join each pick's weighted
  * product: fma(w, d, product * pick weight), with w the routing weight of the pick. A call without adapter rows runs
- * no LoRA phase.
+ * no LoRA phase. A whole copy of routed experts is a part of rank 0 (after the LoRA parts of the slot): its table
+ * gives each expert's D (the copy less the layer's weight, FP16 [n][k]), and its term of an output is
+ * d = fma(scale, dot, d) with dot = x D_c in the order of the shrink (x: the pick's input row, or its hidden values).
  */
 #include "act_math.h"
 #include "cpu_quants.h"
@@ -300,7 +302,10 @@ struct Proj {
    W1 columns [col, col + n) (gated forms: the gate rows 0 .. width - 1, then the up rows width .. 2 width - 1; the
    squared ReLU: the up rows); down 1: a down part on the output rows [col, col + n). a: FP16 [experts][rank][k] (k:
    dim for W1, width for down), bt: FP16 [experts][rank][n] (B transposed); scale: the part's factor times the
-   adapter's weight in the stack; u_col: the part's first column of u among the parts of its target. */
+   adapter's weight in the stack; u_col: the part's first column of u among the parts of its target. Rank 0 with a
+   set: a whole copy of the experts; a is then a table of the address of each expert's D (FP16 [n][k]: the copy less
+   the layer's weight on the outputs col .. col + n - 1; 0: the expert has no copy), bt is unused and scale is the
+   adapter's weight. */
 struct LoraPart {
     const uint16_t *a;
     const uint16_t *bt;
@@ -512,7 +517,21 @@ uint32_t lora_terms(const Job &job, const Layer &L, int pick, int down, int c0, 
     const float *u = job.u.data() + static_cast<size_t>(pick) * job.u_ld + (down ? job.u_down : 0);
     for (const LoraPart &P : L.lora[job.pick_mix[pick]]) {
         const int lo = c0 > P.col ? c0 : P.col, hi = c0 + n < P.col + P.n ? c0 + n : P.col + P.n;
-        if (P.down != down || P.rank <= 0 || lo >= hi) continue;
+        if (P.down != down || lo >= hi) continue;
+        if (P.rank == 0 && P.a != nullptr) {
+            const uint16_t *D = static_cast<const uint16_t *const *>(static_cast<const void *>(P.a))[e];
+            if (D == nullptr) continue;
+            const int k = down ? L.width : L.dim;
+            const float *x = down ? job.h.data() + static_cast<size_t>(pick) * L.width
+                                  : job.x.data() + static_cast<size_t>(job.pick_token[pick]) * L.dim;
+            for (int c = lo; c < hi; c++) {
+                const float dot = lora_dot(D + static_cast<size_t>(c - P.col) * k, x, k);
+                d[c - c0] = seventy_act::fma(P.scale, dot, d[c - c0]);
+                cover |= 1u << (c - c0);
+            }
+            continue;
+        }
+        if (P.rank <= 0) continue;
         const uint16_t *bt = P.bt + static_cast<size_t>(e) * P.rank * P.n;
         const float *up = u + P.u_col;
         int c = lo;
