@@ -102,7 +102,7 @@ def adapter_folder(path, q_rows=24):
 
 def test_command_line_adapters(tmp_path):
     """--lora-modules takes NAME=PATH, PATH (the folder name) and vLLM's JSON items; it refuses a name twice, the
-    served model's name, a path that is no adapter and an adapter that the model's family cannot apply."""
+    served model's name, a path that is no adapter and an adapter for a model of no family."""
     model = tmp_path / "model"
     model.mkdir()
     (model / "config.json").write_text(json.dumps(QWEN))
@@ -122,9 +122,9 @@ def test_command_line_adapters(tmp_path):
               str(bad / "adapter_model.safetensors"))
     problem = cli._lora_modules([f"z={bad}"], str(model), "m")[1]
     assert problem.startswith("adapter z: ") and "unknown" in problem
-    other = tmp_path / "llama"
+    other = tmp_path / "gpt2"
     other.mkdir()
-    (other / "config.json").write_text(json.dumps({"architectures": ["LlamaForCausalLM"], "model_type": "llama"}))
+    (other / "config.json").write_text(json.dumps({"architectures": ["GPT2LMHeadModel"], "model_type": "gpt2"}))
     assert "do not run with" in cli._lora_modules([f"x={a}"], str(other), "m")[1]
 
 

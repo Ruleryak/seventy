@@ -691,7 +691,7 @@ function renderTiles() {
     ["Tokens per second", e ? fmt.num(e.gen_tps, 1) : "–", e ? `generated · prompt ${fmt.num(e.prompt_tps, 0)}` : noEngine],
     ["Requests running", e ? fmt.int(e.running) : "–", e ? `${fmt.int(e.waiting)} waiting` : ""],
     ["Time to first token", e && e.ttft_p50 !== null && e.ttft_p50 !== undefined ? fmt.secs(e.ttft_p50) : "–", e && e.ttft_p95 ? `p95 ${fmt.secs(e.ttft_p95)}` : "p50, last interval"],
-    ["KV cache in use", e ? fmt.pct(e.kv_usage) : "–", info ? `${fmt.num(info.kv_tokens)} tokens per GPU` : ""],
+    ["KV cache in use", e ? fmt.pct(e.kv_usage) : "–", info ? `${info.kv_dtype ? `${KV_LABELS[info.kv_dtype] || info.kv_dtype.toUpperCase()} · ` : ""}${fmt.num(info.kv_tokens)} tokens per GPU` : ""],
     ["Tokens per step", e && e.tokens_per_step ? e.tokens_per_step.toFixed(2) : "–", verify],
     ["Prefix cache reuse", e && e.cache_hit !== null && e.cache_hit !== undefined ? fmt.pct(e.cache_hit) : "–", "of prompt tokens"],
     ["GPU power", power !== null ? Math.round(power) + " W" : "–", errs.gpus ? "GPU readings not read" : gpus.length ? (power === null ? "not available from NVML" : `${gpus.length} GPUs`) : ""],

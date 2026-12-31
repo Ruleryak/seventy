@@ -63,7 +63,7 @@ Tested on four Tesla V100-PCIE-16GB GPUs (no NVLink):
 | `--max-num-seqs` | up to `8` | Requests that run at the same time (streams). Fewer streams give a larger KV cache. Above 64, each decode step runs 64 streams in turn on the CUDA graphs, without drafts. |
 | `--max-model-len` | the model's limit | The longest request, prompt and output together. |
 | `--yarn-factor` | off | Extends the context by this factor with YaRN. Short replies can change a little. |
-| `--kv-cache-dtype` | `int8g32` for Qwen4 and Flash-Next models, else `int8` | `int8`: one scale per token and head, about half the memory of `fp16`. `int8g32` (Qwen4 and Flash-Next models): one scale per 32 values, 4 % more memory than `int8`. `int8` moves each attention layer's output by about 1.4 % on Qwen4-35B-A3B and 1.7 % on Flash-Next, `int8g32` by about 0.6 % and 0.9 % (`fp16`: 0.02 %). |
+| `--kv-cache-dtype` | `int8g32` for Qwen4 and Flash-Next models, `fp16` for MiniCPM5 and Llama models with LoRA adapters, else `int8` | `int8`: one scale per token and head, about half the memory of `fp16`. `int8g32` (Qwen4 and Flash-Next models): one scale per 32 values, 4 % more memory than `int8`. `int8` moves each attention layer's output by about 1.4 % on Qwen4-35B-A3B and 1.7 % on Flash-Next, `int8g32` by about 0.6 % and 0.9 % (`fp16`: 0.02 %). |
 | `--gpu-memory` | the GPU's memory | The most memory in use on each GPU, in GiB as CUDA counts it (~0.27 GiB less than `nvidia-smi`). |
 | `--gpu-memory-utilization` | `1.0` | The share of each GPU's memory that seventy uses. |
 | `--activation-reserve` | measured | GPU memory (GiB) kept free for activations and CUDA graphs. |
@@ -233,13 +233,16 @@ none run in the same steps.
   two PEFT files), then choose the adapter in **LoRA adapters** in **Advanced**. **Models** lists each adapter with
   the models that it fits: PEFT folders and GGUF LoRA files in the Hugging Face cache and in added folders. A GGUF
   LoRA file has the name of its file.
+- MiniCPM5 and Llama models keep the KV cache in FP16 while adapters are loaded: with INT8 their adapted replies move
+  further from full-precision results than the adapter checks allow. FP16 holds about half the tokens of INT8 in the
+  same memory. `--kv-cache-dtype int8` with adapters stops the start with the reason. In the panel, **KV cache
+  format** shows FP16 while adapters are chosen. `GET /info` gives the format (`kv_dtype`).
 
 Limits:
 
-- Qwen, Inkling 2 and Mistral 5 Nano models only. Tested with Qwen3.8-27B, Qwen4-35B-A3B NVFP4, Inkling 2 Mini NVFP4
-  and the Mistral 5 Nano checkpoint. Adapters on routed experts need NVFP4 experts on the GPU of a Qwen MoE model.
-- MiniCPM5 and Llama models (MiniCPM5-15B-A2.5B, MiniCPM5-2B, MiniCPM5-1B) do not take adapters: the start refuses
-  them.
+- Tested with Qwen3.8-27B, Qwen4-35B-A3B NVFP4, Inkling 2 Mini NVFP4, the Mistral 5 Nano checkpoint,
+  MiniCPM5-15B-A2.5B Q4_K_M, MiniCPM5-2B Q8_0 and MiniCPM5-1B Q8_0.
+- Adapters on routed experts need NVFP4 experts on the GPU of a Qwen MoE model.
 - HTTP 400: an unknown adapter id or name, an adapter in both `model` and `lora`, more than 8 adapters, and
   `POST /lora-adapters` (seventy has no global scales). Adapters load only at start.
 - With `--lora-memory`, every adapter keeps a copy in host memory, and the size must hold the largest adapter. A

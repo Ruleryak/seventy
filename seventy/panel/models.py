@@ -350,6 +350,7 @@ def classify(raw: dict, where: str, name: str, size: int, tokenizer: bool, mtp: 
         "repeatable_tokens": family.row_invariant_tokens(cfg),
         "drafter_order": list(DRAFTER_ORDER.get(t.family, DEFAULT_DRAFTER_ORDER)),
         "kv_dtypes": list(family.kv_formats(cfg)), "kv_default": family.kv_dtype_default(cfg),
+        "lora_kv": family.lora_kv,
         "vision_precisions": list(family.vision_precisions),
         "gpu_counts": [n for n in GPU_COUNTS if not split_problems(cfg, n)],
         "fits": [n for n, t in tokens.items() if t >= 1024] if tokens is not None else None,

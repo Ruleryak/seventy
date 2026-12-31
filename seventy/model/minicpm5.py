@@ -65,7 +65,8 @@ class GatedAttention:
         self.gated = cfg.family_config.gated_attention
         q = _present(ckpt, f"{p}.q_gate_proj", f"{p}.q_proj")
         w = 2 * d if self.gated else d
-        self.qkv = Linear(ckpt, [Source(q, ((w * h0, w * h1),)), Source(f"{p}.k_proj", ((d * k0, d * k1),)),
+        self.qkv = Linear(ckpt, [Source(q, ((w * h0, w * h1),), name=f"{p}.q_proj"),
+                                 Source(f"{p}.k_proj", ((d * k0, d * k1),)),
                                  Source(f"{p}.v_proj", ((d * k0, d * k1),))], dtype, device, keep_dense=keep_dense)
         self.o_proj = Linear(ckpt, [Source(f"{p}.o_proj")], dtype, device, cols=(d * o0, d * o1),
                              keep_dense=keep_dense)
