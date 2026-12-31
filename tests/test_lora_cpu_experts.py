@@ -1,8 +1,9 @@
 """Adapter terms on the routed experts of a Qwen MoE layer whose CPU computes the experts (--expert-compute cpu,
 seventy/lora_host.py) against the same layer on the GPU path, from one random checkpoint (GGUF blocks or NVFP4 GEMM
 tiles): decode steps with all experts on the CPU, with half of them GPU-resident, and with the GPU expert pool; prompt
-steps (the GPU kernels on the host copies); a CUDA graph of a LoRA step. Rows without the adapter keep the bits of
-the step without adapters; rows with it give the GPU path's output within the CPU path's own distance from it."""
+steps (the GPU kernels on the host copies); a CUDA graph of a LoRA step; the same for the latent MoE of Mistral 5
+Nano. Rows without the adapter keep the bits of the step without adapters; rows with it give the GPU path's output
+within the CPU path's own distance from it."""
 
 import gc
 import math
@@ -210,3 +211,67 @@ def test_a_cuda_graph_of_a_lora_step_gives_the_eager_bits(case, monkeypatch):
         graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(out, eager2)
+
+
+def _latent_adapter(layer, seed: int, size: float) -> lora.Adapter:
+    """_adapter for the latent MoE of Mistral 5 Nano (w1 on the latent input, w2 back to the latent width)."""
+    g = torch.Generator().manual_seed(seed)
+    geometry = layer.lora_experts()
+    terms = []
+    for proj in ("gate_up", "down"):
+        for part, k, _, n in geometry[proj]:
+            a = (torch.randn(layer.spec.experts, RANK, k, generator=g) / math.sqrt(k)).half().float()
+            b = (torch.randn(layer.spec.experts, n, RANK, generator=g) * size).half().float()
+            terms.append(lora.Term(geometry["module"], "experts", part, a, b, 0.5))
+    return lora.Adapter("t", Path("t"), "peft", "test", terms, f"sha{seed}")
+
+
+def _latent_terms(layer, adapter: lora.Adapter, rows: list[bool], r: torch.Tensor, f: torch.Tensor) -> torch.Tensor:
+    """The latent MoE's output for the routed input r and the shared input f in a LoRA step with the adapter on the
+    rows marked True."""
+    rt = lora_runtime.LoraRuntime(layer, "", layer.spec.hidden, "cuda")
+    rt.add(adapter)
+    slots, ops = rt.slots_for([((adapter.name, 1.0),) if x else () for x in rows])
+    rt.apply_ops(ops)
+    with rt.run(rt.eager_step(slots)):
+        out = layer(r, f).clone()
+    torch.cuda.synchronize()
+    return out
+
+
+@pytest.mark.parametrize("offload,pool", [(1.0, "off"), (0.5, "off"), (0.5, "4")])
+def test_latent_cpu_experts_take_expert_terms(offload, pool, monkeypatch):
+    """The latent MoE of Mistral 5 Nano (Mistral's MXFP4 checkpoint: NVFP4 GEMM tiles with one scale per 32 values)
+    whose CPU computes the host experts, without the GPU expert pool and with it: decode steps of 1, 5 and 24 tokens
+    and a prompt step of 150 tokens; rows without the adapter keep the bits of the step without adapters; rows with it
+    are within 2e-3 of the output scale of the GPU path with the adapter, whose change is 20 times that distance at
+    least."""
+    from test_latent_moe_gguf import SPEC
+    from test_latent_moe_gguf import _inputs as latent_inputs
+    from test_latent_moe_layer import DictCheckpoint, random_layer
+
+    from seventy.model import latent_moe as lm
+    from seventy.parallel import Parallel
+
+    monkeypatch.setattr(memory, "EXPERT_CACHE", "on" if pool != "off" else "off")
+    monkeypatch.setattr(memory, "CPU_EXPERT_POOL", pool)
+    ckpt = DictCheckpoint(random_layer(SPEC, 31))
+    monkeypatch.setattr(cpu_experts, "COMPUTE", "gpu")
+    gpu = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda", offload=offload)
+    monkeypatch.setattr(cpu_experts, "COMPUTE", "cpu")
+    cpu = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda", offload=offload)
+    assert cpu.cpu is not None and gpu.cpu is None and (cpu.pool is not None) == (pool != "off")
+    adapter = _latent_adapter(cpu, 7, 0.5)
+    for tokens in (1, 5, 24, 150):
+        r, f = (x.cuda() for x in latent_inputs(tokens, tokens + 3))
+        rows = [i % 3 != 1 for i in range(tokens)]
+        mask = torch.tensor(rows, device=r.device)
+        plain_cpu, plain_gpu = cpu(r, f).float(), gpu(r, f).float()
+        got = _latent_terms(cpu, adapter, rows, r, f).float()
+        want = _latent_terms(gpu, adapter, rows, r, f).float()
+        assert torch.equal(got[~mask], plain_cpu[~mask]), f"{tokens} tokens: rows without the adapter changed"
+        top = float(want.abs().max())
+        err = float((got[mask] - want[mask]).abs().max())
+        change = float((want[mask] - plain_gpu[mask]).abs().max())
+        assert err <= 2e-3 * top, (tokens, err, top)
+        assert change >= 20 * err and change > 4e-3 * top, (tokens, change, err, top)
