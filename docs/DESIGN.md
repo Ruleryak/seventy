@@ -269,8 +269,9 @@ shape, and rows that other steps computed (the prefix cache).
   below in the default mode; they are slower in some steps (`docs/ADVANCED.md`, Drafters). Plain steps of one
   sequence of the Qwen3.5 family take `canon_attention` also by default (`qwen3_5.canon_step`: 0.77 to 0.89 of the
   time of `verify_attention` on one V100 at the 27B layout on 4 GPUs), so with `--exact-drafts` a drafter keeps
-  the reply of the default settings; heads of 128 do the same in CUDA graphs (`decode_tokens` of one token is the
-  default decode launch of one sequence). FP32 MoE routers take `kernels.router_rows` (the kernel of `dense_rows` on
+  the reply of the default settings; heads of 128 do the same (`decode_tokens` of one token gives the bits of the
+  default decode launch of one sequence, in CUDA graphs and outside them: the kernel takes a sequence's split count
+  from its own key count, and a merge of empty splits adds nothing). FP32 MoE routers take `kernels.router_rows` (the kernel of `dense_rows` on
   FP32 weights).
 - Row-invariant mode (`--repeatable`, `kernels.ROW_INVARIANT`) gives a row the same bits in
   any step of 1 to 64 rows, as a graph or a host step. These are the bits of the row in a decode step of one
@@ -304,9 +305,7 @@ shape, and rows that other steps computed (the prefix cache).
   prefill step holds the chunk of one request, cut as alone (`Scheduler.single_prefill`, `exact_reuse`). So each
   request gets the tokens that it gets alone at the default settings. Inkling 2's plain steps take the row-invariant
   attention with the option (its default plain split follows the step), so there the reference is a run alone with
-  the option. Heads of 128 split the keys of a plain step by the step's longest context outside CUDA graphs
-  (`attention_hd.decode`, `max_blocks`): below about 2,500 tokens a plain step outside the graphs gets fewer splits
-  than in the graphs (one V100: the graph form takes up to 15 % more attention time there), so its bits differ.
+  the option.
 - More than 64 streams (both modes, with CUDA graphs): the largest decode graph holds 64 rows, so a decode step of
   more rows runs as whole parts of 64 rows on the graphs, the streams beyond the last whole part wait, and the ones
   that ran longest ago go first in the next step (`engine.step_parts`, `Request.ran`). Each part reads every weight,

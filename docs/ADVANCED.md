@@ -133,9 +133,6 @@ Tested on four Tesla V100-PCIE-16GB GPUs (no NVLink):
   times; the attention of 2 to 8 streams of Qwen3.8-27B up to 2.0 times, MiniCPM5 and Llama up to 3.3 times and
   Inkling 2 up to 2.3 times in verify steps (up to 1.6 times in plain steps). Mistral 5 Nano's attention keeps its
   time.
-- MiniCPM5 and Llama: "as without the drafter at the default settings" holds for plain steps in CUDA graphs. Below
-  about 2,500 tokens of context, a plain step outside the graphs (`--no-cuda-graphs`, host-sampled requests) splits
-  the keys in fewer parts.
 - Without `--exact-drafts`, several streams of any model and one stream of the four models above: a plain step and a
   verify step can give a row other bits, so a token can change where two candidates are almost equal. In a MoE
   model, the change can also come from two experts that are almost equal inside the model, so a later token can
