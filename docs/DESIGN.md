@@ -491,12 +491,12 @@ The planner and the engine use one memory model. Per GPU:
   [gate | up] order, or `w1` alone for Nano, and of the down product), and every GPU path calls
   `LoraRuntime.moe_terms` after its gate/up product and after its down product. A path takes terms only when a loaded
   adapter has terms on that layer (`LoraRuntime.expert_terms`); the plain graphs run the plain kernels.
-- Launches that apply the activation in their epilogue keep the plain bits of rows without terms: `moe_mma_situ`
-  (Inkling 2) and `moe_mma_act` (Nano) run as the same launch with FP32 output and unit pair weights, then
-  `seventy_lora_act`, the epilogue's activation in the same FP32 math; the GGUF SwiGLU launches
-  (`seventy_gguf_gemv_swiglu_lora`, and `seventy_gguf_gate_up_lora` for `--gguf-int8`) add the terms
-  (`LoraRuntime.expert_addend`) to the FP16 products in their own epilogue, in a template variant of the kernel, so
-  the plain variant is unchanged. A row without terms adds nothing there.
+- Launches that apply the activation in their epilogue take the gate/up terms there (`LoraRuntime.expert_addend`:
+  FP32, zero where a row has no term): `seventy_moe_mma_situ_lora` (Inkling 2, SiTU-GLU) and act 3 of
+  `seventy_moe_mma_act` (Nano, clamped squared ReLU) add them to the FP32 products; the GGUF SwiGLU launches
+  (`seventy_gguf_gemv_swiglu_lora`, and `seventy_gguf_gate_up_lora` for `--gguf-int8`) to the FP16 products with
+  one rounding. Each is a template variant of its kernel, so the plain kernels keep their code, and a row without
+  terms keeps the bits of the plain launch.
 - GGUF experts with a `.scale` factor per expert (Inkling 2) take the gate/up terms after the factor and the down
   terms with the routing weight alone: the adapter changes the true weights.
 - The cuBLAS paths of prompt steps (one expert at a time) gather the gate/up rows of all local pairs in plan order

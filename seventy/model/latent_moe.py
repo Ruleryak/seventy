@@ -921,16 +921,14 @@ class LatentMoE(moe.MoE):
                    prow: torch.Tensor | None = None, compact: int = 0, ptrs=None, m: int | None = None
                    ) -> torch.Tensor:
         """The activated w1 rows (FP16 [m, expert_hidden], m = pairs by default) of the NVFP4/MXFP4 experts with the
-        step's adapter terms on the experts: the w1 product as moe_mma_act gives it before its clamped squared ReLU
-        (FP32, the same launch form: act 0 with unit pair weights), the terms (lora.moe_terms), then that activation
-        in the same FP32 math (kernels.lora_act), so rows without terms keep the bits of the fused launch."""
+        step's adapter terms on the experts: the w1 terms (lora.expert_addend, rows as the launch writes them) go
+        into the launch's FP32 products before its clamped squared ReLU (act 3 of moe_mma_act), so rows without terms
+        keep the bits of the plain launch."""
         m = ids.numel() if m is None else m
-        h = torch.empty(m, self.gate_up.n, dtype=torch.float32, device=lat.device)
-        ones = torch.ones(ids.numel(), dtype=torch.float32, device=lat.device)
-        latent_moe.moe_mma_act(lat, self.top_k, self.gate_up, plan, h, per, 0.0, pair_weight=ones, compact=compact,
-                               ptrs=ptrs, act=0)
-        lora.moe_terms(self, "gate_up", lat, h, ids, prow=prow)
-        return kernels.lora_act(h, 1, self.spec.clamp)
+        a = torch.empty(m, self.gate_up.n, dtype=torch.float16, device=lat.device)
+        latent_moe.moe_mma_act(lat, self.top_k, self.gate_up, plan, a, per, self.spec.clamp, compact=compact,
+                               ptrs=ptrs, addend=lora.expert_addend(self, lat, ids, rows=m, prow=prow))
+        return a
 
     def lora_experts(self) -> dict | None:
         """The routed experts as LoRA sites (moe.MoE.lora_experts): w1 (no gate) on the latent input before the

@@ -4,8 +4,8 @@ of the adapted weights: the Qwen MoE layer (FP16 stacks of a BF16 checkpoint, GG
 gate and up on the fused SwiGLU launch or apart, and llama.cpp's int8 products), Inkling 2 (NVFP4 experts with
 alternating gate and up rows, whose decode launch applies SiTU-GLU in its epilogue; GGUF experts with .scale factors)
 and Mistral 5 Nano (MXFP4 experts whose launch applies the clamped squared ReLU; GGUF experts). In the same step, rows
-without the adapter keep the bits of the step without adapters, also where the path splits a fused launch. The
-activation kernel of the split forms (kernels.lora_act) gives the bits of the fused epilogues."""
+without the adapter keep the bits of the step without adapters, also in the launches that add the terms in their
+epilogue (moe_mma_situ, moe_mma_act and the GGUF SwiGLU launches)."""
 
 from __future__ import annotations
 
@@ -79,11 +79,19 @@ def _check(got: torch.Tensor, plain: torch.Tensor, ref: torch.Tensor, ref_plain:
     assert err <= max(2 * base, 0.02 * change), (err, base, change)
 
 
-def test_situ_split_keeps_the_fused_bits():
-    """moe_mma_situ (gate, up and SiTU-GLU in one launch) and its split form with LoRA terms (the same launch with
-    act 0 and unit pair weights into FP32, the gate and up halves, kernels.lora_act) give the same bits."""
+def _terms(rows: int, n: int, seed: int, every: int = 2) -> torch.Tensor:
+    """LoRA terms FP32 [rows, n] for an expert launch: every every-th row has none (zero), the others random."""
+    g = torch.Generator().manual_seed(seed)
+    d = torch.randn(rows, n, generator=g) * 0.05
+    d[::every] = 0.0
+    return d.cuda()
+
+
+def test_situ_launch_takes_the_terms():
+    """moe_mma_situ with LoRA terms (seventy_moe_mma_situ_lora): rows without terms give the bits of the plain launch;
+    rows with terms give SiTU-GLU of the FP32 products plus the terms ([gate | up] order), within FP16 rounding."""
     from seventy import nvfp4
-    from seventy.model.moe import ExpertStack
+    from seventy.model.moe import ExpertStack, situ_glu
     from seventy.ops import kernels, latent_moe
 
     experts, k, width, hidden = 16, 4, 128, 512
@@ -101,22 +109,29 @@ def test_situ_split_keeps_the_fused_bits():
         ids, _, plan = latent_moe.moe_route_sigmoid_plan(logits, k, torch.zeros(experts, device="cuda"), 1.0, 0,
                                                          experts, 8, counter, eps=1e-20)
         pairs = ids.numel()
-        fused = torch.empty(pairs, width, dtype=torch.float16, device="cuda")
-        kernels.moe_mma_situ(x, k, stack, plan, fused, 8, 4.0, 25.0)
-        h = torch.full((pairs, 2 * width), math.nan, dtype=torch.float32, device="cuda")
+        plain = torch.empty(pairs, width, dtype=torch.float16, device="cuda")
+        kernels.moe_mma_situ(x, k, stack, plan, plain, 8, 4.0, 25.0)
+        d = _terms(pairs, 2 * width, tokens)
+        got = torch.full_like(plain, math.nan)
+        kernels.moe_mma_situ(x, k, stack, plan, got, 8, 4.0, 25.0, addend=d)
+        assert torch.equal(got[0::2], plain[0::2])
+        h = torch.empty(pairs, 2 * width, dtype=torch.float32, device="cuda")
         latent_moe.moe_mma_act(x, k, stack, plan, h, 8, 0.0, pair_weight=torch.ones(pairs, device="cuda"), act=0,
                                wk_steps=min(8, hidden // 64))
-        halves = h.view(pairs, width, 2).transpose(1, 2).reshape(pairs, -1).contiguous()
-        assert torch.equal(kernels.lora_act(halves, 2, 4.0, 25.0), fused)
+        want = situ_glu(h.view(pairs, width, 2).transpose(1, 2).reshape(pairs, -1) + d, 4.0, 25.0)
+        torch.testing.assert_close(got[1::2].float(), want[1::2], rtol=4e-3, atol=4e-3 * float(want.abs().max()))
+        assert not torch.equal(got[1::2], plain[1::2])
 
 
 @pytest.mark.parametrize("latent, rows", [(128, 8), (1024, 8), (128, 64)])
-def test_relu2_split_keeps_the_fused_bits(latent, rows):
-    """moe_mma_act with the clamped squared ReLU (act 1) and its split form (act 0 with unit pair weights into FP32,
-    then kernels.lora_act act 1) give the same bits: decode slots on the block kernel (k below the warp-split steps)
-    and on the warp-split kernel, and prompt slots of 64 on the wide kernel (rows in plan order)."""
+def test_relu2_launch_takes_the_terms(latent, rows):
+    """moe_mma_act with the clamped squared ReLU and LoRA terms (act 3): rows without terms give the bits of the plain
+    launch (act 1), rows with terms the activation of the FP32 product plus the term within FP16 rounding: decode
+    slots on the block kernel (k below the warp-split steps) and on the warp-split kernel, and prompt slots of 64 on
+    the wide kernel (rows in plan order)."""
     from seventy import mxfp4
     from seventy.ops import kernels, latent_moe
+    from test_latent_moe_layer import DictCheckpoint
 
     spec = lm.LatentMoESpec(hidden=256, latent=latent, experts=16, top_k=4, expert_hidden=256, shared_hidden=256,
                             routed_scale=1.0, clamp=16.0, eps=1e-5)
@@ -136,26 +151,28 @@ def test_relu2_split_keeps_the_fused_bits(latent, rows):
             q = mxfp4.quantize(torch.randn(n, k, generator=g) * 0.3)
             t[f"layers.0.experts.{e}.{name}.weight"] = q.packed
             t[f"layers.0.experts.{e}.{name}.weight_scale"] = q.scales
-    from test_latent_moe_layer import DictCheckpoint
-
     layer = lm.LatentMoE(spec, DictCheckpoint(t), "layers.0", Parallel(), "cuda")
     tokens = 3 if rows == 8 else 100
     lat = (torch.randn(tokens, latent, generator=g)).half().cuda()
     ids = torch.randint(0, 16, (tokens * 4,), generator=g, dtype=torch.int32).cuda()
+    m = ids.numel()
     if rows == 8:
-        plan, compact, m = kernels.moe_plan(ids, 0, 16, 8), 0, ids.numel()
+        plan, compact = kernels.moe_plan(ids, 0, 16, 8), 0
     else:
-        plan, _, _ = kernels.moe_plan_large(ids, 0, 16, 64)
-        compact, m = 2, ids.numel()
-    fused = torch.empty(m, 256, dtype=torch.float16, device="cuda")
-    latent_moe.moe_mma_act(lat, 4, layer.gate_up, plan, fused, rows, spec.clamp, compact=compact)
+        plan, compact = kernels.moe_plan_large(ids, 0, 16, 64)[0], 2
+    plain = torch.empty(m, 256, dtype=torch.float16, device="cuda")
+    latent_moe.moe_mma_act(lat, 4, layer.gate_up, plan, plain, rows, spec.clamp, compact=compact)
+    d = _terms(m, 256, latent + rows)
+    got = torch.full_like(plain, math.nan)
+    latent_moe.moe_mma_act(lat, 4, layer.gate_up, plan, got, rows, spec.clamp, compact=compact, addend=d)
     h = torch.full((m, 256), math.nan, dtype=torch.float32, device="cuda")
     latent_moe.moe_mma_act(lat, 4, layer.gate_up, plan, h, rows, 0.0, pair_weight=torch.ones(m, device="cuda"),
                            compact=compact, act=0)
-    split = kernels.lora_act(h, 1, spec.clamp)
-    written = torch.isfinite(h).all(dim=1)
-    assert written.sum() >= tokens * 4 // 2
-    assert torch.equal(split[written], fused[written])
+    assert torch.isfinite(h).all() and torch.isfinite(got).all()
+    assert torch.equal(got[0::2], plain[0::2])
+    want = latent_moe.relu2_clamp_reference(h + d, spec.clamp)
+    torch.testing.assert_close(got[1::2].float(), want[1::2], rtol=4e-3, atol=4e-3 * float(want.abs().max()))
+    assert not torch.equal(got[1::2], plain[1::2])
 
 
 # ---- Qwen MoE ----
@@ -288,9 +305,9 @@ def _inkling_case(layer, seed: int, tokens: int, hidden: int):
 
 @pytest.mark.parametrize("tokens", [2, 90])
 def test_inkling_nvfp4_experts_take_expert_terms(tokens, tmp_path, monkeypatch):
-    """NVFP4 experts of the checkpoint with gate and up rows alternating: decode steps split moe_mma_situ (the FP32
-    product, the terms on the [gate | up] halves, kernels.lora_act), prompt steps add the terms before the activation
-    of the tiled products (Inkling2MoE._large, rows in plan order)."""
+    """NVFP4 experts of the checkpoint with gate and up rows alternating: decode steps add the terms in the epilogue
+    of moe_mma_situ (seventy_moe_mma_situ_lora), prompt steps before the activation of the tiled products
+    (Inkling2MoE._large, rows in plan order)."""
     from test_expert_disk_families_gpu import INK_EXPERTS, INK_NV_HIDDEN, INK_PREFIX, INK_TOP_K, INK_WIDTH
     from test_expert_disk_families_gpu import _inkling_safetensors
 
@@ -363,8 +380,8 @@ def _nano_case(layer, spec, t: dict, weight, seed: int, tokens: int):
 
 @pytest.mark.parametrize("tokens", [3, 100])
 def test_nano_mxfp4_experts_take_expert_terms(tokens):
-    """Mistral's MXFP4 experts on the NVFP4 GEMM tiles: moe_mma_act applies the clamped squared ReLU in its launch, so
-    steps with terms take its split form (decode slots of 8, prompt slots of 64 in plan order)."""
+    """Mistral's MXFP4 experts on the NVFP4 GEMM tiles: moe_mma_act applies the clamped squared ReLU in its launch,
+    and steps with terms add them there (act 3; decode slots of 8, prompt slots of 64 in plan order)."""
     from seventy import mxfp4
     from test_latent_moe_layer import SPEC, DictCheckpoint, random_layer
 

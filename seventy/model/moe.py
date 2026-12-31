@@ -3285,19 +3285,15 @@ class Inkling2MoE:
 
     def _situ_terms(self, lora, x: torch.Tensor, plan: tuple, per: int, ids: torch.Tensor) -> torch.Tensor:
         """The activated rows of a decode step of interleaved NVFP4 experts (moe_mma_situ: gate, up and SiTU-GLU in
-        one launch) with the step's adapter terms on the experts: the same product in FP32 (the launch's sums times
-        the column factor, before its activation), the terms in [gate | up] order, then the launch's activation in the
-        same FP32 math (kernels.lora_act), so rows without terms keep the bits of moe_mma_situ."""
-        from ..ops import kernels, latent_moe
+        one launch) with the step's adapter terms on the experts: the terms of the gate and up products
+        (lora.expert_addend, [gate | up] order) go into the launch's FP32 products before its activation
+        (seventy_moe_mma_situ_lora), so rows without terms keep the bits of moe_mma_situ."""
+        from ..ops import kernels
 
-        pairs = ids.numel()
-        h = torch.empty(pairs, self._rows("gate_up"), dtype=torch.float32, device=x.device)
-        ones = torch.ones(pairs, dtype=torch.float32, device=x.device)
-        latent_moe.moe_mma_act(x, self.top_k, self.gate_up, plan, h, per, 0.0, pair_weight=ones, act=0,
-                               wk_steps=max(1, min(8, self.gate_up.gemm.k // 64)))
-        h = self._halves(h).contiguous()
-        lora.moe_terms(self, "gate_up", x, h, ids)
-        return kernels.lora_act(h, 2, *self.caps)
+        a = torch.empty(ids.numel(), self._rows("gate_up") // 2, dtype=torch.float16, device=x.device)
+        kernels.moe_mma_situ(x, self.top_k, self.gate_up, plan, a, per, *self.caps,
+                             addend=lora.expert_addend(self, x, ids))
+        return a
 
     def lora_experts(self) -> dict | None:
         """The routed experts as LoRA sites (MoE.lora_experts): gate and up on the two halves of the gate/up columns

@@ -397,33 +397,6 @@ __global__ void __launch_bounds__(kMoeWarps * 32) lora_moe_expand_kernel(MoeJob 
   }
 }
 
-/*
- * The activation of an expert product with LoRA terms that the product's own launch would apply in its epilogue
- * (seventy_lora_act): h FP32 [rows, h_ld], the product after its column factor, with the terms added. The math is the
- * epilogue's, in the same order, so a row without terms gets the epilogue's bits. act 1 (moe_mma_act, the latent
- * experts): out[r, c] = relu2_tanh_clamp(h[r, c]) for c < n. act 2 (moe_mma_situ, gate and up halves of h): out[r, c] =
- * c1 tanh(g / c1) / (1 + exp(-g)) c2 tanh(u / c2) with g = h[r, c], u = h[r, n + c].
- */
-__global__ void __launch_bounds__(256) lora_act_kernel(half *out, int64_t out_ld, const float *h, int64_t h_ld,
-                                                       int64_t rows, int n, int act, float c1, float c2) {
-  const float inv = c1 > 0.0f ? 1.0f / c1 : 0.0f;
-  const int64_t total = rows * n;
-  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
-       i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-    const int64_t r = i / n;
-    const int c = static_cast<int>(i - r * n);
-    const float *row = h + r * h_ld;
-    float y;
-    if (act == 1) {
-      y = relu2_tanh_clamp(row[c], c1, inv);
-    } else {
-      const float g = row[c], u = row[n + c];
-      y = c1 * tanhf(g / c1) / (1.0f + __expf(-g)) * c2 * tanhf(u / c2);
-    }
-    out[r * out_ld + c] = __float2half_rn(y);
-  }
-}
-
 }  // namespace
 }  // namespace seventy
 
@@ -591,19 +564,5 @@ SEVENTY_API int seventy_lora_moe_expand(const void *parts, int64_t parts_stride,
   job.cols = cols;
   lora_moe_expand_kernel<<<lora_grid(lora_moe_expand_kernel, kMoeWarps * 32, blocks), kMoeWarps * 32, 0, stream>>>(
       job);
-  return launch_status();
-}
-
-SEVENTY_API int seventy_lora_act(void *out, int64_t out_ld, const float *h, int64_t h_ld, int64_t rows, int n, int act,
-                                 float c1, float c2, cudaStream_t stream) {
-  using namespace seventy;
-  if (out == nullptr || h == nullptr || rows < 0 || n <= 0 || out_ld < n || (act != 1 && act != 2) ||
-      h_ld < (act == 2 ? 2 * static_cast<int64_t>(n) : n) || (act == 2 && !(c1 > 0.0f && c2 > 0.0f)))
-    return SEVENTY_ERR_INVALID_ARGUMENT;
-  if (rows == 0) return SEVENTY_OK;
-  const int64_t total = rows * n;
-  const int64_t need = (total + 255) / 256;
-  const int blocks = static_cast<int>(need < 65535 ? need : 65535);
-  lora_act_kernel<<<blocks, 256, 0, stream>>>(static_cast<half *>(out), out_ld, h, h_ld, rows, n, act, c1, c2);
   return launch_status();
 }

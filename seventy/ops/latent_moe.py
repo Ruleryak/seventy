@@ -142,12 +142,22 @@ projection 41 -> 32 us, Qwen4's down projection 13.7 -> 10.4 us at one token; sa
 
 def moe_mma_act(x: torch.Tensor, row_div: int, stack, plan: tuple, out: torch.Tensor, rows: int, clamp: float,
                 warps: int = 4, pair_weight: torch.Tensor | None = None, compact: int = 0, ptrs=None,
-                act: int = 1, wk_steps: int = MOE_WK_STEPS) -> torch.Tensor:
+                act: int = 1, wk_steps: int = MOE_WK_STEPS, addend: torch.Tensor | None = None) -> torch.Tensor:
     """kernels.moe_mma (the grouped NVFP4 expert product of the plan's slots) with relu2_clamp(., clamp) applied to
     each output before the pair weight and the rounding (act 1; act 0 is kernels.moe_mma); wk_steps: see
     MOE_WK_STEPS (kernels.moe_mma uses 8). The stack's scale_group (16, or 32 for repacked MXFP4) selects the scale
-    layout."""
+    layout. addend (act 1, FP16 out without pair weights): the LoRA terms of each output (FP32 [rows of out, n];
+    LoraRuntime.expert_addend), added to the FP32 product before the activation in the same launch (act 3 of
+    seventy_moe_mma_act); rows with no term keep the bits of the plain launch."""
     _expect(x, "x", torch.float16)
+    if addend is not None:
+        if act != 1 or pair_weight is not None or out.dtype != torch.float16:
+            raise ValueError("moe_mma_act: an addend goes with act 1, FP16 out and no pair weights")
+        if addend.dtype != torch.float32 or not addend.is_cuda or not addend.is_contiguous() or \
+                tuple(addend.shape) != (out.shape[0], stack.gemm.n):
+            raise ValueError(f"moe_mma_act: addend must be a contiguous FP32 CUDA tensor "
+                             f"{[out.shape[0], stack.gemm.n]}")
+        act, pair_weight = 3, addend
     x = x.contiguous()
     g = stack.gemm
     n_padded = g.alpha.numel() // stack.gemm_experts

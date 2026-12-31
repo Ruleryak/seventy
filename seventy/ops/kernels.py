@@ -2008,20 +2008,6 @@ def lora_moe_expand(parts: torch.Tensor, part0: int, parts_stride: int, heads: t
         None if pair_weight is None else pair_weight.data_ptr(), y.shape[1], blocks, _stream(u)))
 
 
-def lora_act(h: torch.Tensor, act: int, c1: float, c2: float = 0.0) -> torch.Tensor:
-    """FP16 [rows, n] of the activation that an expert product's epilogue applies, from its FP32 product h with LoRA
-    terms added (seventy_lora_act): the epilogue's math in its order, so rows without terms keep its bits. act 1:
-    relu(c1 tanh(h / c1))^2 of h [rows, n] (latent experts, moe_mma_act; c1 <= 0: relu(h)^2); act 2: SiTU-GLU of h
-    [rows, 2 n] = [gate | up] with the caps c1 and c2 (moe_mma_situ)."""
-    if h.dtype != torch.float32 or not h.is_cuda or h.dim() != 2 or h.stride(1) != 1:
-        raise ValueError("lora_act takes FP32 CUDA rows with unit column stride")
-    rows, n = h.shape[0], h.shape[1] // (2 if act == 2 else 1)
-    out = torch.empty(rows, n, dtype=torch.float16, device=h.device)
-    check("lora_act", lib().seventy_lora_act(out.data_ptr(), out.stride(0), h.data_ptr(), h.stride(0), rows, n, act,
-                                             c1, c2, _stream(h)))
-    return out
-
-
 def silu_mul(gate_up: torch.Tensor) -> torch.Tensor:
     """silu(gate) * up of FP16 [rows, 2 * inter] = [gate | up] -> FP16 [rows, inter]."""
     _expect(gate_up, "gate_up", torch.float16)
@@ -2333,10 +2319,14 @@ def dense_gemm_seg(xs: tuple, w: DenseWeight, seg_ends: tuple[int, int], out_fp3
 
 
 def moe_mma_situ(x: torch.Tensor, row_div: int, stack, plan: tuple, out: torch.Tensor, rows: int, gate_cap: float,
-                 up_cap: float, compact: int = 0, ptrs=None, wk_steps: int = 8) -> torch.Tensor:
+                 up_cap: float, compact: int = 0, ptrs=None, wk_steps: int = 8,
+                 addend: torch.Tensor | None = None) -> torch.Tensor:
     """moe_mma of experts whose gate and up rows alternate, with the SiTU-GLU activation in the epilogue
     (seventy_moe_mma_situ): out FP16 [rows of out, n / 2]; slots of 8 or 16 pairs (rows). wk_steps: at most the k
-    steps of 64 values that the rows hold (the kernel refuses more)."""
+    steps of 64 values that the rows hold (the kernel refuses more). addend: the LoRA terms of the gate and up
+    products (FP32 [rows of out, n], [gate | up] order; LoraRuntime.expert_addend), added to the FP32 products before
+    the activation in the same launch (seventy_moe_mma_situ_lora); rows with no term keep the bits of the plain
+    launch."""
     _expect(x, "x", torch.float16)
     x = x.contiguous()
     g = stack.gemm
@@ -2345,13 +2335,19 @@ def moe_mma_situ(x: torch.Tensor, row_div: int, stack, plan: tuple, out: torch.T
     n_padded = g.alpha.numel() // e
     order, slot_expert, slot_start, slot_count, num, max_slots = plan
     ptrs = ptrs if ptrs is not None else stack.gemm_ptrs
-    check("moe_mma_situ", lib().seventy_moe_mma_situ(
-        out.data_ptr(), x.data_ptr(), row_div, g.wpk.data_ptr() if g.wpk.numel() else None,
-        g.wsc.data_ptr() if g.wsc.numel() else None, g.alpha.data_ptr(),
-        ptrs[0].data_ptr() if ptrs is not None else None, ptrs[1].data_ptr() if ptrs is not None else None,
-        stack.gemm_strides[0], stack.gemm_strides[1], g.n, n_padded, g.k, order.data_ptr(), slot_expert.data_ptr(),
-        slot_start.data_ptr(), slot_count.data_ptr(), num.data_ptr(), max_slots, rows, compact, gate_cap, up_cap,
-        wk_steps, getattr(stack, "scale_group", 16), _stream(x)))
+    args = (out.data_ptr(), x.data_ptr(), row_div, g.wpk.data_ptr() if g.wpk.numel() else None,
+            g.wsc.data_ptr() if g.wsc.numel() else None, g.alpha.data_ptr(),
+            ptrs[0].data_ptr() if ptrs is not None else None, ptrs[1].data_ptr() if ptrs is not None else None,
+            stack.gemm_strides[0], stack.gemm_strides[1], g.n, n_padded, g.k, order.data_ptr(),
+            slot_expert.data_ptr(), slot_start.data_ptr(), slot_count.data_ptr(), num.data_ptr(), max_slots, rows,
+            compact, gate_cap, up_cap, wk_steps, getattr(stack, "scale_group", 16))
+    if addend is None:
+        check("moe_mma_situ", lib().seventy_moe_mma_situ(*args, _stream(x)))
+        return out
+    if addend.dtype != torch.float32 or not addend.is_cuda or not addend.is_contiguous() or \
+            tuple(addend.shape) != (out.shape[0], g.n):
+        raise ValueError(f"moe_mma_situ: addend must be a contiguous FP32 CUDA tensor {[out.shape[0], g.n]}")
+    check("moe_mma_situ_lora", lib().seventy_moe_mma_situ_lora(*args, addend.data_ptr(), _stream(x)))
     return out
 
 
