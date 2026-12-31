@@ -583,7 +583,7 @@ void proj_rows(const Layer &L, const Proj &P, int slot, int r0, int n, const flo
    columns before the activation (gated_value_lora, hidden_value_lora). */
 void up_item_lora(const Job &job, const Layer &L, const Group &g, int r0, const float *const *xs, float *out,
                   float *gv, float *h, std::vector<uint8_t> &buf) {
-    float dg[kTileRows], du[kTileRows];
+    float dg[kTileRows] = {}, du[kTileRows] = {};
     for (int a = r0; a < r0 + kUpChunk; a += kTileRows) {
         if (L.interleaved) {
             proj_rows(L, L.up, g.slot, 2 * a, kTileRows, xs, g.count, gv, buf);
