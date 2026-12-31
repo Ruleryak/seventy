@@ -15,6 +15,10 @@ together (four at a time, the other four added while the first four decode, so t
 verify steps of several streams mix); every request must give the tokens and log probabilities of start 1 (the request
 alone without a drafter). The models of the one-stream cases with the option share that start.
 
+With SEVENTY_GGUF_INT8=1 (--gguf-int8, for GGUF cases) every start with the drafter runs with --exact-drafts: the
+default verify steps take other int8 products than plain steps, and --exact-drafts gives every step those of a plain
+step.
+
 Cases (no defaults: a case without its model variable skips): SEVENTY_TEST_EXACT_<CASE>_MODEL (a folder or a
 repository), SEVENTY_TEST_EXACT_<CASE>_DRAFT (a folder, a repository or "mtp"), SEVENTY_TEST_EXACT_<CASE>_GPUS (the
 default below). CASE: QWEN27B (Qwen3.8-27B, DFlash2, 4 GPUs), QWEN4 (Qwen4-35B-A3B NVFP4, DFlash2, 1), QWEN4GGUF
@@ -199,10 +203,16 @@ def differences(plain: dict, drafted: dict) -> list[str]:
     return report
 
 
+def drafted_exact(case: str) -> bool:
+    """Whether the one-stream start of case with the drafter runs with --exact-drafts: the cases of EXACT_DRAFTS, and
+    every case with SEVENTY_GGUF_INT8=1."""
+    return case in EXACT_DRAFTS or os.environ.get("SEVENTY_GGUF_INT8", "0") == "1"
+
+
 @pytest.mark.parametrize("case", sorted(CASES))
 def test_a_drafter_gives_the_tokens_of_decoding_without_it(case):
     plain = case_start(case, False, EXACT_DRAFTS.get(case, False))
-    drafted = case_start(case, True, case in EXACT_DRAFTS)
+    drafted = case_start(case, True, drafted_exact(case))
     report = differences(plain, drafted)
     assert not report, "; ".join(report)
 
