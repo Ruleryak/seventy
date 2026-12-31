@@ -129,6 +129,29 @@ def make_layer(up_kind, down_kind, experts, hosted, slots, warm, top_k, seed=0, 
     return cpu, pool
 
 
+def make_single_layer(up_kind, down_kind, experts, slots, warm, spares, top_k, seed=0):
+    """(a CPU layer of every expert for the reference bits, a CPU layer and a pool that keep one host copy of each
+    expert: the store holds the experts outside warm and `spares` free store slots)."""
+    from seventy.ops import expert_pool
+
+    dev = torch.device("cuda")
+    up = np.stack([random_rows(up_kind, HIDDEN, LATENT, seed + 2 * e) for e in range(experts)])
+    down = np.stack([random_rows(down_kind, LATENT, HIDDEN, seed + 2 * e + 1) for e in range(experts)])
+    everyone = list(range(experts))
+    ref = cpu_experts.CpuExpertLayer(up_kind, down_kind, experts, LATENT, HIDDEN, 16.0, device=dev, top_k=top_k,
+                                     slots=experts, pairs=True)
+    ref.load(everyone, up, down)
+    ref.pin()
+    rest = [e for e in everyone if e not in warm]
+    cpu = cpu_experts.CpuExpertLayer(up_kind, down_kind, experts, LATENT, HIDDEN, 16.0, device=dev, top_k=top_k,
+                                     slots=len(rest) + spares, pairs=True)
+    cpu.load(rest, up[rest], down[rest])
+    cpu.pin()
+    pool = expert_pool.ExpertPool(cpu, everyone, slots, (up_kind, down_kind), (up.shape[2], down.shape[2]), 16.0, dev,
+                                  warm, single=True, warm_rows=lambda region, e: (up, down)[region][e])
+    return ref, cpu, pool
+
+
 def pool_step(cpu, pool, lat, ids, weights, max_fills=0):
     """One step of the pool path (LatentMoE._pool_normed without resident experts): the weighted output rows FP32
     [tokens * k, latent] of the host picks, and pool_ids."""
@@ -247,6 +270,60 @@ def test_a_rarely_used_expert_does_not_push_out_a_more_used_one():
     assert steps([0, 1], 5) == [0, 1]
     assert steps([0, 4], 1) == [0, 1]
     assert steps([0, 4], 6) == [0, 4]
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("up_kind,down_kind", [("IQ2_XXS", "IQ2_S"), ("Q4_K", "Q6_K")])
+def test_a_pool_with_one_host_copy_keeps_the_cpu_bits_while_experts_move(up_kind, down_kind):
+    """A pool that keeps one host copy of each expert (ExpertPool single): an expert that leaves a slot goes to a spare
+    store slot (copied from the slot), and the store slot of an expert that takes a slot becomes a spare once no layer
+    call can read it. Under random picks that move experts in every step (2 fills a step, 4 slots, 2 spares), each
+    step gives the bits of a CPU layer of every expert; the store slots without an expert hold garbage (written before
+    each step), so a read of a freed slot shows; when the moves have settled, each expert is in exactly one place, the
+    store or a valid slot."""
+    import ctypes
+
+    from seventy.ops import expert_pool
+
+    experts, k, slots = 12, 3, 4
+    ref, cpu, pool = make_single_layer(up_kind, down_kind, experts, slots, [0, 1, 2, 3], 2, top_k=k, seed=11)
+    dev = torch.device("cuda")
+    table = cpu.slot_table()
+    regions = [cpu.region(r) for r in range(2)]
+    gen = torch.Generator().manual_seed(9)
+    moved = 0
+    for step in range(48):
+        pool.shared.drain()
+        expert_pool.wait_fills()
+        used = set(int(q) for q in table if q >= 0)
+        for q in set(range(cpu.slots)) - used:
+            for address, size in regions:
+                per = size // cpu.slots
+                ctypes.memset(address + q * per, 0x5A, per)
+        tokens = 1 + step % 3
+        lat = (torch.randn(tokens, LATENT, generator=gen) * 4.0).half()
+        ids = torch.stack([torch.randperm(experts, generator=gen)[:k] for _ in range(tokens)]).int()
+        weights = torch.rand(tokens, k, generator=gen)
+        want = ref.run(lat, ids, weights)
+        owners = pool.owner.tolist()
+        got, _ = pool_step(cpu, pool, lat.to(dev), ids.to(dev), weights.to(dev), max_fills=2)
+        torch.cuda.synchronize()
+        assert same_bits(got.cpu(), want), f"step {step}: {int((got.cpu() != want).sum())} values differ"
+        moved += sum(a != b for a, b in zip(owners, pool.owner.tolist()))
+    assert moved >= 8, f"only {moved} slot changes"
+    still = torch.zeros(1, 1, dtype=torch.int32, device=dev)
+    for _ in range(3):
+        pool_step(cpu, pool, torch.zeros(1, LATENT, dtype=torch.float16, device=dev), still,
+                  torch.ones(1, 1, device=dev))
+        torch.cuda.synchronize()
+        pool.shared.drain()
+        expert_pool.wait_fills()
+        time.sleep(0.01)
+    slot_of, valid = pool.slot_of.cpu().numpy(), pool.valid.cpu().numpy()
+    on_gpu = (slot_of >= 0) & (valid[np.clip(slot_of, 0, None)] == 1)
+    assert np.array_equal(on_gpu, table < 0), (slot_of.tolist(), valid.tolist(), table.tolist())
+    assert len(set(int(q) for q in table if q >= 0)) == int((table >= 0).sum()) == experts - slots
 
 
 @pytest.mark.gpu

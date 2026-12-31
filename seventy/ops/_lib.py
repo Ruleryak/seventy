@@ -260,6 +260,8 @@ SIGNATURES = {
     "seventy_expert_pool_plan": (_I32, [_I32, _I32, _P, _P, _P, _I32, _I32, _P, _P, _P, _P, _P, _P, _P, _P, _P,
                                         _P]),
     "seventy_expert_pool_plan_get": (_I32, [_I32, _P]),
+    "seventy_expert_pool_swap": (_I32, [_I32, _P, _P, _I32, _P, _P, _P, _P, _P, _P]),
+    "seventy_expert_pool_barrier": (_I32, [_P, _P]),
     "seventy_expert_prefetch_request": (_I32, [_P, _P]),
     "seventy_expert_prefetch": (_I32, [_P, _I64, _I32, _I32, _I32, _I32, _I32, _I32, _P, _P]),
     "seventy_gguf_row_bytes": (_I64, [_I32, _I32]),

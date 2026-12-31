@@ -8,6 +8,8 @@
 
 #include <atomic>
 #include <cstdlib>
+#include <deque>
+#include <memory>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -1334,7 +1336,12 @@ struct PoolDev {
   int32_t slots;
   int32_t ring_size;
   int32_t layer;
-  int32_t pad;
+  int32_t swap;
+  int64_t *taken;
+  const int64_t *freed;
+  int32_t *clock_host;
+  int64_t spares;
+  int32_t *incoming;
 };
 
 namespace {
@@ -1364,11 +1371,36 @@ __global__ void __launch_bounds__(kClassifyThreads) pool_classify_kernel(const i
   __shared__ int base[1024];
   __shared__ int count_of[1024];
   __shared__ unsigned long long best;
-  __shared__ int n_miss, n_fill, n_skip, n_host, n_hit, n_slots;
+  __shared__ int n_miss, n_fill, n_skip, n_host, n_hit, n_slots, n_next, n_retire;
+  __shared__ int retire[64];
   const int tid = threadIdx.x;
   const uint32_t now = *pd.clock + 1;
-  if (tid == 0) n_miss = n_fill = n_skip = n_host = n_hit = n_slots = 0;
+  if (tid == 0) n_miss = n_fill = n_skip = n_host = n_hit = n_slots = n_next = n_retire = 0;
   __syncthreads();
+  if (pd.swap) {
+    for (int s = tid; s < pd.slots; s += blockDim.x)
+      if (*reinterpret_cast<volatile int32_t *>(pd.valid + s) == 3) {
+        const int i = atomicAdd(&n_retire, 1);
+        if (i < 64) retire[i] = s;
+      }
+    __syncthreads();
+    if (tid == 0)
+      for (int i = 0; i < min(n_retire, 64); ++i) {
+        const int64_t head = *pd.head;
+        if (head - *reinterpret_cast<volatile int64_t *>(pd.tail) >= pd.ring_size) break;
+        const int s = retire[i];
+        pd.valid[s] = 0;
+        pd.owner[s] = pd.incoming[s];
+        int32_t *entry = pd.ring + 4 * (head % pd.ring_size);
+        entry[0] = pd.layer;
+        entry[1] = pd.incoming[s];
+        entry[2] = s;
+        entry[3] = -2;
+        *pd.head = head + 1;
+        ++n_next;
+      }
+    __syncthreads();
+  }
   for (int p = tid; p < pairs; p += blockDim.x) {
     const int id = ids[p];
     int g = -1, h = -1, c = -1;
@@ -1380,7 +1412,8 @@ __global__ void __launch_bounds__(kClassifyThreads) pool_classify_kernel(const i
         atomicAdd(&n_host, 1);
         atomicAdd(pd.uses + e, 1u);
         const int s = pd.slot_of[e];
-        if (s >= 0 && *reinterpret_cast<volatile int32_t *>(pd.valid + s) == 1) {
+        const int v = s >= 0 ? *reinterpret_cast<volatile int32_t *>(pd.valid + s) : 0;
+        if (v == 1 || v == 2) {
           h = id;
           pd.stamp[s] = now;
           pd.ptr_up[e] = pd.up_base + static_cast<int64_t>(s) * pd.up_bytes;
@@ -1388,7 +1421,7 @@ __global__ void __launch_bounds__(kClassifyThreads) pool_classify_kernel(const i
           atomicAdd(&n_hit, 1);
         } else {
           c = e;
-          if (s < 0) misses[atomicAdd(&n_miss, 1)] = p;
+          if (s == -1) misses[atomicAdd(&n_miss, 1)] = p;
         }
       }
     }
@@ -1487,18 +1520,38 @@ __global__ void __launch_bounds__(kClassifyThreads) pool_classify_kernel(const i
       } else {
         const int s = static_cast<int>(b & 0xfffu);
         const int old = pd.owner[s];
-        if (old >= 0) pd.slot_of[old] = -1;
-        pd.owner[s] = e;
-        pd.slot_of[e] = s;
-        pd.valid[s] = 0;
-        pd.stamp[s] = now;
-        int32_t *entry = pd.ring + 4 * (head % pd.ring_size);
-        entry[0] = pd.layer;
-        entry[1] = e;
-        entry[2] = s;
-        entry[3] = old;
-        *pd.head = head + 1;
-        ++n_fill;
+        bool take = true;
+        if (pd.swap) {
+          if (old >= 0) {
+            take = pd.spares + *reinterpret_cast<const volatile int64_t *>(pd.freed) - *pd.taken > 0;
+            if (take) {
+              ++*pd.taken;
+              pd.valid[s] = 2;
+              pd.incoming[s] = e;
+            }
+          } else {
+            pd.owner[s] = e;
+            pd.valid[s] = 0;
+          }
+          if (take) pd.slot_of[e] = -2;
+        } else {
+          if (old >= 0) pd.slot_of[old] = -1;
+          pd.owner[s] = e;
+          pd.slot_of[e] = s;
+          pd.valid[s] = 0;
+        }
+        if (!take) {
+          ++n_skip;
+        } else {
+          pd.stamp[s] = now;
+          int32_t *entry = pd.ring + 4 * (head % pd.ring_size);
+          entry[0] = pd.layer;
+          entry[1] = e;
+          entry[2] = s;
+          entry[3] = old;
+          *pd.head = head + 1;
+          ++n_fill;
+        }
       }
     }
     __syncthreads();
@@ -1510,7 +1563,8 @@ __global__ void __launch_bounds__(kClassifyThreads) pool_classify_kernel(const i
     for (int e = tid; e < e1 - e0; e += blockDim.x) pd.uses[e] >>= 1;
   if (tid == 0) {
     *pd.clock = now;
-    if (n_fill) {
+    if (pd.clock_host != nullptr) *reinterpret_cast<volatile int32_t *>(pd.clock_host) = static_cast<int32_t>(now);
+    if (n_fill || n_next) {
       __threadfence_system();
       *reinterpret_cast<volatile int64_t *>(pd.pub) = *pd.head;
     }
@@ -1544,6 +1598,38 @@ struct BankPlan {
   size_t tables_size = 0;
 };
 
+/*
+ * A pool layer that keeps a single host copy of each expert (seventy_expert_pool_swap): the CPU store holds the experts
+ * that are not in a GPU slot, in store slots that move (store: the CPU store's slot of each expert, -1: none; the
+ * layer calls read it once per expert). A request (E into slot s, F out of it) first copies F from the slot into a
+ * free store slot (device to host; F stays a GPU hit meanwhile, valid 2), publishes F's store slot, then on the
+ * filler's stream sets valid[s] = 0 and slot_of[F] = -1 (the CPU computes F from then on), copies E in and sets
+ * slot_of[E] = s, owner[s] = E, valid[s] = 1. E's store slot is freed when a layer call that started after that can
+ * no longer be preceded by one that read E as pending: when the classify clock has gone 2 past its value after the
+ * fill (the CPU's call of a classify ends before the next classify of the layer starts). Each freed slot adds 1 to
+ * freed (mapped), which classify reads with its own count of taken spares.
+ */
+struct SwapState {
+  int *store = nullptr;
+  int experts = 0;
+  int64_t up_base = 0, down_base = 0, up_bytes = 0, down_bytes = 0;
+  int32_t *valid = nullptr;
+  std::vector<int32_t> part_bank;
+  std::vector<int64_t> part_offset, part_bytes;
+  std::vector<int64_t> base, per;
+  int32_t *slot_dev = nullptr, *owner_dev = nullptr;
+  int64_t *freed = nullptr;
+  const int32_t *clock = nullptr;
+  std::vector<int> free;
+  struct Out {
+    int expert, slot;
+    cudaEvent_t done;
+    int64_t after;
+  };
+  std::deque<Out> out;
+  std::vector<cudaEvent_t> events;
+};
+
 /* The filler (host thread): copies requested experts from the CPU store into their slots. */
 struct HostPool {
   int64_t up_base = 0, down_base = 0, up_bytes = 0, down_bytes = 0;
@@ -1554,6 +1640,7 @@ struct HostPool {
   std::vector<int64_t> part_offset, part_bytes, host;
   std::vector<int32_t> held;
   BankPlan plan;
+  std::shared_ptr<SwapState> swap;
 };
 
 struct Filler {
@@ -1565,9 +1652,12 @@ struct Filler {
   int ring_size = 0;
   int device = 0;
   int max_inflight = 4;
+  std::vector<std::shared_ptr<SwapState>> swaps;
   bool started = false;
   std::atomic<bool> stop{false};
   std::atomic<cudaStream_t> stream{nullptr};
+  cudaEvent_t barrier[2] = {nullptr, nullptr};
+  long barrier_set = 0, barrier_waited = 0;
 };
 
 Filler g_filler;
@@ -1624,6 +1714,90 @@ void patch_plan(HostPool &hp, int e, int s, int old, bool ok, cudaStream_t strea
                     cudaMemcpyHostToDevice, stream);
 }
 
+/*
+ * The request (E into slot s, F out of it or -1) of a swap layer (SwapState) on stream: F to a free store slot and its
+ * publication, then E's copy and the slot's flags (values from scratch: pinned int32 [4], free when the fill's event
+ * is done). Returns whether E had a store slot (else nothing of E is copied and E stays pending).
+ */
+void swap_free(SwapState &w);
+
+bool swap_request(SwapState &w, int e, int s, int old, cudaStream_t stream, int32_t *scratch, const int32_t *one) {
+  Filler &f = g_filler;
+  const size_t parts = w.part_bytes.size();
+  auto slot_part = [&](size_t i) {
+    return (w.part_bank[i] ? w.down_base + s * w.down_bytes : w.up_base + s * w.up_bytes) + w.part_offset[i];
+  };
+  scratch[0] = 3;
+  scratch[1] = -1;
+  scratch[2] = s;
+  scratch[3] = e;
+  if (old >= 0) {
+    if (old >= w.experts) return false;
+    while (w.free.empty()) {
+      swap_free(w);
+      if (w.free.empty()) {
+        struct timespec ts = {0, 50000};
+        nanosleep(&ts, nullptr);
+      }
+    }
+    {
+      std::lock_guard<std::mutex> lock(f.mu);
+      if (f.barrier_waited != f.barrier_set) {
+        for (cudaEvent_t ev : f.barrier) cudaStreamWaitEvent(stream, ev, 0);
+        f.barrier_waited = f.barrier_set;
+      }
+    }
+    const int h = w.free.back();
+    w.free.pop_back();
+    for (size_t i = 0; i < parts; ++i)
+      cudaMemcpyAsync(reinterpret_cast<void *>(w.base[i] + h * w.per[i]), reinterpret_cast<const void *>(slot_part(i)),
+                      w.part_bytes[i], cudaMemcpyDeviceToHost, stream);
+    cudaStreamSynchronize(stream);
+    __atomic_store_n(w.store + old, h, __ATOMIC_RELEASE);
+    cudaMemcpyAsync(w.slot_dev + old, scratch + 1, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(w.valid + s, scratch, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+    return true;
+  }
+  const int h = e >= 0 && e < w.experts ? __atomic_load_n(w.store + e, __ATOMIC_ACQUIRE) : -1;
+  if (h < 0) return false;
+  for (size_t i = 0; i < parts; ++i)
+    cudaMemcpyAsync(reinterpret_cast<void *>(slot_part(i)), reinterpret_cast<const void *>(w.base[i] + h * w.per[i]),
+                    w.part_bytes[i], cudaMemcpyHostToDevice, stream);
+  cudaMemcpyAsync(w.slot_dev + e, scratch + 2, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+  cudaMemcpyAsync(w.owner_dev + s, scratch + 3, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+  cudaMemcpyAsync(w.valid + s, one, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+  cudaEvent_t done = nullptr;
+  if (!w.events.empty()) {
+    done = w.events.back();
+    w.events.pop_back();
+  } else {
+    cudaEventCreateWithFlags(&done, cudaEventDisableTiming);
+  }
+  cudaEventRecord(done, stream);
+  w.out.push_back({e, h, done, -1});
+  return true;
+}
+
+/* Free the store slots of the experts that went to the GPU (SwapState::out) whose fill is done and whose epoch has
+   passed, in order. An expert that left its GPU slot again meanwhile has another store slot by then: its entry of the
+   store table stays. */
+void swap_free(SwapState &w) {
+  while (!w.out.empty()) {
+    SwapState::Out &o = w.out.front();
+    if (o.after < 0) {
+      if (cudaEventQuery(o.done) != cudaSuccess) return;
+      o.after = static_cast<int64_t>(*reinterpret_cast<const volatile int32_t *>(w.clock)) + 2;
+    }
+    if (*reinterpret_cast<const volatile int32_t *>(w.clock) < o.after) return;
+    int still = o.slot;
+    __atomic_compare_exchange_n(w.store + o.expert, &still, -1, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    w.free.push_back(o.slot);
+    w.events.push_back(o.done);
+    w.out.pop_front();
+    __atomic_add_fetch(w.freed, 1, __ATOMIC_RELEASE);
+  }
+}
+
 void filler_main() {
   Filler &f = g_filler;
   cudaSetDevice(f.device);
@@ -1633,6 +1807,9 @@ void filler_main() {
   int32_t *one = nullptr;
   cudaHostAlloc(reinterpret_cast<void **>(&one), sizeof(int32_t), cudaHostAllocDefault);
   *one = 1;
+  int32_t *scratch = nullptr;
+  cudaHostAlloc(reinterpret_cast<void **>(&scratch), 4 * sizeof(int32_t) * f.max_inflight, cudaHostAllocDefault);
+  std::vector<std::shared_ptr<SwapState>> swaps;
   std::vector<cudaEvent_t> events(f.max_inflight);
   for (auto &e : events) cudaEventCreateWithFlags(&e, cudaEventDisableTiming);
   long issued = 0;
@@ -1664,6 +1841,11 @@ void filler_main() {
     const int64_t pub = *reinterpret_cast<volatile int64_t *>(f.pub);
     int64_t tail = *reinterpret_cast<volatile int64_t *>(f.tail);
     if (tail >= pub) {
+      {
+        std::lock_guard<std::mutex> lock(f.mu);
+        if (swaps.size() != f.swaps.size()) swaps = f.swaps;
+      }
+      for (const auto &w : swaps) swap_free(*w);
       if (++idle > 2000) sleep_ns = sleep_ns < 1000000 ? 2 * sleep_ns : 1000000;
       struct timespec ts = {0, sleep_ns};
       nanosleep(&ts, nullptr);
@@ -1681,11 +1863,16 @@ void filler_main() {
       } copies[kPoolParts];
       int n_copies = 0;
       int32_t *valid = nullptr;
+      std::shared_ptr<SwapState> w;
       {
         std::lock_guard<std::mutex> lock(f.mu);
         if (layer >= 0 && layer < static_cast<int>(f.pools.size())) {
           HostPool &hp = f.pools[layer];
-          if (expert >= 0 && expert < hp.experts && hp.host[expert] != 0) {
+          if (hp.swap) {
+            w = hp.swap;
+            ok = old < 0 && expert >= 0 && expert < hp.experts &&
+                 __atomic_load_n(w->store + expert, __ATOMIC_ACQUIRE) >= 0;
+          } else if (expert >= 0 && expert < hp.experts && hp.host[expert] != 0) {
             for (size_t i = 0; i < hp.part_bytes.size(); ++i) {
               const bool down = hp.part_bank[i] != 0;
               copies[n_copies++] = {(down ? hp.down_base + slot * hp.down_bytes : hp.up_base + slot * hp.up_bytes) +
@@ -1697,10 +1884,18 @@ void filler_main() {
           }
           if (hp.plan.active) patch_plan(hp, expert, slot, old, ok, stream);
           if (old >= 0 && old < static_cast<int>(hp.held.size()) && hp.held[old] == slot) hp.held[old] = -1;
-          if (expert >= 0 && expert < static_cast<int>(hp.held.size())) hp.held[expert] = ok ? slot : -1;
+          if (expert >= 0 && expert < static_cast<int>(hp.held.size()) && (!hp.swap || old < 0))
+            hp.held[expert] = ok ? slot : -1;
         }
       }
-      if (ok) {
+      if (w) {
+        cudaEvent_t &ev = events[issued % f.max_inflight];
+        if (issued >= f.max_inflight) cudaEventSynchronize(ev);
+        swap_request(*w, expert, slot, old, stream, scratch + 4 * (issued % f.max_inflight), one);
+        cudaEventRecord(ev, stream);
+        ++issued;
+        swap_free(*w);
+      } else if (ok) {
         cudaEvent_t &ev = events[issued % f.max_inflight];
         if (issued >= f.max_inflight) cudaEventSynchronize(ev);
         for (int i = 0; i < n_copies; ++i)
@@ -2111,6 +2306,68 @@ SEVENTY_API int seventy_expert_pool_plan(int layer, int experts, const int32_t *
   }
   p.waited = false;
   p.active = true;
+  return 0;
+}
+
+/*
+ * Make layer `layer` (registered, before its first fill request) keep a single host copy of each expert (SwapState):
+ * store (int [experts], the CPU store's slot table, seventy_cpu_experts_slot_table), the store slots without an expert
+ * (free, n_free), per part of a slot (as seventy_expert_pool_add_layer) the store's host address of its slot 0 and
+ * the bytes per store slot (base, per), the pool's device arrays slot_of and owner, freed (mapped int64, starts at 0)
+ * and clock (mapped int32: classify's clock of the layer). Returns 0.
+ */
+SEVENTY_API int seventy_expert_pool_swap(int layer, int *store, const int32_t *free, int n_free, const int64_t *base,
+                                         const int64_t *per, int32_t *slot_of, int32_t *owner, int64_t *freed,
+                                         const int32_t *clock) {
+  using namespace seventy;
+  std::lock_guard<std::mutex> lock(g_filler.mu);
+  if (layer < 0 || layer >= static_cast<int>(g_filler.pools.size()) || store == nullptr || n_free < 0 ||
+      (n_free && free == nullptr) || base == nullptr || per == nullptr || slot_of == nullptr || owner == nullptr ||
+      freed == nullptr || clock == nullptr)
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  HostPool &hp = g_filler.pools[layer];
+  auto w = std::make_shared<SwapState>();
+  w->store = store;
+  w->experts = hp.experts;
+  w->up_base = hp.up_base;
+  w->down_base = hp.down_base;
+  w->up_bytes = hp.up_bytes;
+  w->down_bytes = hp.down_bytes;
+  w->valid = hp.valid;
+  w->part_bank = hp.part_bank;
+  w->part_offset = hp.part_offset;
+  w->part_bytes = hp.part_bytes;
+  w->base.assign(base, base + hp.part_bytes.size());
+  w->per.assign(per, per + hp.part_bytes.size());
+  w->slot_dev = slot_of;
+  w->owner_dev = owner;
+  w->freed = freed;
+  w->clock = clock;
+  w->free.assign(free, free + n_free);
+  hp.swap = w;
+  g_filler.swaps.push_back(w);
+  return 0;
+}
+
+/*
+ * After the work queued now on copy and compute (a prompt step's bank copies and products, which read the CPU store):
+ * the filler's next copy into a store slot waits for it (a swap layer's store slot can be free again by then).
+ * Returns 0.
+ */
+SEVENTY_API int seventy_expert_pool_barrier(cudaStream_t copy, cudaStream_t compute) {
+  using namespace seventy;
+  std::lock_guard<std::mutex> lock(g_filler.mu);
+  const cudaStream_t streams[2] = {copy, compute};
+  for (int k = 0; k < 2; ++k) {
+    if (g_filler.barrier[k] == nullptr &&
+        cudaEventCreateWithFlags(&g_filler.barrier[k], cudaEventDisableTiming) != cudaSuccess) {
+      g_filler.barrier[k] = nullptr;
+      return static_cast<int>(cudaGetLastError());
+    }
+    const cudaError_t err = cudaEventRecord(g_filler.barrier[k], streams[k]);
+    if (err != cudaSuccess) return static_cast<int>(err);
+  }
+  ++g_filler.barrier_set;
   return 0;
 }
 

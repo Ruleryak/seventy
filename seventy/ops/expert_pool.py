@@ -89,8 +89,9 @@ class _PoolDev(ctypes.Structure):
                 ("up_bytes", ctypes.c_int64), ("down_bytes", ctypes.c_int64), ("ring", ctypes.c_void_p),
                 ("head", ctypes.c_void_p), ("pub", ctypes.c_void_p), ("tail", ctypes.c_void_p),
                 ("stats", ctypes.c_void_p), ("uses", ctypes.c_void_p), ("slots", ctypes.c_int32),
-                ("ring_size", ctypes.c_int32),
-                ("layer", ctypes.c_int32), ("pad", ctypes.c_int32)]
+                ("ring_size", ctypes.c_int32), ("layer", ctypes.c_int32), ("swap", ctypes.c_int32),
+                ("taken", ctypes.c_void_p), ("freed", ctypes.c_void_p), ("clock_host", ctypes.c_void_p),
+                ("spares", ctypes.c_int64), ("incoming", ctypes.c_void_p)]
 
 
 class _Shared:
@@ -200,11 +201,17 @@ class ExpertPool:
     to put in the slots first (in order). e0: the global id of the rank's first expert (several GPUs). gated: the
     gated form (Gated) of a layer of moe.MoE or moe.Inkling2MoE, else the latent MoE's clamped squared ReLU (kinds,
     row_bytes, clamp). A slot holds the expert's rows of every region of the CPU store (UP_REGIONS in the up bank,
-    DOWN_REGIONS in the down bank, each part at a 16-byte boundary)."""
+    DOWN_REGIONS in the down bank, each part at a 16-byte boundary).
+
+    single: keep one host copy of each expert. The CPU store then holds the hosted experts that are not in warm's
+    slots, and its other store slots are spares: an expert that leaves a GPU slot goes to a spare store slot (copied
+    from the slot), and the store slot of an expert that takes a GPU slot becomes a spare (csrc/expert_pool.cu,
+    SwapState). warm_rows(region, expert): the rows of a warm expert's region in the store's form (uint8), which the
+    store does not hold."""
 
     def __init__(self, cpu: cpu_experts.CpuExpertLayer, hosted: list[int], slots: int, kinds: tuple[str, str],
                  row_bytes: tuple[int, int], clamp: float, device: torch.device, warm: list[int], e0: int = 0,
-                 gated: Gated | None = None):
+                 gated: Gated | None = None, single: bool = False, warm_rows=None):
         from ._lib import lib
 
         self.cpu, self.device, self.e0, self.gated = cpu, torch.device(device), e0, gated
@@ -249,7 +256,9 @@ class ExpertPool:
         for s, e in enumerate(self.first):
             owner[s], slot_of[e], valid[s] = e, s, 1
             for r, bank, off, size in self.parts:
-                banks[bank][s, off : off + size].copy_(_host_view(hosts[r][e], size))
+                src = (_host_view(hosts[r][e], size) if not single else
+                       torch.from_numpy(np.ascontiguousarray(warm_rows(r, e)).view(np.uint8).reshape(-1)))
+                banks[bank][s, off : off + size].copy_(src)
         self.slot_of = torch.tensor(slot_of, dtype=torch.int32, device=dev)
         self.owner = torch.tensor(owner, dtype=torch.int32, device=dev)
         self.stamp = torch.zeros(max(slots, 1), dtype=torch.int32, device=dev)
@@ -282,6 +291,23 @@ class ExpertPool:
         d.stats = self.stats_host.data_ptr() if self.stats_host is not None else None
         d.uses = self.uses.data_ptr()
         d.slots, d.ring_size, d.layer = slots, RING, self.layer
+        self.single = single
+        if single:
+            from .. import pinned
+
+            self.taken = torch.zeros(1, dtype=torch.int64, device=dev)
+            self.freed = pinned.empty((1,), torch.int64)
+            self.freed.zero_()
+            self.clock_host = pinned.empty((1,), torch.int32)
+            self.clock_host.zero_()
+            self.incoming = torch.full((max(slots, 1),), -1, dtype=torch.int32, device=dev)
+            d.incoming = self.incoming.data_ptr()
+            self.spare_slots = np.arange(len(cpu.held), cpu.slots, dtype=np.int32)
+            if not self.spare_slots.size:
+                raise ValueError("a pool with one host copy needs a spare store slot")
+            d.swap, d.spares = 1, int(self.spare_slots.size)
+            d.taken, d.freed, d.clock_host = (self.taken.data_ptr(), self.freed.data_ptr(),
+                                              self.clock_host.data_ptr())
         self._dev = d
         n = len(self.parts)
         self._part_args = (torch.tensor([b for _, b, _, _ in self.parts], dtype=torch.int32),
@@ -298,6 +324,15 @@ class ExpertPool:
         err = lib().seventy_expert_pool_set_held(self.layer, held.ctypes.data, self.experts)
         if err:
             raise RuntimeError(f"expert pool layer {self.layer}: the filler did not take its slots ({err})")
+        if single:
+            base = np.array([cpu.region(r)[0] for r, _, _, _ in self.parts], dtype=np.int64)
+            step = np.array([per[r] for r, _, _, _ in self.parts], dtype=np.int64)
+            err = lib().seventy_expert_pool_swap(self.layer, cpu.slot_table().ctypes.data, self.spare_slots.ctypes.data,
+                                                 self.spare_slots.size, base.ctypes.data, step.ctypes.data,
+                                                 self.slot_of.data_ptr(), self.owner.data_ptr(),
+                                                 self.freed.data_ptr(), self.clock_host.data_ptr())
+            if err:
+                raise RuntimeError(f"expert pool layer {self.layer}: the filler did not take its store ({err})")
         shared.start()
 
     def classify(self, ids: torch.Tensor, cpu_ids: torch.Tensor,
