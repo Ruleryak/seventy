@@ -273,7 +273,8 @@ other adapters or none run in the same steps.
   (`modules_to_save`, embeddings, the output head) take more launches in long steps: on one V100, a whole copy of a
   Qwen3.8-27B `q_proj` took 19.6 ms for a 2,048-token prompt step (9.7 ms on all rows at once) and 1.0 ms for a
   64-row decode step (0.71 ms); LoRA terms keep their time (within 2 %). An unload waits for the
-  requests that use the adapter; new requests that name it run the base model (`model`) or get HTTP 400 (`lora`).
+  requests that use the adapter; new requests that name it get HTTP 400 at once. After the unload, a `model` field
+  with its name runs the base model, as any name that is not an adapter does; the `lora` field gets HTTP 400.
   Room for loads: the adapter memory less the adapters in it, so start with `--lora-memory GIB` (also without
   `--lora-modules`) to load adapters later. A load or unload that changes which layers take adapters captures the
   adapter CUDA graphs again; the steps wait for it. In the panel: on **Models**, **Load into the engine** and
