@@ -311,25 +311,37 @@ def test_cpu_decode_with_a_late_side_stream(nvfp4, monkeypatch):
         _close(cpu(x), want)
 
 
-def _published(pool) -> None:
-    """Count a change of the pool's slots by hand as a fill request that the filler has taken, as the decode step's
-    classify publishes one for each slot change (tail first: the filler never sees an entry to take), so that the
-    next prompt step reads the slots again (moe.PrefillStage._snapshot)."""
-    pool.shared.tail[0] += 1
-    pool.shared.pub[0] += 1
+def _move(pool, expert: int) -> tuple[int, int]:
+    """Move expert (a local expert of the pool layer's CPU store without a valid slot) into a slot as decode steps
+    do: classify calls of one pick of it that ask for one fill each, until it has more uses than the least used
+    expert of a slot and takes that slot, then the filler's copy. (the slot, the expert that left it or -1)."""
+    from seventy.ops import expert_pool
+
+    owners = pool.owner.tolist()
+    ids = torch.tensor([pool.e0 + expert], dtype=torch.int32, device=pool.device)
+    cpu_ids = torch.empty(1, dtype=torch.int32, device=pool.device)
+    for _ in range(64):
+        pool.classify(ids, cpu_ids, max_fills=1)
+        torch.cuda.synchronize()
+        if int(pool.slot_of[expert]) >= 0:
+            break
+    pool.shared.drain()
+    expert_pool.wait_fills()
+    s = int(pool.slot_of[expert])
+    assert s >= 0 and int(pool.valid[s]) == 1, f"expert {expert} did not reach a slot"
+    return s, owners[s]
 
 
 @pytest.mark.parametrize("nvfp4", [False, True])
 def test_prefill_reads_the_pool_slots_and_stages_the_other_host_experts(nvfp4, monkeypatch):
     """With a GPU expert pool (4 slots of the 8 experts of the GPU share), the prefill stage has banks for the 8
     experts that are in host memory only, and a prefill step reads the experts that the slots hold from the slots:
-    with garbage in the CPU store's copy of a slot's expert the step still gives the GPU path's bits. An expert
-    whose slot is no longer valid comes from host memory (garbage in the slot then), and after a new stage copy from
-    the bank position of a staged expert that now sits in that slot."""
+    with garbage in the CPU store's copy of a slot's expert the step still gives the GPU path's bits. When a decode
+    step's fill moves a staged expert into a slot, the expert that left that slot comes from the bank or host memory,
+    the moved one from its slot (garbage in its CPU store copy), also after a new stage copy."""
     import ctypes
 
     from seventy import memory
-    from seventy.ops import expert_pool
 
     monkeypatch.setattr(memory, "EXPERT_CACHE", "on")
     monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "4")
@@ -351,21 +363,18 @@ def test_prefill_reads_the_pool_slots_and_stages_the_other_host_experts(nvfp4, m
     assert torch.equal(cpu(x), want)
     for (e, region), data in saved.items():
         ctypes.memmove(store.expert_pointers(region)[e], data, len(data))
-    s = int(pool.slot_of[held[0]])
-    pool.valid[s] = 0
-    pool.up_bank[s].fill_(0x55)
-    pool.down_bank[s].fill_(0x55)
-    _published(pool)
+    moved = store.held[0]
+    _, out = _move(pool, moved)
+    assert out in held
+    saved = {region: ctypes.string_at(store.expert_pointers(region)[moved], size)
+             for region, size in sizes.items() if size}
+    for region, data in saved.items():
+        ctypes.memset(store.expert_pointers(region)[moved], 0x55, len(data))
     assert torch.equal(cpu(x), want)
-    staged = store.held[: cpu.gate_up.host[0].shape[0]]
-    moved = staged[0]
-    for (region, bank, offset, size), hosts in zip(pool.parts, pool.host_parts):
-        rows = (pool.up_bank, pool.down_bank)[bank][s, offset : offset + size]
-        rows.copy_(expert_pool._host_view(int(hosts[moved]), size))
-    pool.owner[s], pool.slot_of[moved], pool.slot_of[held[0]], pool.valid[s] = moved, s, -1, 1
-    _published(pool)
     stage.held = [None, None]
     assert torch.equal(cpu(x), want)
+    for region, data in saved.items():
+        ctypes.memmove(store.expert_pointers(region)[moved], data, len(data))
 
 
 def test_a_prompt_step_reads_the_slots_without_waiting_for_the_bank_copies(monkeypatch):
@@ -385,7 +394,7 @@ def test_a_prompt_step_reads_the_slots_without_waiting_for_the_bank_copies(monke
     assert torch.equal(cpu(x), want)
     for publish in (False, True):
         if publish:
-            _published(cpu.cpu_pool)
+            _move(cpu.cpu_pool, cpu.cpu.held[0])
         passes = stage.passes
         torch.cuda.synchronize()
         with torch.cuda.stream(stage.stream):
@@ -409,7 +418,6 @@ def test_a_prompt_step_plans_its_first_copy_again_before_its_layers(monkeypatch)
     import gc
 
     from seventy import memory
-    from seventy.ops import expert_pool
 
     gc.collect()
     monkeypatch.setattr(memory, "EXPERT_CACHE", "on")
@@ -423,14 +431,8 @@ def test_a_prompt_step_plans_its_first_copy_again_before_its_layers(monkeypatch)
     assert stage.held[0] == 0, "the copy of the first layer starts during the step before"
     first = pairs[0][1]
     pool = first.cpu_pool
-    out = [e for e in pool.owner.tolist() if e >= 0][0]
-    s = int(pool.slot_of[out])
-    moved = first.cpu.held[0]
-    for (region, bank, offset, size), hosts in zip(pool.parts, pool.host_parts):
-        rows = (pool.up_bank, pool.down_bank)[bank][s, offset : offset + size]
-        rows.copy_(expert_pool._host_view(int(hosts[moved]), size))
-    pool.owner[s], pool.slot_of[moved], pool.slot_of[out], pool.valid[s] = moved, s, -1, 1
-    _published(pool)
+    _, out = _move(pool, first.cpu.held[0])
+    assert out >= 0
     with moe.prefill_pass(moe.SMALL_TOKENS):
         assert not stage.begun
     calls = []
@@ -464,7 +466,7 @@ def test_the_copies_of_a_snapshot_write_each_layers_tables_once(monkeypatch):
     monkeypatch.setattr(stage, "_tables", lambda i, b, pos, held: written.append(i) or tables(i, b, pos, held))
     for step in range(3):
         if step == 2:
-            _published(pairs[0][1].cpu_pool)
+            _move(pairs[0][1].cpu_pool, pairs[0][1].cpu.held[0])
         written.clear()
         for (_, cpu), want in zip(pairs, wants):
             assert torch.equal(cpu(x), want), (step, len(written))
@@ -484,7 +486,6 @@ def test_the_next_prefill_plans_the_early_copy_again_with_the_new_slots(nvfp4, m
     slots (moe.restage_plan): the expert that left its slot comes from the bank, not from host memory once per
     64-row slot, and the step gives the GPU path's bits."""
     from seventy import memory
-    from seventy.ops import expert_pool
 
     monkeypatch.setattr(memory, "EXPERT_CACHE", "on")
     monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "4")
@@ -497,15 +498,8 @@ def test_the_next_prefill_plans_the_early_copy_again_with_the_new_slots(nvfp4, m
         assert torch.equal(cpu(x), want)
     assert stage.held[0] == 0, "the copy of the first layer starts during the step before"
     first = pairs[0][1]
-    pool = first.cpu_pool
-    out = [e for e in pool.owner.tolist() if e >= 0][0]
-    s = int(pool.slot_of[out])
-    moved = first.cpu.held[0]
-    for (region, bank, offset, size), hosts in zip(pool.parts, pool.host_parts):
-        rows = (pool.up_bank, pool.down_bank)[bank][s, offset : offset + size]
-        rows.copy_(expert_pool._host_view(int(hosts[moved]), size))
-    pool.owner[s], pool.slot_of[moved], pool.slot_of[out], pool.valid[s] = moved, s, -1, 1
-    _published(pool)
+    _, out = _move(first.cpu_pool, first.cpu.held[0])
+    assert out >= 0
     assert torch.equal(first(x), wants[0])
     for a in range(4):
         table, bank = first.stage_ptrs[0][a // 2][a % 2], stage.banks[0][a]
