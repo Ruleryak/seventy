@@ -1724,7 +1724,7 @@ SEVENTY_API int seventy_verify_attention_canon(void *out, const void *q, const v
   const int code = launch_verify_int8(po, pml, static_cast<const half *>(q), static_cast<const int8_t *>(k_cache),
                                       static_cast<const int8_t *>(v_cache), k_scale, v_scale, block_tables,
                                       table_width, table_rows, query_start, context_lens, num_seqs, block_size, hq,
-                                      hkv, canon, 1, scale, stream, 0x7fffffff, canon);
+                                      hkv, canon, 1, scale, stream, 0x7fffffff, canon, (hq / hkv) * max_query_len);
   if (code != 0) return code;
   verify_combine_canon_kernel<<<dim3(tokens, hq), kHead, 0, stream>>>(
       static_cast<half *>(out), po, pml, static_cast<const half *>(qkv), ld, hq, query_start, context_lens, num_seqs,
