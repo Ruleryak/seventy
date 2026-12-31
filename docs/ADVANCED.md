@@ -124,7 +124,7 @@ Tested on four Tesla V100-PCIE-16GB GPUs (no NVLink):
   to 3 % at some contexts from 15K to 125K tokens (8-token steps; faster below 10K), MiniCPM5 1.2 to 2.1 times,
   Inkling 2 1.3 to 2.0 times up to 32K tokens and up to 3.1 times at 128K.
 - Several streams of any model with `--exact-drafts`: each request gets the reply that it gets alone, with the
-  drafter or without it, at the default settings. A prefill step then holds one prompt,
+  drafter or without it, at the default settings (not with `--gguf-int8`). A prefill step then holds one prompt,
   and a prompt reuses only cached prefixes that hold the rows it would compute itself. Steps of several streams take
   longer (one V100, per kernel): products of 9 to 64 rows on 16-bit weights (the 16-bit layers of Qwen4-35B-A3B
   NVFP4 and of 16-bit builds) up to 1.5 times at 9 to 16 rows and up to 3.8 times at 64 rows, on NVFP4 weights up to
