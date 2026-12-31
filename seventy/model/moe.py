@@ -1241,6 +1241,34 @@ def finish_disk_tiers(mlps: list) -> None:
 PREFILL_STAGES: "weakref.WeakSet[PrefillStage]" = weakref.WeakSet()
 """The prefill stages of this process (link_prefill_stage), for prefill_pass."""
 
+STAGELESS: "weakref.WeakSet" = weakref.WeakSet()
+"""The GPU expert pools with one host copy that prompt steps read without a prefill stage (the latent MoE of Nano,
+stageless_sync)."""
+
+PROMPT_PASS = {"active": False, "synced": False, "number": 0}
+"""The prompt step under way (prefill_pass): whether one, whether stageless_sync waited in it, and its number."""
+
+
+def stageless_sync(pool) -> int:
+    """Before a prompt step reads a pool with one host copy without a prefill stage: wait (once per prompt step) for
+    the current stream and for the filler to take and finish every fill request, so that the store's slot table and
+    the valid slots hold still during the step (decode steps alone move them). prefill_pass waits at the start of a
+    prompt step for the pools that a step read so before (STAGELESS), before its layers are queued; a call outside a
+    prompt step waits each time. Returns the number of the prompt step (cached tables of an older one are stale)."""
+    from ..ops import expert_pool
+
+    STAGELESS.add(pool)
+    if PROMPT_PASS["active"] and PROMPT_PASS["synced"]:
+        return PROMPT_PASS["number"]
+    torch.cuda.current_stream(pool.device).synchronize()
+    pool.shared.drain()
+    expert_pool.wait_fills()
+    if PROMPT_PASS["active"]:
+        PROMPT_PASS["synced"] = True
+    else:
+        PROMPT_PASS["number"] += 1
+    return PROMPT_PASS["number"]
+
 
 @contextlib.contextmanager
 def prefill_pass(tokens: int):
@@ -1248,15 +1276,23 @@ def prefill_pass(tokens: int):
     SMALL_TOKENS rows: the products of MoE._large) each prefill stage with pool layers reads the slots and plans the
     copy of its first layer again before the layers are queued (PrefillStage.begin), and gives the plans of its banks
     to the filler after them (PrefillStage.end); the stages read the slots again at their first layer in every other
-    pass (decode steps between can move experts)."""
+    pass (decode steps between can move experts). Pools with one host copy that prompt steps read without a stage
+    (STAGELESS) get their wait for the filler here too (stageless_sync), once per prompt step."""
     stages = [s for s in PREFILL_STAGES if s.pooled] if tokens > SMALL_TOKENS else []
+    prompt = tokens > SMALL_TOKENS
     try:
+        if prompt:
+            PROMPT_PASS.update(active=True, synced=False, number=PROMPT_PASS["number"] + 1)
+            for pool in list(STAGELESS)[:1]:
+                stageless_sync(pool)
         for stage in stages:
             PrefillStage.begin(stage)
         yield
         for stage in stages:
             PrefillStage.end(stage)
     finally:
+        if prompt:
+            PROMPT_PASS["active"] = False
         for stage in stages:
             stage.begun = False
 

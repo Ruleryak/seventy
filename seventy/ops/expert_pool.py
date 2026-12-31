@@ -292,6 +292,8 @@ class ExpertPool:
         d.uses = self.uses.data_ptr()
         d.slots, d.ring_size, d.layer = slots, RING, self.layer
         self.single = single
+        self._statics: dict[int, np.ndarray] = {}
+        """Host copies of the static pointer tables that store_bases starts from, by their GPU address."""
         if single:
             from .. import pinned
 
@@ -494,6 +496,26 @@ class ExpertPool:
             if start <= value < start + size:
                 return region, value - start
         return None
+
+    def store_bases(self, static: torch.Tensor, place: tuple[int, int] | None) -> torch.Tensor:
+        """A pointer table (int64 [experts] on the GPU) of a layer with one host copy (single) for a prompt step
+        without a prefill stage: each expert of the store at its rows in its store slot now (place: slot_place of
+        static), every other expert at its entry of static (the GPU's resident bank; an expert that only a slot holds
+        is read from its slot by prefill_table). Read only after the filler has taken every request
+        (moe.stageless_sync)."""
+        if place is None:
+            return static
+        region, offset = place
+        key = static.data_ptr()
+        host = self._statics.get(key)
+        if host is None:
+            host = self._statics[key] = static.cpu().numpy()
+        table = self.cpu.slot_table()
+        have = table >= 0
+        out = host.copy()
+        address, size = self.cpu.region(region)
+        out[have] = address + table[have].astype(np.int64) * (size // self.cpu.slots) + offset
+        return torch.from_numpy(out).to(static.device)
 
     def slot_copy(self, stack, e: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Views of expert e's rows in its valid slot (uint8 on the GPU, [1, ...] in the form of each host array of
