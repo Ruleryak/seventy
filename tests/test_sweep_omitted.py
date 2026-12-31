@@ -30,9 +30,6 @@ class _Prompts:
     def __init__(self, url, key):
         pass
 
-    def body(self, tokens, seed):
-        return "x"
-
 
 def _stub(sweep, monkeypatch, info: dict, apart: set, apart_runs: set = frozenset(), first: float = 0.1,
           sent: list | None = None):
