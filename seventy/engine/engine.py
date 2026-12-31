@@ -343,7 +343,8 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> str | N
     when they are preloaded. When the copies of the GPU expert
     pool's experts make the host memory short (the available memory less memory.CPU_POOL_SPARE) and the start fits
     without them, the pool turns off (memory.cpu_pool_off) with a note, and the weights are those without the pool. An
-    MTP drafter in a separate GGUF file (Family.gguf_mtp_bytes) counts as a drafter.
+    MTP drafter in a separate GGUF file (Family.gguf_mtp_bytes) counts as a drafter. With --dense-q8 the dense
+    weights count in Q8_0 blocks (memory.dense_q8_change, as the plan counts them).
     Returns the n-gram table mode of the start (memory.ngram_mode of --ngram-table, SEVENTY_NGRAM_TABLE, with the
     host memory of the start: the experts in host memory, the page-locked buffers and a host tier of the prefix cache
     set by hand, as the panel's plan counts them), or None for a model without n-gram tables."""
@@ -432,6 +433,8 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> str | N
     drafter = drafter or (mtp and families.of(cfg).gguf_mtp_bytes(config.model) > 0)
     per_gpu = (memory.start_weights(cfg, need, len(devices), config.model, mtp, vision, offload)
                + memory.loop_adapter_bytes(cfg) + own)
+    if os.environ.get("SEVENTY_DENSE_Q8") == "1":
+        per_gpu += memory.dense_q8_change(config.model, cfg, len(devices), mtp)
     utilization = getattr(config, "gpu_memory_utilization", 1.0)
     limit = getattr(config, "gpu_memory_limit", None)
     total = min(distributed.memory_cap(i, utilization, limit) for i in devices)

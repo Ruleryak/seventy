@@ -76,7 +76,7 @@ Object.assign(TIPS, {
   thinking: ["Thinking", "How the model thinks before it answers, when a request does not say."],
   offload: ["Experts in host memory", "Keeps this share of the experts in host memory, so that the model fits on fewer GPUs."],
   disk: ["Experts on disk", "Reads this share of the experts from the disk when needed, for models larger than the RAM."],
-  visionprec: ["Vision tower precision", "FP32 reads images more exactly, but takes 3 to 5 times as long."],
+  visionprec: ["Vision tower precision", "FP32 reads images more exactly, but takes about 5 times as long."],
   cpuexperts: ["CPU computes the host experts", "The CPU computes the experts that stay in host memory, which makes decoding faster."],
 });
 TIPS.sampling = TIPS.sampmode;

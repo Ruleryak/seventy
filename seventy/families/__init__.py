@@ -511,6 +511,17 @@ class Family:
     mtp_prefixes: tuple[str, ...] = ("mtp.",)
     """The name starts of the MTP layer's tensors in the family's safetensors checkpoints, which only the MTP drafter
     loads (memory.mtp_layer_bytes)."""
+    dense_q8_keep: tuple[str, ...] | None = None
+    """The 2-D BF16 and F16 weights of the family's safetensors checkpoints that --dense-q8 leaves in their form
+    (regular expressions that re.search finds in the names): embeddings, and weights that the model keeps in FP32 or
+    reads outside its Linear layers. Routed experts, the vision tower and the MTP layer without the MTP drafter are
+    left out for every family. None: the memory model has no --dense-q8 term for the family (memory.dense_q8_change
+    gives 0), so a plan counts the weights as without the option (more than the engine keeps)."""
+
+    def dense_q8_whole(self, cfg) -> tuple[str, ...]:
+        """The weights that --dense-q8 takes and that every GPU keeps whole (regular expressions, as dense_q8_keep):
+        none by default."""
+        return ()
 
     vision_precisions: tuple[str, ...] = ("fp16",)
     """The precisions of the family's vision tower (--vision-precision): fp16 (FP16 GEMM inputs, FP32 sums), and fp32

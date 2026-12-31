@@ -98,6 +98,12 @@ class QwenFamily(Family):
     name = "qwen"
     gguf_float_layers_whole = True
     title = "Qwen"
+    dense_q8_keep = (r"embed_tokens\.weight$", r"\.mlp\.gate\.weight$", r"\.input_mix_weight_(?:down|up)\.weight$",
+                     r"\.block_inject_weight$", r"\.index_qk_proj\.weight$")
+    """--dense-q8 (memory.dense_q8_change) leaves the embeddings, the MoE routers (FP32), the hyper-connection mixes
+    and the indexer's query/key projection (FP32 Linear layers) in their form. RadixArk's Qwen4-35B-A3B NVFP4 on one
+    V100 kept 24,879,290,880 B of weights without the option and 23,061,864,448 B with it (2.1.0 starts): 1,817,426,432
+    B less, and the term gives 1,817,395,200 B."""
     cpu_experts = True
     """--expert-compute cpu: the GGUF and NVFP4 experts of Qwen3.6-35B-A3B and the Qwen4 MoE models
     (cpu_experts_model)."""
@@ -576,6 +582,11 @@ class QwenFamily(Family):
         if cfg.text.exp is not None:
             return EXP_GRAPHS_BASE + one // (2 * tp)
         return one // 2 + one // (2 * tp)
+
+    def dense_q8_whole(self, cfg) -> tuple[str, ...]:
+        """Family.dense_q8_whole: each GPU computes the key and value projections of the n-gram embedding in full
+        (qwen4_exp, the GPU path)."""
+        return (r"\.ple\.(?:key|value)_proj\.weight$",)
 
     def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False, routed: int | None = None,
                       offload: float = 0.0) -> int:

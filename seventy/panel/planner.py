@@ -670,6 +670,8 @@ def _plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes:
                                                                               lora_budget(s))
         if s.nano_fp8:
             weights += memory.nano_fp8_change(s.model) // tp
+        if s.dense_q8:
+            weights += memory.dense_q8_change(s.model, cfg, tp, mtp)
         guess = overhead_guess(cfg, tp, s.draft_model, max_len)
         overhead = guess.most + held
         graphs = None

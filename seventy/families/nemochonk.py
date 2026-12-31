@@ -384,6 +384,12 @@ class NemoChonkFamily(Family):
     reads them (or stay MXFP4 blocks: rows without an NVFP4 form, --expert-compute cpu)."""
     mtp_prefixes = ("mtp_layers.", "mtp_linear.", "mtp_norm")
     """The MTP layer of Mistral's checkpoint (model.nemochonk_mtp)."""
+    dense_q8_keep = (r"^tok_embeddings\.weight$", r"(?:^|\.)gate\.weight$")
+    """--dense-q8 (memory.dense_q8_change) leaves the embeddings and the MoE routers (FP16 copies outside the Linear
+    layers) in their form; the output head goes to FP8 blocks, which the term counts as Q8_0 blocks (it frees a little
+    less than the engine). Mistral's checkpoint with its MTP layer, the dense weights as FP16 copies of the masters
+    (starts of 2026-12-26): weights and MTP drafter 1,408,396,288 B less on each of 3 GPUs (the term: 1,377,361,920 B)
+    and 1,072,744,448 B less on each of 4 (the term: 1,055,692,800 B)."""
     gguf_fp16_names = ("ffn_latent_", "moe_down_proj", "moe_up_proj")
     """The latent projections of the routed experts (llama.cpp's ffn_latent_down / ffn_latent_up, DwarfStar's
     moe_down_proj / moe_up_proj): latent_moe.LatentMoE keeps them in FP16 (unsloth's UD-IQ2_XXS stores them in Q8_0:
@@ -731,6 +737,15 @@ class NemoChonkFamily(Family):
         skip = self.vision_prefixes + (() if mtp else self.mtp_prefixes)
         return sum(2 * math.prod(shape) for name, (dtype, shape, _) in _header_meta(path).items()
                    if dtype in ("BF16", "F16") and not name.startswith(skip) and small(name, shape))
+
+    def dense_q8_whole(self, cfg) -> tuple[str, ...]:
+        """Family.dense_q8_whole: the K/V head and the lightning indexer of the sparse-attention layers and the latent
+        down projections, which every GPU keeps whole (whole_bytes, weight_growth)."""
+        dsa = "|".join(str(b.mixer_sublayer) for b in cfg.text.family_config.blocks if b.mixer == "*")
+        keep = (r"\.routed_expert_down_proj\.weight$",)
+        if dsa:
+            keep += (rf"^layers\.(?:{dsa})\.attention\.(?:wk|wv|indexer\.(?:wq_b|wk))\.weight$",)
+        return keep
 
     @per_folder_state
     def whole_bytes(self, cfg, path) -> int:

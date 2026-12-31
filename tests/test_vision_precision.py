@@ -262,7 +262,7 @@ def test_the_start_page_has_the_precision_pills():
     assert "hidden" not in block
     assert 'vision_precision: "fp16"' in js
     assert 'if (visionPrecisionBlock(out, d)) out.vision_precision = "fp16";' in js
-    assert '"FP32 reads images more exactly, but takes 3 to 5 times as long."' in js
+    assert '"FP32 reads images more exactly, but takes about 5 times as long."' in js
     node = shutil.which("node")
     if node is None:
         pytest.skip("no node to run the page's rule")

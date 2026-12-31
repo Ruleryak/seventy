@@ -309,6 +309,26 @@ def test_the_gpu_expert_cache_turns_off_when_host_memory_does_not_hold_its_copie
         engine._check_weights_fit(config, [0], tiny_config(False))
 
 
+def test_weights_check_counts_the_dense_weights_in_q8_with_dense_q8(monkeypatch):
+    """With --dense-q8 (SEVENTY_DENSE_Q8=1) the weights check counts the dense weights in Q8_0 blocks
+    (memory.dense_q8_change, the plan's term): a start whose weights fit the GPU only in that form starts; without
+    the option it stops before the load."""
+    from seventy.engine import distributed, engine
+
+    monkeypatch.setattr(memory, "start_weights", lambda *a, **k: 30 << 30)
+    monkeypatch.setattr(memory, "dense_q8_change", lambda path, cfg, tp, mtp=False: -(2 << 30), raising=False)
+    monkeypatch.setattr(memory, "host_table_bytes", lambda path: 0)
+    cap = (29 << 30) + memory.start_minimum(None)
+    monkeypatch.setattr(distributed, "memory_cap", lambda i, utilization, limit: cap)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda i: SimpleNamespace(total_memory=32 << 30))
+    config = SimpleNamespace(model="m", draft_model=None, expert_offload=0.0, vision=True)
+    monkeypatch.setenv("SEVENTY_DENSE_Q8", "1")
+    engine._check_weights_fit(config, [0], tiny_config(False))
+    monkeypatch.setenv("SEVENTY_DENSE_Q8", "0")
+    with pytest.raises(RuntimeError, match=r"not fit on 1 GPU: it needs about 30\.0 GiB per GPU"):
+        engine._check_weights_fit(config, [0], tiny_config(False))
+
+
 def test_host_check_counts_the_logits_buffer_and_the_gguf_embedding_table(tmp_path, monkeypatch):
     """The page-locked host memory besides the experts (memory.host_memory, the rule of the engine's check and of the
     panel's figure): rank 0's buffer of the logits of whole prompts (the profile run made 513 rows with 8 streams:

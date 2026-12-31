@@ -17,10 +17,11 @@ The start commands are in the [README](../README.md#without-the-panel). The engi
   (NVFP4) or ~12 GB (GGUF) of free host memory for the n-gram table.
 - `Qwen/Qwen4-35B-A3B` (BF16) needs 3 or 4 GPUs; `Qwen/Qwen4-35B-A3B-FP8` 2 to 4, or 1 with `--expert-offload 0.6`.
   FP8 experts stay FP8 on the GPUs.
-- Context of 1,048,576 tokens without YaRN. On 3 GPUs (NVFP4 + DFlash2, defaults) a 1,044,837-token prompt took
-  274 s, and the model found facts at 10, 50 and 90 % of it.
-- `--dense-q8` on one GPU: NVFP4 without a drafter holds ~600K KV tokens instead of ~455K.
-- `RadixArk/Qwen4-35B-A3B-Dflash2` is faster for code and math; the MTP layer is faster for chat, tool calls and other
+- Context of 1,048,576 tokens without YaRN. In a 1,044,837-token prompt on 3 GPUs (NVFP4 + DFlash2, defaults) the
+  model found facts at 10, 50 and 90 % of it. The prefill time of a 1,000,000-token prompt on 4 GPUs is in
+  [Speed](../README.md#speed).
+- `--dense-q8` on one GPU: NVFP4 without a drafter holds ~150K more KV tokens.
+- `RadixArk/Qwen4-35B-A3B-Dflash2` is faster for code; the MTP layer is faster for tool calls, prose and other
   languages. The panel selects DFlash2 only for `RadixArk/Qwen4-35B-A3B-NVFP4`.
 
 The BF16 or FP8 checkpoint on 4 GPUs. Do one of these:
@@ -84,8 +85,8 @@ on a local disk.
 
 - 3 or 4 GPUs of 32 GB; 2 with `--expert-offload 0.25`; 1 with `--expert-offload 0.75` (Mistral's checkpoint,
   ~290,000 KV tokens with MTP) or 0.25 (UD-IQ2_XXS, which also runs on 2 GPUs without offload).
-- The KV cache holds ~1.7M tokens per GPU on 3 GPUs and ~2.5M on 4 (with MTP). Tested contexts: up to ~917K tokens.
-- `--dense-q8`: ~0.9 GiB more KV cache per GPU on 3 GPUs, at the same speed with MTP.
+- The KV cache holds ~1.3M tokens per GPU on 3 GPUs and ~2.3M on 4 (with MTP). Tested contexts: up to ~917K tokens.
+- `--dense-q8`: ~0.9 GiB more KV cache per GPU on 3 GPUs.
 - `--no-vision`: 3.3 GB more for the KV cache.
 - Limits: images, no videos. No Basalt files (`*.basalt`).
 
@@ -152,8 +153,8 @@ Limits: the builds with MXFP4 or UD-Q3_K_XL experts do not fit. GPUs of other co
 
 ## MiniCPM5
 
-- Tested contexts: up to ~128K tokens (GGUF Q4_K_M, 1 GPU) and ~500K (BF16, 4 GPUs). At ~500K the model does not
-  find a fact at 10 % depth.
+- Tested contexts: up to ~128K tokens (GGUF Q4_K_M, 1 GPU) and ~500K (BF16, 4 GPUs). In the ~500K prompt the
+  reply gave the fact at 90 % depth, not the one at 10 %.
 - One GPU with DSpark and 8 streams: BF16 holds ~35K KV tokens, GGUF Q4_K_M ~1.4M.
 - The DSpark drafter also serves the GGUF files. OpenBMB's DSpark GGUF files work as a `--draft-model` folder.
 
@@ -228,8 +229,8 @@ Limits:
   of Nano. Also with `--expert-compute cpu`.
 - Refused: GGUF float experts that load converted (F32, BF16; Qwen, MiniCPM5 and Inkling 2 also F16), NVFP4 experts
   of Qwen GGUF builds (their gate and up tensors load as one NVFP4 stack), NVFP4 checkpoints with CSF-coded scales.
-- One V100, `--expert-offload 0.5`, tokens/s in host memory / `--expert-disk 0.5` / `1`: Inkling 2 Mini NVFP4
-  22.2 / 2.6 / 1.4; Mistral 5 Nano UD-IQ2_XXS 36.8 / 3.4 / 1.15 (an SSD mirror that reads 0.6 to 0.75 GB/s).
+- One V100, `--expert-offload 0.5`, an SSD mirror that reads 0.6 to 0.75 GB/s, tokens/s with `--expert-disk 0.5` /
+  `1`: Inkling 2 Mini NVFP4 2.6 / 1.4; Mistral 5 Nano UD-IQ2_XXS 3.4 / 1.15.
 - The replies are the same; decoding is as fast as the disk reads (`seventy:expert_disk_read_bytes_total`).
 - A read that fails stops the engine with the reason.
 
@@ -296,16 +297,16 @@ The GPU computes them with the CPU's numerics, and host memory keeps a copy of e
 expert cache**): `auto` (default), `on` or `off`. `auto` turns it on for Mistral 5 Nano and the GGUF builds of
 Inkling 2 Mini, and off for the others, where some prompt sizes measured up to 1.1 % slower with it.
 
-One V100, `--expert-compute cpu`, prompt speed with the cache against without at 2K / 32K / 128K / 240K tokens, and
-decoding:
+One V100, `--expert-compute cpu`, prompt speed with the cache against without at 2K / 32K / 128K / 240K tokens.
+Decoding is faster with the cache in each of them:
 
-- Mistral's Nano checkpoint, `--dense-q8 --expert-offload 0.6`: +20.6 / +34.6 / +39.1 / +13.5 %, decoding +76 to
-  +110 %; host memory 44.6 GiB instead of 26.8 GiB.
-- Inkling 2 Mini UD-IQ2_XXS, `--expert-offload 0.5`: -0.1 / -0.3 / 0.0 / 0.0 %, decoding +26 to +58 %.
-- Inkling 2 Mini (NVFP4), 0.5: -0.1 / -0.1 / -0.4 / -0.3 %, decoding +18 to +37 % (`auto`: off).
-- Qwen4-35B-A3B NVFP4, 0.5: +1.0 / -0.6 / -0.6 / +0.5 %, decoding +63 to +76 % (`auto`: off).
-- Qwen4-35B-A3B Q4_K_M, 0.5: +0.6 / -1.0 / -0.8 / -0.1 %, decoding +28 to +58 % (`auto`: off).
-- MiniCPM5 Q4_K_M, 0.5: +3.6 / -1.1 / -0.1 / -0.2 %, decoding +45 to +67 % (`auto`: off).
+- Mistral's Nano checkpoint, `--dense-q8 --expert-offload 0.6`: +20.6 / +34.6 / +39.1 / +13.5 %; host memory
+  44.6 GiB instead of 26.8 GiB.
+- Inkling 2 Mini UD-IQ2_XXS, `--expert-offload 0.5`: -0.1 / -0.3 / 0.0 / 0.0 %.
+- Inkling 2 Mini (NVFP4), 0.5: -0.1 / -0.1 / -0.4 / -0.3 % (`auto`: off).
+- Qwen4-35B-A3B NVFP4, 0.5: +1.0 / -0.6 / -0.6 / +0.5 % (`auto`: off).
+- Qwen4-35B-A3B Q4_K_M, 0.5: +0.6 / -1.0 / -0.8 / -0.1 % (`auto`: off).
+- MiniCPM5 Q4_K_M, 0.5: +3.6 / -1.1 / -0.1 / -0.2 % (`auto`: off).
 
 Limits:
 
