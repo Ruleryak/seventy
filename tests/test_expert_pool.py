@@ -274,20 +274,22 @@ def test_a_rarely_used_expert_does_not_push_out_a_more_used_one():
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-@pytest.mark.parametrize("up_kind,down_kind", [("IQ2_XXS", "IQ2_S"), ("Q4_K", "Q6_K")])
-def test_a_pool_with_one_host_copy_keeps_the_cpu_bits_while_experts_move(up_kind, down_kind):
+@pytest.mark.parametrize("up_kind,down_kind,spares", [("IQ2_XXS", "IQ2_S", 2), ("Q4_K", "Q6_K", 2),
+                                                      ("IQ2_XXS", "IQ2_S", 1)])
+def test_a_pool_with_one_host_copy_keeps_the_cpu_bits_while_experts_move(up_kind, down_kind, spares):
     """A pool that keeps one host copy of each expert (ExpertPool single): an expert that leaves a slot goes to a spare
     store slot (copied from the slot), and the store slot of an expert that takes a slot becomes a spare once no layer
     call can read it. Under random picks that move experts in every step (2 fills a step, 4 slots, 2 spares), each
     step gives the bits of a CPU layer of every expert; the store slots without an expert hold garbage (written before
     each step), so a read of a freed slot shows; when the moves have settled, each expert is in exactly one place, the
-    store or a valid slot."""
+    store or a valid slot. With 1 spare, a step's second evicting fill finds no free store slot and is skipped: no
+    wait, the same bits."""
     import ctypes
 
     from seventy.ops import expert_pool
 
     experts, k, slots = 12, 3, 4
-    ref, cpu, pool = make_single_layer(up_kind, down_kind, experts, slots, [0, 1, 2, 3], 2, top_k=k, seed=11)
+    ref, cpu, pool = make_single_layer(up_kind, down_kind, experts, slots, [0, 1, 2, 3], spares, top_k=k, seed=11)
     dev = torch.device("cuda")
     table = cpu.slot_table()
     regions = [cpu.region(r) for r in range(2)]
@@ -311,7 +313,7 @@ def test_a_pool_with_one_host_copy_keeps_the_cpu_bits_while_experts_move(up_kind
         torch.cuda.synchronize()
         assert same_bits(got.cpu(), want), f"step {step}: {int((got.cpu() != want).sum())} values differ"
         moved += sum(a != b for a, b in zip(owners, pool.owner.tolist()))
-    assert moved >= 8, f"only {moved} slot changes"
+    assert moved >= (8 if spares > 1 else 4), f"only {moved} slot changes"
     still = torch.zeros(1, 1, dtype=torch.int32, device=dev)
     for _ in range(3):
         pool_step(cpu, pool, torch.zeros(1, LATENT, dtype=torch.float16, device=dev), still,
