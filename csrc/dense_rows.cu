@@ -115,6 +115,7 @@ __global__ void __launch_bounds__(kRowsMaxWarps * 32, 2)
     }
   }
   constexpr int P = rows_pow2(M * C);
+  static_assert(P <= 32, "rows_lane_sums keeps at most one value per lane");
   float v[P];
 #pragma unroll
   for (int i = 0; i < P; ++i) v[i] = i < M * C ? acc[i / C][i % C] : 0.0f;
