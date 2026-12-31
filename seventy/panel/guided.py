@@ -33,8 +33,10 @@ past 1,024 tokens against 5 (one-sided Fisher p 0.18). Not the Qwen family: Qwen
 V100, -0.9 / -0.6 / -0.1 %."""
 
 
-def _settings(model: str, gpus: list[int], values: dict) -> Settings:
-    return Settings(model=model, gpus=gpus, **{k: v for k, v in values.items() if k not in ("model", "gpus")})
+def _settings(model: str, gpus: list[int], values: dict, lora=()) -> Settings:
+    """The Settings of values for the model on gpus with the LoRA adapters lora (paths) of the profile."""
+    return Settings(model=model, gpus=gpus, lora_modules=list(lora),
+                    **{k: v for k, v in values.items() if k not in ("model", "gpus")})
 
 
 def _fits(p: dict) -> bool:
@@ -63,9 +65,12 @@ def thinking_values(details: dict, think: str) -> dict:
     return out
 
 
-def kv_format(priority: str, details: dict) -> str:
-    """The KV cache format of a priority: FP16 for "exact" when the model takes it, else the model's default
+def kv_format(priority: str, details: dict, lora: bool = False) -> str:
+    """The KV cache format of a priority: with LoRA adapters (lora) the model's format for them when it has one
+    (details["lora_kv"]: Family.lora_kv); FP16 for "exact" when the model takes it, else the model's default
     (details["kv_default"]: Family.kv_dtype_default)."""
+    if lora and details.get("lora_kv"):
+        return details["lora_kv"]
     if priority == "exact" and "fp16" in (details.get("kv_dtypes") or ("int8", "fp16")):
         return "fp16"
     return details.get("kv_default") or "int8"
@@ -82,9 +87,9 @@ def derive(profile: dict, details: dict, inv: Inventory, profiles: Profiles | No
     when one full request does not fit."""
     model, n = profile["model"], int(profile["gpus"])
     gpus = count_gpus(inv, n)
-    use, priority = profile["use"], profile["priority"]
+    use, priority, lora = profile["use"], profile["priority"], profile.get("lora") or []
     gguf = details.get("weights") == "gguf"
-    kv = kv_format(priority, details)
+    kv = kv_format(priority, details, bool(lora))
     out = {"model": model, "gpus": gpus, "draft_model": details.get("default_drafter"), "kv_cache_dtype": kv,
            "dense_q8": priority == "fast" and not gguf,
            "gguf_int8": priority == "fast" and gguf and details.get("family") in GGUF_INT8_FAMILIES,
@@ -94,7 +99,8 @@ def derive(profile: dict, details: dict, inv: Inventory, profiles: Profiles | No
            **thinking_values(details, profile["think"])}
     longest = details.get("max_context") or 0
     fewest = STREAM_STEPS[use][0][-1] if use in STREAM_STEPS else out["max_num_seqs"]
-    share, first = offload_share(_settings(model, gpus, {**out, "max_num_seqs": fewest}), inv, profiles, probes)
+    share, first = offload_share(_settings(model, gpus, {**out, "max_num_seqs": fewest}, lora), inv, profiles,
+                                 probes)
     out["expert_offload"] = share
     if first.get("drafter_left_out"):
         out["draft_model"] = None
@@ -102,11 +108,11 @@ def derive(profile: dict, details: dict, inv: Inventory, profiles: Profiles | No
         steps, least = STREAM_STEPS[use]
         out["max_num_seqs"] = steps[-1]
         for streams in steps:
-            p = plan(_settings(model, gpus, {**out, "max_num_seqs": streams}), inv, profiles, probes)
+            p = plan(_settings(model, gpus, {**out, "max_num_seqs": streams}, lora), inv, profiles, probes)
             if _fits(p) and min(out["max_model_len"] or longest, p["kv_tokens"] // streams) >= least:
                 out["max_num_seqs"] = streams
                 break
-    p = plan(_settings(model, gpus, out), inv, profiles, probes)
+    p = plan(_settings(model, gpus, out, lora), inv, profiles, probes)
     if _fits(p) and longest and p["kv_tokens"] < (out["max_model_len"] or longest):
         out["max_model_len"] = max(4096, p["kv_tokens"] // 4096 * 4096)
     return out
@@ -136,7 +142,8 @@ def choices(profile: dict, details: dict, inv: Inventory, profiles: Profiles | N
     out: dict = {"profile": dict(profile), "slots": {}}
     mine = derive(profile, details, inv, profiles, probes)
     out["derived"] = mine
-    out["plan"] = _summary(plan(_settings(profile["model"], mine["gpus"], mine), inv, profiles, probes))
+    lora = profile.get("lora") or []
+    out["plan"] = _summary(plan(_settings(profile["model"], mine["gpus"], mine, lora), inv, profiles, probes))
     family = details.get("family_name") or "This model"
     for slot, keys in (("gpus", tuple(range(gpu_total, 0, -1))), ("use", USES), ("priority", PRIORITIES),
                        ("think", THINKS)):
@@ -156,7 +163,7 @@ def choices(profile: dict, details: dict, inv: Inventory, profiles: Profiles | N
                 continue
             other = {**profile, slot: key}
             derived = mine if other == profile else derive(other, details, inv, profiles, probes)
-            p = _summary(plan(_settings(other["model"], derived["gpus"], derived), inv, profiles, probes))
+            p = _summary(plan(_settings(other["model"], derived["gpus"], derived, lora), inv, profiles, probes))
             if not p["ok"]:
                 blocked = ("no room for conversations" if p["error"] and "no room" in p["error"] else
                            p["error"] or "the plan gives no KV cache and names no reason")
@@ -169,11 +176,14 @@ def normalize(profile: dict, details: dict, inv: Inventory, rows=None) -> dict:
     """A profile with every slot set to a choice that exists: a GPU count from 1 to the machine's GPUs (one that the
     model does not run on stays chosen, and its plan says why it cannot start; no count: planner.default_gpu_count,
     the most GPUs that it runs on, or over PCIe the fewest that hold a full request by rows(), the model's
-    count_plans), the default choice for an unknown one."""
+    count_plans), the default choice for an unknown one. lora: the paths of the LoRA adapters that the Start page
+    picks for the model (not a slot: the plans of every choice count them, and their KV cache format)."""
     gpu_total = len(inv.gpus)
     counts = [n for n in details.get("gpu_counts") or range(1, gpu_total + 1) if n <= gpu_total] or [1]
     n = int(profile.get("gpus") or default_gpu_count(inv, counts, rows))
+    lora = profile.get("lora")
     return {"model": profile["model"], "gpus": n if 1 <= n <= gpu_total else max(counts),
             "use": profile.get("use") if profile.get("use") in USES else "agents",
             "priority": profile.get("priority") if profile.get("priority") in PRIORITIES else "balanced",
-            "think": profile.get("think") if profile.get("think") in THINKS else "normal"}
+            "think": profile.get("think") if profile.get("think") in THINKS else "normal",
+            "lora": [str(a) for a in lora if isinstance(a, str)] if isinstance(lora, list) else []}

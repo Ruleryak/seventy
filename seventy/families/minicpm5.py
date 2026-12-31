@@ -191,6 +191,14 @@ class MiniCPM5Family(Family):
     """16 expert cache slots per layer (8 elsewhere): top 16 of 160 experts. Q4_K_M GGUF on 1 GPU with
     --expert-offload 0.5, decode at 1 / 8 streams went from 25-28 / 43-46 tok/s to 33 / 50-60. The slots come out of
     the experts that stay on the GPU: the same GPU memory."""
+    lora_kv = "fp16"
+    """Starts with LoRA adapters keep the KV cache in FP16 (also the Llama family, which has MiniCPM5's text model).
+    With the INT8 cache (one scale per token and KV head) a change of one unit in the last place of a key or value
+    can change its INT8 step: the log probabilities of an adapted model moved from an FP32 reference of the same
+    terms by 0.080 on MiniCPM5-15B-A2.5B (the adapter check allows 0.05) and by 0.045 on MiniCPM5-1B, where the
+    adapter itself moved them by only 0.152 (the check asks for 10 times the gap). With FP16 the same runs moved by
+    0.007 and 0.0008; one scale per 32 values (emulated on MiniCPM5-15B-A2.5B) gave 0.055. MiniCPM5-2B passed with
+    INT8 (0.027) at half the check's margin."""
 
     def row_invariant_gap(self, cfg, kv_dtype: str) -> str | None:
         """None: MiniCPM5 (and the Llama models on its text model) with an INT8 KV cache
@@ -362,16 +370,22 @@ class MiniCPM5Family(Family):
 
     def lora_names(self, raw: dict):
         """The LoRA names of the MiniCPM5 models (and of the llama family's dense models): the Hugging Face module
-        names, the GGUF names of gguf_minicpm5, the experts in all three layouts. In minicpm5_moe GGUF files attn_q
-        and attn_gate hold the query and gate rows of each head of q_proj (joined again per head); in llama GGUF
-        files the rows of attn_q and attn_k are in llama.cpp's rotary order (put back)."""
+        names, the GGUF names of gguf_minicpm5, the experts in all three layouts. The query projection of a
+        minicpm5_moe model is self_attn.q_proj in its checkpoint and self_attn.q_gate_proj in transformers (the name
+        of PEFT adapters made there): both names go to q_proj, the name of the model's query rows (GatedAttention).
+        In minicpm5_moe GGUF files attn_q and attn_gate hold the query and gate rows of each head of q_proj (joined
+        again per head); in llama GGUF files the rows of attn_q and attn_k are in llama.cpp's rotary order (put
+        back). A config without head_dim or num_key_value_heads gets the parsers' values (hidden_size over the heads;
+        one KV head per head)."""
         import numpy as np
 
         from .. import gguf_minicpm5
         from ..lora import NameMap, table_places
 
         llama = (raw.get("model_type") or "") == "llama"
-        heads, kv, d = int(raw["num_attention_heads"]), int(raw["num_key_value_heads"]), int(raw["head_dim"])
+        heads = int(raw["num_attention_heads"])
+        kv = int(raw.get("num_key_value_heads") or heads)
+        d = int(raw.get("head_dim") or int(raw["hidden_size"]) // heads)
         linear = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.gate_proj",
                   "mlp.up_proj", "mlp.down_proj", "mlp.shared_experts.gate_proj", "mlp.shared_experts.up_proj",
                   "mlp.shared_experts.down_proj")
@@ -405,7 +419,8 @@ class MiniCPM5Family(Family):
         experts = {f"mlp.experts.{{e}}.{p}_proj": ("mlp.experts", p) for p in ("gate", "up", "down")}
         top = {"embed_tokens": ("embed_tokens", "embedding"), "lm_head": ("lm_head", "head")}
         fused = {"mlp.experts": "mlp.experts", "mlp.experts.base_layer": "mlp.experts"}
-        peft = table_places(targets, experts, top, fused)
+        named = targets if llama else targets | {"self_attn.q_gate_proj": targets["self_attn.q_proj"]}
+        peft = table_places(named, experts, top, fused)
         gguf_places = table_places(gguf_linear, {f"ffn_{p}_exps": ("mlp.experts", p) for p in ("gate", "up", "down")},
                                    {"token_embd": ("embed_tokens", "embedding"), "output": ("lm_head", "head")},
                                    joins=joins, suffix=".weight",

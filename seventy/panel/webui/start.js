@@ -159,8 +159,9 @@ const NANO_FP8_NA = "Only Mistral's checkpoint of Mistral 5 Nano has 16-bit weig
 function nanoFp8Block(s, d) { return d.fp8_masters ? null : NANO_FP8_NA; }
 const MXFP8_NA = "Only checkpoints with MXFP8 weights have this option.";
 function mxfp8Block(s, d) { return d.mxfp8_values ? null : MXFP8_NA; }
-/* The pill labels of the KV cache formats. */
-const KV_LABELS = { int8: "INT8", int8g32: "INT8 per 32", fp16: "FP16" };
+/* The KV cache format that the model keeps while LoRA adapters are loaded (details.lora_kv: Family.lora_kv) when s
+   picks adapters for it, else null: the start then takes only this format. */
+function loraKv(s, d) { return d.lora_kv && pickedAdapters(s).length ? d.lora_kv : null; }
 
 /* Why Repeatable replies cannot be on: the model's family has no row-invariant kernels for the chosen KV cache format
    (details.repeatable, Family.row_invariant_gap). The streams and drafter limits are plan errors. */
@@ -323,6 +324,7 @@ function setValue(key, value, quiet) {
   if (key === "draft_model") START.cpuDrafterOff = false;
   if (same(value, START.base[key])) delete START.over[key]; else START.over[key] = value;
   if (!quiet) schedulePlan();
+  if (key === "lora_modules" && START.profile) loadGuided().then(() => { if (guidedFresh()) { renderStart(); schedulePlan(); } });
 }
 function setValues(values) { for (const [k, v] of Object.entries(values)) setValue(k, v, true); schedulePlan(); }
 
@@ -542,9 +544,10 @@ const FIELDS = [
       onInput: (v, live) => set("gpu_memory_utilization", v ?? 1, live) })];
   } },
   { id: "kv_cache_dtype", g: "gpus", label: "KV cache format", tip: "kv", render(s, d, set) {
-    const ok = d.kv_dtypes || ["int8", "fp16"];
-    const why = `This model runs only with the ${ok.map((x) => KV_LABELS[x] || x).join(" or ")} KV cache.`;
-    return [pillsEl(Object.entries(KV_LABELS).map(([v, t]) => [v, t, ok.includes(v) ? null : why]), s.kv_cache_dtype, (v) => set("kv_cache_dtype", v), "KV cache format", { "data-key": "kv_cache_dtype" }),
+    const lk = loraKv(s, d), ok = lk ? [lk] : d.kv_dtypes || ["int8", "fp16"];
+    const why = lk ? `With LoRA adapters this model runs only with the ${KV_LABELS[lk] || lk} KV cache, which keeps the adapted replies accurate.`
+      : `This model runs only with the ${ok.map((x) => KV_LABELS[x] || x).join(" or ")} KV cache.`;
+    return [pillsEl(Object.entries(KV_LABELS).map(([v, t]) => [v, t, ok.includes(v) ? null : why]), lk || s.kv_cache_dtype, (v) => set("kv_cache_dtype", v), "KV cache format", { "data-key": "kv_cache_dtype" }),
       ""];
   } },
   { id: "expert_offload", g: "gpus", label: "Experts in host memory", tip: "offload", render(s, d, set) {
@@ -836,6 +839,7 @@ function body() {
   if (out.repeatable && repeatableBlock(out, d)) out.repeatable = false;
   out.lora_modules = pickedAdapters(out);
   if (!out.lora_modules.length) out.lora_memory = null;
+  if (loraKv(out, d)) out.kv_cache_dtype = d.lora_kv;
   if (mtpTokensBlock(out, d)) out.mtp_tokens = null;
   if (mtpExpertsBlock(out, d)) out.mtp_experts = "model";
   if (visionPrecisionBlock(out, d)) out.vision_precision = "fp16";
@@ -1212,7 +1216,8 @@ let guidedSeq = 0, guidedAbort = null;
    recalculated: the page shows the user's choice at once and the numbers of the earlier profile dimmed). */
 function guidedFresh() {
   const g = START.guided;
-  return !!g && !!START.profile && SLOTS.every((k) => k === "gpus" ? g.profile.gpus === START.profile.gpus : g.profile[k] === START.profile[k]);
+  return !!g && !!START.profile && SLOTS.every((k) => k === "gpus" ? g.profile.gpus === START.profile.gpus : g.profile[k] === START.profile[k])
+    && same(g.profile.lora || [], pickedAdapters(S()));
 }
 async function loadGuided() {
   const m = curModel() || targets().find((x) => x.path === (START.profile && START.profile.model));
@@ -1222,7 +1227,7 @@ async function loadGuided() {
   guidedAbort = new AbortController();
   START.guidedError = null;
   let g;
-  try { g = await api("/api/guided", { body: { profile: { ...START.profile, model: m.path } }, signal: guidedAbort.signal }); }
+  try { g = await api("/api/guided", { body: { profile: { ...START.profile, model: m.path, lora: pickedAdapters({ ...S(), model: m.path }) } }, signal: guidedAbort.signal }); }
   catch (e) { if (e.name !== "AbortError" && seq === guidedSeq) START.guidedError = e.message; return; }
   if (seq !== guidedSeq) return;
   START.guidedError = null;
@@ -1298,7 +1303,7 @@ function valueText(id, s) {
     case "prefill_budget": return fmt.int(v);
     case "max_tokens_default": return v ? fmt.int(v) : "no limit";
     case "draft_model": { if (!v) return "none"; if (v === "mtp") return d.mtp_name || "MTP layer"; const dr = drafters().find((x) => x.path === v); return drafterLabel(dr && dr.details); }
-    case "kv_cache_dtype": return KV_LABELS[v] || String(v).toUpperCase();
+    case "kv_cache_dtype": { const k = loraKv(s, d) || v; return KV_LABELS[k] || String(k).toUpperCase(); }
     case "dense_q8": return d.weights === "gguf" ? null : v ? "on" : "off";
     case "gguf_int8": return d.weights === "gguf" ? (v ? "on" : "off") : null;
     case "thinking": return thinkingMode() === "switch" ? (v ? "on" : "off") : null;

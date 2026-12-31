@@ -170,7 +170,8 @@ API server process ──requests/tokens──────┘
 | Indexer keys (Mistral 5 Nano) | FP8 E4M3 with a power-of-two scale per token |
 | Vision towers | FP16 weights and GEMM inputs, FP32 residual stream; `--vision-precision fp32` for Mistral 5 Nano |
 
-KV cache formats (`--kv-cache-dtype`, `Family.kv_formats`, `Family.kv_dtype_default`):
+KV cache formats (`--kv-cache-dtype`, `Family.kv_formats`, `Family.kv_dtype_default`; with LoRA adapters
+`Family.lora_kv` when the family sets it, through `Family.start_kv_default` and `Family.start_kv_problem`):
 
 - `int8` (the default of most models): one FP32 scale per token and KV head, `max |x| / 127`. A few large channels of a
   head set the step for all of its values.
@@ -496,15 +497,21 @@ The planner and the engine use one memory model. Per GPU:
   its own adapters in. The pinned copies stay (the parts do not change): a move out copies and allocates nothing.
   The KV cache leaves out the budget's spare (`LoraRuntime.spare`: the budget less the adapters on the GPU), and
   `memory.HostMemory.lora` counts the copies in the host-memory rule of the engine and the panel.
-- Families: the engine applies adapters to the Qwen, Inkling 2 and Mistral 5 Nano families
-  (`lora.RUNTIME_FAMILIES`), where end-to-end runs match an FP32 reference of the terms. The other families have name
-  maps only, and the start refuses their adapters.
-- MiniCPM5 and the Llama family (MiniCPM5-2B, MiniCPM5-1B) stay out. Their kernels match the FP32 reference of each
-  term, but with the INT8 KV cache the log-probabilities move from the reference by 0.080 on MiniCPM5-15B (limit
-  0.05), and by 0.045 on MiniCPM5-1B, whose adapter moves them by only 0.152 (the check asks for 10 times that).
-  Differences of one unit in the last place change the INT8 rounding of keys and values: with an FP16 KV cache the
-  same runs move by 0.007 and 0.0008. MiniCPM5-2B passes (0.027; adapter 0.725), but its family is the one of
-  MiniCPM5-1B.
+- Families: the engine applies adapters to every family (`lora.RUNTIME_FAMILIES`), where end-to-end runs match an
+  FP32 reference of the terms.
+- MiniCPM5 and the Llama family (MiniCPM5-2B, MiniCPM5-1B) keep the KV cache in FP16 while adapters are loaded
+  (`Family.lora_kv`): the engine's default, the planner's `with_kv` and the start checks (`Family.start_kv_problem`)
+  take it, and the Start page gets it in the model details (`lora_kv`). Guided plans every choice with the picked
+  adapters (the profile's `lora`), so its numbers hold the adapters and this format. Their kernels match the FP32
+  reference of each term, but with the INT8 KV cache (one scale per token and KV head) the log-probabilities move
+  from the reference by 0.080 on MiniCPM5-15B (limit 0.05), and by 0.045 on MiniCPM5-1B, whose adapter moves them by
+  only 0.152 (the check asks for 10 times that). Differences of one unit in the last place change the INT8 rounding
+  of keys and values: with an FP16 KV cache the same runs move by 0.007 and 0.0008. One scale per 32 values
+  (`int8g32`, emulated on MiniCPM5-15B) gives 0.055, still above the limit. MiniCPM5-2B passes with INT8 (0.027;
+  adapter 0.725) at half the margin; the rule covers both families, which share one text model and one cache.
+- MiniCPM5's query projection is `self_attn.q_gate_proj` in transformers (the name in PEFT adapters made there) and
+  `self_attn.q_proj` in the checkpoints. The reader maps both PEFT names to `q_proj`, and `GatedAttention` names its
+  query rows `q_proj` for the adapters (`layers.Source.name`) whatever the checkpoint calls them.
 - Inkling 2: steps of up to 64 rows compute q, k and v in one launch over the fused weight
   (`kernels.dense_gemm_seg`), so `Inkling2Attention.project` adds the terms of each side after that launch through
   `LORA_HOOK`, as `Linear.__call__` does for one product.

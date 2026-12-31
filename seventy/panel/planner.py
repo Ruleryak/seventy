@@ -133,12 +133,13 @@ def repeatable_problems(s: Settings, cfg) -> list[str]:
 
 
 def with_kv(s: Settings, cfg=None) -> Settings:
-    """s with its KV cache format: the model's default (Family.kv_dtype_default) when s leaves it open (None), as the
-    engine takes it. cfg: the model's ModelConfig (else read from s.model)."""
+    """s with its KV cache format: the model's default for a start with or without s's LoRA adapters
+    (Family.start_kv_default) when s leaves it open (None), as the engine takes it. cfg: the model's ModelConfig (else
+    read from s.model)."""
     if s.kv_cache_dtype is not None:
         return s
     cfg = cfg if cfg is not None else load_config(s.model)
-    return dataclasses.replace(s, kv_cache_dtype=families.of(cfg).kv_dtype_default(cfg))
+    return dataclasses.replace(s, kv_cache_dtype=families.of(cfg).start_kv_default(cfg, bool(s.lora_modules)))
 
 
 def profile_key(s: Settings, gpu_bytes: int) -> str:
@@ -573,9 +574,8 @@ def _plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes:
     errors.extend(memory.split_problems(cfg, tp, drafter))
     if s.kv_cache_dtype not in memory.KV_DTYPES:
         errors.append(f"KV cache format must be one of {', '.join(memory.KV_DTYPES)}")
-    elif s.kv_cache_dtype not in families.of(cfg).kv_formats(cfg):
-        errors.append(f"this {families.of(cfg).display_name} model takes only the KV cache format "
-                      f"{', '.join(families.of(cfg).kv_formats(cfg))}")
+    elif problem := families.of(cfg).start_kv_problem(cfg, s.kv_cache_dtype, bool(s.lora_modules)):
+        errors.append(problem)
     if s.ngram_table not in memory.NGRAM_MODES:
         errors.append(f"the n-gram table mode must be one of {', '.join(memory.NGRAM_MODES)}")
     if s.vision_precision not in ("fp16", "fp32"):

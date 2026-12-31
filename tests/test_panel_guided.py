@@ -101,7 +101,7 @@ def test_choices_say_why_a_choice_is_not_offered(cache, monkeypatch):
     only_int8 = guided.choices(profile(ink), {**d, "kv_dtypes": ["int8"]}, fake_inventory())
     exact = next(r for r in only_int8["slots"]["priority"] if r["key"] == "exact")
     assert "INT8" in exact["blocked"]
-    assert guided.normalize({"model": "m", "gpus": 3, "use": "x"}, d, fake_inventory()) == profile("m", gpus=3)
+    assert guided.normalize({"model": "m", "gpus": 3, "use": "x"}, d, fake_inventory()) == profile("m", gpus=3, lora=[])
     assert guided.normalize({"model": "m", "gpus": 9}, d, fake_inventory())["gpus"] == 4
     chosen = guided.choices(profile(ink, gpus=3), d, fake_inventory())
     assert chosen["profile"]["gpus"] == 3 and not chosen["plan"]["ok"] and "3 GPUs" in chosen["plan"]["error"]

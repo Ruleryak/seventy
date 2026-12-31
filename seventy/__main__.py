@@ -175,6 +175,14 @@ def _lora_modules(items: list[str] | None, model: str, served: str) -> tuple[tup
     return tuple(out), None
 
 
+def _kv_problem(kv: str | None, cfg, lora: bool) -> str | None:
+    """Why the start cannot keep its KV cache in the chosen format kv (--kv-cache-dtype; None: the model's default,
+    always taken) for the model cfg with LoRA adapters or without them (Family.start_kv_problem), else None."""
+    from . import families
+
+    return families.of(cfg).start_kv_problem(cfg, kv, lora) if kv is not None else None
+
+
 def _mtp_experts_problem(args: argparse.Namespace, cfg, model, draft_model: str | None) -> str | None:
     """Why --mtp-experts q2_0 cannot apply to this model (resolved path model, drafter draft_model; the end of a
     sentence), or None (also for model, the default). moe.MoE requantizes the routed experts of the MTP layer of a
@@ -381,6 +389,10 @@ def cmd_engine(args: argparse.Namespace) -> int:
     lora_modules, problem = _lora_modules(args.lora_modules, model, served)
     if problem:
         print(f"seventy: --lora-modules {problem}", file=sys.stderr)
+        return 1
+    problem = _kv_problem(args.kv_cache_dtype, cfg, bool(lora_modules))
+    if problem:
+        print(f"seventy: --kv-cache-dtype {args.kv_cache_dtype}: {problem}", file=sys.stderr)
         return 1
     sampling = {k: getattr(args, k) for k in SAMPLING_KEYS + ENGINE_SAMPLING_KEYS if getattr(args, k) is not None}
     if args.generation_config not in ("auto", "vllm") and not (Path(args.generation_config)

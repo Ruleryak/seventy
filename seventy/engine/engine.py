@@ -466,12 +466,12 @@ class Engine:
         loop = (config.loop_adapter, config.loop_passes) if config.loop_adapter and config.loop_passes > 1 else None
         self.model_config = load_config(path, yarn_factor=config.yarn_factor, loop=loop)
         family = families.of(self.model_config)
+        with_lora = bool(config.lora_modules)
         if config.kv_dtype is None:
-            config.kv_dtype = family.kv_dtype_default(self.model_config)
-        formats = family.kv_formats(self.model_config)
-        if config.kv_dtype not in formats:
-            raise ValueError(f"this {family.display_name} model takes only the KV cache format "
-                             f"{', '.join(formats)}, not {config.kv_dtype}")
+            config.kv_dtype = family.start_kv_default(self.model_config, with_lora)
+        problem = family.start_kv_problem(self.model_config, config.kv_dtype, with_lora)
+        if problem:
+            raise ValueError(f"{problem}, not {config.kv_dtype}")
         _check_expert_profile(config, self.model_config)
         if config.vision_precision not in family.vision_precisions:
             raise ValueError(f"the vision tower of {family.display_name} models runs in "
@@ -564,7 +564,9 @@ class Engine:
         if config.lora_modules is not None:
             from .. import lora_runtime
 
-            _stage("adapters", f"loading {len(config.lora_modules)} LoRA adapter(s)")
+            kv_note = f"; {family.display_name} models keep the KV cache in {family.lora_kv.upper()} with adapters" \
+                if family.lora_kv else ""
+            _stage("adapters", f"loading {len(config.lora_modules)} LoRA adapter(s){kv_note}")
             self.lora = lora_runtime.start(self.model, str(path), list(config.lora_modules),
                                            self.model_config.text.hidden_size, self.device, self._lora_budget(config))
             _stage("adapters", f"{', '.join(self.lora.adapters)}: {self.lora.gpu_bytes() / 2**20:.1f} MiB and "

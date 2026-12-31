@@ -29,8 +29,8 @@ HANG = textwrap.dedent("""
     if __name__ == "__main__":
         cfg = SimpleNamespace(architecture="test", text=None)
         family = SimpleNamespace(kv_dtypes=("int8",), display_name="test", row_invariant_gap=lambda *a: None,
-                                 vision_precisions=("fp16",), kv_dtype_default=lambda c: "int8",
-                                 kv_formats=lambda c: ("int8",))
+                                 vision_precisions=("fp16",), start_kv_default=lambda c, lora=False: "int8",
+                                 start_kv_problem=lambda c, kv, lora=False: None, lora_kv=None)
         E.load_config = lambda *a, **k: cfg
         E.families.of = lambda c: family
         E.distributed.init = stuck

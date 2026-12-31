@@ -50,11 +50,10 @@ SAFE_INITS = ("gaussian", "eva", "orthogonal", "mica", "lora_ga")
 (PiSSA, OLoRA, CorDA, LoftQ) change the base weights."""
 
 
-RUNTIME_FAMILIES = ("qwen", "inkling2", "nemochonk")
+RUNTIME_FAMILIES = ("qwen", "inkling2", "nemochonk", "minicpm5", "llama")
 """The model families whose engine applies every term of an adapter, as end-to-end checks against an FP32 reference
-show (Qwen3.8-27B, Qwen4-35B-A3B, Inkling 2 Mini and Mistral 5 Nano). The reader has the names of the MiniCPM5 and
-Llama families too (Family.lora_names), but with their INT8 KV cache their models move from that reference by more
-than the checks allow (docs/DESIGN.md, LoRA adapters)."""
+show (Qwen3.8-27B, Qwen4-35B-A3B, Inkling 2 Mini, Mistral 5 Nano, MiniCPM5-15B-A2.5B, MiniCPM5-2B and MiniCPM5-1B).
+The MiniCPM5 and Llama families keep their KV cache in FP16 while adapters are loaded (Family.lora_kv)."""
 
 
 def runtime_problem(family) -> str | None:

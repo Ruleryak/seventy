@@ -86,28 +86,31 @@ def side_stream(device, i: int = 0) -> "torch.cuda.Stream":
 
 @dataclass(frozen=True)
 class Source:
-    """Rows of one checkpoint module that go into a linear layer, in order. None means all rows."""
+    """Rows of one checkpoint module that go into a linear layer, in order. None means all rows. name: the module
+    name that LoRA adapter terms use for these rows (row_map), when it is not the checkpoint's name module."""
 
     module: str
     rows: tuple[tuple[int, int], ...] | None = None
+    name: str | None = None
 
 
 def source_rows(ckpt: Checkpoint, sources: list[Source]) -> tuple[list[tuple[str, int, int, int]], dict[str, int]]:
     """(row_map, module_rows) of a product that stacks the row ranges of sources: per source range (module, first
-    row, end row, offset in the output); the rows of each source module's whole weight (the shape that a LoRA
-    adapter's B must have; a module whose rows the checkpoint does not give is left out when the source names its
-    rows)."""
+    row, end row, offset in the output), where module is Source.name, else the checkpoint module; the rows of each
+    source module's whole weight under that name (the shape that a LoRA adapter's B must have; a module whose rows
+    the checkpoint does not give is left out when the source names its rows)."""
     row_map: list[tuple[str, int, int, int]] = []
     module_rows: dict[str, int] = {}
     off = 0
     for s in sources:
+        name = s.name or s.module
         if not s.rows:
-            module_rows[s.module] = ckpt.out_rows(s.module)
+            module_rows[name] = ckpt.out_rows(s.module)
         else:
             with contextlib.suppress(KeyError, AttributeError, ValueError):
-                module_rows[s.module] = ckpt.out_rows(s.module)
-        for r0, r1 in s.rows or ((0, module_rows[s.module]),):
-            row_map.append((s.module, r0, r1, off))
+                module_rows[name] = ckpt.out_rows(s.module)
+        for r0, r1 in s.rows or ((0, module_rows[name]),):
+            row_map.append((name, r0, r1, off))
             off += r1 - r0
     return row_map, module_rows
 

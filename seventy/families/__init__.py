@@ -395,6 +395,24 @@ class Family:
         """The KV cache formats (--kv-cache-dtype) that the model's attention kernels read: kv_dtypes."""
         return self.kv_dtypes
 
+    def start_kv_formats(self, cfg, lora: bool = False) -> tuple[str, ...]:
+        """The KV cache formats that a start takes: kv_formats; with LoRA adapters (lora) only lora_kv when the family
+        sets it."""
+        return (self.lora_kv,) if lora and self.lora_kv else self.kv_formats(cfg)
+
+    def start_kv_default(self, cfg, lora: bool = False) -> str:
+        """The KV cache format of a start that does not choose one: kv_dtype_default; with LoRA adapters (lora)
+        lora_kv when the family sets it."""
+        return self.lora_kv if lora and self.lora_kv else self.kv_dtype_default(cfg)
+
+    def start_kv_problem(self, cfg, kv: str, lora: bool = False) -> str | None:
+        """Why a start cannot keep its KV cache in the format kv (start_kv_formats), else None."""
+        formats = self.start_kv_formats(cfg, lora)
+        if kv in formats:
+            return None
+        with_lora = "with LoRA adapters " if lora and self.lora_kv else ""
+        return f"{with_lora}this {self.display_name} model takes only the KV cache format {', '.join(formats)}"
+
     def split_problems(self, cfg, tp: int) -> list[str]:
         """Why the family's model code cannot split the model over tp GPUs, beyond the shared checks of
         memory.split_problems (empty when it can)."""
@@ -411,6 +429,9 @@ class Family:
     kv_dtypes: tuple[str, ...] = ("int8", "fp16")
     """The KV cache formats (--kv-cache-dtype) that the family's attention kernels read (kv_formats can add more for
     some of its models)."""
+    lora_kv: str | None = None
+    """The KV cache format of every start with LoRA adapters (None: the formats and the default of a start without
+    adapters)."""
     own_drafter_whole: bool = False
     """True when every GPU holds the whole drafter of the model's own drafter file (it does not split over GPUs)."""
 
