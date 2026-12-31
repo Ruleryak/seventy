@@ -9,6 +9,7 @@ files are compared too."""
 import json
 import os
 import struct
+import types
 from pathlib import Path
 
 import numpy as np
@@ -319,6 +320,13 @@ def test_the_inkling_dspark_gguf_in_unsloths_layout_reads_as_mtp_safetensors(tmp
     with pytest.raises(ValueError, match="hidden_out"):
         src.fold()
     assert named("inkling2").folder_has_mtp(tmp_path)
+    file = tmp_path / "dspark-Inkling-2-Mini-BF16.gguf"
+    assert markov_context_file(file) == file
+    (tmp_path / "config.json").write_text(json.dumps({"architectures": ["Inkling2LoopForConditionalGeneration"],
+                                                      "mtp_config": {"num_hidden_layers": layers,
+                                                                     "markov_rank": rank}}))
+    cfg = types.SimpleNamespace(text=types.SimpleNamespace(vocab_size=vocab))
+    assert named("inkling2").own_drafter_growth(cfg, tmp_path) == vocab * rank * 2 + vocab * 4
 
 
 def test_a_gguf_folder_with_mtp_safetensors_is_a_gguf_model_with_that_drafter(tmp_path):

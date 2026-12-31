@@ -693,7 +693,7 @@ class Inkling2Family(Family):
         own = any((p / name).is_file() for name in GGUF_DRAFTER_SAFETENSORS) or not any(p.glob("*.gguf"))
         if not own:
             f = markov_context_file(p)
-            if f is None or InklingDraftGGUF(f).folded:
+            if f is None or InklingDraftGGUF(p).folded:
                 return 0
         vocab = cfg.text.vocab_size
         return vocab * rank * 2 + vocab * 4

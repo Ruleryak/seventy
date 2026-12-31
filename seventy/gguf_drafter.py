@@ -227,9 +227,10 @@ UNSLOTH_MARK = "dspark_fuse.weight"
 def markov_context_file(path: str | Path) -> Path | None:
     """The GGUF file of an Inkling 2 DSpark drafter in a folder (architecture dflash with has_markov_context, or
     unsloth's layout with UNSLOTH_MARK; for example unsloth's dspark-Inkling-2-Mini-Q8_0.gguf beside the model file),
-    the first in name order, or None. A GGUF file whose header cannot be read raises ValueError (readable_header)."""
+    the first in name order, or None; path may also be that file. A GGUF file whose header cannot be read raises
+    ValueError (readable_header)."""
     p = Path(path)
-    for f in sorted(p.glob("*.gguf")) if p.is_dir() else []:
+    for f in [p] if p.is_file() else sorted(p.glob("*.gguf")) if p.is_dir() else []:
         h = readable_header(f)
         m = h.metadata
         if m.get("general.architecture") not in DRAFTER_ARCHITECTURES:
