@@ -1646,6 +1646,53 @@ def nano_fp8_change(path: str | Path) -> int:
     return qscale_growth_of(meta, fp8=True) - qscale_growth_of(meta, fp8=False)
 
 
+Q8_BLOCK_BYTES = 34
+"""Bytes of a Q8_0 block of 32 values (an FP16 scale and 32 int8 values): the form of a dense FP16 weight with
+--dense-q8 (layers.Linear._q8), against 64 bytes in FP16."""
+
+
+@per_folder_state
+def _dense_q8_bytes(path: str | Path, keep: tuple[str, ...], whole: tuple[str, ...], skip: tuple[str, ...]
+                    ) -> tuple[int, int]:
+    """(bytes that --dense-q8 frees in the weights split over the GPUs, bytes it frees in those that every GPU keeps
+    whole) of the safetensors files of path (none in a GGUF folder): each 2-D BF16 or F16 weight [n, k] with n a
+    multiple of 32 and k of 64 (the shapes that layers.Linear._q8 takes) keeps 34 instead of 64 bytes per 32 values,
+    except the weights whose names start with skip or that a pattern of keep finds; whole: the patterns of the weights
+    that every GPU keeps whole."""
+    keep_re = [re.compile(p) for p in keep]
+    whole_re = [re.compile(p) for p in whole]
+    split = full = 0
+    for name, (dtype, shape, _) in _header_meta(path).items():
+        if dtype not in ("BF16", "F16") or len(shape) != 2 or not name.endswith(".weight"):
+            continue
+        n, k = shape
+        if n % 32 or k % 64 or name.startswith(skip) or ROUTED_EXPERT.search(name) is not None:
+            continue
+        if any(p.search(name) for p in keep_re):
+            continue
+        saved = n * k * 2 - n * (k // 32) * Q8_BLOCK_BYTES
+        if any(p.search(name) for p in whole_re):
+            full += saved
+        else:
+            split += saved
+    return split, full
+
+
+def dense_q8_change(path: str | Path, cfg: ModelConfig, tp: int = 1, mtp: bool = False) -> int:
+    """Bytes that --dense-q8 adds to each of tp GPUs (negative: it frees them): the dense BF16 and F16 weights that
+    the GPUs keep as Q8_0 blocks (_dense_q8_bytes), without the routed experts, the vision tower, the MTP layer
+    without the MTP drafter (mtp) and the weights of Family.dense_q8_keep; the weights of Family.dense_q8_whole on
+    every GPU, the others split over the GPUs. 0 for a family without the term (Family.dense_q8_keep None)."""
+    from . import families
+
+    fam = families.of(cfg)
+    if fam.dense_q8_keep is None:
+        return 0
+    skip = tuple(fam.vision_prefixes) + (() if mtp else tuple(fam.mtp_prefixes))
+    split, full = _dense_q8_bytes(path, tuple(fam.dense_q8_keep), tuple(fam.dense_q8_whole(cfg)), skip)
+    return -(split // tp + full)
+
+
 CSF_FIXED = ".weight_scale.nvfp4_csf_fixed"
 """The suffix of the CSF code of a module's NVFP4 block scales (checkpoint.csf_decode); the exceptions are in
 .weight_scale.nvfp4_csf_exceptions."""

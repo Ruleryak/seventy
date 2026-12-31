@@ -1870,6 +1870,89 @@ def test_a_first_plan_shows_a_range_that_holds_the_engine(model, drafter, gpus, 
     assert first["kv_tokens"] < first["kv_tokens_high"] or first["overhead"] == first["overhead_least"]
 
 
+FIRST_PLAN_DENSE_Q8_STARTS = [
+    ((None, "SEVENTY_TEST_QWEN4_NVFP4"), None, 1, 574_144, 2_319_837_696, 23_061_864_448, 1_386_159_033),
+    ((None, "SEVENTY_TEST_QWEN4_NVFP4"), (None, "SEVENTY_TEST_QWEN4_DFLASH2"), 1, 488_528, 2_279_053_824,
+     23_611_283_968, 1_378_354_554),
+]
+"""Starts as FIRST_PLAN_STARTS with --dense-q8 (seventy 2.1.0, 2026-12-26, one V100-SXM2 32 GB): RadixArk's
+Qwen4-35B-A3B NVFP4 without a drafter and with its DFlash2 drafter, the other settings the catalog's defaults: (model,
+drafter, GPUs, KV tokens per GPU, the measured reserve, the weights and drafter on the GPU, the state slots' bytes).
+No other program held memory on the GPU."""
+
+
+@pytest.mark.parametrize("model, drafter, gpus, engine_tokens, reserve, weights, state", FIRST_PLAN_DENSE_Q8_STARTS)
+def test_a_first_plan_with_dense_q8_counts_the_dense_weights_in_q8(model, drafter, gpus, engine_tokens, reserve,
+                                                                    weights, state, tmp_path):
+    """--dense-q8 keeps the dense BF16 weights in Q8_0 blocks (memory.dense_q8_change). The first plan's weights are
+    within 0.2 % of the start's, and its range holds the engine's KV tokens as in
+    test_a_first_plan_shows_a_range_that_holds_the_engine. Before the term, the plan counted the weights of a start
+    without the option (1.69 GiB more on one GPU), and the high end of its range was below the engine."""
+    target = folder(model[1], model[0])
+    draft = drafter if drafter in (None, "mtp") else str(folder(drafter[1], drafter[0]))
+    inv = fake_inventory()
+    settings = dict(model=str(target), gpus=list(range(gpus)), draft_model=draft, dense_q8=True)
+    first = planner.plan(Settings(**settings), inv, planner.Profiles(tmp_path), planner.Probes(tmp_path))
+    exact = planner.plan(Settings(**settings, activation_reserve=reserve / 2**30), inv, planner.Profiles(tmp_path),
+                         planner.Probes(tmp_path))
+    assert first["errors"] == [] and first["weights_source"] == "estimate" and exact["reserve"] == reserve
+    assert abs(first["weights"] - weights) <= 0.002 * weights, (first["weights"] - weights) / 2**20
+    off = abs(exact["weights"] - weights) + abs(exact["state"] - state)
+    slack = -(-off * exact["kv_tokens"] // exact["kv"]) + 32
+    assert exact["kv_tokens"] - slack <= engine_tokens <= exact["kv_tokens_high"] + slack
+    assert first["kv_tokens"] <= engine_tokens + slack
+
+
+DENSE_Q8_WEIGHT_STARTS = [(3, 20_346_420_736), (4, 15_286_218_752)]
+"""Weights and MTP drafter on the first GPU (GET /info) of starts of Mistral's Nano checkpoint with its MTP layer and
+--dense-q8 on 3 and 4 V100s (2026-12-26; the dense weights as FP16 copies of the masters, the default)."""
+
+
+@pytest.mark.parametrize("gpus, measured", DENSE_Q8_WEIGHT_STARTS)
+def test_the_nano_weights_estimate_counts_the_dense_weights_in_q8(gpus, measured, tmp_path, monkeypatch):
+    """Before a probe, the plan's weights with --dense-q8 are within 0.2 % of what the starts measured
+    (memory.dense_q8_change; Family.dense_q8_whole: the parts that every GPU keeps whole). Before the term the plan
+    gave the weights of a start without the option: 1.31 GiB more on 3 GPUs."""
+    monkeypatch.setenv("SEVENTY_NANO_FP8", "0")
+    model = str(folder("SEVENTY_TEST_NANO_MODEL", NANO))
+    p = planner.plan(Settings(model=model, gpus=list(range(gpus)), draft_model="mtp", dense_q8=True),
+                     fake_inventory(), planner.Profiles(tmp_path), planner.Probes(tmp_path))
+    assert p["errors"] == [] and p["weights_source"] == "estimate"
+    assert abs(p["weights"] - measured) <= 0.002 * measured, (p["weights"] - measured) / 2**20
+
+
+def test_dense_q8_frees_two_bytes_less_34_per_32_values_of_the_dense_weights(tmp_path):
+    """memory.dense_q8_change: each 2-D BF16 or F16 weight [n, k] with n a multiple of 32 and k of 64 frees
+    64 - 34 bytes per 32 values (Q8_0 blocks instead of FP16), split over the GPUs or whole on each GPU
+    (Family.dense_q8_whole); routed experts, the vision tower, the MTP layer without the MTP drafter, other shapes and
+    types, and the family's dense_q8_keep weights free nothing. A family without the term gives 0."""
+    cfg = load_config(folder("SEVENTY_TEST_QWEN4_NVFP4"))
+    model = tmp_path / "model"
+    model.mkdir()
+    shutil.copy(folder("SEVENTY_TEST_QWEN4_NVFP4") / "config.json", model / "config.json")
+    lm = "model.language_model.layers.0."
+    tensors = {f"{lm}self_attn.q_proj.weight": ("BF16", [64, 128]), f"{lm}ple.key_proj.weight": ("F16", [64, 128]),
+               "mtp.layers.0.self_attn.q_proj.weight": ("BF16", [64, 128]),
+               f"{lm}mlp.gate.weight": ("BF16", [64, 128]),
+               "model.language_model.embed_tokens.weight": ("BF16", [64, 128]),
+               f"{lm}mlp.experts.0.down_proj.weight": ("BF16", [64, 128]),
+               "model.visual.blocks.0.attn.qkv.weight": ("BF16", [64, 128]),
+               f"{lm}self_attn.k_proj.weight": ("BF16", [48, 128]), f"{lm}self_attn.o_proj.weight": ("BF16", [64, 96]),
+               f"{lm}self_attn.v_proj.weight": ("F8_E4M3", [64, 128]), f"{lm}input_layernorm.weight": ("BF16", [128])}
+    header, at = {}, 0
+    for name, (dtype, shape) in tensors.items():
+        size = {"BF16": 2, "F16": 2, "F8_E4M3": 1}[dtype] * (shape[0] * shape[1] if len(shape) == 2 else shape[0])
+        header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [at, at + size]}
+        at += size
+    raw = json.dumps(header).encode()
+    (model / "model.safetensors").write_bytes(struct.pack("<Q", len(raw)) + raw)
+    saved = 64 * 128 * 2 - 64 * 4 * 34
+    assert memory.dense_q8_change(model, cfg, 1) == -2 * saved
+    assert memory.dense_q8_change(model, cfg, 2) == -(saved // 2 + saved)
+    assert memory.dense_q8_change(model, cfg, 2, mtp=True) == -(2 * saved // 2 + saved)
+    assert families.named("inkling2").dense_q8_keep is None
+
+
 RANGE_STARTS = [
     ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), None, 1, {}, 557_701_120, 3_170_047_488),
     ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), "mtp", 1, {}, 785_170_432, 3_461_420_544),

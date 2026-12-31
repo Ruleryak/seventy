@@ -333,7 +333,9 @@ The planner and the engine use one memory model. Per GPU:
 `weights (shard) + workspace + CUDA graph pools + per-request state x requests + KV bytes per token x tokens`
 
 - Weights: what the probe measures, else the files over the GPUs with the formats that the engine keeps in another
-  size (`memory.fp8_growth`) and the family's extra copies (`Family.weight_growth`).
+  size (`memory.fp8_growth`) and the family's extra copies (`Family.weight_growth`). `--dense-q8`: the dense BF16
+  and F16 weights in Q8_0 blocks (`memory.dense_q8_change`: Qwen and Mistral 5 Nano; `Family.dense_q8_keep` names
+  what keeps its form; the other families count the weights without the option until a probe measures them).
 - Experts in host memory (`memory.offload_split`): the GPUs keep the resident experts, the expert slots and two
   prefill banks; host memory keeps `round(experts per GPU x share)` experts in the form that the GPU uses.
 - Drafter: `memory.drafter_gpu_bytes` on each GPU (FP8 projections, FP16 heads, rings).
