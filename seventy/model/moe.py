@@ -2302,7 +2302,7 @@ class MoE:
     def _logits(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """(router logits FP32 [t, >= E] (strided), the shared expert's gate logit FP32 [t] (strided)) on the GPU:
         one dense GEMM of the FP16 gates up to SMALL_TOKENS tokens, else cuBLAS with FP32 sums; FP32 weights when
-        FP16 would not hold them exactly."""
+        FP16 would not hold them exactly (kernels.router_rows for 1 to 8 rows)."""
         if self.gates is not None and x.shape[0] <= SMALL_TOKENS:
             from ..ops import kernels
 
@@ -2316,8 +2316,10 @@ class MoE:
             logits = torch.mm(xp, self.router.T, out_dtype=torch.float32)[:t] * self.gate_scale
             gate = torch.mm(xp, self.shared_gate.T, out_dtype=torch.float32)[:t] * self.gate_scale
         else:
-            logits = (xp.float() @ self.router.T)[:t]
-            gate = (xp.float() @ self.shared_gate.T)[:t]
+            logits, gate = kernels.router_rows(x, self.router), kernels.router_rows(x, self.shared_gate)
+            if logits is None or gate is None:
+                logits = (xp.float() @ self.router.T)[:t]
+                gate = (xp.float() @ self.shared_gate.T)[:t]
         self._router_term(x, logits)
         return logits, gate[:, 0]
 
@@ -3087,12 +3089,14 @@ class Inkling2MoE:
         self.gate_rows = torch.full((SMALL_TOKENS,), 2.0**-e, device=self.router.device)
 
     def _logits(self, x: torch.Tensor) -> torch.Tensor:
-        """The router logits, FP32 [tokens, experts] (the dense GEMM of the FP16 router when it is exact)."""
-        if self.gates is not None and x.dtype == torch.float16 and x.shape[0] <= SMALL_TOKENS:
-            from ..ops import kernels
+        """The router logits, FP32 [tokens, experts] (the dense GEMM of the FP16 router when it is exact, else the FP32
+        router on kernels.router_rows for 1 to 8 rows)."""
+        from ..ops import kernels
 
+        if self.gates is not None and x.dtype == torch.float16 and x.shape[0] <= SMALL_TOKENS:
             return kernels.dense_gemm(x.contiguous(), self.gates, row_scale=self.gate_rows[: x.shape[0]])
-        return x.float() @ self.router.T
+        logits = kernels.router_rows(x, self.router)
+        return logits if logits is not None else x.float() @ self.router.T
 
     def route(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """(expert ids [tokens, k], weights FP32 [tokens, k]) of each token: int32 from the kernel on the GPU

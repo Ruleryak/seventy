@@ -149,3 +149,43 @@ def test_linear_takes_dense_rows_for_a_strided_x_and_any_out():
     assert torch.equal(lin._product(x).view(torch.int16), want.view(torch.int16))
     out = torch.full((4, 96), float("nan"), dtype=torch.float32, device="cuda")
     assert lin._product(x, out) is out and torch.equal(out, want.float())
+
+
+@pytest.mark.parametrize("n,k", [(256, 2048), (1, 2048), (512, 4096), (128, 3072)])
+def test_fp32_router_rows_get_the_bits_they_get_alone(n, k):
+    """kernels.router_rows (FP32 routers that FP16 does not hold exactly): FP32 logits of FP16 x, each row with the bits
+    of the row alone for 1..8 rows, within FP32 rounding of x.float() @ w.T; None for 9 rows, other dtypes and in the
+    row-invariant mode."""
+    from seventy.ops import kernels
+
+    g = _gen(n + 7 * k)
+    w = (torch.randn(n, k, generator=g) * 0.02).cuda()
+    x = torch.randn(9, k, generator=g).half().cuda()
+    alone = torch.cat([kernels.router_rows(x[r : r + 1], w) for r in range(8)])
+    for m in range(1, 9):
+        assert torch.equal(kernels.router_rows(x[:m], w), alone[:m]), m
+    ref = x[:8].double() @ w.double().T
+    assert (alone.double() - ref).abs().max().item() <= 1e-5 * ref.abs().max().item() + 1e-7
+    assert kernels.router_rows(x, w) is None
+    assert kernels.router_rows(x[:2], w.half()) is None
+    assert kernels.router_rows(x[:2, : k - 4], w[:, : k - 4].contiguous()) is None
+
+
+def test_moe_logits_of_an_fp32_router_take_router_rows(monkeypatch):
+    """MoE._logits with an FP32 router and shared-expert gate (no exact FP16 gates): 1..8 rows on router_rows (each row
+    as alone), more rows and the row-invariant mode on the padded cuBLAS product."""
+    from seventy.model import moe
+    from seventy.ops import kernels
+
+    g = _gen(3)
+    m = moe.MoE.__new__(moe.MoE)
+    m.gates, m.gate_scale = None, 1.0
+    m.router = (torch.randn(64, 512, generator=g) * 0.02).cuda()
+    m.shared_gate = (torch.randn(1, 512, generator=g) * 0.02).cuda()
+    m._router_term = lambda x, logits: None
+    x = torch.randn(12, 512, generator=g).half().cuda()
+    logits, gate = m._logits(x[:5])
+    assert torch.equal(logits, kernels.router_rows(x[:5], m.router))
+    assert torch.equal(gate, kernels.router_rows(x[:5], m.shared_gate)[:, 0])
+    big, _ = m._logits(x)
+    assert torch.allclose(big[:5], logits, rtol=1e-5, atol=1e-6)

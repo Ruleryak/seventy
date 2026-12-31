@@ -158,7 +158,8 @@ class SigmoidMoE(MoE):
             return kernels.dense_gemm(x, self.gates, row_scale=self.gate_rows[: x.shape[0]])
         if self.router.dtype == torch.float16 and x.dtype == torch.float16 and x.is_cuda:
             return torch.mm(x, self.router.T, out_dtype=torch.float32) * self.gate_scale
-        return x.float() @ self.router.float().T
+        logits = kernels.router_rows(x, self.router)
+        return logits if logits is not None else x.float() @ self.router.float().T
 
     def _logits(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         logits = self._router_logits(x)

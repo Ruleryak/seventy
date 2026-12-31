@@ -1256,11 +1256,12 @@ MTP drafts plus the anchor)."""
 
 
 def dense_rows_fits(x: torch.Tensor, w: torch.Tensor) -> bool:
-    """Whether dense_rows takes x [m, k] times the row-major weight w [n, k]: both FP16 on the same GPU, 1 <= m <=
-    DENSE_ROWS, k a multiple of 8, w contiguous, x with unit column stride and a row stride that is a multiple of 8,
-    both 16-byte aligned, and outside the row-invariant mode (ROW_INVARIANT), whose products of up to
+    """Whether dense_rows takes x [m, k] times the row-major weight w [n, k]: x FP16 and w FP16 or FP32 on the same
+    GPU, 1 <= m <= DENSE_ROWS, k a multiple of 8, w contiguous, x with unit column stride and a row stride that is a
+    multiple of 8, both 16-byte aligned, and outside the row-invariant mode (ROW_INVARIANT), whose products of up to
     ROW_INVARIANT_ROWS rows take one cuBLAS shape (pad_rows)."""
-    if ROW_INVARIANT or not (x.is_cuda and w.is_cuda and x.dtype == torch.float16 and w.dtype == torch.float16):
+    if ROW_INVARIANT or not (x.is_cuda and w.is_cuda and x.dtype == torch.float16
+                             and w.dtype in (torch.float16, torch.float32)):
         return False
     if x.dim() != 2 or w.dim() != 2 or x.device != w.device:
         return False
@@ -1271,24 +1272,35 @@ def dense_rows_fits(x: torch.Tensor, w: torch.Tensor) -> bool:
 
 
 def dense_rows(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
-    """x [m, k] times w^T for a row-major FP16 weight w [n, k] and 1 <= m <= DENSE_ROWS rows (dense_rows_fits), FP32
-    sums, FP16 out [m, n] (seventy_dense_rows; out: a tensor with unit column stride to write into). The order of each
+    """x [m, k] times w^T for a row-major weight w [n, k] and 1 <= m <= DENSE_ROWS rows (dense_rows_fits), FP32 sums
+    (seventy_dense_rows): an FP16 weight gives FP16 out [m, n], an FP32 weight (an FP32 MoE router) FP32 out with the
+    sums of x.float() @ w.T. out: a tensor of that dtype with unit column stride to write into. The order of each
     output's sums follows k alone, so each row gets the same bits in a launch of any number of rows: a plain decode
-    step and a speculative verify step of one sequence give a row the same product (cuBLAS takes another kernel for
-    1 and for 8 rows, so its rows differ in the last bits)."""
+    step and a speculative verify step of one sequence give a row the same product (cuBLAS takes another kernel for 1
+    and for 8 rows, so its rows differ in the last bits)."""
     if not dense_rows_fits(x, w):
-        raise ValueError("dense_rows takes FP16 x [1..8, k] and a contiguous FP16 weight [n, k] on one GPU, k % 8 == 0")
+        raise ValueError("dense_rows takes FP16 x [1..8, k] and a contiguous FP16 or FP32 weight [n, k] on one GPU, "
+                         "k % 8 == 0")
     m, k = x.shape
     n = w.shape[0]
     if out is None:
-        out = torch.empty(m, n, dtype=torch.float16, device=x.device)
-    elif out.shape != (m, n) or out.dtype != torch.float16 or out.stride(1) != 1:
-        raise ValueError("dense_rows: out must be FP16 [m, n] with unit column stride")
+        out = torch.empty(m, n, dtype=w.dtype, device=x.device)
+    elif out.shape != (m, n) or out.dtype != w.dtype or out.stride(1) != 1:
+        raise ValueError(f"dense_rows: out must be {w.dtype} [m, n] with unit column stride")
     ldx = x.stride(0) if m > 1 else k
     ldo = out.stride(0) if m > 1 else n
-    check("dense_rows", lib().seventy_dense_rows(out.data_ptr(), ldo, x.data_ptr(), ldx, w.data_ptr(), m, n, k,
-                                                 _stream(x)))
+    check("dense_rows", lib().seventy_dense_rows(out.data_ptr(), ldo, x.data_ptr(), ldx, w.data_ptr(),
+                                                 int(w.dtype == torch.float32), m, n, k, _stream(x)))
     return out
+
+
+def router_rows(x: torch.Tensor, router: torch.Tensor) -> torch.Tensor | None:
+    """Router logits FP32 [m, E] of FP16 x [m, H] and an FP32 router [E, H] on dense_rows for 1 to DENSE_ROWS rows
+    (a decode or verify step: each row with the bits it gets alone), else None (the caller's product)."""
+    if ROW_INVARIANT or router.dtype != torch.float32 or not x.is_cuda or not 0 < x.shape[0] <= DENSE_ROWS:
+        return None
+    xr = x if dense_rows_fits(x, router) else x.contiguous()
+    return dense_rows(xr, router) if dense_rows_fits(xr, router) else None
 
 
 def by_token_count(fn, q: torch.Tensor, qkv: torch.Tensor, block_tables: torch.Tensor, query_start: list[int],

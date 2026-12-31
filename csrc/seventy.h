@@ -752,12 +752,13 @@ SEVENTY_API int seventy_step_rows(const int64_t *starts, const int64_t *delta, c
                                   int64_t *logit_rows, int32_t *query_start, cudaStream_t stream);
 
 /*
- * out FP16 [m, n] (row stride ldo) = x FP16 [m, k] (row stride ldx) times w^T, w a row-major FP16 weight [n, k], with
- * FP32 sums, for 1 <= m <= 8 (csrc/dense_rows.cu). The order of each output's sums follows k alone, so a row gets the
- * same bits in a launch of any number of rows. k and ldx multiples of 8; x and w 16-byte aligned.
+ * out [m, n] (row stride ldo) = x FP16 [m, k] (row stride ldx) times w^T, w a row-major weight [n, k], with FP32 sums,
+ * for 1 <= m <= 8 (csrc/dense_rows.cu): FP16 w and out, or with fp32 FP32 w and out. The order of each output's sums
+ * follows k alone, so a row gets the same bits in a launch of any number of rows. k and ldx multiples of 8; x and w
+ * 16-byte aligned.
  */
-SEVENTY_API int seventy_dense_rows(void *out, int64_t ldo, const void *x, int64_t ldx, const void *w, int m, int n,
-                                   int k, cudaStream_t stream);
+SEVENTY_API int seventy_dense_rows(void *out, int64_t ldo, const void *x, int64_t ldx, const void *w, int fp32, int m,
+                                   int n, int k, cudaStream_t stream);
 
 /*
  * The argmax of each row of FP16 x [rows, n] (row stride ld, 16-byte aligned rows, n % 8 == 0) in one launch

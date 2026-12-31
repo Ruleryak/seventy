@@ -575,7 +575,8 @@ class Linear:
             if self.fp8_tail is not None:
                 y = torch.cat((y, F.linear(x, kernels.dense_unpack(self.fp8_tail))), dim=1)
             return y if out is None else out.copy_(y)
-        if self.dense is not None and x.is_cuda and 0 < x.shape[0] <= kernels.DENSE_ROWS and not kernels.ROW_INVARIANT:
+        if (self.dense is not None and self.dense.dtype == torch.float16 and x.is_cuda
+                and 0 < x.shape[0] <= kernels.DENSE_ROWS and not kernels.ROW_INVARIANT):
             xr = x if kernels.dense_rows_fits(x, self.dense) else x.contiguous()
             if kernels.dense_rows_fits(xr, self.dense):
                 if out is None or (out.stride(1) == 1 and out.dtype == torch.float16):
