@@ -236,3 +236,64 @@ def test_engine_client_partial_bind_only_unlinks_owned_bound_socket(monkeypatch,
         assert sentinel.is_file() and sentinel.read_text() == "keep"
 
     asyncio.run(run())
+
+
+def test_an_unload_ends_when_its_last_request_ends_while_the_engine_is_idle(monkeypatch):
+    """An unload that waits for a request is answered when that request is done, also when no other message comes:
+    the idle engine loop (no work, polling for messages) finishes the unloads on each pass."""
+    import signal
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    from seventy.engine import engine as engine_mod
+
+    state = {"busy": True, "leaving": set()}
+
+    def lora_unloads():
+        if state["busy"]:
+            return []
+        done = sorted(state["leaving"])
+        state["leaving"].clear()
+        return done
+
+    fake = SimpleNamespace(
+        config=SimpleNamespace(vision=False, draft_model=None, tensor_parallel=1, max_model_len=16, max_num_seqs=1,
+                               kv_dtype="fp16", model="m"),
+        kv_capacity_tokens=16, vision=False, drafter=None, device=0, memory={}, fallbacks=[], stats={},
+        scheduler=SimpleNamespace(running=[], waiting=[], blocks=SimpleNamespace(total=1, free=[])),
+        cache=SimpleNamespace(block_size=16), has_work=lambda: False, unload_lora=state["leaving"].add,
+        lora_unloads=lora_unloads, close=lambda: None)
+
+    monkeypatch.setattr(engine_mod, "Engine", lambda config: fake)
+    monkeypatch.setattr(core, "EngineConfig", lambda **k: k)
+    monkeypatch.setattr(core, "AllocatorCounters",
+                        lambda device: SimpleNamespace(mark_ready=lambda: None, read=lambda *a: {}))
+    monkeypatch.setattr(core, "_exit_after", lambda *a: None)
+    monkeypatch.setattr(signal, "signal", lambda *a: None)
+    ctx = zmq.Context()
+    req, out = ctx.socket(zmq.PUSH), ctx.socket(zmq.PULL)
+    req_port = req.bind_to_random_port("tcp://127.0.0.1")
+    out_port = out.bind_to_random_port("tcp://127.0.0.1")
+    t = threading.Thread(target=core.engine_process_main, daemon=True,
+                         args=({}, f"tcp://127.0.0.1:{req_port}", f"tcp://127.0.0.1:{out_port}",
+                               SimpleNamespace(send=lambda m: None)))
+    t.start()
+    try:
+        req.send(pickle.dumps(("lora_unload", "r1", "a")))
+        time.sleep(1.5)
+        state["busy"] = False
+        answer, end = None, time.monotonic() + 5
+        while answer is None and time.monotonic() < end:
+            if out.poll(200):
+                msg = pickle.loads(out.recv())
+                if msg[0] == "lora":
+                    answer = msg
+        assert answer == ("lora", "r1", None)
+    finally:
+        req.send(pickle.dumps(("shutdown",)))
+        t.join(10)
+        req.close(0)
+        out.close(0)
+        ctx.term()
+    assert not t.is_alive()

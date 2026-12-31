@@ -155,8 +155,17 @@ def engine_process_main(config: dict, req_addr: str, out_addr: str, ready) -> No
 
     alive = True
     failed = False
+    def finish_unloads() -> None:
+        """Answers the unloads whose adapter no request uses any more. It runs on every pass of the loop, also an
+        idle one: an unload that waited for a request must end when that request ends, not at the next message."""
+        if unloads:
+            for name in engine.lora_unloads():
+                for rid in unloads.pop(name, []):
+                    push.send(pickle.dumps(("lora", rid, None)))
+
     try:
         while alive:
+            finish_unloads()
             if not engine.has_work():
                 if pull.poll(1000) == 0:
                     if os.getppid() != parent:
@@ -166,10 +175,7 @@ def engine_process_main(config: dict, req_addr: str, out_addr: str, ready) -> No
                     continue
             while alive and pull.poll(0):
                 alive = handle(pickle.loads(pull.recv()))
-            if unloads:
-                for name in engine.lora_unloads():
-                    for rid in unloads.pop(name, []):
-                        push.send(pickle.dumps(("lora", rid, None)))
+            finish_unloads()
             if not alive or not engine.has_work():
                 continue
             t0 = time.perf_counter()
