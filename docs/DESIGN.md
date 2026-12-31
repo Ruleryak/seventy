@@ -576,8 +576,8 @@ The planner and the engine use one memory model. Per GPU:
   `seventy_qsa_pool_rows`), one launch, because the pool reads and writes each sequence's ring once. The tables
   count against the adapter memory from the load (`norm_table_bytes`, `room`; 4 (SLOTS + 1) bytes per value of each
   copied norm that applies per mix, none for the norms that apply to the norm's output, `lora_output_norms`; the
-  start check counts every norm copy that way, `lora.saved_bytes`). Loads that add norm copies capture the adapter
-  graphs again (`graph_key` holds the norms with copies).
+  start check counts them from the adapter's header, `lora.saved_bytes` with `Family.lora_output_norm`). Loads
+  that add norm copies capture the adapter graphs again (`graph_key` holds the norms with copies).
 - Copies of routed experts in steps of up to 64 rows (`COPY_PAIR_ROWS`) and in every graph step are per pick
   (`_expert_copy_pairs`): `seventy_lora_pool_dense` with the per-slot tables of the copies (`expert_tables`: per
   slot the address of each adapter's table of D addresses and its weight), so a row gets the same bits in a graph
