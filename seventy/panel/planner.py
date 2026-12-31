@@ -139,7 +139,8 @@ def with_kv(s: Settings, cfg=None) -> Settings:
     if s.kv_cache_dtype is not None:
         return s
     cfg = cfg if cfg is not None else load_config(s.model)
-    return dataclasses.replace(s, kv_cache_dtype=families.of(cfg).start_kv_default(cfg, bool(s.lora_modules)))
+    lora = bool(s.lora_modules) or s.lora_memory is not None
+    return dataclasses.replace(s, kv_cache_dtype=families.of(cfg).start_kv_default(cfg, lora))
 
 
 def profile_key(s: Settings, gpu_bytes: int) -> str:
@@ -183,26 +184,30 @@ def profile_key(s: Settings, gpu_bytes: int) -> str:
         key.append("exact drafts")
     if s.lora_modules:
         key += ["lora", sorted(str(Path(p).resolve()) for p in s.lora_modules)]
-        if s.lora_memory is not None:
-            key += ["lora memory", s.lora_memory]
+    if s.lora_memory is not None:
+        key += ["lora memory", s.lora_memory]
     return json.dumps(key)
 
 
 def lora_budget(s: Settings) -> int | None:
-    """The GPU bytes of Adapter memory (--lora-memory), or None: room for every adapter."""
-    return int(s.lora_memory * 2**30) if s.lora_modules and s.lora_memory is not None else None
+    """The GPU bytes of Adapter memory (--lora-memory), or None: room for every adapter of the start (none without
+    adapters: no adapter loads while the engine runs)."""
+    return int(s.lora_memory * 2**30) if s.lora_memory is not None else None
 
 
-def lora_plan(s: Settings) -> dict | None:
+def lora_plan(s: Settings, room: list[str] | None = None) -> dict | None:
     """The adapter memory of s for the Start page, in bytes on each GPU: all (every adapter, the automatic value),
     largest (the smallest size that runs every adapter) and kept (what the start keeps); None without adapters. The
     plan gives it also with errors (an Adapter memory below the largest adapter), so that the page can offer the
-    sizes that fix them."""
-    if not s.lora_modules:
+    sizes that fix them. room: without adapters of the start, the adapters of the model on this machine (those that
+    can load while the engine runs) give the sizes."""
+    adapters = s.lora_modules or room
+    if not adapters:
         return None
-    sizes = memory.lora_sizes(s.model, s.lora_modules)
+    sizes = memory.lora_sizes(s.model, adapters)
     budget = lora_budget(s)
-    return {"all": sum(sizes), "largest": max(sizes), "kept": sum(sizes) if budget is None else min(budget, sum(sizes))}
+    kept = (sum(sizes) if s.lora_modules else 0) if budget is None else budget
+    return {"all": sum(sizes), "largest": max(sizes), "kept": kept}
 
 
 def lora_memory_problems(s: Settings) -> list[str]:
@@ -212,6 +217,8 @@ def lora_memory_problems(s: Settings) -> list[str]:
         return []
     if budget <= 0:
         return ["Adapter memory is a size above 0 MiB"]
+    if not s.lora_modules:
+        return []
     sizes = memory.lora_sizes(s.model, s.lora_modules)
     if max(sizes) > budget:
         return [f"an adapter needs {max(sizes) / 2**20:.1f} MiB of GPU memory, more than the Adapter memory of "
@@ -576,7 +583,8 @@ def _plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes:
     errors.extend(memory.split_problems(cfg, tp, drafter))
     if s.kv_cache_dtype not in memory.KV_DTYPES:
         errors.append(f"KV cache format must be one of {', '.join(memory.KV_DTYPES)}")
-    elif problem := families.of(cfg).start_kv_problem(cfg, s.kv_cache_dtype, bool(s.lora_modules)):
+    elif problem := families.of(cfg).start_kv_problem(cfg, s.kv_cache_dtype, bool(s.lora_modules) or
+                                                      s.lora_memory is not None):
         errors.append(problem)
     if s.ngram_table not in memory.NGRAM_MODES:
         errors.append(f"the n-gram table mode must be one of {', '.join(memory.NGRAM_MODES)}")
@@ -599,6 +607,8 @@ def _plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes:
         if not problems:
             errors.extend(lora_memory_problems(s))
             out["lora"] = lora_plan(s)
+    elif s.lora_memory is not None:
+        errors.extend(lora_memory_problems(s))
     max_len = s.max_model_len or t.max_context
     if max_len > t.max_context:
         errors.append(f"the model allows at most {t.max_context} tokens of context")

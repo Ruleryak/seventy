@@ -486,7 +486,7 @@ class Engine:
         loop = (config.loop_adapter, config.loop_passes) if config.loop_adapter and config.loop_passes > 1 else None
         self.model_config = load_config(path, yarn_factor=config.yarn_factor, loop=loop)
         family = families.of(self.model_config)
-        with_lora = bool(config.lora_modules)
+        with_lora = bool(config.lora_modules) or config.lora_memory_gib is not None
         if config.kv_dtype is None:
             config.kv_dtype = family.start_kv_default(self.model_config, with_lora)
         problem = family.start_kv_problem(self.model_config, config.kv_dtype, with_lora)
@@ -583,13 +583,15 @@ class Engine:
         torch.cuda.synchronize()
         drafter_bytes = torch.cuda.memory_allocated(self.device) - weights
         self.lora = None
-        if config.lora_modules is not None:
+        self._leaving: set[str] = set()
+        self._lora_key = None
+        if config.lora_modules is not None or config.lora_memory_gib is not None:
             from .. import lora_runtime
 
             kv_note = f"; {family.display_name} models keep the KV cache in {family.lora_kv.upper()} with adapters" \
                 if family.lora_kv else ""
-            _stage("adapters", f"loading {len(config.lora_modules)} LoRA adapter(s){kv_note}")
-            self.lora = lora_runtime.start(self.model, str(path), list(config.lora_modules),
+            _stage("adapters", f"loading {len(config.lora_modules or ())} LoRA adapter(s){kv_note}")
+            self.lora = lora_runtime.start(self.model, str(path), list(config.lora_modules or ()),
                                            self.model_config.text.hidden_size, self.device, self._lora_budget(config))
             _stage("adapters", f"{', '.join(self.lora.adapters)}: {self.lora.gpu_bytes() / 2**20:.1f} MiB and "
                                f"{self.lora.nbytes() / 2**20:.1f} MiB of tables on the first GPU")
@@ -730,6 +732,7 @@ class Engine:
                                    draft_reach=getattr(self.drafter, "draft_reach", lambda: 0)())
         if getattr(self, "lora", None) is not None:
             self.scheduler.admit = self._lora_admit
+            self._lora_key = self.lora.graph_key()
         self.eos = tuple(self.model_config.text.eos_token_ids)
         self._ids = itertools.count()
         self.requests: dict[str, Request] = {}
@@ -1035,6 +1038,61 @@ class Engine:
         self.requests[rid] = r
         return rid
 
+    def load_lora(self, name: str, path: str) -> None:
+        """Load the LoRA adapter at path (a PEFT folder or a GGUF LoRA file on this host) as name while the engine
+        runs (POST /v1/load_lora_adapter): every rank reads and places it (lora_runtime.load), then the adapter graphs
+        are captured again on every rank when the ones of the start do not cover it (LoraRuntime.graphs_cover).
+        ValueError with the reason when it does not load; the engine is then as it was."""
+        from .. import lora as lora_io
+
+        if getattr(self, "lora", None) is None:
+            raise ValueError("this engine runs without LoRA adapters; start it with --lora-memory GIB (GPU memory for "
+                             "adapters that load while it runs) or with --lora-modules")
+        if name in self.lora.adapters or name in self._leaving:
+            raise ValueError(f"The lora adapter '{name}' has already been loaded.")
+        problem = families.of(self.model_config).start_kv_problem(self.model_config, self.config.kv_dtype, True)
+        if problem:
+            raise ValueError(problem)
+        try:
+            self.runner.lora_load(name, path, str(self.config.model))
+        except lora_io.AdapterRefused as e:
+            raise ValueError(f"adapter {name}: {e}") from e
+        self._lora_graphs()
+
+    def unload_lora(self, name: str) -> None:
+        """Unload the LoRA adapter name (POST /v1/unload_lora_adapter): new requests that name it are refused, and
+        lora_unloads unloads it once no request uses it. ValueError when no such adapter is loaded."""
+        if getattr(self, "lora", None) is None or name not in self.lora.adapters or name in self._leaving:
+            raise ValueError(f"The lora adapter '{name}' cannot be found.")
+        self._leaving.add(name)
+
+    def lora_unloads(self) -> list[str]:
+        """The adapters of unload_lora that no request uses any more: unloaded now on every rank (then the adapter
+        graphs are captured again when they read the adapter's copies)."""
+        done = []
+        for name in sorted(self._leaving):
+            if any(n == name for r in self.requests.values() for n, _ in r.params.lora or ()):
+                continue
+            self.runner.lora_unload(name)
+            self._leaving.discard(name)
+            done.append(name)
+        if done:
+            self._lora_graphs()
+        return done
+
+    def _lora_graphs(self) -> None:
+        """Capture the adapter graphs again on every rank when the loaded adapters need launches that they lack
+        (LoraRuntime.graph_key, graphs_cover)."""
+        key = self.lora.graph_key()
+        if self.runner.graphs is None and self.runner.spec_graphs is None:
+            self._lora_key = key
+            return
+        if self.lora.graphs_cover(self._lora_key, key):
+            return
+        _stage("adapters", "capturing the adapter graphs again")
+        self.runner.capture_lora()
+        self._lora_key = self.lora.graph_key()
+
     @staticmethod
     def _lora_budget(config: EngineConfig) -> int | None:
         """GPU bytes for LoRA adapters per rank (None: the start adapters' size)."""
@@ -1052,7 +1110,7 @@ class Engine:
         from ..lora_mix import LORA_STACK
 
         names = [n for n, _ in stack]
-        loaded = sorted(self.lora.adapters) if self.lora is not None else []
+        loaded = sorted(set(self.lora.adapters) - self._leaving) if self.lora is not None else []
         unknown = [n for n in names if n not in loaded]
         if unknown:
             raise ValueError(f"LoRA adapter {unknown[0]!r} is not loaded; loaded: {', '.join(loaded) or 'none'}")

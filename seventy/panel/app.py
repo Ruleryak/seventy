@@ -29,6 +29,7 @@ import secrets
 import socket
 import threading
 import time
+import urllib.error
 import urllib.request
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -55,10 +56,11 @@ PLAN_REUSE = 15.0
 probes and profiles stay the same: the Start page asks again at each click."""
 HUB_REQUESTS = 2
 """Hub checks and searches that run at the same time at most (the others wait)."""
-REQUEST_KEYS = ("guided", "probe", "ladder", "check_id")
+REQUEST_KEYS = ("guided", "probe", "ladder", "check_id", "lora_room")
 """Keys of POST /api/plan, /api/start and /api/probe bodies that are not settings: the Guided state that the Start
 page saves with the last settings, whether a plan may start a probe, the stream counts of the Ladder, the id of a
-check's progress."""
+check's progress, the model's adapters on this machine that size Adapter memory without adapters of the start
+(planner.lora_plan room)."""
 HUB_URL = "https://huggingface.co"
 """The public Hugging Face Hub: the address of the download source "huggingface"."""
 DOWNLOAD_SOURCES = ("huggingface", "custom")
@@ -268,9 +270,45 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
     fits = fitcache.FitCache(home)
     downloads = models.Downloads(home / "models")
     engine_info: dict = {}
+    engine_adapters: list[dict] = []
+    """The adapters of the engine that runs (its GET /lora-adapters: id, name, path), read every 2 s while it is
+    ready and after each load or unload from the panel."""
 
     def engine_url() -> str | None:
         return sup.settings.url if sup.status.state == "ready" and sup.settings else None
+
+    def engine_call(path: str, body: dict | None = None, timeout: float | None = 5.0):
+        """The JSON or text reply of the engine's API at path (POST with body), with the start's API key; timeout None
+        waits for the answer (a load can capture the adapter graphs again, an unload waits for the requests that use
+        the adapter). HTTPException 400 with the engine's reason when it refuses, 409 when no engine is ready."""
+        url = engine_url()
+        if url is None:
+            raise HTTPException(409, "no engine is ready")
+        req = urllib.request.Request(url + path, data=None if body is None else json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"} if body is not None else {})
+        if sup.settings.api_key:
+            req.add_header("Authorization", f"Bearer {sup.settings.api_key}")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                raw = r.read()
+        except urllib.error.HTTPError as e:
+            try:
+                reason = json.loads(e.read())["error"]["message"]
+            except (ValueError, KeyError, TypeError):
+                reason = f"HTTP {e.code}"
+            raise HTTPException(400, reason)
+        try:
+            return json.loads(raw)
+        except ValueError:
+            return raw.decode(errors="replace")
+
+    def read_adapters() -> None:
+        """engine_adapters from the engine that runs (empty without one)."""
+        try:
+            got = engine_call("/lora-adapters") if engine_url() else []
+        except (HTTPException, OSError, ValueError):
+            return
+        engine_adapters[:] = got if isinstance(got, list) else []
 
     def machine() -> hardware.Inventory:
         """hardware.inventory with the process session of the panel's engine, whose GPU memory a new start frees (the
@@ -288,6 +326,10 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         seen = None
         while not watch_stop.wait(2.0):
             st = sup.status
+            if st.state == "ready":
+                read_adapters()
+            else:
+                engine_adapters.clear()
             if st.state == "ready" and st.run != seen and sup.settings:
                 try:
                     req = urllib.request.Request(sup.settings.url + "/info")
@@ -394,6 +436,7 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
                 "auto_restart": sup.auto_restart, "autostart": p["autostart"],
                 "last_good": good.public() if good else None, "last_settings": p["last_settings"],
                 "engine": dict(engine_info) if st.state == "ready" else None, "token_required": need_token,
+                "adapters": list(engine_adapters) if st.state == "ready" else [],
                 "network": not hardware.is_loopback(host), "problems": problems.items(),
                 "hf_endpoint_env": os.environ.get("HF_ENDPOINT") or None,
                 "download_source": download_source(p)[0], "download_endpoint": download_endpoint(p)}
@@ -820,6 +863,8 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
 
         def make():
             out = planner.plan(s, inv, profiles, probes)
+            if not s.lora_modules and body.get("lora_room"):
+                out["lora"] = planner.lora_plan(s, room=[str(x) for x in body["lora_room"]])
             if steps and out.get("ok") and not out.get("errors"):
                 out["ladder"] = ladder_of(dataclasses.replace(s, max_num_seqs=out["streams"]), inv, steps)
             return out
@@ -838,6 +883,31 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
                 probes.run(s.model, len(s.gpus), free, planner.weight_options(s))
                 p["probe"] = "running"
         return p
+
+    @app.post("/api/lora/load")
+    async def lora_load(body: dict):
+        """Load the adapter at body["path"] (a PEFT folder or a GGUF LoRA file on this machine) into the engine that
+        runs, under the name that a start gives it (hub.adapter_name): the engine's POST /v1/load_lora_adapter."""
+        from ..hub import adapter_name
+
+        path = str(body.get("path") or "")
+        if not path:
+            raise HTTPException(400, "give the path of an adapter")
+        name = adapter_name(path, path)
+        await asyncio.to_thread(engine_call, "/v1/load_lora_adapter", {"lora_name": name, "lora_path": path}, None)
+        await asyncio.to_thread(read_adapters)
+        return {"name": name, "adapters": list(engine_adapters)}
+
+    @app.post("/api/lora/unload")
+    async def lora_unload(body: dict):
+        """Unload the adapter body["name"] from the engine that runs (its POST /v1/unload_lora_adapter): the requests
+        that use it finish first."""
+        name = str(body.get("name") or "")
+        if not name:
+            raise HTTPException(400, "give the name of an adapter")
+        await asyncio.to_thread(engine_call, "/v1/unload_lora_adapter", {"lora_name": name}, None)
+        await asyncio.to_thread(read_adapters)
+        return {"name": name, "adapters": list(engine_adapters)}
 
     @app.post("/api/start")
     async def start(body: dict):

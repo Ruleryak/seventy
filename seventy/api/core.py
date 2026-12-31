@@ -102,9 +102,25 @@ def engine_process_main(config: dict, req_addr: str, out_addr: str, ready) -> No
     counters = {"requests": 0, "finished": 0, "aborted": 0, "errors": 0}
     step_ms = 0.0
 
+    unloads: dict[str, list[str]] = {}
+
     def handle(msg) -> bool:
         kind = msg[0]
-        if kind == "add":
+        if kind == "lora_load":
+            _, rid, name, path = msg
+            try:
+                engine.load_lora(name, path)
+                push.send(pickle.dumps(("lora", rid, None)))
+            except ValueError as e:
+                push.send(pickle.dumps(("lora", rid, str(e))))
+        elif kind == "lora_unload":
+            _, rid, name = msg
+            try:
+                engine.unload_lora(name)
+                unloads.setdefault(name, []).append(rid)
+            except ValueError as e:
+                push.send(pickle.dumps(("lora", rid, str(e))))
+        elif kind == "add":
             _, rid, prompt, params, images = msg
             try:
                 engine.add_request(prompt, SamplingParams(**params), request_id=rid, images=images)
@@ -145,6 +161,10 @@ def engine_process_main(config: dict, req_addr: str, out_addr: str, ready) -> No
                     continue
             while alive and pull.poll(0):
                 alive = handle(pickle.loads(pull.recv()))
+            if unloads:
+                for name in engine.lora_unloads():
+                    for rid in unloads.pop(name, []):
+                        push.send(pickle.dumps(("lora", rid, None)))
             if not alive or not engine.has_work():
                 continue
             t0 = time.perf_counter()
@@ -274,6 +294,7 @@ class EngineClient:
         self.reader: asyncio.Task | None = None
         self.watch: asyncio.Task | None = None
         self.ttft = Histogram((0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 40.0, 80.0, 160.0))
+        self.lora_waits: dict[str, asyncio.Future] = {}
         self.latency = Histogram((1.0, 2.5, 5.0, 10.0, 20.0, 40.0, 80.0, 160.0, 320.0, 640.0, 1280.0))
 
     async def start(self) -> None:
@@ -341,6 +362,10 @@ class EngineClient:
                 q = self.queues.get(msg[1])
                 if q is not None:
                     q.put_nowait(ValueError(msg[2]))
+            elif msg[0] == "lora":
+                done = self.lora_waits.pop(msg[1], None)
+                if done is not None and not done.done():
+                    done.set_result(msg[2])
 
     async def _watch(self) -> None:
         while True:
@@ -384,6 +409,20 @@ class EngineClient:
 
     async def abort(self, request_id: str) -> None:
         await self.push.send(pickle.dumps(("abort", request_id)))
+
+    async def lora(self, *msg) -> str | None:
+        """Send a LoRA message to the engine (("lora_load", name, path) or ("lora_unload", name)) and wait for its
+        answer: None when it is done, else the reason why not. An unload answers once no request uses the adapter."""
+        if self.dead:
+            return self.dead
+        rid = uuid.uuid4().hex
+        done = asyncio.get_running_loop().create_future()
+        self.lora_waits[rid] = done
+        await self.push.send(pickle.dumps((msg[0], rid, *msg[1:])))
+        try:
+            return await done
+        finally:
+            self.lora_waits.pop(rid, None)
 
     async def _cleanup(self, send_shutdown: bool) -> None:
         tasks = [t for t in (self.watch, self.reader) if t is not None]

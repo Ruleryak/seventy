@@ -13,7 +13,7 @@ the layer's weight, lora_runtime.Resident.experts) gets a host copy too, and goe
 0 after the LoRA parts (csrc/cpu/cpu_experts.cpp); the pool's picks read the GPU D with the CPU's order
 (kernels.lora_pool_dense, the runtime's per-slot tables of the copies, LoraRuntime.expert_tables).
 
-seventy.lora_runtime.LoraRuntime calls add, write, drop and begin; the layers' CPU steps call step_buffers.
+seventy.lora_runtime.LoraRuntime calls add, remove, write, drop and begin; the layers' CPU steps call step_buffers.
 """
 
 from __future__ import annotations
@@ -84,6 +84,11 @@ class HostExperts:
             dense[index] = (table, host, next(iter(host.values())).shape[0])
         if dense:
             self.dense[res.name] = dense
+
+    def remove(self, name: str) -> None:
+        """Forget the host copies of an adapter that unloads (its slots are dropped already)."""
+        self.copies.pop(name, None)
+        self.dense.pop(name, None)
 
     def write(self, slot: int, mix: tuple) -> None:
         """Write the parts of mix (adapter names and weights in stack order) into slot of every CPU layer: per target,

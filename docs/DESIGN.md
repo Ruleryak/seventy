@@ -597,6 +597,20 @@ The planner and the engine use one memory model. Per GPU:
   joined and split parts take the tensor values, read with numpy) and `memory.LORA_TABLE_BYTES` (22 MiB of tables).
   The start's profile run applies the largest stack of adapters on the GPU (`LoraRuntime.profile_stack`), so the
   measured activation reserve holds the LoRA workspaces.
+- Loads and unloads while the engine runs (`POST /v1/load_lora_adapter`, `/v1/unload_lora_adapter`): the API
+  process resolves and checks the adapter from its header (as `--lora-modules`), then sends the engine process a
+  `lora_load` message; `Engine.load_lora` refuses a name that is loaded, an engine without a LoRA runtime and the
+  family's KV rule, then `ModelRunner.lora_load` places it on every rank (`lora_runtime.load`: pinned host memory
+  first, then the GPU when the budget has room; refused when it is larger than the budget; a refusal on one rank
+  unloads it on all). The adapter graphs are captured again on every rank (`capture_lora`, in the start's memory
+  pool; the plain graphs stay) when `LoraRuntime.graph_key` is not covered by the key of the capture
+  (`graphs_cover`: the same slot tables, no new site with terms, the same adapters with copies, no new expert site
+  with copies, no norm copies that the capture left out): the LoRA graphs launch only on the sites that had terms
+  at their capture, and the copy graphs read the copies' tensors. `unload_lora` takes the adapter out of the names
+  that requests may use at once; `lora_unloads` (each pass of the engine loop) unloads it on every rank
+  (`LoraRuntime.remove`) once no request holds it. The API keeps the ids of the `lora` field: an unloaded adapter's
+  id stays free, a load takes the next one. The engine starts a LoRA runtime also with `--lora-memory` alone, and the
+  KV cache leaves out the whole budget less the adapters in GPU memory (`LoraRuntime.spare`), so loads find room.
 - `--lora-memory`: the adapters go to pinned host memory first, then the largest to the GPU while they fit (so the
   profile run gets the largest stack that fits). Each step moves idle adapters out, least recently used first, and
   its own adapters in. The pinned copies stay (the parts do not change): a move out copies and allocates nothing.

@@ -864,9 +864,9 @@ class LoraRuntime:
 
     def spare(self) -> int:
         """GPU bytes that the budget keeps free beside the adapters in GPU memory, for the adapters that come in from
-        host memory (the engine leaves them out of the KV cache): the budget, at most the bytes of all adapters, less
-        the bytes in GPU memory."""
-        return max(0, min(self.budget, sum(a.nbytes for a in self.adapters.values())) - self.gpu_bytes())
+        host memory and those that load while the engine runs (the engine leaves them out of the KV cache): the budget
+        less the bytes in GPU memory."""
+        return max(0, self.budget - self.gpu_bytes())
 
     def fits(self, mixes) -> bool:
         """Whether mixes can run in one step: at most SLOTS mixes, and their adapters fit the GPU budget together."""
@@ -1104,6 +1104,52 @@ class LoraRuntime:
         """The first token of a request with the prompt prompt that the loaded adapter name takes
         (lora.invocation_start of its invocation tokens: activated LoRA)."""
         return lora_io.invocation_start(prompt, self.adapters[name].invocation)
+
+    def remove(self, name: str) -> None:
+        """Unload the adapter name (no step may use it any more): free the slots that hold it, forget its parts,
+        copies and host copies, and set the sites' rank groups from the adapters that stay. The adapter graphs keep
+        their launches for sites that lose their terms (they find no parts there); the copy graphs read the copies,
+        so the engine captures them again when the copy adapters change (graph_key)."""
+        if name not in self.adapters:
+            return
+        self._drop_slots(name)
+        res = self.adapters.pop(name)
+        rest = list(self.adapters.values())
+        self.copy_sites = {i for a in rest for i in a.copies}
+        self.norm_ids = {i for a in rest for i in a.norms}
+        self.expert_copy_sites = {i for a in rest for i in a.experts}
+        self.site_groups = {}
+        for a in rest:
+            for i, parts in a.parts.items():
+                self.site_groups[i] = max(self.site_groups.get(i, 0), sum((p.rank + 7) // 8 for p in parts))
+        self.host.remove(name)
+        if name in self.copy_names:
+            self.copy_names.remove(name)
+            self._new_copy_tables()
+        self._unions.clear()
+        res.parts.clear()
+        res.copies.clear()
+        res.experts.clear()
+        res.norms.clear()
+        res.vision.clear()
+        res.host.clear()
+        res.host_copies.clear()
+        res.host_experts.clear()
+
+    def graph_key(self) -> tuple:
+        """What the adapter graphs capture of the loaded adapters: the slot tables' tensor, the sites with terms, the
+        adapters with copies, the expert sites with copies and whether norm copies apply. A load whose key is not
+        covered by the key of the capture (graphs_cover) needs the adapter graphs captured again."""
+        return (id(self.parts), frozenset(i for i, g in self.site_groups.items() if g), tuple(self.copy_names),
+                frozenset(self.expert_copy_sites), bool(self.norm_ids))
+
+    @staticmethod
+    def graphs_cover(captured: tuple | None, key: tuple) -> bool:
+        """Whether adapter graphs captured with graph_key captured run the adapters of graph_key key: the same slot
+        tables, no new site with terms, the same adapters with copies, no new expert site with copies and no norm
+        copies that the capture left out."""
+        return captured is not None and key[0] == captured[0] and key[1] <= captured[1] and key[2] == captured[2] \
+            and key[3] <= captured[3] and (captured[4] or not key[4])
 
     def has_copies(self) -> bool:
         """Whether a loaded adapter holds whole copies, trainable tokens, added values or norm copies (the graph sets
@@ -1582,6 +1628,30 @@ def base_reader(model_path: str, prefix: str):
         return None
 
     return read
+
+
+def load(runtime: LoraRuntime, model_path: str, name: str, path: str) -> Resident:
+    """Load the adapter at path as name while the engine runs (every rank reads the file itself): its parts go to
+    pinned host memory first, then to the GPU when the budget has room beside the adapters there (else a step that
+    uses it moves it in, as with --lora-memory). AdapterRefused, with the runtime as it was, for an adapter that the
+    start would refuse, a name that is loaded, and an adapter larger than the budget."""
+    from pathlib import Path
+
+    from . import families
+
+    if name in runtime.adapters:
+        raise lora_io.AdapterRefused(f"an adapter named {name} is loaded already")
+    raw = families.folder_config(Path(model_path)) or {}
+    res = runtime.add(lora_io.read(path, families.for_raw(raw), raw, name=name), host=True)
+    if res.nbytes > runtime.budget:
+        runtime.remove(name)
+        raise lora_io.AdapterRefused(f"the adapter needs {res.nbytes / 2**20:.1f} MiB of GPU memory on each GPU; the "
+                                     f"engine keeps {runtime.budget / 2**20:.1f} MiB for adapters (--lora-memory)")
+    if runtime.gpu_bytes() + res.nbytes <= runtime.budget:
+        runtime._to_gpu(name)
+    if runtime.device.type == "cuda":
+        torch.cuda.synchronize(runtime.device)
+    return res
 
 
 def start(model, model_path: str, modules: list[tuple[str, str]], hidden: int, device,

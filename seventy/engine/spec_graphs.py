@@ -327,9 +327,8 @@ class SpecGraphs:
             ("logprobs", (b,), torch.int32, 0),
             ("bias_tok", (b, BIAS_SLOTS), torch.long, -1), ("bias_val", (b, BIAS_SLOTS), torch.float32, 0.0),
             ("ban", (b, BAN_SLOTS), torch.long, -1), ("ban_rows", (b,), torch.int32, 0),
-        ] + ([("lora_entries", (b, 4), torch.int32, 0), ("lora_rows", (b * v,), torch.int32, 0)]
-             if getattr(self, "lora", None) is not None else []) + (
-            [("lora_slot", (b * v,), torch.int32, -1)] if getattr(self, "copies", False) else [])
+        ] + ([("lora_entries", (b, 4), torch.int32, 0), ("lora_rows", (b * v,), torch.int32, 0),
+              ("lora_slot", (b * v,), torch.int32, -1)] if getattr(self, "lora", None) is not None else [])
 
     def _inputs(self, key: tuple[int, int]) -> dict[str, torch.Tensor]:
         b = key[0]
@@ -469,7 +468,7 @@ class SpecGraphs:
         capture use one side stream, and the allocator's cache is emptied at the end: the caching allocator reuses a
         freed block only on the stream that allocated it, so warm-ups on many streams would keep their blocks
         reserved."""
-        pool = torch.cuda.graph_pool_handle()
+        pool = self.pool = torch.cuda.graph_pool_handle()
         side = torch.cuda.Stream(self.device)
         from .constrain import MaskBoard
 
@@ -485,40 +484,67 @@ class SpecGraphs:
             if self.copies:
                 variants.append(("copies", self.copy_graphs, self.copy_wide, self.copy_lp))
             for kind, narrow_set, wide_set, lp_set in variants:
-                tables = None if kind is None else self.lora.graph_step(
-                    x["lora_entries"], x["lora_rows"], b, b * v, row_slot=x["lora_slot"] if kind == "copies" else None)
-                for wide in self._sets():
-                    side.wait_stream(torch.cuda.current_stream(self.device))
-                    with torch.cuda.stream(side), self._lora(tables):
-                        for _ in range(2):
-                            self._body(key, x, wide)
-                    torch.cuda.current_stream(self.device).wait_stream(side)
-                    graph = torch.cuda.CUDAGraph()
-                    before = _outside(self.device)
-                    with torch.cuda.graph(graph, pool=pool), self._lora(tables):
-                        out = self._body(key, x, wide)
-                    self._count("wide" if wide else "narrow", _outside(self.device) - before)
-                    (wide_set if wide else narrow_set)[key] = (graph, x, out)
-                    if wide:
-                        side.wait_stream(torch.cuda.current_stream(self.device))
-                        with torch.cuda.stream(side):
-                            for _ in range(2):
-                                self._lp_body(out)
-                        torch.cuda.current_stream(self.device).wait_stream(side)
-                        graph = torch.cuda.CUDAGraph()
-                        before = _outside(self.device)
-                        with torch.cuda.graph(graph, pool=pool):
-                            lp = self._lp_body(out)
-                        self._count("lp", _outside(self.device) - before)
-                        lp_set[key] = (graph, lp)
-                if key not in narrow_set:
-                    narrow_set[key] = wide_set[key]
+                self._capture_variant(key, x, kind, narrow_set, wide_set, lp_set, pool, side)
         torch.cuda.synchronize(self.device)
         torch.cuda.empty_cache()
         if self.copies:
             self.lora.mark_copy_graphs("spec")
         if any(len(opts) > 1 for opts in self.options.values()):
             self._time_graphs()
+
+    def _capture_variant(self, key: tuple[int, int], x: dict, kind: str | None, narrow_set: dict, wide_set: dict,
+                         lp_set: dict, pool, side) -> None:
+        """The graphs of one variant of key (kind None: plain; "lora"; "copies": with the slot of each row) into
+        its sets (capture)."""
+        b, v = key[0], step_rows(key[1])
+        tables = None if kind is None else self.lora.graph_step(
+            x["lora_entries"], x["lora_rows"], b, b * v, row_slot=x["lora_slot"] if kind == "copies" else None)
+        for wide in self._sets():
+            side.wait_stream(torch.cuda.current_stream(self.device))
+            with torch.cuda.stream(side), self._lora(tables):
+                for _ in range(2):
+                    self._body(key, x, wide)
+            torch.cuda.current_stream(self.device).wait_stream(side)
+            graph = torch.cuda.CUDAGraph()
+            before = _outside(self.device)
+            with torch.cuda.graph(graph, pool=pool), self._lora(tables):
+                out = self._body(key, x, wide)
+            self._count("wide" if wide else "narrow", _outside(self.device) - before)
+            (wide_set if wide else narrow_set)[key] = (graph, x, out)
+            if wide:
+                side.wait_stream(torch.cuda.current_stream(self.device))
+                with torch.cuda.stream(side):
+                    for _ in range(2):
+                        self._lp_body(out)
+                torch.cuda.current_stream(self.device).wait_stream(side)
+                graph = torch.cuda.CUDAGraph()
+                before = _outside(self.device)
+                with torch.cuda.graph(graph, pool=pool):
+                    lp = self._lp_body(out)
+                self._count("lp", _outside(self.device) - before)
+                lp_set[key] = (graph, lp)
+        if key not in narrow_set:
+            narrow_set[key] = wide_set[key]
+
+    def capture_lora(self) -> None:
+        """Capture the LoRA variants (and the copy variants when a loaded adapter holds copies) of every graph again,
+        in the memory pool of the start, after the loaded adapters changed; the plain graphs stay."""
+        for sets in ((self.lora_graphs, self.lora_wide, self.lora_lp), (self.copy_graphs, self.copy_wide,
+                                                                          self.copy_lp)):
+            for s in sets:
+                s.clear()
+        self.copies = self.lora.has_copies()
+        side = torch.cuda.Stream(self.device)
+        for key in sorted(self.keys(), reverse=True):
+            x = self.graphs[key][1]
+            self._capture_variant(key, x, "lora", self.lora_graphs, self.lora_wide, self.lora_lp, self.pool, side)
+            if self.copies:
+                self._capture_variant(key, x, "copies", self.copy_graphs, self.copy_wide, self.copy_lp, self.pool,
+                                      side)
+        torch.cuda.synchronize(self.device)
+        torch.cuda.empty_cache()
+        if self.copies:
+            self.lora.mark_copy_graphs("spec")
 
     def _lora(self, tables):
         """The LoRA context of a capture (seventy.lora_runtime; tables None: none)."""

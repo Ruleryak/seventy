@@ -217,8 +217,8 @@ smaller.
 
 ## LoRA adapters
 
-The engine loads LoRA adapters at start. Each request picks its own adapters, and requests with other adapters or
-none run in the same steps.
+The engine loads LoRA adapters at start and while it runs. Each request picks its own adapters, and requests with
+other adapters or none run in the same steps.
 
 ```bash
 ~/seventy-env/bin/seventy engine --model QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4 --gpus 0 \
@@ -246,6 +246,24 @@ none run in the same steps.
   KV cache gets the rest. The adapters that do not fit wait in host memory and move to the GPU when a request uses
   them. A request whose adapters do not fit together gets HTTP 400. In the panel: **Adapter memory** in
   **Advanced** (**Set by hand**, then the size in MiB).
+- Load and unload adapters while the engine runs with vLLM's API:
+
+  ```bash
+  curl --fail-with-body -sS http://127.0.0.1:8000/v1/load_lora_adapter -H "Content-Type: application/json" \
+    -d '{"lora_name": "tenon", "lora_path": "yanauto/Qwen3.8-27B-Tenon"}'
+  curl --fail-with-body -sS http://127.0.0.1:8000/v1/unload_lora_adapter -H "Content-Type: application/json" \
+    -d '{"lora_name": "tenon"}'
+  ```
+
+  `lora_path` takes the same forms as `--lora-modules`; `"load_inplace": true` replaces a loaded adapter of that
+  name. A loaded adapter gets the next id of the `lora` field. A load that does not fit the adapter memory, or that
+  the start would refuse, gets HTTP 400 with the reason, and the engine stays as it was. An unload waits for the
+  requests that use the adapter; new requests that name it run the base model (`model`) or get HTTP 400 (`lora`).
+  Room for loads: the adapter memory less the adapters in it, so start with `--lora-memory GIB` (also without
+  `--lora-modules`) to load adapters later. A load or unload that changes which layers take adapters captures the
+  adapter CUDA graphs again; the steps wait for it. In the panel: on **Models**, **Load into the engine** and
+  **Unload from the engine** on the adapter's row while an engine runs; **Adapter memory** keeps the room (without
+  adapters at start: **Set by hand**).
 - In the panel: on **Models**, **Check** the adapter's repository (`ORG/ADAPTER`) and click **Download** (only the
   two PEFT files; in a repository of GGUF LoRA files, each file has its own **Download**, which gets only that
   file), then choose the adapter in **LoRA adapters** in **Advanced**. **Models** lists each adapter with the models
@@ -262,7 +280,7 @@ Limits:
 - Tested with Qwen3.8-27B, Qwen4-35B-A3B NVFP4, Inkling 2 Mini NVFP4, the Mistral 5 Nano checkpoint,
   MiniCPM5-15B-A2.5B Q4_K_M, MiniCPM5-2B Q8_0 and MiniCPM5-1B Q8_0.
 - HTTP 400: an unknown adapter id or name, an adapter in both `model` and `lora`, more than 8 adapters, and
-  `POST /lora-adapters` (seventy has no global scales). Adapters load only at start.
+  `POST /lora-adapters` (seventy has no global scales).
 - With `--lora-memory`, every adapter keeps a copy in host memory, and the size must hold the largest adapter. A
   move between host and GPU memory delays the steps of that moment.
 - With `--expert-compute cpu`, the CPU also computes the adapter terms and whole copies of the routed experts that

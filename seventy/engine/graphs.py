@@ -155,7 +155,7 @@ class DecodeGraphs:
     def _static_step(self, b: int) -> StepInput:
         dev = self.device
         scratch = self.cache.scratch_block
-        packed = self.packed[b] = PackedInputs(b, dev, lora=self.lora is not None, copies=self.copies)
+        packed = self.packed[b] = PackedInputs(b, dev, lora=self.lora is not None, copies=self.lora is not None)
         token_ids, positions, context_lens, kv_slots = packed.views(packed.device_buffer)
         context_lens.zero_()
         kv_slots.fill_(scratch * self.cache.block_size)
@@ -175,10 +175,47 @@ class DecodeGraphs:
             max_blocks=0,
         )
 
+    def capture_lora(self) -> None:
+        """Capture the LoRA set (and the copy set when a loaded adapter holds copies) again, in the memory pool of
+        the start, after the loaded adapters changed (seventy.engine.engine.Engine.load_lora); the plain set stays."""
+        self.lora_graphs.clear()
+        self.copy_graphs.clear()
+        self.copies = self.lora.has_copies()
+        side = torch.cuda.Stream(self.device)
+        for b in sorted(self.buckets, reverse=True):
+            self._capture_lora(b, self.pool, side)
+        torch.cuda.synchronize(self.device)
+        torch.cuda.empty_cache()
+        if self.copies:
+            self.lora.mark_copy_graphs("decode")
+
+    def _capture_lora(self, b: int, pool, side) -> None:
+        """The LoRA graph of bucket b, and its copy graph when copies is set (capture)."""
+        static = self.graphs[b][1]
+        pen = self.pen[b]
+        args = (static, pen[:len(NEUTRAL)], *pen[len(NEUTRAL):])
+        packed = self.packed[b]
+        entries, rows = packed.lora_views(packed.device_buffer)
+        kinds = [("lora", None)]
+        if self.copies:
+            row_slot = packed.slot_view(packed.device_buffer)
+            row_slot.fill_(-1)
+            kinds.append(("copies", row_slot))
+        for kind, row_slot in kinds:
+            tables = self.lora.graph_step(entries, rows, b, row_slot=row_slot)
+            side.wait_stream(torch.cuda.current_stream(self.device))
+            with torch.cuda.stream(side), self.lora.run(tables):
+                self._body(*args)
+            torch.cuda.current_stream(self.device).wait_stream(side)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, pool=pool), self.lora.run(tables):
+                logits = self._body(*args)
+            (self.copy_graphs if kind == "copies" else self.lora_graphs)[b] = (graph, logits)
+
     def capture(self) -> None:
         """The graphs of every bucket, in one memory pool; the warm-ups use one side stream and the allocator's cache
         is emptied at the end (see SpecGraphs.capture)."""
-        pool = torch.cuda.graph_pool_handle()
+        pool = self.pool = torch.cuda.graph_pool_handle()
         side = torch.cuda.Stream(self.device)
         for b in sorted(self.buckets, reverse=True):
             static = self._static_step(b)
@@ -200,29 +237,7 @@ class DecodeGraphs:
                 logits = self._body(static, pen, ones, leaving, force)
             self.graphs[b] = (graph, static, logits)
             if self.lora is not None:
-                entries, rows = self.packed[b].lora_views(self.packed[b].device_buffer)
-                tables = self.lora.graph_step(entries, rows, b)
-                side.wait_stream(torch.cuda.current_stream(self.device))
-                with torch.cuda.stream(side), self.lora.run(tables):
-                    self._body(static, pen, ones, leaving, force)
-                torch.cuda.current_stream(self.device).wait_stream(side)
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph, pool=pool), self.lora.run(tables):
-                    logits = self._body(static, pen, ones, leaving, force)
-                self.lora_graphs[b] = (graph, logits)
-            if self.copies:
-                entries, rows = self.packed[b].lora_views(self.packed[b].device_buffer)
-                row_slot = self.packed[b].slot_view(self.packed[b].device_buffer)
-                row_slot.fill_(-1)
-                tables = self.lora.graph_step(entries, rows, b, row_slot=row_slot)
-                side.wait_stream(torch.cuda.current_stream(self.device))
-                with torch.cuda.stream(side), self.lora.run(tables):
-                    self._body(static, pen, ones, leaving, force)
-                torch.cuda.current_stream(self.device).wait_stream(side)
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph, pool=pool), self.lora.run(tables):
-                    logits = self._body(static, pen, ones, leaving, force)
-                self.copy_graphs[b] = (graph, logits)
+                self._capture_lora(b, pool, side)
         torch.cuda.synchronize(self.device)
         torch.cuda.empty_cache()
         if self.copies:

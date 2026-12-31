@@ -90,6 +90,68 @@ def test_requests_carry_their_stack_and_the_reply_names_the_adapter(app):
     assert r.status_code == 400 and "id 5" in r.json()["error"]["message"] and len(engine.params) == n
 
 
+
+def test_adapters_load_and_unload_while_the_engine_runs(app, monkeypatch):
+    """vLLM's POST /v1/load_lora_adapter and /v1/unload_lora_adapter (their fields, replies and refusals): a loaded
+    adapter gets the next id and is listed and usable at once; the engine's refusal (a load that does not fit) is
+    HTTP 400 with its reason and changes nothing; an unloaded adapter's id stays free, requests that name it run the
+    base model or are refused; load_inplace unloads and loads again; the global scales stay refused."""
+    from seventy import hub, lora
+
+    client, engine = app
+    monkeypatch.setattr(hub, "resolve_lora", lambda spec: spec)
+    monkeypatch.setattr(lora, "plan", lambda path, family, raw: None)
+    r = client.post("/v1/load_lora_adapter", json={"lora_name": "art", "lora_path": "/path/to/art"})
+    assert r.status_code == 200 and r.text == "Success: LoRA adapter 'art' added successfully."
+    assert engine.lora_calls[-1] == ("lora_load", "art", "/path/to/art")
+    assert [c["id"] for c in client.get("/v1/models").json()["data"]] == ["m", "tone", "law", "art"]
+    assert client.get("/lora-adapters").json()[2]["id"] == 2
+    r = client.post("/v1/completions", json={"prompt": "a b", "lora": [{"id": 2, "scale": 0.5}]})
+    assert r.status_code == 200 and engine.params[-1].lora == (("art", 0.5),)
+    r = client.post("/v1/load_lora_adapter", json={"lora_name": "art", "lora_path": "/path/to/art"})
+    assert r.status_code == 400 and "has already been loaded" in r.json()["error"]["message"]
+    r = client.post("/v1/load_lora_adapter", json={"lora_name": "art"})
+    assert r.status_code == 400 and r.json()["error"]["message"] == "Both 'lora_name' and 'lora_path' must be provided."
+    engine.lora_reasons["lora_load"] = "adapter big: the adapter needs 900.0 MiB of GPU memory on each GPU"
+    r = client.post("/v1/load_lora_adapter", json={"lora_name": "big", "lora_path": "/path/to/big"})
+    assert r.status_code == 400 and "needs 900.0 MiB" in r.json()["error"]["message"]
+    assert [a["name"] for a in client.get("/lora-adapters").json()] == ["tone", "law", "art"]
+    del engine.lora_reasons["lora_load"]
+    r = client.post("/v1/unload_lora_adapter", json={"lora_name": "law"})
+    assert r.status_code == 200 and r.text == "Success: LoRA adapter 'law' removed successfully."
+    assert engine.lora_calls[-1] == ("lora_unload", "law")
+    assert [(a["id"], a["name"]) for a in client.get("/lora-adapters").json()] == [(0, "tone"), (2, "art")]
+    r = client.post("/v1/chat/completions", json={**CHAT, "lora": [{"id": 1, "scale": 1.0}]})
+    assert r.status_code == 400
+    assert "no adapter has the id 1 (loaded: 0 = tone, 2 = art)" in r.json()["error"]["message"]
+    r = client.post("/v1/chat/completions", json={**CHAT, "model": "law"})
+    assert r.status_code == 200 and r.json()["model"] == "m" and engine.params[-1].lora == ()
+    r = client.post("/v1/unload_lora_adapter", json={"lora_name": "law"})
+    assert r.status_code == 404 and r.json()["error"]["message"] == "The lora adapter 'law' cannot be found."
+    r = client.post("/v1/unload_lora_adapter", json={})
+    assert r.status_code == 400 and "'lora_name' needs to be provided" in r.json()["error"]["message"]
+    r = client.post("/v1/load_lora_adapter", json={"lora_name": "tone", "lora_path": "/path/to/tone2",
+                                                   "load_inplace": True})
+    assert r.status_code == 200 and engine.lora_calls[-2:] == [("lora_unload", "tone"),
+                                                               ("lora_load", "tone", "/path/to/tone2")]
+    assert [(a["id"], a["name"], a["path"]) for a in client.get("/lora-adapters").json()] == [
+        (2, "art", "/path/to/art"), (3, "tone", "/path/to/tone2")]
+    r = client.post("/v1/load_lora_adapter", json={"lora_name": "m", "lora_path": "/path/to/m"})
+    assert r.status_code == 400 and "served model's name" in r.json()["error"]["message"]
+    assert client.post("/lora-adapters", json=[{"id": 0, "scale": 1.0}]).status_code == 400
+
+
+def test_request_ids_of_unloaded_adapters_are_refused():
+    """lora_request with an unloaded adapter's id (None in the list): the id is refused, the others keep theirs, and
+    a model field of None names no adapter."""
+    adapters = ["tone", None, "law"]
+    assert lora_request({"lora": [{"id": 2, "scale": 1.0}]}, adapters) == ((("law", 1.0),), None)
+    assert lora_request({"model": None}, adapters) == ((), None)
+    with pytest.raises(ValueError, match="no adapter has the id 1"):
+        lora_request({"lora": [{"id": 1, "scale": 1.0}]}, adapters)
+    with pytest.raises(ValueError, match="this server has no LoRA adapters"):
+        lora_request({"lora": [{"id": 0, "scale": 1.0}]}, [None])
+
 def adapter_folder(path, q_rows=24):
     """A PEFT adapter on layer 3's q_proj of the QWEN stand-in model (16 inputs, q_rows outputs)."""
     path.mkdir()
@@ -249,10 +311,11 @@ def test_models_page_checks_and_downloads_an_adapter_repository(tmp_path, monkey
 
 
 def test_adapter_memory_from_the_command_line_and_the_panel(tmp_path, monkeypatch, capsys):
-    """--lora-memory (Adapter memory in the panel): the engine takes it in GiB and refuses it without adapters or at
-    0; the panel passes the exact value, the plan keeps the chosen size for the adapters (at most all of them) in
-    its numbers and in its profile key, gives the sizes for the page, and refuses a size below the largest adapter;
-    the runtime keeps the budget's spare out of the KV cache."""
+    """--lora-memory (Adapter memory in the panel): the engine takes it in GiB and refuses it at 0; without adapters it
+    keeps room for adapters that load while the engine runs. The panel passes the exact value, the plan keeps the
+    whole chosen size in its numbers and in its profile key, gives the sizes for the page (without adapters of the
+    start: of the model's adapters on this machine), and refuses a size below the largest adapter; the runtime keeps
+    the budget less the adapters in GPU memory out of the KV cache."""
     from seventy import memory
     from seventy.panel import planner
     from seventy.panel.supervisor import Settings
@@ -269,17 +332,24 @@ def test_adapter_memory_from_the_command_line_and_the_panel(tmp_path, monkeypatc
     assert got[0].lora_memory == 0.25
     monkeypatch.undo()
     for extra in ([], ["--lora-modules", str(a)]):
-        args = cli.build_parser().parse_args(["engine", "--model", str(model), *extra,
-                                              "--lora-memory", "0" if extra else "1"])
-        assert cli.cmd_engine(args) == 1 and "--lora-memory needs" in capsys.readouterr().err
+        args = cli.build_parser().parse_args(["engine", "--model", str(model), *extra, "--lora-memory", "0"])
+        assert cli.cmd_engine(args) == 1 and "--lora-memory is a size in GiB above 0" in capsys.readouterr().err
     s = Settings(model=str(model), gpus=[0], lora_modules=[str(a), str(b)], lora_memory=one * 1.5 / 2**30)
     cmd = s.command()
     assert float(cmd[cmd.index("--lora-memory") + 1]) == s.lora_memory
-    assert "--lora-memory" not in Settings(model=str(model), gpus=[0], lora_memory=0.5).command()
+    room = Settings(model=str(model), gpus=[0], lora_memory=0.5)
+    cmd = room.command()
+    assert "--lora-modules" not in cmd and float(cmd[cmd.index("--lora-memory") + 1]) == 0.5
     assert memory.lora_adapter_bytes(str(model), [str(a), str(b)], int(one * 1.5)) == memory.LORA_TABLE_BYTES + \
         int(one * 1.5)
-    assert memory.lora_adapter_bytes(str(model), [str(a), str(b)], 1 << 30) == memory.LORA_TABLE_BYTES + 2 * one
+    assert memory.lora_adapter_bytes(str(model), [str(a), str(b)], 1 << 30) == memory.LORA_TABLE_BYTES + (1 << 30)
+    assert memory.lora_adapter_bytes(str(model), [], 1 << 29) == memory.LORA_TABLE_BYTES + (1 << 29)
+    assert memory.lora_adapter_bytes(str(model), [], None) == 0
     assert planner.lora_plan(s) == {"all": 2 * one, "largest": one, "kept": int(one * 1.5)}
+    assert planner.lora_plan(room) is None and planner.lora_plan(room, room=[str(a), str(b)]) == \
+        {"all": 2 * one, "largest": one, "kept": 1 << 29}
+    assert planner.lora_memory_problems(room) == [] and planner.profile_key(room, 1) != \
+        planner.profile_key(Settings(model=str(model), gpus=[0]), 1)
     auto = Settings(model=str(model), gpus=[0], lora_modules=[str(a), str(b)])
     assert planner.lora_plan(auto)["kept"] == 2 * one and planner.profile_key(auto, 1) != planner.profile_key(s, 1)
     assert planner.lora_memory_problems(s) == [] and planner.lora_memory_problems(auto) == []
@@ -289,7 +359,7 @@ def test_adapter_memory_from_the_command_line_and_the_panel(tmp_path, monkeypatc
     rt.adapters["b"].on_gpu = False
     assert rt.spare() == 50
     rt.budget = 400
-    assert rt.spare() == 100
+    assert rt.spare() == 300
     assert memory.lora_host_bytes(str(model), [str(a), str(b)], int(one * 1.5), 2) == 2 * 2 * one
     assert memory.lora_host_bytes(str(model), [str(a), str(b)], None, 2) == 0
     assert memory.HostMemory(1, 2, 4, 8).total == 15 and memory.HostMemory(1, 2, 4).total == 7
@@ -297,9 +367,10 @@ def test_adapter_memory_from_the_command_line_and_the_panel(tmp_path, monkeypatc
 
 def test_adapter_memory_field_takes_sizes_only_from_a_plan_of_the_picked_adapters():
     """The Start page's Adapter memory field shows sizes (the automatic size, the slider's range) only from a plan
-    made for the adapters picked now, in any order; a plan of other adapters (the answer to an earlier change) or no
-    plan gives none, so the field waits for the plan instead of setting a size from other adapters; the field is
-    drawn again when a plan brings other sizes, not when only the size kept changes (a slider drag)."""
+    made for the adapters picked now, in any order (or, with none picked, for the model's adapters on this machine);
+    a plan of other adapters (the answer to an earlier change) or no plan gives none, so the field waits for the plan
+    instead of setting a size from other adapters; the field is drawn again when a plan brings other sizes, not when
+    only the size kept changes (a slider drag)."""
     import re
     import shutil
     import subprocess
@@ -314,18 +385,21 @@ def test_adapter_memory_field_takes_sizes_only_from_a_plan_of_the_picked_adapter
     rule = "".join(re.search(rf"function {f}\(.*?\n\}}\n|function {f}\(.*?\}}\n", js, re.S).group(0)
                    for f in ("loraPlanOf", "loraPlanKey"))
     lora = {"all": 300, "largest": 200, "kept": 300}
-    cases = [(["/a", "/b"], {"lora": lora}, {"lora_modules": ["/b", "/a"]}),
-             (["/a", "/b"], {"lora": lora}, {"lora_modules": ["/a"]}),
-             (["/a"], None, None),
-             (["/a"], {"errors": ["x"]}, {"lora_modules": ["/a"]})]
-    calls = "".join(f"out.push(loraPlanOf({json.dumps(p)}, {json.dumps(plan)}, "
-                    f"{json.dumps(json.dumps(body)) if body else 'null'}));\n" for p, plan, body in cases)
+    cases = [({"picked": ["/a", "/b"]}, {"lora": lora}, {"lora_modules": ["/b", "/a"], "lora_room": []}),
+             ({"picked": ["/a", "/b"]}, {"lora": lora}, {"lora_modules": ["/a"], "lora_room": []}),
+             ({"picked": ["/a"]}, None, None),
+             ({"picked": ["/a"]}, {"errors": ["x"]}, {"lora_modules": ["/a"], "lora_room": []}),
+             ({"picked": [], "room": ["/a", "/b"]}, {"lora": lora}, {"lora_modules": [], "lora_room": ["/b", "/a"]}),
+             ({"picked": [], "room": ["/a", "/b"]}, {"lora": lora}, {"lora_modules": [], "lora_room": ["/a"]})]
+    stubs = "const pickedAdapters = (s) => s.picked; const loraRoom = (s) => s.room || [];\n"
+    calls = stubs + "".join(f"out.push(loraPlanOf({json.dumps(p)}, {json.dumps(plan)}, "
+                            f"{json.dumps(json.dumps(body)) if body else 'null'}));\n" for p, plan, body in cases)
     keys = (f"out.push(loraPlanKey({json.dumps(lora)}) === loraPlanKey({json.dumps({**lora, 'kept': 250})}), "
             "loraPlanKey(null));\n")
     got = json.loads(subprocess.run([node, "-e", rule + "const out = [];\n" + calls + keys
                                      + "console.log(JSON.stringify(out));\n"],
                                     capture_output=True, text=True, check=True).stdout)
-    assert got == [lora, None, None, None, True, ""]
+    assert got == [lora, None, None, None, lora, None, True, ""]
 
 
 def test_the_start_counts_the_adapter_copies_in_host_memory(minicpm5_q4km, monkeypatch):

@@ -1263,3 +1263,100 @@ def test_whole_copies_in_a_cuda_graph(row_invariant, monkeypatch):
             if s in (-1,):
                 for k in ("lg", "yq", "emb", "out", "gu", "dn"):
                     assert torch.equal(captured[k].view(rows, -1)[t], plain[k][t]), (k, t)
+
+
+class _GraphStub:
+    """A model for DecodeGraphs with one LoRA site: the logits of a step are x W^T (FP32) of the token rows of a fixed
+    FP16 table, then the adapters' terms and copies of the site model.layers.0.self_attn.q_proj on them."""
+
+    __module__ = "seventy.model.test"
+    vocab_span = (0, 50)
+    penalty_ctx = None
+
+    def __init__(self):
+        from seventy.model.layers import LoraSite
+
+        self.emb = half(50, 64, seed=90, scale=0.5)
+        self.w = half(50, 64, seed=91, scale=0.2)
+        self.q = LoraSite.term("model.layers.0.self_attn.q_proj", (0, 50), 50, "linear")
+
+    def forward(self, step, cache):
+        x = self.emb[step.token_ids]
+        logits = torch.mm(x, self.w.T, out_dtype=torch.float32)
+        self.q.add_terms(x, logits)
+        return logits, {}
+
+
+def test_adapters_load_and_unload_with_the_decode_graphs(monkeypatch):
+    """Adapters that load while the engine runs (lora_runtime.load) and unload (LoraRuntime.remove) beside the decode
+    graphs: a load with terms on a site that the adapter graphs lack, or with copies, needs the adapter graphs again
+    (graph_key, graphs_cover), and DecodeGraphs.capture_lora gives a LoRA set and a copy set whose replays have the
+    eager step's bits (row-invariant mode), rows without adapters the bits of the plain graph; an unload that leaves
+    the captured launches covered needs no capture, an unload of the copy adapter does (its copies leave the copy
+    graphs). A load larger than the budget is refused and leaves nothing."""
+    from seventy import families, lora_runtime
+    from seventy.engine.graphs import DecodeGraphs
+    from test_penalties import _StubCache
+
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
+    g = torch.Generator().manual_seed(92)
+    adapters = {
+        "a": lora.Adapter("a", Path("a"), "peft", "", [lora.Term("layers.0.self_attn.q_proj", "linear", "",
+                                                                  torch.randn(8, 64, generator=g) * 0.1,
+                                                                  torch.randn(50, 8, generator=g) * 0.1, 1.0)], "0"),
+        "c": lora.Adapter("c", Path("c"), "peft", "", [], "1", [
+            lora.SavedWeight("layers.0.self_attn.q_proj", "linear", torch.randn(50, 64, generator=g) * 0.2,
+                             torch.randn(50, generator=g), "q")]),
+        "big": lora.Adapter("big", Path("big"), "peft", "", [lora.Term(
+            "layers.0.self_attn.q_proj", "linear", "", torch.randn(256, 64, generator=g),
+            torch.randn(50, 256, generator=g), 1.0)], "2")}
+    monkeypatch.setattr(lora, "read", lambda path, family, raw, name=None: adapters[name])
+    monkeypatch.setattr(families, "folder_config", lambda path: {})
+    monkeypatch.setattr(families, "for_raw", lambda raw: None)
+    dev = torch.device(DEV)
+    stub = _GraphStub()
+    rt = lora_runtime.LoraRuntime(stub, "model.", 64, DEV)
+    rt.budget = 20_000
+    graphs = DecodeGraphs(stub, _StubCache(), dev, 4, buckets=(1, 2), lora=rt)
+    graphs.capture()
+    captured = rt.graph_key()
+    updates = [graphs.table_updates([(1, [0], ("r1", 0)), (2, [0], ("r2", 0))])]
+
+    def step(mixes, tokens=(5, 9)):
+        slots, ops = rt.slots_for(list(mixes))
+        rt.apply_ops(ops)
+        payload = [(t, i, 1 + i, 0, 1.0, 0.0, 1.0) for i, t in enumerate(tokens)]
+        got = graphs.run(payload, updates.pop() if updates else [], lora_slots=slots).clone()
+        st = SimpleNamespace(token_ids=torch.tensor(tokens, device=dev))
+        with rt.run(rt.eager_step(slots)):
+            want = stub.forward(st, None)[0]
+        plain = stub.forward(st, None)[0]
+        torch.cuda.synchronize()
+        return got, want, plain
+
+    with pytest.raises(lora.AdapterRefused, match="needs .* MiB of GPU memory"):
+        lora_runtime.load(rt, "/path/to/model", "big", "/path/to/big")
+    assert not rt.adapters and rt.graph_key() == captured
+    lora_runtime.load(rt, "/path/to/model", "a", "/path/to/a")
+    assert rt.adapters["a"].on_gpu and not rt.graphs_cover(captured, rt.graph_key())
+    graphs.capture_lora()
+    captured = rt.graph_key()
+    got, want, plain = step([(("a", 1.0),), ()])
+    assert torch.equal(got, want) and torch.equal(got[1], plain[1]) and not torch.equal(got[0], plain[0])
+    lora_runtime.load(rt, "/path/to/model", "c", "/path/to/c")
+    assert not rt.graphs_cover(captured, rt.graph_key()) and not graphs.copy_graphs
+    graphs.capture_lora()
+    captured = rt.graph_key()
+    assert graphs.copies and set(graphs.copy_graphs) == {1, 2} and rt.copy_slots() == set()
+    got, want, plain = step([(("c", 1.0),), (("a", 0.5),)])
+    assert torch.equal(got, want) and not torch.equal(got[0], plain[0])
+    rt.remove("a")
+    assert rt.graphs_cover(captured, rt.graph_key()) and ("a", 1.0) not in {m[0] for m in rt.slot_of if m}
+    got, want, plain = step([(), (("c", 0.5),)])
+    assert torch.equal(got, want) and torch.equal(got[0], plain[0])
+    rt.remove("c")
+    assert not rt.graphs_cover(captured, rt.graph_key())
+    graphs.capture_lora()
+    assert not graphs.copies and not graphs.copy_graphs and not rt.adapters
+    got, _, plain = step([(), ()])
+    assert torch.equal(got, plain)

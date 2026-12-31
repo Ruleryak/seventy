@@ -175,8 +175,8 @@ class Settings:
             from ..hub import adapter_name
 
             cmd += ["--lora-modules", *(f"{adapter_name(p, p)}={p}" for p in self.lora_modules)]
-            if self.lora_memory is not None:
-                cmd += ["--lora-memory", repr(float(self.lora_memory))]
+        if self.lora_memory is not None:
+            cmd += ["--lora-memory", repr(float(self.lora_memory))]
         if self.activation_reserve is not None:
             cmd += ["--activation-reserve", f"{self.activation_reserve:g}"]
         if self.cache_entries:
