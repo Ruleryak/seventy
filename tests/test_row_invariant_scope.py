@@ -327,3 +327,39 @@ def test_canon_ranges_follow_the_sms_per_kv_head(monkeypatch):
     monkeypatch.setattr(kernels, "_sm_count", lambda device: 80)
     dev = torch.device("cuda", 0)
     assert [kernels.canon_ranges(h, dev) for h in (1, 2, 4, 8)] == [80, 40, 20, kernels.CANON_MIN_RANGES]
+
+
+def test_exact_attention_takes_the_row_invariant_attention_outside_the_mode(monkeypatch):
+    """kernels.EXACT_ATTENTION (SEVENTY_EXACT_ATTENTION=1): invariant_attention holds outside the row-invariant mode,
+    attention_hd.attend takes decode_tokens for a step of equal token counts, and row_variant (the drafters) turns it
+    off for its block only."""
+    import torch
+
+    from seventy.engine.step import StepInput
+    from seventy.ops import attention_hd, kernels
+
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", False)
+    monkeypatch.setattr(kernels, "EXACT_ATTENTION", False)
+    assert not kernels.invariant_attention()
+    monkeypatch.setattr(kernels, "EXACT_ATTENTION", True)
+    assert kernels.invariant_attention()
+    with kernels.row_variant():
+        assert not kernels.invariant_attention()
+    assert kernels.EXACT_ATTENTION and not kernels.ROW_INVARIANT
+    calls = []
+    monkeypatch.setattr(attention_hd, "decode_tokens", lambda *a, **k: calls.append("tokens") or a[0])
+    monkeypatch.setattr(attention_hd, "decode", lambda *a, **k: calls.append("decode") or a[0])
+    monkeypatch.setattr(attention_hd, "_step_token_layout", lambda step: None)
+    monkeypatch.setattr(attention_hd, "ROW_INVARIANT_ATTENTION", "tokens")
+    k_cache = torch.zeros(4, 16, 2, 128, dtype=torch.int8)
+    scale = torch.ones(4, 16, 2)
+    q = torch.zeros(4, 32, 128)
+    step = StepInput(token_ids=torch.zeros(4), positions=torch.zeros(3, 4),
+                     block_tables=torch.zeros(2, 4, dtype=torch.int32), logit_rows=torch.zeros(1),
+                     query_start=[0, 2, 4], context_lens=[5, 9], state_slots=[0, 0], block_size=16,
+                     query_start_t=torch.tensor([0, 2, 4], dtype=torch.int32),
+                     context_lens_t=torch.tensor([5, 9], dtype=torch.int32))
+    attention_hd.attend(q, q, k_cache, k_cache, step, 0.1, scale, scale)
+    monkeypatch.setattr(kernels, "EXACT_ATTENTION", False)
+    attention_hd.attend(q, q, k_cache, k_cache, step, 0.1, scale, scale)
+    assert calls == ["tokens", "decode"]
