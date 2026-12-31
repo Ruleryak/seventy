@@ -776,9 +776,17 @@ class PrefillStage:
         self.slots: dict[int, np.ndarray] = {}
         """The valid slot of each expert (-1: none) of the pool layers at the start of the forward pass (_held)."""
         self.raw: np.ndarray | None = None
+        """The slot_of and valid arrays of every pool layer at the last snapshot, one after the other."""
+        self.raw_parts = [t for pool, *_ in self.pooled.values() for t in (pool.slot_of, pool.valid)]
+        """The tensors of raw in its order: one concatenation per snapshot (_snapshot)."""
+        self.raw_at: dict[int, tuple[int, int, int]] = {}
+        """Per pool layer: the offset of its slot_of in raw, the lengths of its slot_of and valid (_held)."""
+        at = 0
+        for j, (pool, *_) in self.pooled.items():
+            self.raw_at[j] = (at, pool.slot_of.numel(), pool.valid.numel())
+            at += pool.slot_of.numel() + pool.valid.numel()
         self.marks: tuple = ()
         """The fill requests published (pub) of each fill ring at the last snapshot."""
-        """The slot_of and valid arrays of every pool layer at the last snapshot, one after the other."""
         self.passes = 0
         """The snapshots so far (_snapshot)."""
         self.begun = False
@@ -827,8 +835,7 @@ class PrefillStage:
             expert_pool.wait_fills()
         self.marks = marks
         self.passes += 1
-        pools = list(self.pooled.items())
-        self.raw = torch.cat([torch.cat((pool.slot_of, pool.valid)) for _, (pool, *_) in pools]).cpu().numpy()
+        self.raw = torch.cat(self.raw_parts).cpu().numpy()
         self.slots = {}
 
     def begin(self) -> None:
@@ -854,15 +861,9 @@ class PrefillStage:
         if self.raw is None:
             self._snapshot()
         if i not in self.slots:
-            at = 0
-            for j, (pool, *_) in self.pooled.items():
-                n, k = pool.slot_of.numel(), pool.valid.numel()
-                if j == i:
-                    slot, valid = self.raw[at : at + n], self.raw[at + n : at + n + k]
-                    self.slots[i] = np.where((slot >= 0) & (valid[np.clip(slot, 0, None)] == 1), slot,
-                                             -1).astype(np.int32)
-                    break
-                at += n + k
+            at, n, k = self.raw_at[i]
+            slot, valid = self.raw[at : at + n], self.raw[at + n : at + n + k]
+            self.slots[i] = np.where((slot >= 0) & (valid[np.clip(slot, 0, None)] == 1), slot, -1).astype(np.int32)
         return self.slots[i]
 
     def _pool_copy(self, i: int, b: int) -> None:
