@@ -1343,3 +1343,77 @@ def test_engine_loads_and_unloads_adapters_while_it_runs(monkeypatch):
     eng.lora = None
     with pytest.raises(ValueError, match="start it with --lora-memory GIB"):
         eng.load_lora("e", "/path/to/e")
+
+
+def test_spec_graphs_capture_the_adapter_variants_again(monkeypatch):
+    """SpecGraphs.capture_lora: the LoRA and copy variants of every graph are captured again with the inputs of the
+    plain graph of their key, in the start's pool, and the copy set only while a loaded adapter holds copies (then
+    the runtime learns that the spec copy graphs take its adapters); the plain set stays."""
+    from seventy.engine import spec_graphs
+
+    g = object.__new__(spec_graphs.SpecGraphs)
+    marks = []
+    g.lora = SimpleNamespace(has_copies=lambda: True, mark_copy_graphs=marks.append)
+    g.pool, g.device = "pool", torch.device("cpu")
+    g.keys = lambda: [(1, 2), (2, 2)]
+    plain = {(1, 2): ("g1", {"x": 1}, "o1"), (2, 2): ("g2", {"x": 2}, "o2")}
+    g.graphs, g.wide_graphs, g.lp_graphs = dict(plain), {}, {}
+    g.lora_graphs, g.lora_wide, g.lora_lp = {(1, 2): "old"}, {}, {}
+    g.copy_graphs, g.copy_wide, g.copy_lp = {(1, 2): "old"}, {}, {}
+    got = []
+
+    def variant(key, x, kind, narrow, wide, lp, pool, side):
+        got.append((key, x["x"], kind, pool))
+        narrow[key] = kind
+
+    g._capture_variant = variant
+    monkeypatch.setattr(spec_graphs.torch.cuda, "Stream", lambda device: None)
+    monkeypatch.setattr(spec_graphs.torch.cuda, "synchronize", lambda device=None: None)
+    monkeypatch.setattr(spec_graphs.torch.cuda, "empty_cache", lambda: None)
+    g.capture_lora()
+    assert got == [((2, 2), 2, "lora", "pool"), ((2, 2), 2, "copies", "pool"), ((1, 2), 1, "lora", "pool"),
+                   ((1, 2), 1, "copies", "pool")]
+    assert g.lora_graphs == {(1, 2): "lora", (2, 2): "lora"} and g.copy_graphs == {(1, 2): "copies", (2, 2): "copies"}
+    assert g.graphs == plain and marks == ["spec"] and g.copies
+    g.lora.has_copies = lambda: False
+    got.clear()
+    g.capture_lora()
+    assert [k for _, _, k, _ in got] == ["lora", "lora"] and not g.copy_graphs and not g.copies
+
+
+def test_runner_loads_an_adapter_on_every_rank_or_on_none(monkeypatch):
+    """ModelRunner.lora_load: every rank loads the adapter (rank 0 and the workers' lora_load messages); when one rank
+    refuses, every rank unloads it again and the first reason comes back; lora_unload and capture_lora reach every
+    rank."""
+    import pickle
+
+    from seventy import lora_runtime
+    from seventy.engine import runner as runner_mod
+
+    class Peer:
+        def __init__(self):
+            self.sent, self.replies = [], []
+
+        def send_bytes(self, data):
+            self.sent.append(pickle.loads(data))
+
+        def poll(self, timeout):
+            return True
+
+        def recv(self):
+            return self.replies.pop(0)
+
+    peer, loaded, removed = Peer(), [], []
+    r = object.__new__(runner_mod.ModelRunner)
+    r.peers, r.lora, r.graphs, r.spec_graphs = [peer], SimpleNamespace(remove=removed.append), None, None
+    monkeypatch.setattr(lora_runtime, "load", lambda rt, model, name, path: loaded.append(name))
+    peer.replies = [("lora_loaded", None)]
+    r.lora_load("a", "/path/to/a", "/path/to/model")
+    assert peer.sent == [("lora_load", "a", "/path/to/a", "/path/to/model")] and loaded == ["a"] and not removed
+    peer.replies = [("lora_refused", "the adapter needs 900.0 MiB of GPU memory on each GPU")]
+    with pytest.raises(lora.AdapterRefused, match="needs 900.0 MiB"):
+        r.lora_load("b", "/path/to/b", "/path/to/model")
+    assert peer.sent[-1] == ("lora_unload", "b") and removed == ["b"]
+    peer.replies = [("captured", None)]
+    r.capture_lora()
+    assert peer.sent[-1] == ("capture_lora",)

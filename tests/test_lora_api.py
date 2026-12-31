@@ -484,3 +484,53 @@ def test_models_page_checks_and_downloads_gguf_lora_files(tmp_path, monkeypatch)
     monkeypatch.setattr(huggingface_hub.HfApi, "list_repo_files", lambda self, repo, **k: list(files))
     with pytest.raises(hub.ModelNotFound, match="holds 2 GGUF LoRA files"):
         hub.resolve_lora("org/tone-GGUF")
+
+
+def test_panel_loads_and_unloads_adapters_on_the_running_engine(tmp_path, monkeypatch):
+    """The panel's POST /api/lora/load and /api/lora/unload call the engine's POST /v1/load_lora_adapter (with the
+    name that a start gives the adapter) and /v1/unload_lora_adapter, read its adapters again for /api/state, and give
+    the engine's refusal as HTTP 400 with its reason; without a ready engine they answer 409."""
+    import io
+    import urllib.error
+
+    from fastapi.testclient import TestClient
+    from test_panel_families import fake_inventory
+
+    from seventy.panel import app as panel
+    from seventy.panel import hardware
+    from seventy.panel.supervisor import Settings
+
+    monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+    loaded, calls = [], []
+
+    def urlopen(req, timeout=None):
+        url, body = req.full_url, json.loads(req.data) if req.data else None
+        calls.append((url.split("/", 3)[3], body, timeout))
+        if url.endswith("/v1/load_lora_adapter"):
+            if body["lora_name"] == "big":
+                raise urllib.error.HTTPError(url, 400, "Bad Request", {}, io.BytesIO(json.dumps(
+                    {"error": {"message": "adapter big: the adapter needs 900.0 MiB"}}).encode()))
+            loaded.append((body["lora_name"], body["lora_path"]))
+            return io.BytesIO(b"Success: LoRA adapter 'tone' added successfully.")
+        if url.endswith("/v1/unload_lora_adapter"):
+            loaded[:] = [x for x in loaded if x[0] != body["lora_name"]]
+            return io.BytesIO(b"Success")
+        return io.BytesIO(json.dumps([{"id": i, "name": n, "path": p} for i, (n, p) in enumerate(loaded)]).encode())
+
+    monkeypatch.setattr(panel.urllib.request, "urlopen", urlopen)
+    app = panel.create_app("127.0.0.1", tmp_path / "home")
+    with TestClient(app, base_url="http://127.0.0.1") as c:
+        assert c.post("/api/lora/load", json={"path": "/path/to/tone"}).status_code == 409
+        sup = app.state.supervisor
+        sup.settings, sup.status.state = Settings(model="/path/to/model", gpus=[0]), "ready"
+        r = c.post("/api/lora/load", json={"path": "/path/to/tone"})
+        assert r.status_code == 200 and r.json()["name"] == "tone"
+        assert calls[0][:2] == ("v1/load_lora_adapter", {"lora_name": "tone", "lora_path": "/path/to/tone"})
+        assert calls[0][2] is None and c.get("/api/state").json()["adapters"] == [
+            {"id": 0, "name": "tone", "path": "/path/to/tone"}]
+        r = c.post("/api/lora/load", json={"path": "/path/to/big"})
+        assert r.status_code == 400 and "needs 900.0 MiB" in r.json()["detail"]
+        r = c.post("/api/lora/unload", json={"name": "tone"})
+        assert r.status_code == 200 and r.json()["adapters"] == []
+        sup.settings, sup.status.state = None, "cold"

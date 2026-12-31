@@ -594,8 +594,10 @@ class Engine:
             _stage("adapters", f"loading {len(config.lora_modules or ())} LoRA adapter(s){kv_note}")
             self.lora = lora_runtime.start(self.model, str(path), list(config.lora_modules or ()),
                                            self.model_config.text.hidden_size, self.device, self._lora_budget(config))
-            _stage("adapters", f"{', '.join(self.lora.adapters)}: {self.lora.gpu_bytes() / 2**20:.1f} MiB and "
-                               f"{self.lora.nbytes() / 2**20:.1f} MiB of tables on the first GPU")
+            held = ", ".join(self.lora.adapters) or "no adapter yet"
+            _stage("adapters", f"{held}: {self.lora.gpu_bytes() / 2**20:.1f} MiB, room for "
+                               f"{self.lora.spare() / 2**20:.1f} MiB more, and {self.lora.nbytes() / 2**20:.1f} MiB "
+                               "of tables on the first GPU")
         upload.release()
         for conn, proc in zip(peers, self.workers):
             _expect(conn, "loaded", proc)
