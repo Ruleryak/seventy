@@ -363,9 +363,10 @@ class Linear:
 
     def _gguf_call(self, x: torch.Tensor, out: torch.Tensor | None) -> torch.Tensor:
         """x W^T for up to _gguf_rows() rows: each part on the exact kernel (one launch; with GGUF_INT8, the int8
-        config of kernels.gguf_int8_dense_config), on the int8 kernel (GGUF_COLS rows per launch; rows the exact kernel
-        does not take), or an FP16 part on cuBLAS. With several parts and up to PARALLEL_ROWS rows on the GPU, the parts
-        after the first run on side streams beside it (they write their own columns)."""
+        config of kernels.gguf_int8_dense_config for the rows of kernels.int8_tokens, in launches of up to 8 rows), on
+        the int8 kernel (GGUF_COLS rows per launch; rows the exact kernel does not take), or an FP16 part on cuBLAS.
+        With several parts and up to PARALLEL_ROWS rows on the GPU, the parts after the first run on side streams
+        beside it (they write their own columns)."""
         x = x.contiguous()
         y = out if out is not None else torch.empty(x.shape[0], self.out_features, dtype=x.dtype, device=x.device)
         fork = PARALLEL_PARTS and x.is_cuda and len(self.gguf) > 1 and x.shape[0] <= PARALLEL_ROWS
@@ -399,10 +400,14 @@ class Linear:
                                           else x @ w.T)
             return col + rows
         if exact:
-            int8 = kernels.gguf_int8_dense_config(kind, w.shape[0], k, x.shape[0]) if GGUF_INT8 else 0
+            rows = kernels.int8_tokens(x.shape[0])
+            int8 = kernels.gguf_int8_dense_config(kind, w.shape[0], k, rows) if GGUF_INT8 else 0
             if int8:
-                plan = kernels.gguf_row_plan(x.shape[0], x.device)
-                kernels.gguf_gemv(x, w, kind, k, y[:, col : col + w.shape[0]], plan, compact=3, int8=int8)
+                for r in range(0, x.shape[0], kernels.GGUF_DENSE_ROWS[-1]):
+                    part = x[r : r + kernels.GGUF_DENSE_ROWS[-1]]
+                    plan = kernels.gguf_row_plan(part.shape[0], x.device)
+                    kernels.gguf_gemv(part, w, kind, k, y[r : r + part.shape[0], col : col + w.shape[0]], plan,
+                                      compact=3, int8=int8)
             else:
                 kernels.gguf_gemv(x, w, kind, k, y[:, col : col + w.shape[0]])
         else:

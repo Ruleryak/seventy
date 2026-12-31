@@ -250,12 +250,13 @@ def test_fp8_block_gemm_rows_do_not_depend_on_the_step_in_row_invariant_mode(m, 
     assert (full.double() - ref).abs().max().item() <= 1e-5 * ref.abs().max().item()
 
 
-@pytest.mark.parametrize("m", [2, 17, 24, 40, 64])
+@pytest.mark.parametrize("m", [2, 17, 24, 40, 44, 52, 64])
 @pytest.mark.parametrize("n,k", [(12288, 5120), (5120, 17408), (34816, 5120)])
 def test_nvfp4_gemm_rows_do_not_depend_on_the_step_in_row_invariant_mode(m, n, k, monkeypatch):
     """With kernels.ROW_INVARIANT, each row of nvfp4_gemm gets the same bits alone and in a call of up to 64 rows (the
-    shapes of the Qwen3.8-27B projections), with 1, 2 or 4 column tiles per block, and the product of the dequantized
-    weight; without it, 9 or more rows take other warps, k-groups or kernels."""
+    shapes of the Qwen3.8-27B projections; above kernels.NVFP4_ROWS_SPLIT rows two launches at once), with 1, 2 or 4
+    column tiles per block, and the product of the dequantized weight; without it, 9 or more rows take other warps,
+    k-groups or kernels."""
     from seventy import nvfp4
     from seventy.ops import kernels
 
@@ -270,6 +271,27 @@ def test_nvfp4_gemm_rows_do_not_depend_on_the_step_in_row_invariant_mode(m, n, k
         assert torch.equal(kernels.nvfp4_gemm_rows(x, w, share=share), full), f"share {share}"
     want = x.float() @ kernels.nvfp4_gemm_dequantize(w).float()[: w.n].T
     torch.testing.assert_close(full.float(), want, rtol=2e-2, atol=2e-2 * want.abs().max().item())
+
+
+@pytest.mark.parametrize("exact", [True, False])
+@pytest.mark.parametrize("n,k", [(2048, 128), (2048, 256), (3088, 448)])
+def test_nvfp4_gemm_below_512_values_per_row_in_row_invariant_mode(n, k, exact, monkeypatch):
+    """With kernels.ROW_INVARIANT, NVFP4 products with k below 512 give each row one set of bits in a call of 1 to 64
+    rows: with PROMPT_DEFAULT (exact: --exact-drafts) the bits of a 1-row product at the default settings (launches of
+    up to 8 rows), without it (--repeatable) those of nvfp4_gemm_rows (1.1 to 5.3 times faster there)."""
+    from seventy import nvfp4
+    from seventy.ops import kernels
+
+    gen = torch.Generator(device="cuda").manual_seed(n + k)
+    w = nvfp4.pack_for_gemm([nvfp4.quantize(torch.randn(n, k, device="cuda", generator=gen) * 0.02)])
+    x = torch.randn(64, k, device="cuda", generator=gen).half()
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", False)
+    default = torch.cat([kernels.nvfp4_gemm(x[j : j + 1].contiguous(), w) for j in range(64)])
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
+    monkeypatch.setattr(kernels, "PROMPT_DEFAULT", exact)
+    want = default if exact else kernels.nvfp4_gemm_rows(x, w)
+    for m in (1, 2, 8, 9, 17, 40, 64):
+        assert torch.equal(kernels.nvfp4_gemm(x[:m].contiguous(), w), want[:m]), m
 
 
 def poison_memory() -> None:

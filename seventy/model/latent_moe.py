@@ -999,7 +999,7 @@ class LatentMoE(moe.MoE):
                 latent_moe.relu2_clamp(a, s.clamp, out=a)
                 moe.gguf_int8_products(a, w2, kind2, k2, y, plan, pair_weight=weights.reshape(-1))
             elif self.gguf_exact:
-                pairs = kernels.local_pairs(t, k, self.e1 - self.e0, s.experts)
+                pairs = kernels.local_pairs(kernels.int8_tokens(t), k, self.e1 - self.e0, s.experts)
                 c1, c2 = ((kernels.gguf_int8_config(kind1, w1.shape[-2], k1, pairs),
                            kernels.gguf_int8_config(kind2, w2.shape[-2], k2, pairs)) if self.gguf_int8 else (0, 0))
                 kernels.gguf_gemv(lat, w1, kind1, k1, a, plan, row_div=k, ptrs=gp.get("w1"), int8=c1)

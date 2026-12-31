@@ -29,11 +29,12 @@ SPLITS = int(os.environ.get("SEVENTY_GDP_SPLITS", "0"))
 """Blocks per head of the decode kernel: 0 = by the number of (sequence, head) pairs, 1, 2, 4, or -1 for the
 two-kernel path (A/B)."""
 ROW_INVARIANT_SPLITS = 2
-"""Blocks per head of gdp_recurrent in the row-invariant mode (kernels.ROW_INVARIANT) when SPLITS is 0, for up to
-SPLIT_PAIRS heads (the split count of a decode step of one sequence, csrc/gdp.cu gdp_splits; 1 for more heads): the
-blocks of a head add their parts of the output norm's sum of squares, so its bits depend on the split count, and the
-two-kernel path of many sequences is another sum; the count of one sequence gives a row the bits of a decode step of
-one sequence in every batch and step."""
+"""Blocks per head of gdp_recurrent in the row-invariant mode (kernels.ROW_INVARIANT) when SPLITS is 0; with
+kernels.PROMPT_DEFAULT (--exact-drafts) for up to SPLIT_PAIRS heads only (the split count of a decode step of one
+sequence, csrc/gdp.cu gdp_splits; 1 for more heads). The blocks of a head add their parts of the output norm's sum of
+squares, so its bits depend on the split count, and the two-kernel path of many sequences is another sum; a fixed
+count gives a row the same bits in every batch and step, the count of one sequence the bits of a decode step of one
+sequence at the default settings."""
 SPLIT_PAIRS = 24
 """Most (sequence, head) pairs of a gdp_recurrent launch that take 2 blocks per head by default (csrc/gdp.cu)."""
 COUNTERS = 1 << 20
@@ -113,7 +114,7 @@ def gdp_recurrent(
         from . import kernels
 
         if kernels.ROW_INVARIANT:
-            splits = ROW_INVARIANT_SPLITS if layout.heads <= SPLIT_PAIRS else 1
+            splits = ROW_INVARIANT_SPLITS if layout.heads <= SPLIT_PAIRS or not kernels.PROMPT_DEFAULT else 1
     code = lib().seventy_gdp_recurrent(
         out.data_ptr() if out is not None else None, conv_state.data_ptr(), state.data_ptr(), y.data_ptr(),
         y.stride(0), conv_weight.data_ptr(), a_log.data_ptr(), dt_bias.data_ptr(),
