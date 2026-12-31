@@ -841,3 +841,51 @@ def test_biases_and_two_copies_on_one_projection():
     want = xd[2] @ torch.cat([copies[0].weight, copies[1].weight]).half().double().T
     assert torch.allclose(y[2].double().cpu(), want, rtol=2e-3, atol=2e-3)
     assert torch.equal(y[1], y0[1])
+
+
+def test_norm_copies_take_the_rows_of_their_adapters():
+    """Whole copies of RMS norms (lora.SavedWeight of kind norm) on a model's norms (lora_norms: weight and offset):
+    in an eager step whose adapters hold them, ops.rms_norm (with and without a residual) and ops.norm_copies (the
+    norm of a fused launch: MoE.__call__, Parallel.reduce_norm) give the rows of those requests the norm with the copy
+    (plus the model's offset; weight 0.5: half of each), other rows keep their bits; a copy equal to the model's
+    weight takes no place; a norm that the model does not list is refused; outside the step nothing changes."""
+    from seventy import lora_runtime, ops
+    from seventy.model.layers import LoraSite
+
+    hidden = 64
+    model, _ = _term_model(hidden, 96, (0, 96), 4)
+    g = torch.Generator().manual_seed(31)
+    w_in, w_fin = (torch.rand(hidden, generator=g) + 0.5).cuda(), (torch.rand(hidden, generator=g) + 0.5).cuda()
+    model.lora_norms = lambda: {"layers.0.input_layernorm": (w_in, 1.0), "norm": (w_fin, 1.0)}
+    copy_in = torch.randn(hidden, generator=g) * 0.1
+    rt = lora_runtime.LoraRuntime(model, "model.", hidden, DEV)
+    rt.add(lora.Adapter("n", Path("n"), "peft", "", [], "0", [
+        lora.SavedWeight("layers.0.input_layernorm", "norm", copy_in, None, "a"),
+        lora.SavedWeight("norm", "norm", (w_fin - 1.0).cpu(), None, "b")]))
+    assert list(rt.adapters["n"].norms) == [id(w_in)] and rt.copies_in([(("n", 1.0),)])
+    with pytest.raises(lora.AdapterRefused, match="seventy applies copies of the input, post-attention and final"):
+        rt.add(lora.Adapter("q", Path("q"), "peft", "", [], "1",
+                            [lora.SavedWeight("layers.0.self_attn.q_norm", "norm", copy_in, None, "c")]))
+    rt.write(0, (("n", 1.0),))
+    rt.write(1, (("n", 0.5),))
+    slots = [0, -1, 1, 0]
+    x, res = half(4, hidden, seed=100), half(4, hidden, seed=101)
+    plain, plain_r = ops.rms_norm(x, w_in, 1e-6), ops.rms_norm(x, w_in, 1e-6, res)
+    with rt.run(rt.eager_step(slots)):
+        out = ops.rms_norm(x, w_in, 1e-6)
+        out_r = ops.rms_norm(x, w_in, 1e-6, res)
+        fused = plain_r[0].clone()
+        ops.norm_copies(w_in, fused, plain_r[1], 1e-6)
+        other = ops.rms_norm(x, w_fin, 1e-6)
+    torch.cuda.synchronize()
+    assert ops.NORM_HOOK is None
+    w_copy = (copy_in + 1.0).cuda()
+    alone, alone_r = ops.rms_norm(x, w_copy, 1e-6)[0], ops.rms_norm(plain_r[1], w_copy, 1e-6)[0]
+    for t, c in ((0, 1.0), (2, 0.5), (3, 1.0)):
+        want = (1 - c) * plain[0][t].float() + c * alone[t].float()
+        want_r = (1 - c) * plain_r[0][t].float() + c * alone_r[t].float()
+        assert torch.equal(out[0][t], want.half()) and torch.equal(out_r[0][t], want_r.half())
+        assert torch.equal(fused[t], want_r.half())
+    assert torch.equal(out[0][1], plain[0][1]) and torch.equal(out_r[0][1], plain_r[0][1])
+    assert torch.equal(out_r[1], plain_r[1]) and torch.equal(fused[1], plain_r[0][1])
+    assert torch.equal(other[0], ops.rms_norm(x, w_fin, 1e-6)[0])

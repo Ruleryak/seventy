@@ -447,7 +447,8 @@ def plan_peft(config: dict, header: dict, names: NameMap) -> Plan:
 
 
 SAVED_KINDS = ("linear", "router", "embedding", "head")
-"""The kinds of module whose whole copies an adapter can hold (Place.kind)."""
+"""The kinds of module whose whole copies an adapter can hold (Place.kind), besides norms (kind "norm": a weight of
+one dimension whose name ends in a norm's name; the runtime finds the model's norm, LoraRuntime.norm_sites)."""
 
 
 def _saved_place(c: Saved, names: NameMap) -> Place:
@@ -466,8 +467,8 @@ def _saved_place(c: Saved, names: NameMap) -> Place:
     if found and not places:
         raise AdapterRefused(f"The adapter holds {what}, a module of the {found[0].kind} kind, which seventy does not "
                              "apply as a copy.")
-    if not places and "norm" in c.name.rsplit(".", 1)[-1]:
-        raise AdapterRefused(f"The adapter holds {what}, a norm, which seventy does not apply as a copy.")
+    if not places and "norm" in c.name.rsplit(".", 1)[-1] and len(c.shape) == 1 and c.key and not c.tokens:
+        return Place(names.strip(c.name), "norm")
     if not places or (c.tokens and places[0].kind not in ("embedding", "head")):
         raise AdapterRefused(f"The adapter holds {what}, but the model has no {'embedding ' if c.tokens else ''}"
                              f"module {c.name}.")

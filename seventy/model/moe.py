@@ -2416,6 +2416,8 @@ class MoE:
             out = self._loop(x, ids, weights, shared).to(x.dtype)
         if norm is not None and not isinstance(out, tuple):
             out = ops.rms_norm(out, norm[0], norm[1], norm[2])
+        elif norm is not None:
+            ops.norm_copies(norm[0], out[0], out[1], norm[1])
         return out
 
     def _logits(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

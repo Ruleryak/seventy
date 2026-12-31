@@ -29,6 +29,7 @@ from . import lora as lora_io
 from .lora_host import HostExperts
 from .lora_mix import (LORA_STACK, LORA_U_COLS, PART_RANK, LinearPart, SlotLayout, find_linears, linear_parts,
                        stack_key, step_entries)
+from . import ops
 from .model import layers
 from .ops import kernels
 
@@ -211,6 +212,14 @@ class Resident:
     host: list = field(default_factory=list)
     copies: dict[int, SiteCopy] = field(default_factory=dict)
     host_copies: list = field(default_factory=list)
+    norms: dict[int, torch.Tensor] = field(default_factory=dict)
+    """Its whole copies of norms: id of the model's norm weight -> the weight that the copy gives (FP32, with the
+    model's offset), in GPU memory."""
+
+    def holds_copies(self) -> bool:
+        """Whether the adapter holds whole copies, trainable tokens, added values or norm copies (its requests run
+        their steps outside the CUDA graphs)."""
+        return bool(self.copies or self.norms)
 
 
 @dataclass
@@ -245,6 +254,10 @@ class LoraRuntime:
 
     copy_sites: frozenset[int] | set[int] = frozenset()
     """The sites where a loaded adapter has whole module copies."""
+    norm_ids: frozenset[int] | set[int] = frozenset()
+    """ids of the norm weights of which a loaded adapter holds a copy."""
+    norm_sites: dict = {}
+    """The model's norms that take whole copies: {name in the adapters' terms: (weight, offset)} (model.lora_norms)."""
     base_weight = None
     """base_weight(name, r0, r1) -> the FP32 rows [r0, r1) of a checkpoint module of the base model (its full name,
     without .weight), or None when the checkpoint has no such dense weight (FP16, BF16 or FP32): add keeps the rows of
@@ -260,6 +273,7 @@ class LoraRuntime:
         experts = [site for m in find_moes(model) if m.prefix.startswith(f"{prefix}layers.")
                    for site in expert_sites(m, prefix)]
         self.layout = SlotLayout(linears + experts)
+        self.norm_sites = model.lora_norms() if hasattr(model, "lora_norms") else {}
         self.expert_sites = {(id(s.linear.moe), s.linear.proj): s for s in self.layout.sites
                              if isinstance(s.linear, ExpertSite)}
         n = len(self.layout.sites)
@@ -328,6 +342,9 @@ class LoraRuntime:
             if term.bias is not None:
                 self._place_bias(term.module, term.bias * term.scale, res, device)
         for saved in adapter.saved:
+            if saved.kind == "norm":
+                self._place_norm(saved, res, device)
+                continue
             if saved.weight is None:
                 base = self.base_weight(saved.module, 0, saved.bias.shape[0], "bias") if self.base_weight else None
                 if not self._place_bias(saved.module, saved.bias - (0 if base is None else base), res, device):
@@ -350,6 +367,7 @@ class LoraRuntime:
             res.on_gpu = False
         self.adapters[adapter.name] = res
         self.copy_sites = set(self.copy_sites) | set(res.copies)
+        self.norm_ids = set(self.norm_ids) | set(res.norms)
         self.host.add(res)
         for i, parts in res.parts.items():
             self.site_groups[i] = max(self.site_groups.get(i, 0), sum((p.rank + 7) // 8 for p in parts))
@@ -419,6 +437,46 @@ class LoraRuntime:
                     torch.cat(cols).to(device), torch.cat(values).to(device, dtype).contiguous(),
                     torch.cat(bias).to(device, torch.float32) if bias else None)
         return reached
+
+    def _place_norm(self, saved: lora_io.SavedWeight, res: Resident, device) -> None:
+        """Put a whole copy of a norm (FP32 with the model's offset) on the model's norm of that name (norm_sites),
+        unless it equals the model's weight. AdapterRefused when the model applies no copy of that norm."""
+        site = self.norm_sites.get(saved.module)
+        if site is None:
+            raise lora_io.AdapterRefused(
+                f"The adapter holds a whole copy of the norm {saved.module} (modules_to_save). seventy applies copies "
+                "of the input, post-attention and final norms of Qwen3.5-family dense models (Qwen3.8-27B) and of "
+                "MiniCPM5 and Llama models, without a loop adapter.")
+        weight, offset = site
+        w = saved.weight.float() + offset
+        if tuple(w.shape) != tuple(weight.shape):
+            raise lora_io.AdapterRefused(self._misfit(saved, saved.weight, None))
+        w = w.to(weight.device)
+        if not torch.equal(w, weight):
+            res.norms[id(weight)] = w
+
+    def norm(self, weight: torch.Tensor, out: torch.Tensor, norm_of) -> None:
+        """The whole copies of the norm whose weight is weight, in out (the norm's output for the step's rows): the
+        rows of the requests of adapters with a copy become (1 - w) out + w norm_of(rows, copy) for the adapter's
+        weight w in the row's mix, in FP32, where norm_of(rows, weight) gives the norm of those rows with another
+        weight (the same kernel). A row of one adapter at weight 1 gets the norm with the copy as it is."""
+        st = self.step
+        cs = st.copy if st is not None else None
+        if cs is None or id(weight) not in self.norm_ids:
+            return
+        hits = [(cs.coef[n], self.adapters[n].norms[id(weight)]) for n in cs.coef
+                if id(weight) in self.adapters[n].norms]
+        if not hits:
+            return
+        rows = cs.rows
+        base = out.index_select(0, rows).float()
+        acc = torch.zeros_like(base)
+        total = torch.zeros(rows.numel(), *([1] * (base.dim() - 1)), dtype=torch.float32, device=out.device)
+        for coef, w in hits:
+            c = coef.view(-1, *([1] * (base.dim() - 1)))
+            acc += c * norm_of(rows, w).float()
+            total += c
+        out[rows] = ((1.0 - total) * base + acc).to(out.dtype)
 
     def _place_bias(self, module: str, values: torch.Tensor, res: Resident, device) -> bool:
         """Put values (FP32 [rows of module]) that an adapter adds to the output of module on the sites of the module
@@ -686,12 +744,13 @@ class LoraRuntime:
     def _copy_step(self, row_slots: list[int], pinned: bool = False) -> CopyStep | None:
         """The CopyStep of rows whose row t uses slot row_slots[t], or None when no row's mix holds an adapter with
         whole module copies. coef follows the load order of the adapters, so a row's sums depend only on its mix."""
-        if not self.copy_sites:
+        if not self.copy_sites and not self.norm_ids:
             return None
         rows: list[int] = []
         weights: dict[str, dict[int, float]] = {}
         for t, s in enumerate(row_slots):
-            hit = [(n, float(w)) for n, w in (self.slot_mix[s] or ()) if self.adapters[n].copies] if s >= 0 else []
+            hit = [(n, float(w)) for n, w in (self.slot_mix[s] or ()) if self.adapters[n].holds_copies()] \
+                if s >= 0 else []
             if not hit:
                 continue
             for n, w in hit:
@@ -717,8 +776,8 @@ class LoraRuntime:
     def copies_in(self, mixes) -> bool:
         """Whether a mix of mixes (stacks of (adapter, weight)) holds an adapter with whole module copies: the engine
         runs the steps of such rows outside the CUDA graphs, where the copies apply."""
-        return bool(self.copy_sites) and any(self.adapters[n].copies for m in mixes if m for n, _ in m
-                                             if n in self.adapters)
+        return bool(self.copy_sites or self.norm_ids) and any(
+            self.adapters[n].holds_copies() for m in mixes if m for n, _ in m if n in self.adapters)
 
     def graph_step(self, entries: torch.Tensor, rows: torch.Tensor, n: int, total: int | None = None) -> StepTables:
         """The step tables of a graph of up to n sequences and total rows (default n): entries and rows are its static
@@ -1040,11 +1099,14 @@ class _Active:
             self.runtime.step = self.step
             self.runtime.host.begin(self.step)
             layers.LORA_HOOK.runtime = self.runtime
+            if self.step.copy is not None and self.runtime.norm_ids:
+                ops.NORM_HOOK = self.runtime
         return self
 
     def __exit__(self, *exc):
         if self.step is not None:
             layers.LORA_HOOK.runtime = None
+            ops.NORM_HOOK = None
             self.runtime.step = None
             self.runtime.host.begin(None)
         return False

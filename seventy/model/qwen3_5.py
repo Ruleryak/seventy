@@ -400,6 +400,21 @@ class Qwen35TextModel:
         """Layer index of the model (a subclass of another architecture gives its own layers)."""
         return Layer(cfg, ckpt, index, par, dtype, device, keep_dense)
 
+    def lora_norms(self) -> dict[str, tuple[torch.Tensor, float]]:
+        """The RMS norms whose whole copies (modules_to_save) LoRA adapters can hold: {the name in the adapters'
+        terms: (the weight that the model applies, the offset that the model adds to a checkpoint weight)}. The input
+        and post-attention norms of each layer and the final norm, which this class's forward applies through
+        ops.rms_norm, Parallel.reduce_norm or the norm of MoE.__call__ (each takes the copies, ops.norm_copies); none
+        for a subclass with its own forward and for a looped model (the loop's mixers apply the norms in their own
+        launches)."""
+        if type(self).forward is not Qwen35TextModel.forward or self.loop is not None:
+            return {}
+        out = {"norm": (self.final_norm, self.NORM_OFFSET)}
+        for i, layer in enumerate(self.layers):
+            out[f"layers.{i}.input_layernorm"] = (layer.input_norm, self.NORM_OFFSET)
+            out[f"layers.{i}.post_attention_layernorm"] = (layer.post_norm, self.NORM_OFFSET)
+        return out
+
     def lora_sites(self, hidden: int, vocab: int) -> None:
         """The LoRA sites of the token embedding (hidden rows; an adapter's A covers the vocab tokens) and of this
         rank's span of the output head (vocab_span of the vocab rows), for the adapters' embedding and head terms."""
