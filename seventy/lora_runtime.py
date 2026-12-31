@@ -466,14 +466,18 @@ class LoraRuntime:
         """GPU bytes of the LoRA work of the loaded adapter name that does not run in row ranges, in a step of rows
         rows (the largest of them; they never run at once): the FP32 terms of a gate/up product of routed experts
         that a fused expert launch takes whole (expert_addend; the GPU expert pool's W1 terms), the FP32 products of
-        the expert copies on the pool's down picks (top-k picks per row), and the FP32 form of one routed-expert copy
-        that the per-expert product of an eager step reads (_expert_copies)."""
+        the expert copies on the pool's down picks (top-k picks per row; these launches take steps of up to
+        moe.SMALL_TOKENS rows, the prompt launch of a layer with lora_prompt_addend all rows), and the FP32 form of
+        one routed-expert copy that the per-expert product of an eager step reads (_expert_copies)."""
+        from .model.moe import SMALL_TOKENS
+
         res = self.adapters[name]
         out = 0
         for site in self.expert_sites.values():
             lin = site.linear
             if (lin.proj == "gate_up" and site.index in res.parts) or site.index in res.experts:
-                out = max(out, rows * lin.moe.top_k * sum(n for *_, n in lin.geometry) * 4)
+                r = rows if getattr(lin.moe, "lora_prompt_addend", False) else min(rows, SMALL_TOKENS)
+                out = max(out, r * lin.moe.top_k * sum(n for *_, n in lin.geometry) * 4)
         for store in res.experts.values():
             out = max([out] + [d.numel() * 4 for d in store.values()])
         return out

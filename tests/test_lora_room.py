@@ -253,3 +253,34 @@ def test_ranges_follow_the_room():
     assert rt.spans(1000, 1000, fixed=399_000) == [(i, i + 1) for i in range(1000)]
     rt.step = SimpleNamespace(slots=None)
     assert rt.spans(8, 1000) == [(0, 3), (3, 6), (6, 8)]
+
+
+def test_rooms_leave_out_the_work_that_runs_whole():
+    """LoraRuntime.plan_room: no adapter loaded later, no rooms; else the graphs half of the room (all of it to eager
+    steps without graphs), each less fixed_bytes at its rows: the fused expert addend at the rows of a decode-size
+    launch (moe.SMALL_TOKENS), at all rows on a layer whose prompt launch takes it (lora_prompt_addend), and one
+    expert copy in FP32."""
+    from seventy.lora_runtime import LoraRuntime
+
+    rt = object.__new__(LoraRuntime)
+
+    def site(index, proj, prompt):
+        moe = SimpleNamespace(top_k=4, lora_prompt_addend=prompt)
+        return SimpleNamespace(index=index, linear=SimpleNamespace(proj=proj, moe=moe, geometry=[("w1", 8, 0, 32)]))
+
+    rt.expert_sites = {("a", "gate_up"): site(0, "gate_up", False), ("a", "down"): site(1, "down", False),
+                       ("b", "gate_up"): site(2, "gate_up", True)}
+    rt.adapters = {"t": SimpleNamespace(parts={0: [], 1: []}, experts={}),
+                   "p": SimpleNamespace(parts={2: []}, experts={}),
+                   "c": SimpleNamespace(parts={}, experts={1: {3: torch.zeros(32, 300)}})}
+    assert rt.fixed_bytes("t", 1000) == 64 * 4 * 32 * 4 and rt.fixed_bytes("t", 10) == 10 * 4 * 32 * 4
+    assert rt.fixed_bytes("p", 1000) == 1000 * 4 * 32 * 4
+    assert rt.fixed_bytes("c", 1000) == 32 * 300 * 4
+    rt.plan_room((), 10**6, 1000, 64)
+    assert rt.eager_room is None and rt.graph_room is None
+    rt.plan_room(("t", "c", "gone"), 10**6, 1000, 64)
+    assert rt.graph_room == 500_000 - 38_400 and rt.eager_room == 500_000 - 38_400
+    rt.plan_room(("t", "p"), 10**6, 1000, 0)
+    assert rt.eager_room == rt.graph_room == 10**6 - 512_000
+    rt.plan_room(("p",), 10**5, 1000, 64)
+    assert rt.eager_room == 0 and rt.graph_room == 50_000 - 32_768

@@ -924,6 +924,10 @@ class LatentMoE(moe.MoE):
             self.stage.release(self, bank)
         return y, ids, rows
 
+    lora_prompt_addend = True
+    """Prompt steps take the adapter terms on the experts whole in the fused launch (_act_terms on all pairs), so
+    LoraRuntime.fixed_bytes counts that addend at a prompt step's rows."""
+
     def _act_terms(self, lora, lat: torch.Tensor, plan: tuple, per: int, ids: torch.Tensor,
                    prow: torch.Tensor | None = None, compact: int = 0, ptrs=None, m: int | None = None
                    ) -> torch.Tensor:
