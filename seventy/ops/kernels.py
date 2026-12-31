@@ -120,8 +120,9 @@ def nvfp4_gemm_rows(x: torch.Tensor, w: GemmWeight, out: torch.Tensor | None = N
 
 def nvfp4_lora_fits(w: GemmWeight, m: int) -> bool:
     """Whether a product of m rows with the weight w can run the LoRA shrink in its own launch (nvfp4_gemm_lora): up
-    to 64 rows and k of at least 512 (the kernels of nvfp4_gemm for those rows, also in the row-invariant mode)."""
-    return 0 < m <= 64 and w.k // 64 >= 8
+    to 64 rows and k of at least 512 (the kernels of nvfp4_gemm for those rows), in the row-invariant mode without
+    PROMPT_DEFAULT any k (nvfp4_gemm_rows)."""
+    return 0 < m <= 64 and (w.k // 64 >= 8 or (ROW_INVARIANT and not PROMPT_DEFAULT))
 
 
 def nvfp4_gemm_lora(x: torch.Tensor, w: GemmWeight, lora: "LoraGemm", out: torch.Tensor | None = None
@@ -146,15 +147,16 @@ def nvfp4_gemm_lora(x: torch.Tensor, w: GemmWeight, lora: "LoraGemm", out: torch
 def nvfp4_gemm(x: torch.Tensor, w: GemmWeight, splits: int | None = None, warps: int | None = None,
                out: torch.Tensor | None = None, workspace: torch.Tensor | None = None) -> torch.Tensor:
     """FP16 x [m, k] times the NVFP4 weight w: FP16 [m, n]. splits, warps: the launch (default nvfp4_gemm_config). In
-    the row-invariant mode (ROW_INVARIANT) a row of up to 64 gets the bits of a 1-row product: nvfp4_gemm_rows for k
-    of at least 512 (the 8 k ranges of the default kernel of 1 to 8 rows), else launches of up to 8 rows (whose
-    configuration is that of 1 row)."""
+    the row-invariant mode (ROW_INVARIANT) a row of up to 64 gets one set of bits in a step of any rows:
+    nvfp4_gemm_rows (for k of at least 512 the 8 k ranges of the default kernel of 1 to 8 rows, so the bits of a
+    1-row product); with PROMPT_DEFAULT (--exact-drafts) k below 512 runs in launches of up to 8 rows, whose
+    configuration is that of 1 row (nvfp4_gemm_rows is 1.1 to 5.3 times faster there, with other bits)."""
     _expect(x, "x", torch.float16)
     m, k = x.shape
     if k != w.k:
         raise ValueError(f"x has k = {k}, the weight has k = {w.k}")
     if ROW_INVARIANT and 0 < m <= 64 and splits is None and warps is None:
-        if w.k // 64 >= 8:
+        if w.k // 64 >= 8 or not PROMPT_DEFAULT:
             return nvfp4_gemm_rows(x, w, out)
         if m > 8:
             out = torch.empty(m, w.n, dtype=torch.float16, device=x.device) if out is None else out
@@ -1231,19 +1233,23 @@ def _tile_counters(device: torch.device, tiles: int) -> torch.Tensor:
 ROW_INVARIANT = os.environ.get("SEVENTY_ROW_INVARIANT", "0") == "1"
 """Row-invariant mode (SEVENTY_ROW_INVARIANT=1, --repeatable; also --exact-drafts, see EXACT_ATTENTION): each row of
 a decode or verify step gets the same bits in a step of any number of rows and sequences, so that plain steps and
-verify steps (and batches of other sizes) give the same tokens. These bits are the bits of the row in a decode step
-of one sequence at the default settings. The kernels give this for steps of 1 to ROW_INVARIANT_ROWS rows; the engine
-runs a decode step of more rows in parts of at most that many (seventy.engine.engine.step_parts). dense_gemm and
-dense_gemm_seg take the launch shape of 16 rows up to 64 rows, nvfp4_gemm the 8 k ranges of one row for every batch
-(seventy_nvfp4_gemm_rows), row-major 16-bit weights and FP32 routers dense_rows in launches of DENSE_ROWS_LAUNCH
-rows (dense_rows_parts), the FP8 block GEMM the configuration of 8 rows (latent_moe.fp8_block_config), the GDP decode
-kernel the split count of one sequence (gdp.ROW_INVARIANT_SPLITS); the attention of Inkling 2 Mini
-(seventy.ops.inkling.CANON_RANGES), of the Qwen3.5 family (canon_attention) and of heads of 128
-(attention_hd.decode_canon) takes key ranges from each row's own position (heads of 128 by default: each token as a
-plain step, attention_hd.decode_tokens; SEVENTY_HD_ROW_INVARIANT=ranges: decode_canon); the Inkling 2 message gates
-take the fused kernels up to 64 tokens; a prefill step holds the prompt of one request (Scheduler single_prefill). The
-drafters run the default shapes (row_variant): their bits change only which drafts they propose. Off by default: it
-costs speed at some shapes."""
+verify steps (and batches of other sizes) give the same tokens. The kernels give this for steps of 1 to
+ROW_INVARIANT_ROWS rows; the engine runs a decode step of more rows in parts of at most that many
+(seventy.engine.engine.step_parts). dense_gemm and dense_gemm_seg take the launch shape of 16 rows up to 64 rows, the
+FP8 block GEMM the configuration of 8 rows (latent_moe.fp8_block_config), the attention of the Qwen3.5 family
+canon_attention and heads of 128 attention_hd.decode_tokens (each token as a plain step;
+SEVENTY_HD_ROW_INVARIANT=ranges: decode_canon), the Inkling 2 message gates the fused kernels up to 64 tokens; a
+prefill step holds the prompt of one request (Scheduler single_prefill). The drafters run the default shapes
+(row_variant): their bits change only which drafts they propose. Two sets of launches, by PROMPT_DEFAULT:
+- --repeatable (PROMPT_DEFAULT off): the launches with the least time at 1 to 64 rows that give each row one set of
+  bits: nvfp4_gemm_rows for every k, row-major 16-bit weights and FP32 routers on cuBLAS with ROW_INVARIANT_ROWS rows
+  (pad_rows), the Q8_0 hyper-connections on hc_down_q8_mma / hc_up_q8_mma, the GDP decode kernel ROW_INVARIANT_SPLITS,
+  Inkling 2 attention the canon form (inkling.CANON_RANGES). These bits can differ from those of the default settings.
+- --exact-drafts (PROMPT_DEFAULT on): each row gets the bits of a decode step of one sequence at the default
+  settings: row-major 16-bit weights and FP32 routers on dense_rows in launches of DENSE_ROWS_LAUNCH rows
+  (dense_rows_parts), NVFP4 with k below 512 in launches of 8 rows, the Q8_0 hyper-connections on the fused kernels,
+  the GDP decode kernel the split count of one sequence, Inkling 2 attention the token form (inkling.token_attention).
+Off by default: it costs speed at some shapes."""
 
 
 ROW_INVARIANT_ROWS = 64
@@ -1340,11 +1346,15 @@ def dense_rows(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor | None = None
 
 
 def dense_rows_parts(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor | None:
-    """dense_rows of x [m, k] for 1 to DENSE_ROWS rows, and in the row-invariant mode (ROW_INVARIANT) for up to
-    ROW_INVARIANT_ROWS rows in launches of DENSE_ROWS_LAUNCH rows: each row gets the bits of a 1-row product at the
-    default settings (a decode step of one sequence). None when dense_rows does not take x and w (a contiguous copy
-    of x is tried first). out: as dense_rows."""
+    """dense_rows of x [m, k] for 1 to DENSE_ROWS rows, and in the row-invariant mode with PROMPT_DEFAULT
+    (--exact-drafts) for up to ROW_INVARIANT_ROWS rows in launches of DENSE_ROWS_LAUNCH rows: each row gets the bits
+    of a 1-row product at the default settings (a decode step of one sequence). None in the row-invariant mode
+    without PROMPT_DEFAULT (--repeatable: the caller's cuBLAS product of ROW_INVARIANT_ROWS rows, pad_rows, which is up
+    to 3.8 times faster from 24 rows on) and when dense_rows does not take x and w (a contiguous copy of x is tried
+    first). out: as dense_rows."""
     m = x.shape[0]
+    if ROW_INVARIANT and not PROMPT_DEFAULT:
+        return None
     if not 0 < m <= (ROW_INVARIANT_ROWS if ROW_INVARIANT else DENSE_ROWS):
         return None
     head = x[:DENSE_ROWS_LAUNCH]
@@ -1364,10 +1374,14 @@ def dense_rows_parts(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor | None 
 
 def router_rows(x: torch.Tensor, router: torch.Tensor) -> torch.Tensor | None:
     """Router logits FP32 [m, E] of FP16 x [m, H] and an FP32 router [E, H] on dense_rows (dense_rows_parts: 1 to
-    DENSE_ROWS rows, in the row-invariant mode up to ROW_INVARIANT_ROWS; a decode or verify step: each row with the
-    bits it gets alone), else None (the caller's product)."""
+    DENSE_ROWS rows, with PROMPT_DEFAULT up to ROW_INVARIANT_ROWS; a decode or verify step: each row with the bits it
+    gets alone); in the row-invariant mode without PROMPT_DEFAULT (--repeatable) cuBLAS FP32 on x padded to
+    ROW_INVARIANT_ROWS rows (pad_rows; up to 1.9 times faster than dense_rows from 48 rows on); else None (the
+    caller's product)."""
     if router.dtype != torch.float32 or not x.is_cuda:
         return None
+    if ROW_INVARIANT and not PROMPT_DEFAULT and 0 < x.shape[0] <= ROW_INVARIANT_ROWS:
+        return (pad_rows(x).float() @ router.T)[: x.shape[0]]
     return dense_rows_parts(x, router)
 
 

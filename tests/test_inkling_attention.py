@@ -670,11 +670,14 @@ def test_window_kernel_paged_keeps_the_bits_of_the_mma_kernel(monkeypatch, lengt
 @pytest.mark.parametrize("kv_dtype", ["int8", "fp16"])
 @pytest.mark.parametrize("window", [0, WINDOW])
 @pytest.mark.parametrize("seqs,n,ctx", [(1, 8, 40), (1, 8, 3000), (3, 8, 900), (2, 3, 20000), (4, 1, 700)])
-def test_row_invariant_steps_give_each_row_its_default_plain_step(monkeypatch, kv_dtype, window, seqs, n, ctx):
-    """In the row-invariant mode (several streams with --exact-drafts; with EXACT_ATTENTION also one stream's verify
-    steps) attention() takes the token form (token_attention): every row of a step of seqs sequences x n tokens has
-    the bits of the same row in a plain step of its sequence alone at the default settings (canon 0), on paged
-    (global) and ring (windowed) caches, INT8 and FP16. The layout of a step is made once (step_token_rows)."""
+@pytest.mark.parametrize("exact", [True, False])
+def test_row_invariant_steps_give_each_row_its_default_plain_step(monkeypatch, kv_dtype, window, seqs, n, ctx, exact):
+    """In the row-invariant mode with PROMPT_DEFAULT (exact: several streams with --exact-drafts; with EXACT_ATTENTION
+    also one stream's verify steps) attention() takes the token form (token_attention): every row of a step of seqs
+    sequences x n tokens has the bits of the same row in a plain step of its sequence alone at the default settings
+    (canon 0), on paged (global) and ring (windowed) caches, INT8 and FP16. The layout of a step is made once
+    (step_token_rows). Without PROMPT_DEFAULT (--repeatable) it takes the canon form of CANON_RANGES (no token
+    layout)."""
     from types import SimpleNamespace
 
     from seventy.ops import inkling as K
@@ -714,12 +717,16 @@ def test_row_invariant_steps_give_each_row_its_default_plain_step(monkeypatch, k
                                      block_tables=None if window else tables[b : b + 1],
                                      ring_slots=ring[b : b + 1] if window else None))
     plain = torch.cat(plain)
-    monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
     qs = i32([n * b for b in range(seqs + 1)])
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
+    monkeypatch.setattr(kernels, "PROMPT_DEFAULT", exact)
+    if not exact:
+        plain = K.attention(q, k, v, ks, vs, qs, i32(lens), n, sc, rel, proj_t, sink, gate, window,
+                            block_tables=tables, ring_slots=ring, canon=K.CANON_RANGES)
     step = SimpleNamespace(num_seqs=seqs, max_query_len=n, query_start_t=qs, context_lens_t=i32(lens),
                            state_slots_t=ring)
     rows = K.step_token_rows(step, t, ring=bool(window))
-    if seqs == 1 and n == 1:
+    if (seqs == 1 and n == 1) or not exact:
         assert rows is None
     else:
         assert K.step_token_rows(step, t, ring=bool(window)) is rows

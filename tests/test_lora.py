@@ -761,15 +761,17 @@ def test_gemm_lora_table_follows_the_header():
 
 def test_gemm_launches_take_lora_terms_where_the_kernels_do(monkeypatch):
     """nvfp4_lora_fits: up to 64 rows and k of at least 512 (the kernels of nvfp4_gemm for those rows), also in the
-    row-invariant mode, whose products with k below 512 take the default kernels in launches of 8 rows."""
+    row-invariant mode with PROMPT_DEFAULT (--exact-drafts), whose products with k below 512 take the default kernels
+    in launches of 8 rows; in the row-invariant mode without it (--repeatable) any k (nvfp4_gemm_rows)."""
     from seventy.ops import kernels
 
     w512, w448 = SimpleNamespace(k=512), SimpleNamespace(k=448)
-    for invariant in (False, True):
+    for invariant, prompt_default in ((False, False), (True, True), (True, False)):
         monkeypatch.setattr(kernels, "ROW_INVARIANT", invariant)
+        monkeypatch.setattr(kernels, "PROMPT_DEFAULT", prompt_default)
         assert kernels.nvfp4_lora_fits(w512, 1) and kernels.nvfp4_lora_fits(w512, 64)
         assert not kernels.nvfp4_lora_fits(w512, 65) and not kernels.nvfp4_lora_fits(w512, 0)
-        assert not kernels.nvfp4_lora_fits(w448, 8)
+        assert kernels.nvfp4_lora_fits(w448, 8) == (invariant and not prompt_default)
 
 
 def test_slot_blocks_and_step_tables_follow_mixes_and_sources():

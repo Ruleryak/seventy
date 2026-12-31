@@ -274,29 +274,38 @@ shape, and rows that other steps computed (the prefix cache).
   from its own key count, and a merge of empty splits adds nothing), and Inkling 2 too (its verify rows run as
   sequences of one token with the split count and block shape of a plain step: `inkling.token_attention`). FP32 MoE
   routers take `kernels.router_rows` (the kernel of `dense_rows` on FP32 weights).
-- Row-invariant mode (`--repeatable`, `kernels.ROW_INVARIANT`) gives a row the same bits in
-  any step of 1 to 64 rows, as a graph or a host step. These are the bits of the row in a decode step of one
-  sequence at the default settings (the launches of 1 to 8 rows above, which keep a row's sums):
+- Row-invariant mode (`--repeatable`, `kernels.ROW_INVARIANT`) gives a row the same bits in any step of 1 to 64
+  rows, as a graph or a host step. `--exact-drafts` with several streams takes the mode with `kernels.PROMPT_DEFAULT`,
+  where these are the bits of the row in a decode step of one sequence at the default settings (the launches of 1 to
+  8 rows above, which keep a row's sums). `--repeatable` alone takes, per product, the launches with the least time
+  over 1 to 64 rows that keep a row's bits; they can give other bits than the default settings:
   - Heads of 256 split a row's keys into aligned ranges sized by the row's own key count and merge them in order
     (`csrc/verify_int8.cu`): the SMs per KV head as the most ranges (`kernels.canon_ranges`) and the fewest whole
     64-key tiles per range that give at most that many (`verify_canon_level`), so one sequence fills the GPU.
-  - Inkling 2 runs each row of a step as a sequence of one token with the split count and block shape of a plain
-    step of one sequence (`inkling.token_attention`, its layout made once per step: `step_token_rows`); the kernel
-    takes the ranges from those and the row's own key count, so a row gets the bits of the default plain step. One
-    V100, 8-token verify steps of one sequence: 1.3 to 2.0 times the default attention up to 32K tokens, 3.1 times
-    at 128K (each row reads its keys; the canon form, `canon` > 0, read them once but gave other bits than a plain
-    step: 1.1 to 2.0 times).
+  - Inkling 2 with `--exact-drafts` runs each row of a step as a sequence of one token with the split count and block
+    shape of a plain step of one sequence (`inkling.token_attention`, its layout made once per step:
+    `step_token_rows`); the kernel takes the ranges from those and the row's own key count, so a row gets the bits of
+    the default plain step. With `--repeatable` it takes the canon form (`canon` = `inkling.CANON_RANGES`: key ranges
+    from the row's own position, read once for the rows of a KV head). One V100, 8-token verify steps of one sequence
+    against the default attention: token form 1.59 / 1.84 / 1.89 / 3.07 times at 2K / 8K / 32K / 128K tokens, canon
+    form 2.02 / 1.61 / 1.41 / 1.14 times; plain steps: token form 1.0 times, canon form up to 1.6 times.
   - Heads of 128 run each new token of a verify step as a decode step of one token by default
     (`attention_hd.decode_tokens`; `SEVENTY_HD_ROW_INVARIANT=ranges` selects the key ranges): MiniCPM5 with its
     DSpark drafter on one V100 decodes 0 to 8 % faster at 1.5K to 24K tokens of context and 32 % faster at 100K.
-  - GEMMs take the launch of 1 to 8 rows for every step: NVFP4 the 8 k ranges of that launch for any rows
-    (`nvfp4_gemm_rows`; k below 512: launches of 8 rows), packed 16-bit weights the launch shape of 16 rows,
-    row-major 16-bit weights and FP32 routers `dense_rows` in launches of 16 rows (`kernels.dense_rows_parts`;
-    one V100: up to 1.5 times the cuBLAS time at 9 to 16 rows, up to 3.8 times at 64 rows), Qwen4's
-    hyper-connections the fused kernels in launches of 16 rows (FP16 and Q8_0 weights; 9 to 16 rows reduce in two
-    groups of 8; one V100: FP16 0.95 to 1.2 times the default path at 9 to 16 rows, 3.6 times at 64; Q8_0 1.3 to
-    1.9 and 4.9 times), the GDP decode kernel the split count of one sequence. Other cuBLAS products get 64 rows (`kernels.pad_rows`), and Qwen4's
-    hyper-connection products in prompt steps run in launches of 256 rows (`mm_rows`).
+  - GEMMs take one launch form for every step. Both modes: NVFP4 with k of at least 512 the 8 k ranges of the launch of
+    1 to 8 rows for any rows (`nvfp4_gemm_rows`), packed 16-bit weights the launch shape of 16 rows, Qwen4's FP16
+    hyper-connections the fused kernels in launches of 16 rows (9 to 16 rows reduce in two groups of 8; one V100: 0.95
+    to 1.2 times the default path at 9 to 16 rows, 3.6 times at 64), the FP8 block GEMM the configuration of 8 rows.
+    `--exact-drafts`: row-major 16-bit weights and FP32 routers `dense_rows` in launches of 16 rows
+    (`kernels.dense_rows_parts`; one V100: up to 1.5 times the cuBLAS time at 9 to 16 rows, up to 3.8 times at 64
+    rows), NVFP4 with k below 512 launches of 8 rows, the Q8_0 hyper-connections the fused kernels in launches of 16
+    rows (1.3 to 1.9 times the default path at 9 to 16 rows, 4.9 times at 64), the GDP decode kernel the split count
+    of one sequence. `--repeatable`: row-major 16-bit weights and FP32 routers cuBLAS on 64 rows (`kernels.pad_rows`),
+    NVFP4 with k below 512 `nvfp4_gemm_rows` (one V100: 1.1 to 5.3 times faster than launches of 8 rows at 1 to 64
+    rows), the Q8_0 hyper-connections `hc_down_q8_mma` and `hc_up_q8_mma` (1.0 to 3.7 times faster than the fused
+    launches from 4 rows on, 0.6 to 0.9 times at 1 to 2 rows), the GDP decode kernel 2 blocks per head. Other cuBLAS
+    products get 64 rows (`kernels.pad_rows`), and Qwen4's hyper-connection products in prompt steps run in launches
+    of 256 rows (`mm_rows`).
   - A prefill step holds one prompt and starts at multiples of the prefill budget; a request reuses a prefix entry
     only when the entry holds the rows that it would compute itself (`Scheduler.exact_entry`).
   - A preempted request computes its output positions again as decode rows (`Plan.replay`).

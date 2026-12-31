@@ -246,14 +246,28 @@ class HyperConnection:
         return kernels.hc_combine(u, n, self.hc), inject
 
     def _call_q8_invariant(self, h: torch.Tensor):
-        """_call_q8 in the row-invariant mode (kernels.ROW_INVARIANT), where each row gets the bits of a 1-row step
-        (the fused kernels, whose rows do not depend on the other rows of the launch). Up to
-        kernels.ROW_INVARIANT_ROWS rows: the fused kernels in launches of up to kernels.HC_WIDE_ROWS rows. More rows
-        (prompt steps): cuBLAS on the dequantized weights in launches of HC_LAUNCH_ROWS rows (mm_rows)."""
+        """_call_q8 in the row-invariant mode (kernels.ROW_INVARIANT), where each row gets the same bits in every
+        step; a row of these kernels does not depend on the other rows of the launch. Up to kernels.ROW_INVARIANT_ROWS
+        rows: with kernels.PROMPT_DEFAULT (--exact-drafts) the fused kernels in launches of up to kernels.HC_WIDE_ROWS
+        rows (the bits of a 1-row step at the default settings); else (--repeatable) seventy_hc_norm,
+        seventy_hc_down_q8_mma in one launch and seventy_hc_up_q8_mma in launches of up to HC_Q8_UP_ROWS rows (1.0 to
+        3.7 times faster from 4 rows on, 0.6 to 0.9 times at 1 to 2 rows). More rows (prompt steps): cuBLAS on the
+        dequantized weights in launches of HC_LAUNCH_ROWS rows (mm_rows)."""
         from ..ops import kernels
 
         first, up = self.q8
         rows = h.shape[0]
+        if rows <= kernels.ROW_INVARIANT_ROWS and not kernels.PROMPT_DEFAULT:
+            n = kernels.hc_norm(h, self.norm, self.hc, self.eps)
+            s = torch.empty(rows, self.rank, dtype=torch.float16, device=h.device)
+            inject = (torch.empty(rows, self.hc, dtype=torch.float32, device=h.device) if self.used > self.rank
+                      else None)
+            kernels.hc_down_q8_mma(n, first, self.used, self.rank, self.hc, self.work, s, inject)
+            x = torch.empty(rows, self.hidden, dtype=torch.float16, device=h.device)
+            for a in range(0, rows, HC_Q8_UP_ROWS):
+                b = min(rows, a + HC_Q8_UP_ROWS)
+                kernels.hc_up_q8_mma(s[a:b], up, n[a:b], self.hc, x[a:b])
+            return x, inject
         if rows <= kernels.ROW_INVARIANT_ROWS:
             parts = []
             for r in range(0, rows, kernels.HC_WIDE_ROWS):

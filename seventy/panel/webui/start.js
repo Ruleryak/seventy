@@ -173,8 +173,8 @@ function repeatableBlock(s, d) {
   return gap ? `Not with the ${KV_LABELS[s.kv_cache_dtype] || s.kv_cache_dtype} KV cache of this model: ${gap}.` : null;
 }
 /* Why Exact replies with a drafter cannot be on: it changes no step of the model (details.exact_drafts,
-   models.exact_drafts_offered), or Repeatable replies (which take the same kernels) are on. Without a drafter it
-   gives the reply that a start with a drafter and this setting gives. */
+   models.exact_drafts_offered), or Repeatable replies (whose verify rows get the bits of their plain rows) are on.
+   Without a drafter it gives the reply that a start with a drafter and this setting gives. */
 function exactDraftsBlock(s, d) {
   if (!d.exact_drafts) return "This model has no exact mode for drafters.";
   if (s.repeatable) return "Repeatable replies include it.";

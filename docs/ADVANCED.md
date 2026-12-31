@@ -101,7 +101,7 @@ Tested on four Tesla V100-PCIE-16GB GPUs (no NVLink):
 | `--loop-adapter`, `--loop-passes` | none | [Loop adapters](#loop-adapters). |
 | `--lora-modules` | none | [LoRA adapters](#lora-adapters). |
 | `--lora-memory` | room for every adapter | GPU memory for the adapters on each GPU, in GiB. [LoRA adapters](#lora-adapters). |
-| `--repeatable` | off | Repeatable mode: a seeded or greedy reply does not change with the batch, the step kind, CUDA graphs or the prefix cache. Slower. The engine refuses models that the mode does not cover. |
+| `--repeatable` | off | Repeatable mode: each row of a decode or verify step gets the same bits in a step of 1 to 64 rows, so a seeded or greedy reply does not change with the batch, the step kind, CUDA graphs or the prefix cache. Its bits can differ from those of the default settings, so the reply can differ from the default reply (`--exact-drafts` keeps the default reply). Slower than the default at some step sizes. The engine refuses models that the mode does not cover. |
 
 - The KV cache holds the context of all running requests. The engine prints its size at start (`cache N KV tokens
   on each GPU`); a prompt larger than it gets an error.

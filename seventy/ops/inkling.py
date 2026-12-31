@@ -31,8 +31,10 @@ PER_SEQUENCE_ROWS = 64
 writes the state (decode and verify steps). Longer steps run one block per token and write the state after."""
 CANON_RANGES = 40
 """Most key ranges per row of the canon form of seventy_inkling_attention (canon > 0): at one sequence, about as many
-blocks as SMs for decode steps. The row-invariant mode takes the token form instead (token_attention), whose rows
-have the bits of the default plain step."""
+blocks as SMs for decode steps. The row-invariant mode of --repeatable takes it for steps of at most 32 rows per KV
+head; --exact-drafts takes the token form (token_attention), whose rows have the bits of the default plain step (8-token
+verify steps of one sequence: 1.59 / 1.84 / 1.89 / 3.07 times the default attention at 2K / 8K / 32K / 128K tokens,
+the canon form 2.02 / 1.61 / 1.41 / 1.14)."""
 MIN_SPLIT_KEYS = 128
 
 
@@ -178,9 +180,11 @@ def attention(q: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, k_s
     layers with at least 12 rows per KV head or 7 sequences take one KV head per block by default: Inkling 2 Mini,
     window 1024, 4 to 16 tokens x 4 to 8 sequences and 1 token x 7 to 8 sequences: up to 41 % faster than
     heads_per_block_for, never slower). FP16 caches and chunk caches take no
-    scales (None). canon: the canon form with at most canon key ranges per row (0: off); None: the token form
-    (token_attention) with kernels.invariant_attention for steps of several rows or sequences without chunk caches,
-    table rows or given splits and block shape, else off. out
+    scales (None). canon: the canon form with at most canon key ranges per row (0: off); None: with
+    kernels.invariant_attention, the token form (token_attention) for --exact-drafts (kernels.PROMPT_DEFAULT, or
+    outside the row-invariant mode) in steps of several rows or sequences without chunk caches, table rows or given
+    splits and block shape, and for --repeatable (the row-invariant mode without PROMPT_DEFAULT) the canon form of
+    CANON_RANGES in steps of at most 32 rows per KV head without chunk caches or table rows; else off. out
     (FP16 [T, Hq * 128]) and workspace (FP32, at least seventy_inkling_attention_workspace bytes): buffers for the
     output and the split partials, made by the call when None. token_rows: token_rows of the step for the token form
     (step_token_rows: once per step), made by the call when None."""
@@ -206,12 +210,14 @@ def attention(q: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, k_s
     num_seqs = context_lens_t.numel()
     rows = hq // hkv * max_query_len
     if canon is None:
-        if (kernels.invariant_attention(num_seqs) and chunk is None and table_rows is None
+        token = kernels.PROMPT_DEFAULT or not kernels.ROW_INVARIANT
+        if (token and kernels.invariant_attention(num_seqs) and chunk is None and table_rows is None
                 and (num_seqs > 1 or max_query_len > 1) and splits is None and heads_per_block == 0):
             return token_attention(q, k_cache, v_cache, k_scale, v_scale, query_start_t, context_lens_t, scale, rel,
                                    proj_t, sink, gate, window, block_tables, ring_slots, min_split_keys, out=out,
                                    rows=token_rows)
-        canon = 0
+        canon = (CANON_RANGES if not token and kernels.invariant_attention(num_seqs) and rows <= 32 and chunk is None
+                 and table_rows is None else 0)
     if canon:
         heads_per_block = 1
         splits = 2 * (canon + 2)
@@ -292,8 +298,10 @@ def token_rows(query_start_t: torch.Tensor, context_lens_t: torch.Tensor, t: int
 def step_token_rows(step, t: int, ring: bool = False) -> tuple | None:
     """token_rows of a decode or verify step of t rows (ring: with the ring slots of the step's state slots), made
     once per step for all its layers (again inside a CUDA graph capture, so that the graph holds them); None when the
-    step takes no token form (kernels.invariant_attention off, or one sequence of one token)."""
-    if not kernels.invariant_attention(step.num_seqs) or (step.num_seqs <= 1 and step.max_query_len <= 1):
+    step takes no token form (kernels.invariant_attention off, the row-invariant mode without kernels.PROMPT_DEFAULT,
+    or one sequence of one token)."""
+    if (not kernels.invariant_attention(step.num_seqs) or (kernels.ROW_INVARIANT and not kernels.PROMPT_DEFAULT)
+            or (step.num_seqs <= 1 and step.max_query_len <= 1)):
         return None
     capturing = step.context_lens_t.is_cuda and torch.cuda.is_current_stream_capturing()
     key = (t, capturing, ring)
