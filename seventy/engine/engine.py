@@ -1131,9 +1131,10 @@ class Engine:
 
     def load_lora(self, name: str, path: str) -> None:
         """Load the LoRA adapter at path (a PEFT folder or a GGUF LoRA file on this host) as name while the engine
-        runs (POST /v1/load_lora_adapter): every rank reads and places it (lora_runtime.load), then the adapter graphs
-        are captured again on every rank when the ones of the start do not cover it (LoraRuntime.graphs_cover).
-        ValueError with the reason when it does not load; the engine is then as it was."""
+        runs (POST /v1/load_lora_adapter): every rank reads and places it (lora_runtime.load) and takes the work
+        rooms of the adapters loaded while the engine runs (_lora_room), then the adapter graphs are captured again
+        on every rank when the ones of the start do not cover it (LoraRuntime.graphs_cover). ValueError with the
+        reason when it does not load; the engine is then as it was."""
         from .. import lora as lora_io
 
         if getattr(self, "lora", None) is None:
@@ -1148,17 +1149,8 @@ class Engine:
             self.runner.lora_load(name, path, str(self.config.model))
         except lora_io.AdapterRefused as e:
             raise ValueError(f"adapter {name}: {e}") from e
-        rows = max(self.config.prefill_budget, self._graph_rows())
-        need = sum(self.lora.step_bytes(n, rows) for n in self._loaded_later | {name})
-        room = self.memory.get("lora_later", memory.lora_later_bytes(rows)) if isinstance(self.memory, dict) else \
-            memory.lora_later_bytes(rows)
-        if need > room:
-            self.runner.lora_unload(name)
-            raise ValueError(f"adapter {name}: the LoRA work of the adapters loaded while the engine runs needs up to "
-                             f"{need / 2**20:.0f} MiB beside a step of {rows} rows, more than the "
-                             f"{room / 2**20:.0f} MiB that the engine keeps for it; start the "
-                             "engine with this adapter (--lora-modules), which measures its work")
         self._loaded_later.add(name)
+        self._lora_room()
         self._lora_graphs()
 
     def unload_lora(self, name: str) -> None:
@@ -1180,8 +1172,20 @@ class Engine:
             self._loaded_later.discard(name)
             done.append(name)
         if done:
+            self._lora_room()
             self._lora_graphs()
         return done
+
+    def _lora_room(self) -> None:
+        """Give every rank the work rooms of the adapters loaded while the engine runs (LoraRuntime.plan_room): the
+        start's profile run measured the steps without them, so their LoRA work runs in row ranges that fit the room
+        that the activation reserve keeps for it (memory["lora_later"], memory.lora_later_bytes of the most rows of
+        a step: the prefill budget or the largest graph step)."""
+        graph = self._graph_rows()
+        rows = max(self.config.prefill_budget, graph)
+        room = self.memory.get("lora_later", memory.lora_later_bytes(rows)) if isinstance(self.memory, dict) else \
+            memory.lora_later_bytes(rows)
+        self.runner.lora_room(tuple(sorted(self._loaded_later)), room, rows, graph)
 
     def _graph_rows(self) -> int:
         """The most rows of a step of the CUDA graphs (decode buckets; speculative buckets times their verify rows),

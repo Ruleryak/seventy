@@ -204,6 +204,15 @@ class CopyStep:
     """The row of each step row in the norm tables (int32 on the device: its mix slot, SLOTS without a mix;
     LoraRuntime.row_norms), made once per step."""
 
+    def part(self, first: int, end: int) -> "CopyStep":
+        """The CopyStep of the entries first .. end - 1 of rows (a row range of LoraRuntime.spans): their rows,
+        weights and mask; groups, presence, lanes and norm index of the whole step. Itself for the whole range."""
+        if first == 0 and end == self.rows.numel():
+            return self
+        return CopyStep(self.rows[first:end], {n: c[first:end] for n, c in self.coef.items()}, self.groups,
+                        None if self.mask is None else self.mask[first:end], self.present, self.lanes,
+                        self.norm_index)
+
     def keep(self, rows_mask: torch.Tensor | None, new: torch.Tensor, old: torch.Tensor) -> torch.Tensor:
         """new where an eager step would change the values (graph steps: rows_mask, [rows] or broadcastable), else
         old (eager steps: new)."""
@@ -293,6 +302,11 @@ class StepTables:
     lanes: torch.Tensor | None = None
     """A graph step of a copy graph with norm lanes: the mix slot of each lane (int32 [lanes] on the device, a
     static input of the graph; LoraRuntime.lanes_for)."""
+    ranged: bool = False
+    """An eager step whose LoRA terms run in row ranges (LoraRuntime.spans): u holds no row (its width is the
+    step's), and finish runs the shrink and the expand of each range in a u of the range's rows."""
+    parts: dict = field(default_factory=dict)
+    """A ranged step: the StepTables of each row range (first, end) (None: no row of the range has an adapter)."""
 
     def slot_rows(self) -> torch.Tensor:
         """The mix slot of each row as an int32 device tensor (graph steps: row_slot; eager steps: made once per
@@ -335,6 +349,12 @@ class LoraRuntime:
     """ids of the norm weights whose copies apply in launches on the rows of each mix (norm_groups), recorded by the
     captures of the copy graphs: steps with rows of mixes that hold copies of them replay the copy graphs with norm
     lanes (lane_counts, lanes_for)."""
+    graph_room: int | None = None
+    """GPU bytes that the LoRA work of one launch group (a site's copies, its terms, a norm's copies) may take in a
+    graph step (CUDA graph captures and their warm-up runs) while adapters that loaded after the start are loaded
+    (plan_room); None: each launch group runs on all rows of the step."""
+    eager_room: int | None = None
+    """The same as graph_room for eager steps."""
     base_weight = None
     """base_weight(name, r0, r1) -> the FP32 rows [r0, r1) of a checkpoint module of the base model (its full name,
     without .weight), or None when the checkpoint has no such dense weight (FP16, BF16 or FP32): add keeps the rows of
@@ -375,6 +395,9 @@ class LoraRuntime:
         self.clock = 0
         widest = max([hidden] + [lin.cols[1] - lin.cols[0] for lin in linears if lin.cols is not None])
         self.chunks = -(-widest // kernels.LORA_CHUNK)
+        self.row_width = max([widest] + [off + r1 - r0 for lin in linears if getattr(lin, "kind", "linear") in
+                                         ("linear", "router") for _, r0, r1, off in lin.row_map])
+        """The most values of a row of a decoder product's input or output (the row bound of norm_groups)."""
         rows = kernels.LORA_TILE_ROWS
         self.u = torch.zeros(rows, LORA_U_COLS, dtype=torch.float32, device=self.device)
         self.ws = torch.zeros(self.chunks, rows, LORA_U_COLS, dtype=torch.float32, device=self.device)
@@ -421,6 +444,56 @@ class LoraRuntime:
         """GPU bytes of the budget for the adapters' parts and copies: the budget less the norm tables (which stay in
         GPU memory while their adapters are loaded)."""
         return self.budget - self.norm_table_bytes()
+
+    def plan_room(self, later, room: int, rows: int, graph_rows: int) -> None:
+        """Set graph_room and eager_room for the adapters that loaded while the engine runs (later: their names; room:
+        the activation reserve's bytes for their work, memory.lora_later_bytes; rows: the most rows of an eager
+        step; graph_rows: the most rows of a graph step, 0 without CUDA graphs). Without such adapters both are
+        None: the work runs on whole steps, as the start's profile run measured it. Else a launch group whose work
+        does not fit its room runs in row ranges (spans): the graph captures (their memory pool keeps what they take)
+        get half of room when the engine has CUDA graphs, eager steps the rest, each less the work that does not run
+        in ranges (fixed_bytes)."""
+        later = [n for n in later if n in self.adapters]
+        if not later:
+            self.graph_room = self.eager_room = None
+            return
+        graph = room // 2 if graph_rows else 0
+        self.eager_room = max(0, room - graph - max(self.fixed_bytes(n, rows) for n in later))
+        self.graph_room = max(0, graph - max(self.fixed_bytes(n, graph_rows) for n in later)) if graph_rows \
+            else self.eager_room
+
+    def fixed_bytes(self, name: str, rows: int) -> int:
+        """GPU bytes of the LoRA work of the loaded adapter name that does not run in row ranges, in a step of rows
+        rows (the largest of them; they never run at once): the FP32 terms of a gate/up product of routed experts
+        that a fused expert launch takes whole (expert_addend; the GPU expert pool's W1 terms), the FP32 products of
+        the expert copies on the pool's down picks (top-k picks per row), and the FP32 form of one routed-expert copy
+        that the per-expert product of an eager step reads (_expert_copies)."""
+        res = self.adapters[name]
+        out = 0
+        for site in self.expert_sites.values():
+            lin = site.linear
+            if (lin.proj == "gate_up" and site.index in res.parts) or site.index in res.experts:
+                out = max(out, rows * lin.moe.top_k * sum(n for *_, n in lin.geometry) * 4)
+        for store in res.experts.values():
+            out = max([out] + [d.numel() * 4 for d in store.values()])
+        return out
+
+    def spans(self, rows: int, row_bytes: int, fixed: int = 0, tables: bool = False) -> list[tuple[int, int]]:
+        """The row ranges [(first, end)] of a launch group of rows rows whose work takes row_bytes bytes per row and
+        fixed bytes per range: [(0, rows)] when the room of the step that runs now (graph_room in graph steps, else
+        eager_room) is None or holds it all, else ranges of the most rows that fit the room, at least one; tables: as
+        a power of two (the terms of the sites of a step then share the step tables of their ranges). The launches
+        are row-wise, so a row gets the same bits in a range as in the whole step (in the row-invariant mode also
+        the cuBLAS products of whole copies)."""
+        st = self.step
+        room = self.eager_room if st is None or st.slots is not None else self.graph_room
+        if room is None or rows * row_bytes + fixed <= room:
+            return [(0, rows)]
+        n = max(1, (room - fixed) // max(1, row_bytes))
+        if tables:
+            n = 1 << (n.bit_length() - 1)
+        n = min(n, rows)
+        return [(a, min(a + n, rows)) for a in range(0, rows, n)]
 
     def add(self, adapter: lora_io.Adapter, host: bool = False) -> Resident:
         """Place adapter's parts on this rank's Linears (FP16 A and B rows in GPU memory; host: in pinned host memory,
@@ -683,7 +756,9 @@ class LoraRuntime:
         for each pick of a row of such an adapter whose local expert has a copy, w (x D^T) added to the pick's row of
         y (D: the copy less the layer's weight, w: the adapter's weight in the row's mix; on the down product also
         the pick's routing weight when y has it), in FP32: the pick then takes the copy's product (up to the order
-        of the layer's own sums)."""
+        of the layer's own sums). The picks of one expert run in the ranges of spans (per pick: its input row in
+        FP16 and FP32, and four FP32 rows and one row of y's type of the product; per range the index vectors of the
+        step's picks); a range of fewer picks than the expert has runs a product of fewer rows."""
         if cs.mask is not None or self.step.total <= COPY_PAIR_ROWS or kernels.ROW_INVARIANT:
             self._expert_copy_pairs(site, moe, proj, x, y, ids, prow, pair_weight)
             return
@@ -694,6 +769,7 @@ class LoraRuntime:
         local = flat[pairs] - moe.e0
         out_rows = pairs if prow is None else prow.reshape(-1)[pairs].long()
         in_rows = torch.div(pairs, k, rounding_mode="floor") if proj == "gate_up" else out_rows
+        pick = 6 * x.shape[1] + (16 + y.element_size()) * y.shape[1] + 16
         for n, coef in cs.coef.items():
             deltas = self.adapters[n].experts.get(site.index)
             if not deltas:
@@ -704,38 +780,49 @@ class LoraRuntime:
                 d = deltas.get(e)
                 if d is None:
                     continue
-                sel = keep & (local == e)
-                add = (x.index_select(0, in_rows[sel]).float() @ d.float().T) * c[sel][:, None]
-                if pair_weight is not None:
-                    add = add * pair_weight.reshape(-1)[pairs[sel]][:, None]
-                y.index_add_(0, out_rows[sel], add.to(y.dtype))
+                sel = torch.nonzero(keep & (local == e)).reshape(-1)
+                df = d.float()
+                for first, end in self.spans(sel.numel(), pick, 48 * pairs.numel()):
+                    at = sel[first:end]
+                    add = (x.index_select(0, in_rows[at]).float() @ df.T) * c[at][:, None]
+                    if pair_weight is not None:
+                        add = add * pair_weight.reshape(-1)[pairs[at]][:, None]
+                    y.index_add_(0, out_rows[at], add.to(y.dtype))
 
     def _expert_copy_pairs(self, site, moe, proj: str, x: torch.Tensor, y: torch.Tensor, ids: torch.Tensor,
                            prow: torch.Tensor | None, pair_weight: torch.Tensor | None) -> None:
         """_expert_copies per pick (kernels.lora_pool_dense with the slot tables of the copies, expert_tables): for
         each pick of a copied expert in a row of a mix with copies of it, d = sum over the mix's adapters of
         fma(w, x D_c, d) in one order per pick (FP32), added to the pick's row of y (times the pick's routing weight
-        when y has it); device operations only (graph steps)."""
+        when y has it); device operations only (graph steps). The token rows run in the row ranges of spans (per
+        row: its picks' d, weighted and kept FP32 rows, a row of y's type, and the down input row)."""
         tabs, scales = self.expert_tables[site.index]
         if x.shape[1] != site.linear.geometry[0][1]:
             raise RuntimeError(f"whole copies of the experts {site.linear.module} ({proj}) took inputs of "
                                f"{x.shape[1]} values, not {site.linear.geometry[0][1]}")
         flat = ids.reshape(-1)
         flat = (flat if flat.dtype == torch.int32 else flat.int()).contiguous()
-        pairs = flat.numel()
+        pairs, k = flat.numel(), moe.top_k
         out_rows = (torch.arange(pairs, dtype=torch.int64, device=y.device) if prow is None
                     else prow.reshape(-1).long())
         xh = x if x.dtype == torch.float16 else x.half()
         if proj == "gate_up":
-            xin, x_pairs = xh if xh.stride(-1) == 1 else xh.contiguous(), False
-        else:
-            xin, x_pairs = xh.index_select(0, out_rows.clamp(min=0)), True
-        d = torch.full((pairs, y.shape[1]), -0.0, dtype=torch.float32, device=y.device)
-        kernels.lora_pool_dense(flat, moe.top_k, moe.e0, moe.e1, self.step.slot_rows(), tabs, scales, xin, x_pairs, d)
-        if pair_weight is not None and proj == "down":
-            d = d * pair_weight.reshape(-1)[:, None]
-        d = torch.where((out_rows >= 0)[:, None], d, torch.full((), -0.0, device=y.device))
-        y.index_add_(0, out_rows.clamp(min=0), d.to(y.dtype))
+            xh = xh if xh.stride(-1) == 1 else xh.contiguous()
+        slots = self.step.slot_rows()
+        row = k * (2 * x.shape[1] * (proj != "gate_up") + (12 + y.element_size()) * y.shape[1] + 16)
+        for first, end in self.spans(pairs // k, row):
+            p0, p1 = first * k, end * k
+            o = out_rows[p0:p1]
+            if proj == "gate_up":
+                xin, x_pairs = xh[first:end], False
+            else:
+                xin, x_pairs = xh.index_select(0, o.clamp(min=0)), True
+            d = torch.full((p1 - p0, y.shape[1]), -0.0, dtype=torch.float32, device=y.device)
+            kernels.lora_pool_dense(flat[p0:p1], k, moe.e0, moe.e1, slots[first:end], tabs, scales, xin, x_pairs, d)
+            if pair_weight is not None and proj == "down":
+                d = d * pair_weight.reshape(-1)[p0:p1, None]
+            d = torch.where((o >= 0)[:, None], d, torch.full((), -0.0, device=y.device))
+            y.index_add_(0, o.clamp(min=0), d.to(y.dtype))
 
     def _place_norm(self, saved: lora_io.SavedWeight, res: Resident, device) -> None:
         """Put a whole copy of a norm (FP32 with the model's offset; norm_sites may give the span of the weight that
@@ -809,7 +896,7 @@ class LoraRuntime:
         self.norm_tables = {**self.norm_tables, id(weight): (weight, table)}
         return table
 
-    def norm_groups(self, weights: tuple) -> list[tuple[torch.Tensor, list[torch.Tensor]]]:
+    def norm_groups(self, weights: tuple, whole: bool = False) -> list[tuple[torch.Tensor, list[torch.Tensor]]]:
         """For a norm launch that applies the norm weights weights (the model's) to the step's rows: the rows of each
         mix whose adapters hold a copy of one of them, with the weight that the mix gives each (_mix_norm, from the
         norm tables: the same values in eager steps and in graphs). A launch on those rows with those weights gives
@@ -818,7 +905,9 @@ class LoraRuntime:
         then its first row again) with that slot's weights; a launch on a lane's rows gives its rows the bits of the
         eager launch on that mix's rows (the sites' launches are row-wise, and a repeated row gets its own values
         again). A lane of a slot without copies of these weights takes the model's weights, and repeats the
-        step's values of its rows."""
+        step's values of its rows. The rows of a group come in the row ranges of spans (four FP32 values of the
+        widest product row per row), one group per range, unless whole: for a site whose launch runs on the whole
+        step for each group (a range would only repeat it)."""
         st = self.step
         cs = st.copy if st is not None else None
         if cs is None or not any(id(w) in self.norm_ids for w in weights):
@@ -826,13 +915,16 @@ class LoraRuntime:
         tables = [self._table(w) if id(w) in self.norm_ids else None for w in weights]
         if cs.mask is not None:
             self.lane_norms = set(self.lane_norms) | {id(w) for w in weights if id(w) in self.norm_ids}
-            return [(rows, [w if t is None else t.index_select(0, s).view(w.shape) for w, t in zip(weights, tables)])
-                    for rows, s in cs.lanes]
-        out = []
-        for rows, mix, slot in cs.groups:
-            if any(id(w) in self.adapters[n].norms for w in weights for n in mix):
-                out.append((rows, [w if t is None else t[slot] for w, t in zip(weights, tables)]))
-        return out
+            out = [(rows, [w if t is None else t.index_select(0, s).view(w.shape) for w, t in zip(weights, tables)])
+                   for rows, s in cs.lanes]
+        else:
+            out = []
+            for rows, mix, slot in cs.groups:
+                if any(id(w) in self.adapters[n].norms for w in weights for n in mix):
+                    out.append((rows, [w if t is None else t[slot] for w, t in zip(weights, tables)]))
+        if whole:
+            return out
+        return [(rows[a:b], ws) for rows, ws in out for a, b in self.spans(rows.numel(), 16 * self.row_width)]
 
     def row_norms(self, weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
         """For a launch that takes a norm weight per row: (the norm table of the model's norm weight weight, FP32
@@ -853,18 +945,27 @@ class LoraRuntime:
         rows of the requests of adapters with a copy become (1 - w) out + w norm_of(rows, copy) for the adapter's
         weight w in the row's mix, in FP32, where norm_of(rows, weight) gives the norm of those rows with another
         weight (the same kernel). A row of one adapter at weight 1 gets the norm with the copy as it is. An out of k
-        rows per step row (the heads of each token, token-major) takes rows k t .. k t + k - 1 for step row t."""
+        rows per step row (the heads of each token, token-major) takes rows k t .. k t + k - 1 for step row t. The
+        rows run in the row ranges of spans (per row of out: five values of out's type and seven FP32 values)."""
         st = self.step
         cs = st.copy if st is not None else None
         if cs is None or id(weight) not in self.norm_ids:
             return
         names = [n for n in cs.coef if id(weight) in self.adapters[n].norms]
-        hits = [(cs.coef[n], self.adapters[n].norms[id(weight)]) for n in names]
-        if not hits:
+        if not names:
             return
+        per = out.shape[0] // st.total if st.total and out.shape[0] % st.total == 0 else 1
+        row = per * (out[0].numel() * (5 * out.element_size() + 28) + 8)
+        for first, end in self.spans(cs.rows.numel(), row):
+            self._norm_rows(weight, out, norm_of, cs.part(first, end), names, per)
+
+    def _norm_rows(self, weight: torch.Tensor, out: torch.Tensor, norm_of, cs: CopyStep, names: list,
+                   per: int) -> None:
+        """norm on the rows of cs (a row range of the step's copy rows; names: the adapters of the step with a copy
+        of weight; per: rows of out per step row)."""
+        hits = [(cs.coef[n], self.adapters[n].norms[id(weight)]) for n in names]
         rows = cs.rows
         mask = cs.mask
-        per = out.shape[0] // st.total if st.total and out.shape[0] % st.total == 0 else 1
         if per > 1:
             rows = (rows[:, None] * per + torch.arange(per, device=rows.device)).reshape(-1)
             hits = [(coef.repeat_interleave(per), w) for coef, w in hits]
@@ -1132,26 +1233,66 @@ class LoraRuntime:
             st.head = self._tables(st.head_slots)
         return st
 
-    def _tables(self, row_slots: list[int], pinned: bool = False) -> StepTables | None:
+    def _tables(self, row_slots: list[int], pinned: bool = False, part: bool = False) -> StepTables | None:
         """The StepTables of rows whose row t uses slot row_slots[t] (eager_step), or None without adapter rows.
-        pinned: copy the tables from page-locked memory without a wait (for tables made while the step runs)."""
+        pinned: copy the tables from page-locked memory without a wait (for tables made while the step runs). A step
+        without the split shrink holds a u of its rows, unless eager_room is set: then its terms run in row ranges
+        (StepTables.ranged). part: the tables of such a range (no CopyStep; a u of no rows unless split)."""
         if all(s < 0 for s in row_slots):
             return None
         used = sorted({s for s in row_slots if s >= 0})
         entries, rows = step_entries(row_slots, len(used))
         counts = entries[:, 2] - entries[:, 1]
         split = bool(counts.max() <= kernels.LORA_TILE_ROWS and len(row_slots) <= kernels.LORA_TILE_ROWS)
+        ranged = not split and (part or self.eager_room is not None)
         if split:
             u = self.u
         else:
             cols = max(self.slot_cols[s] for s in used)
-            u = torch.empty(len(row_slots), max(cols, 4), dtype=torch.float32, device=self.device)
+            u = torch.empty(0 if ranged else len(row_slots), max(cols, 4), dtype=torch.float32, device=self.device)
         entries, rows = torch.from_numpy(entries), torch.from_numpy(rows)
         if pinned:
             entries, rows = entries.pin_memory(), rows.pin_memory()
         return StepTables(entries.to(self.device, non_blocking=pinned), rows.to(self.device, non_blocking=pinned),
                           len(used), split, u, len(row_slots), side_u=self.side_u if split else None,
-                          copy=self._copy_step(row_slots, pinned), slots=list(row_slots))
+                          copy=None if part else self._copy_step(row_slots, pinned), slots=list(row_slots),
+                          ranged=ranged)
+
+    def _range_tables(self, st: StepTables, first: int, end: int) -> StepTables | None:
+        """The StepTables of the rows first .. end - 1 of the ranged step st (made once per step and range; None
+        when none of them has an adapter)."""
+        key = (first, end)
+        if key not in st.parts:
+            st.parts[key] = self._tables(st.slots[first:end], pinned=True, part=True)
+        return st.parts[key]
+
+    def _ranged_terms(self, site, x: torch.Tensor | None, y: torch.Tensor, st: StepTables,
+                      tokens: torch.Tensor | None = None, vocab: int = 0) -> None:
+        """The terms of site in a ranged step st, range by range (spans: a u row of the step's width per row): the
+        shrink of the range's rows of x (or, with tokens, the gather of the embedding's A columns of the range's
+        tokens of a vocabulary of vocab), then its expand into the range's rows of y. A range of up to
+        kernels.LORA_TILE_ROWS rows takes the split shrink in the runtime's u (both forms give the same bits); a
+        range of all rows takes the step's own tables."""
+        width = st.u.shape[1]
+        n_sites = len(self.layout.sites)
+        for first, end in self.spans(st.total, 4 * width, tables=True):
+            part = st if end - first == st.total else self._range_tables(st, first, end)
+            if part is None:
+                continue
+            if part.split:
+                u, ws, tickets = self._work(part)
+            else:
+                u, ws, tickets = torch.empty(end - first, width, dtype=torch.float32, device=self.device), None, None
+            if tokens is None:
+                bound = self._shrink_bound(site, part, x.shape[1] if part.split else 1)
+                kernels.lora_shrink(self.parts, site.offset, self.layout.stride, self.heads, site.index, n_sites,
+                                    part.entries, part.n, part.rows, part.rows, x[first:end], u, min(bound, 65535),
+                                    ws, tickets)
+            else:
+                kernels.lora_gather(self.parts, site.offset, self.layout.stride, self.heads, site.index, n_sites,
+                                    part.entries, part.n, tokens[first:end], part.rows, part.rows, vocab, u,
+                                    min(part.n * LORA_STACK, 65535))
+            self._expand(site, y[first:end], part, u)
 
     def _copy_step(self, row_slots: list[int], pinned: bool = False) -> CopyStep | None:
         """The CopyStep of rows whose row t uses slot row_slots[t], or None when no row's mix holds an adapter with
@@ -1226,32 +1367,6 @@ class LoraRuntime:
         res.host.clear()
         res.host_copies.clear()
         res.host_experts.clear()
-
-    def step_bytes(self, name: str, rows: int) -> int:
-        """An upper bound of the GPU bytes that the LoRA work of the loaded adapter name adds to an eager step of rows
-        rows: the shrink's u (FP32, its widest rank sum, at most LORA_U_COLS), and the largest temporaries of one site
-        (the sites run one after the other): a whole copy's FP32 product and blends (4 values per row and column), the
-        embedding copy's rows (3 per hidden value), added values (2 per column), a norm copy's blends (3 per value of
-        the wider of the norm and the hidden state), a routed-expert copy's FP32 rows and its D in FP32."""
-        res = self.adapters[name]
-        ranks = [sum(p.rank for p in parts) for parts in res.parts.values()]
-        u = rows * min(LORA_U_COLS, max(ranks, default=0)) * 4
-        sites = [0]
-        for index, copy in res.copies.items():
-            lin = self.layout.sites[index].linear
-            if getattr(lin, "kind", "linear") == "embedding" and copy.values is not None:
-                sites.append(rows * copy.values.shape[1] * 4 * 3)
-            elif copy.values is not None:
-                sites.append(rows * copy.cols.numel() * 4 * 4)
-            if copy.add_cols is not None:
-                sites.append(rows * copy.add_cols.numel() * 4 * 2)
-        for weight in res.norms.values():
-            sites.append(rows * max(weight.numel(), self.layout_hidden) * 4 * 3)
-        for store in res.experts.values():
-            for d in store.values():
-                sites.append(rows * sum(d.shape) * 4 * 2 + d.numel() * 4)
-                break
-        return u + max(sites)
 
     def graph_key(self) -> tuple:
         """What the adapter graphs capture of the loaded adapters: the slot tables' tensor, the sites with terms, the
@@ -1417,9 +1532,9 @@ class LoraRuntime:
 
     def begin(self, linear, x: torch.Tensor, st: StepTables | None = None):
         """Start the LoRA terms of linear for the step (st: other step tables than the step's, as head_terms gives):
-        the shrink, before the base product (the expand in finish adds to it). Returns what finish takes, or None when
-        linear takes no LoRA term and no whole module copy (also when no loaded adapter has them: then nothing
-        launches)."""
+        the shrink, before the base product (the expand in finish adds to it; a ranged step runs both in finish).
+        Returns what finish takes, or None when linear takes no LoRA term and no whole module copy (also when no
+        loaded adapter has them: then nothing launches)."""
         site = self.layout.by_id.get(id(linear))
         st = self.step if st is None else st
         if site is None or st is None or not x.is_cuda:
@@ -1434,7 +1549,7 @@ class LoraRuntime:
             x = x.half()
         if x.stride(-1) != 1 or x.stride(0) % 4:
             x = x.contiguous()
-        if terms:
+        if terms and not st.ranged:
             bound = self._shrink_bound(site, st, x.shape[1] if st.split else 1)
             u, ws, tickets = self._work(st)
             kernels.lora_shrink(self.parts, site.offset, self.layout.stride, self.heads, site.index,
@@ -1518,7 +1633,8 @@ class LoraRuntime:
         pair weights in, then pass the same pair_weight; or FP16 without them) and x its input rows (row = row of y).
         Pair p = t top_k + j of token row t picks expert ids[p] (global; ids outside the layer's [e0, e1), -1
         included, are skipped); its row of y is prow[p] (-1: none) or p. Nothing when no adapter of the step has such
-        terms."""
+        terms. The terms run in ranges of the rows of y (spans: a u row of the step's width per row), each with the
+        picks of its rows."""
         site = self.expert_sites.get((id(moe), proj))
         st = self.step
         if site is None or st is None or not x.is_cuda:
@@ -1535,14 +1651,22 @@ class LoraRuntime:
         ids = ids.reshape(-1)
         ids = ids if ids.dtype == torch.int32 else ids.int()
         prow = None if prow is None else (prow if prow.dtype == torch.int32 else prow.int())
-        u = torch.empty(y.shape[0], st.u.shape[1], dtype=torch.float32, device=self.device)
+        width = st.u.shape[1]
         picks = st.total * moe.top_k
         groups = max(self.site_groups.get(site.index, 1), 1)
-        args = (self.parts, site.offset, self.layout.stride, self.heads, site.index, len(self.layout.sites),
-                st.entries, st.n, st.rows, ids, moe.top_k, moe.e0, moe.e1, prow)
-        kernels.lora_moe_shrink(*args, x if x.stride(-1) == 1 and x.stride(0) % 4 == 0 else x.contiguous(),
-                                proj == "down", u, min(picks * groups, 65535))
-        kernels.lora_moe_expand(*args, u, y, pair_weight, min(-(-picks * -(-y.shape[1] // 32) // 4), 65535))
+        tables = (self.parts, site.offset, self.layout.stride, self.heads, site.index, len(self.layout.sites),
+                  st.entries, st.n, st.rows)
+        x = x if x.stride(-1) == 1 and x.stride(0) % 4 == 0 else x.contiguous()
+        spans = self.spans(y.shape[0], 4 * width, 8 * ids.numel())
+        out = None if len(spans) == 1 else (prow.reshape(-1) if prow is not None else
+                                           torch.arange(ids.numel(), dtype=torch.int32, device=ids.device))
+        for r0, r1 in spans:
+            pick = ids if out is None else torch.where((out >= r0) & (out < r1), ids, torch.full_like(ids, -1))
+            u = torch.empty(r1 - r0, width, dtype=torch.float32, device=self.device)
+            args = (*tables, pick, moe.top_k, moe.e0, moe.e1, prow)
+            kernels.lora_moe_shrink(*args, x, proj == "down", u, min(picks * groups, 65535), row0=r0)
+            kernels.lora_moe_expand(*args, u, y, pair_weight, min(-(-picks * -(-y.shape[1] // 32) // 4), 65535),
+                                    row0=r0)
 
     def finish(self, token: _Token, y: torch.Tensor, st: StepTables | None = None) -> None:
         """Apply the whole module copies of the step's adapters to the base product y (the rows of their requests,
@@ -1552,7 +1676,9 @@ class LoraRuntime:
             raise RuntimeError(f"a LoRA projection gave {y.shape[0]} rows of a step of {st.total}")
         if token.copy:
             self._apply_copies(token.site, token.x, y, st.copy)
-        if token.terms:
+        if token.terms and st.ranged:
+            self._ranged_terms(token.site, token.x, y, st)
+        elif token.terms:
             self._expand(token.site, y, st)
 
     def _apply_copies(self, site, x: torch.Tensor, y: torch.Tensor, cs: CopyStep) -> None:
@@ -1560,25 +1686,51 @@ class LoraRuntime:
         the input x, FP16 or FP32): in each such row, the columns c of a copy become (1 - w) y_c + w (x copy_c^T) for
         the adapter's weight w in the row's mix, in FP32 (several adapters: their weights and products summed, in
         load order). A row of one adapter at weight 1 gets the copy's product as it is. Then the values that the
-        adapters add (SiteCopy.add, times the weight) go on top."""
-        found = [(n, cs.coef[n], self.adapters[n].copies[site.index]) for n in cs.coef
-                 if site.index in self.adapters[n].copies]
-        hits = [(n, coef, c) for n, coef, c in found if c.values is not None]
-        rows = cs.rows
+        adapters add (SiteCopy.add, times the weight) go on top. The rows run in the row ranges of spans
+        (_copy_row_bytes per row)."""
+        found = [(n, self.adapters[n].copies[site.index]) for n in cs.coef if site.index in self.adapters[n].copies]
+        hits = [(n, c) for n, c in found if c.values is not None]
+        adds = [(n, c) for n, c in found if c.add is not None]
+        if not hits and not adds:
+            return
+        for first, end in self.spans(cs.rows.numel(), self._copy_row_bytes(site, x, y, hits, adds)):
+            part = cs.part(first, end)
+            if hits:
+                self._replace(site, part.rows, x, y, [(n, part.coef[n], c) for n, c in hits], part)
+            if adds:
+                self._add(site, y, [(n, part.coef[n], c) for n, c in adds], part)
+
+    def _add(self, site, y: torch.Tensor, adds: list, cs: CopyStep) -> None:
+        """The added values of _apply_copies on the rows of cs: adds [(adapter, coef, SiteCopy with add)] in load
+        order."""
+        union, inverse = self._union(site, "add", adds)
+        at = (cs.rows[:, None], union[None, :])
+        old = y[at]
+        out = old.float()
+        first = 0
+        for _, coef, c in adds:
+            pos = inverse[first:first + c.add_cols.numel()]
+            first += c.add_cols.numel()
+            out[:, pos] += coef[:, None] * c.add
+        y[at] = cs.keep(self._columns(cs, adds, inverse, union.numel(), "add_cols"), out.to(y.dtype), old)
+
+    def _copy_row_bytes(self, site, x: torch.Tensor, y: torch.Tensor, hits: list, adds: list) -> int:
+        """Bytes per row of the temporaries of _apply_copies on site (hits and adds: [(adapter, SiteCopy)]; the
+        larger of the replaced and the added columns, which run one after the other), counted from their operations:
+        x's row (FP16); per union column the old and the new values (y's type), four FP32 values (blends and sums),
+        the int64 offset of the indexed write and the graph steps' mask; per column of the widest copy three FP32
+        values (product, weighted product, the gather of its positions; four in the row-invariant mode, whose
+        products of one row each are joined). A q_proj copy of 12,288 columns over 512 rows measured 32 to 34 bytes
+        per column against this bound's 42 (FP16 y) and 46 (FP32 y)."""
+        s, out = y.element_size(), 0
         if hits:
-            self._replace(site, rows, x, y, hits, cs)
-        adds = [(n, coef, c) for n, coef, c in found if c.add is not None]
+            union = self._union(site, "cols", [(n, None, c) for n, c in hits])[0].numel()
+            per = 16 if kernels.ROW_INVARIANT else 12
+            out = 2 * x.shape[1] + union * (2 * s + 26) + per * max(c.cols.numel() for _, c in hits)
         if adds:
-            union, inverse = self._union(site, "add", adds)
-            at = (rows[:, None], union[None, :])
-            old = y[at]
-            out = old.float()
-            first = 0
-            for _, coef, c in adds:
-                pos = inverse[first:first + c.add_cols.numel()]
-                first += c.add_cols.numel()
-                out[:, pos] += coef[:, None] * c.add
-            y[at] = cs.keep(self._columns(cs, adds, inverse, union.numel(), "add_cols"), out.to(y.dtype), old)
+            union = self._union(site, "add", [(n, None, c) for n, c in adds])[0].numel()
+            out = max(out, union * (3 * s + 12) + 12 * max(c.add_cols.numel() for _, c in adds))
+        return out
 
     def _union(self, site, what: str, found: list) -> tuple[torch.Tensor, torch.Tensor]:
         """(union, inverse) of the columns of the copies found [(adapter, coef, SiteCopy)] on site (what: "cols" of
@@ -1641,11 +1793,12 @@ class LoraRuntime:
             out = product(x)
         return out if copy.bias is None else out + copy.bias
 
-    def _expand(self, site, y: torch.Tensor, st: StepTables) -> None:
-        """Add the LoRA terms of site to y (the expand, after the shrink of begin or of lora_gather)."""
+    def _expand(self, site, y: torch.Tensor, st: StepTables, u: torch.Tensor | None = None) -> None:
+        """Add the LoRA terms of site to y (the expand, after the shrink of begin or of lora_gather into u; default:
+        the u of the products that run now)."""
         units = min(st.total, st.n + st.total // st.unit_rows)
         kernels.lora_expand(self.parts, site.offset, self.layout.stride, self.heads, site.index,
-                            len(self.layout.sites), st.entries, st.n, st.rows, self._work(st)[0], y,
+                            len(self.layout.sites), st.entries, st.n, st.rows, self._work(st)[0] if u is None else u, y,
                             min(units * -(-y.shape[1] // 128), 65535), unit_rows=st.unit_rows)
 
     def embed_terms(self, linear, ids: torch.Tensor, y: torch.Tensor) -> None:
@@ -1665,6 +1818,9 @@ class LoraRuntime:
             self._embed_copies(site, tokens, y, st.copy)
         if not terms:
             return
+        if st.ranged:
+            self._ranged_terms(site, None, y, st, tokens, linear.vocab)
+            return
         kernels.lora_gather(self.parts, site.offset, self.layout.stride, self.heads, site.index,
                             len(self.layout.sites), st.entries, st.n, tokens, st.rows, st.rows, linear.vocab,
                             self._work(st)[0], min(st.n * LORA_STACK, 65535))
@@ -1673,7 +1829,14 @@ class LoraRuntime:
     def _embed_copies(self, site, tokens: torch.Tensor, y: torch.Tensor, cs: CopyStep) -> None:
         """The token rows of the whole embedding copies for the rows of their adapters, in y: a row whose token has a
         row in a copy becomes (1 - w) y + w (that row) for the adapter's weight w in the row's mix, in FP32 (as
-        _apply_copies). A row of one adapter at weight 1 gets the copy's row as it is."""
+        _apply_copies). A row of one adapter at weight 1 gets the copy's row as it is. The rows run in the row
+        ranges of spans (per row: the old, new and kept rows and a copy row in y's type, five FP32 rows)."""
+        row = (4 * y.element_size() + 24) * y.shape[1] + 24
+        for first, end in self.spans(cs.rows.numel(), row):
+            self._embed_rows(site, tokens, y, cs.part(first, end))
+
+    def _embed_rows(self, site, tokens: torch.Tensor, y: torch.Tensor, cs: CopyStep) -> None:
+        """_embed_copies on the rows of cs (a row range of the step's copy rows)."""
         rows = cs.rows
         tok = tokens.index_select(0, rows).long()
         old = y.index_select(0, rows)

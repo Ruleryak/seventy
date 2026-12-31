@@ -68,6 +68,7 @@ def runtime_for(cpu, experts: int, k: int, dim: int, width: int, gated: bool, se
     rt.copy_names, rt.expert_keep, rt.norm_tables, rt.lane_norms, rt.slot_lane = [], {}, {}, frozenset(), [False] * 64
     rt.slot_coef = torch.zeros(64, 0, dtype=torch.float32, device=dev)
     rt.slot_any = torch.zeros(64, dtype=torch.bool, device=dev)
+    rt.spans = lambda rows, row_bytes, fixed=0: [(0, rows)]
     rt.expert_tables = {i: (torch.zeros(64, 8, dtype=torch.int64, device=dev),
                             torch.zeros(64, 8, dtype=torch.float32, device=dev)) for i in range(len(layout.sites))}
     for res in adapters.values():
@@ -120,14 +121,18 @@ def run_step(rt, moe, cpu, pool, x, ids, weights, scales, row_slots, relu2_rows=
 
 
 def check_splits(make, dim: int, gated: bool, scaled: bool, relu2_rows: bool = False, experts: int = 8, k: int = 4,
-                 copies: bool = False):
+                 copies: bool = False, ranges: int = 0):
     """Any split of the picks between the pool and the CPU gives the CPU's bits with adapter terms (and copies);
-    the terms move the adapter rows; rows without an adapter keep the bits of a step without LoRA inputs."""
+    the terms move the adapter rows; rows without an adapter keep the bits of a step without LoRA inputs. ranges:
+    the pool's terms run in ranges of that many picks (LoraRuntime.spans of an adapter loaded while the engine
+    runs), 0: on all picks."""
     from test_expert_pool import same_bits
 
     for slots, warm in ((0, []), (3, [1, 4, 6]), (experts, list(range(experts)))):
         cpu, pool = make(slots, warm)
         rt, moe = runtime_for(cpu, experts, k, dim, cpu.hidden, gated, seed=slots, copies=copies)
+        if ranges:
+            rt.spans = lambda rows, row_bytes, fixed=0: [(a, min(a + ranges, rows)) for a in range(0, rows, ranges)]
         for tokens in (1, 5, 20):
             gen = torch.Generator().manual_seed(tokens + slots)
             x = (torch.randn(tokens, dim, generator=gen) * 0.5).half()
@@ -152,6 +157,17 @@ def test_pool_and_cpu_give_the_same_bits_with_adapters(case):
 
     act, _, _, _, scaled = GATED_CASES[case]
     check_splits(lambda slots, warm: gated_layer(case, 8, slots, warm, 4), DIM, act != cpu_experts.ACT_RELU2, scaled)
+
+
+@pytest.mark.parametrize("case", ["swiglu-rows", "relu2-nvfp4g32"])
+def test_pool_terms_in_pick_ranges_give_the_cpu_bits(case):
+    """The pool's terms in ranges of 3 picks (each range a u of its picks, the picks of other ranges skipped) give
+    the CPU's bits, as on all picks."""
+    from test_expert_pool import DIM, GATED_CASES, gated_layer
+
+    act, _, _, _, scaled = GATED_CASES[case]
+    check_splits(lambda slots, warm: gated_layer(case, 8, slots, warm, 4), DIM, act != cpu_experts.ACT_RELU2, scaled,
+                 copies=True, ranges=3)
 
 
 def test_latent_pool_of_gguf_rows_gives_the_cpu_bits_with_adapters():

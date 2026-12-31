@@ -255,6 +255,11 @@ class ModelRunner:
             self.lora_unload(name)
             raise lora_io.AdapterRefused(reason)
 
+    def lora_room(self, later: tuple, room: int, rows: int, graph_rows: int) -> None:
+        """Set the work rooms of the adapters loaded while the engine runs on every rank (LoraRuntime.plan_room)."""
+        self._send(("lora_room", later, room, rows, graph_rows))
+        self.lora.plan_room(later, room, rows, graph_rows)
+
     def lora_unload(self, name: str) -> None:
         """Unload an adapter on every rank (LoraRuntime.remove; no step uses it)."""
         self._send(("lora_unload", name))

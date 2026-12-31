@@ -162,7 +162,8 @@ class HostExperts:
         of the token rows x (FP16 [step rows, dim]) as FP32 [pairs, cols] (-0.0 where no part holds an output; for
         expert_pool's pool_gated and pool_relu2 kernels), or None when the step has no adapter terms on the layer;
         target 1, the down terms of the hidden rows x (FP16 [pairs, width]) added to y (FP32 [pairs, cols]) with the
-        routing weights weight (FP32 [pairs]), returns y. The grids hold every item of a step of the step's rows."""
+        routing weights weight (FP32 [pairs]), returns y. The grids hold every item of a step of the step's rows.
+        The terms run in pair ranges (LoraRuntime.spans: a u row per pick), each with the picks of its range."""
         from .lora_mix import LORA_U_COLS
         from .ops import kernels
 
@@ -179,14 +180,19 @@ class HostExperts:
         if target == 0 or dense:
             d = torch.full((pairs, cols), -0.0, dtype=torch.float32, device=x.device)
         if terms:
-            u = torch.empty(pairs, LORA_U_COLS, dtype=torch.float32, device=x.device)
             picks = st.total * moe.top_k
-            args = (rt.parts, site.offset, rt.layout.stride, rt.heads, site.index, len(rt.layout.sites), st.entries,
-                    st.n, st.rows, ids, moe.top_k, moe.e0, moe.e1)
-            kernels.lora_pool_shrink(*args, x, target == 1, u,
-                                     max(1, min(-(-picks * rt.site_groups[site.index] // 4), 65535)))
-            kernels.lora_pool_expand(*args, u, d, weight if target == 1 and not dense else None,
-                                     max(1, min(-(-picks * -(-cols // 32) // 4), 65535)))
+            tables = (rt.parts, site.offset, rt.layout.stride, rt.heads, site.index, len(rt.layout.sites),
+                      st.entries, st.n, st.rows)
+            spans = rt.spans(pairs, 4 * LORA_U_COLS, 8 * pairs)
+            at = None if len(spans) == 1 else torch.arange(pairs, dtype=torch.int32, device=ids.device)
+            for r0, r1 in spans:
+                pick = ids if at is None else torch.where((at >= r0) & (at < r1), ids, torch.full_like(ids, -1))
+                u = torch.empty(r1 - r0, LORA_U_COLS, dtype=torch.float32, device=x.device)
+                args = (*tables, pick, moe.top_k, moe.e0, moe.e1)
+                kernels.lora_pool_shrink(*args, x, target == 1, u,
+                                         max(1, min(-(-picks * rt.site_groups[site.index] // 4), 65535)), row0=r0)
+                kernels.lora_pool_expand(*args, u, d, weight if target == 1 and not dense else None,
+                                         max(1, min(-(-picks * -(-cols // 32) // 4), 65535)), row0=r0)
         if dense:
             tabs, scales = rt.expert_tables[site.index]
             kernels.lora_pool_dense(ids, moe.top_k, moe.e0, moe.e1, st.slot_rows(), tabs, scales, x, target == 1, d,
