@@ -904,8 +904,8 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
     drafter_method; streams: --max-num-seqs, None for the automatic count); the memory that the allocator maps beyond
     the allocations (fragmentation_estimate: measured starts of the family, GPU count and drafter; least: the least
     of them, else the most); and SERVE_KEEP stays free outside PyTorch's pool. A start with the vision tower runs the
-    tower's profile before its prompt step (the family's layer peak then has no cuBLAS workspace: Family.layer_peak_bytes'
-    tower). least: the reserve of the high end of a plan's range, with only the parts of the family's counts that
+    tower's profile before its prompt step (the family's layer peak then has no cuBLAS workspace:
+    Family.layer_peak_bytes' tower). least: the reserve of the high end of a plan's range, with only the parts of the family's counts that
     every start has (Family.graph_bytes, Family.layer_peak_bytes, Family.activation_bytes: without the rest that the
     estimate takes at the most that starts measured)."""
     t = cfg.text
