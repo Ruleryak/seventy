@@ -40,7 +40,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from .. import fallbacks, memory, mxfp4
+from .. import fallbacks, memory, mxfp4, ops
 from ..ops import cpu_experts, expert_pool, kernels, latent_moe
 from ..parallel import MLP_ALIGN, Parallel, all_reduce_sum
 from ..split import balanced
@@ -713,7 +713,8 @@ class LatentMoE(moe.MoE):
         """routed_normed of a decode step with the GPU expert pool on one GPU (_pool_rows): moe_latent_norm adds the
         rows of the picks in pick order (as the GPU path) and applies the norm."""
         y, flat = self._pool_rows(r)
-        return latent_moe.moe_latent_norm(y, flat, self.top_k, self.e0, self.e1, self.norm, self.spec.eps)
+        return self._norm_copies(lambda w: latent_moe.moe_latent_norm(y, flat, self.top_k, self.e0, self.e1, w,
+                                                                      self.spec.eps))
 
     def _pool_rows(self, r: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """(y FP32 [T * k, latent]: the weighted output of each pick of this rank's experts, ids int32 [T * k]) of a
@@ -1162,7 +1163,17 @@ class LatentMoE(moe.MoE):
 
     def normalize(self, sums: torch.Tensor) -> torch.Tensor:
         """rms_norm(y) * routed_expert_norm FP16 [T, latent] of the all-reduced sums."""
-        return latent_moe.moe_latent_norm(None, None, self.top_k, 0, 0, self.norm, self.spec.eps, sums=sums)
+        return self._norm_copies(lambda w: latent_moe.moe_latent_norm(None, None, self.top_k, 0, 0, w, self.spec.eps,
+                                                                      sums=sums))
+
+    def _norm_copies(self, norm_with) -> torch.Tensor:
+        """norm_with(self.norm) (the normed latent of the step's rows from a norm weight), and in a LoRA step whose
+        adapters hold copies of routed_expert_norm (ops.NORM_HOOK.norm_groups) the rows of each such mix from
+        norm_with(the mix's weight)."""
+        z = norm_with(self.norm)
+        for rows, (w,) in (ops.NORM_HOOK.norm_groups((self.norm,)) if ops.NORM_HOOK is not None else ()):
+            z[rows] = norm_with(w).index_select(0, rows)
+        return z
 
     def routed_normed(self, r: torch.Tensor) -> torch.Tensor:
         """rms_norm(y) * routed_expert_norm FP16 [T, latent] on one GPU (sum and norm in one launch); on several
@@ -1174,7 +1185,8 @@ class LatentMoE(moe.MoE):
         if self.cpu is not None and r.is_cuda and r.shape[0] <= SMALL_TOKENS:
             return self.normalize(self._cpu_sums(r))
         y, ids, rows = self._expert_pairs(r)
-        return latent_moe.moe_latent_norm(y, ids, self.top_k, self.e0, self.e1, self.norm, self.spec.eps, rows=rows)
+        return self._norm_copies(lambda w: latent_moe.moe_latent_norm(y, ids, self.top_k, self.e0, self.e1, w,
+                                                                      self.spec.eps, rows=rows))
 
     def begin(self, r: torch.Tensor) -> torch.Tensor:
         """Start the routed part on side stream 4 of the device, so that it runs beside the mixer (it reads only the

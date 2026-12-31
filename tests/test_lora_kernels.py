@@ -875,7 +875,7 @@ def test_norm_copies_take_the_rows_of_their_adapters():
         lora.SavedWeight("layers.0.input_layernorm", "norm", copy_in, None, "a"),
         lora.SavedWeight("norm", "norm", (w_fin - 1.0).cpu(), None, "b")]))
     assert list(rt.adapters["n"].norms) == [id(w_in)] and rt.copies_in([(("n", 1.0),)])
-    with pytest.raises(lora.AdapterRefused, match="seventy applies copies of the input, post-attention and final"):
+    with pytest.raises(lora.AdapterRefused, match="which this model does not have"):
         rt.add(lora.Adapter("q", Path("q"), "peft", "", [], "1",
                             [lora.SavedWeight("layers.0.self_attn.q_norm", "norm", copy_in, None, "c")]))
     rt.write(0, (("n", 1.0),))
@@ -1068,3 +1068,55 @@ def test_sequence_parts_of_norm_copies():
     step = SimpleNamespace(query_start=[0, 2, 3, 6, 7])
     groups = [(None, [0, 1, 6], ("w1",)), (None, [2], ("w2",))]
     assert seq_parts(step, groups) == [([0, 3], [0, 1, 6], ("w1",)), ([1], [2], ("w2",)), ([2], [3, 4, 5], None)]
+
+
+def test_nano_and_inkling_norm_copies():
+    """Copies of Mistral 5 Nano's read norms (_read_copies: the read again from the updated streams with the mix's
+    weight), of its latent MoE norm (LatentMoE._norm_copies) and of Inkling 2's embedding norm (_embed_norm): the
+    rows of each mix give the norm with the mix's weight, the plain rows keep their bits."""
+    from seventy.model.inkling2 import Inkling2TextModel
+    from seventy.model.latent_moe import LatentMoE
+    from seventy.model.nemochonk import NemoChonkTextModel
+    from seventy.ops import inkling_model as ik
+    from seventy.ops import latent_moe as lm
+    from seventy.ops.nano_streams import nano_streams
+
+    g = torch.Generator().manual_seed(61)
+    hidden, t = 256, 5
+    read_w, latent_w, embed_w = ((1 + torch.randn(hidden, generator=g) * 0.1).to(DEV) for _ in range(3))
+    names = ("layers.0.attention_norm", "layers.0.routed_expert_norm", "embed_norm")
+    copies = {n: torch.randn(hidden, generator=g) * 0.2 for n in names}
+    rt = _norm_runtime({"layers.0.attention_norm": (read_w, 0.0), "layers.0.routed_expert_norm": (latent_w, 0.0),
+                        "embed_norm": (embed_w, 0.0)}, copies)
+    nano = object.__new__(NemoChonkTextModel)
+    nano.cfg, nano.dtype, nano.par = SimpleNamespace(rms_norm_eps=1e-5), torch.float16, SimpleNamespace(size=1)
+    moe = object.__new__(LatentMoE)
+    moe.norm, moe.top_k, moe.spec = latent_w, 2, SimpleNamespace(eps=1e-5)
+    ink = object.__new__(Inkling2TextModel)
+    ink.fast, ink.ic, ink.embed_norm = True, SimpleNamespace(rms_norm_eps=1e-5), embed_w
+    streams = torch.randn(t, 3, hidden, generator=g).to(DEV)
+    factors = torch.tensor([0.5, 0.3, 0.2], device=DEV)
+    sums = torch.randn(t, hidden, generator=g).to(DEV)
+    raw = torch.randn(t, hidden, generator=g).to(DEV)
+    slots = [0, -1, 1, 0, -1]
+    with rt.run(rt.eager_step(slots)):
+        read = nano.streams_op(streams.clone(), None, [(factors, read_w)])[0]
+        latent = moe.normalize(sums)
+        embed = ink._embed_norm(raw)
+
+    def eff(name, w, c):
+        return (1 - c) * w + c * copies[name].to(DEV)
+
+    for r, c in ((0, 1.0), (2, 0.5), (3, 1.0)):
+        w = eff("layers.0.attention_norm", read_w, c)
+        want = nano_streams(streams[r:r + 1].clone(), None, None, None, [(factors, w)], 1e-5)[0][0]
+        assert torch.equal(read[r], want)
+        w = eff("layers.0.routed_expert_norm", latent_w, c)
+        assert torch.equal(latent[r], lm.moe_latent_norm(None, None, 2, 0, 0, w, 1e-5, sums=sums[r:r + 1])[0])
+        w = eff("embed_norm", embed_w, c)
+        assert torch.equal(embed[r], ik.rms(raw[r:r + 1], f32=(1e-5, w))[0][0])
+    for r in (1, 4):
+        assert torch.equal(read[r], nano_streams(streams[r:r + 1].clone(), None, None, None, [(factors, read_w)],
+                                                 1e-5)[0][0])
+        assert torch.equal(latent[r], lm.moe_latent_norm(None, None, 2, 0, 0, latent_w, 1e-5, sums=sums[r:r + 1])[0])
+        assert torch.equal(embed[r], ik.rms(raw[r:r + 1], f32=(1e-5, embed_w))[0][0])

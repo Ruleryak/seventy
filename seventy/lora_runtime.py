@@ -480,21 +480,30 @@ class LoraRuntime:
         return out or None
 
     def _place_norm(self, saved: lora_io.SavedWeight, res: Resident, device) -> None:
-        """Put a whole copy of a norm (FP32 with the model's offset) on the model's norm of that name (norm_sites),
-        unless it equals the model's weight. AdapterRefused when the model applies no copy of that norm."""
+        """Put a whole copy of a norm (FP32 with the model's offset; norm_sites may give the span of the weight that
+        this rank keeps and the model's bias of a layer norm, whose copy goes on it too) on the model's norm of that
+        name, unless it equals the model's weight. AdapterRefused when the model applies no copy of that norm."""
         site = self.norm_sites.get(saved.module)
         if site is None:
             raise lora_io.AdapterRefused(
-                f"The adapter holds a whole copy of the norm {saved.module} (modules_to_save). seventy applies copies "
-                "of the input, post-attention and final norms of Qwen3.5-family dense models (Qwen3.8-27B) and of "
-                "MiniCPM5 and Llama models.")
-        weight, offset = site
+                f"The adapter holds a whole copy of the norm {saved.module} (modules_to_save), which this model does not "
+                "have. The adapter is for another model.")
+        weight, offset, *more = site
+        span = more[0] if more else None
         w = saved.weight.float() + offset
+        if span is not None:
+            w = w[span[0]:span[1]]
         if tuple(w.shape) != tuple(weight.shape):
             raise lora_io.AdapterRefused(self._misfit(saved, saved.weight, None))
         w = w.to(weight.device)
         if not torch.equal(w, weight):
             res.norms[id(weight)] = w
+        bias = more[1] if len(more) > 1 else None
+        if bias is not None and saved.bias is not None:
+            b = saved.bias.float() if span is None else saved.bias.float()[span[0]:span[1]]
+            b = b.to(bias.device)
+            if not torch.equal(b, bias):
+                res.norms[id(bias)] = b
 
     def norm_groups(self, weights: tuple) -> list[tuple[torch.Tensor, list[torch.Tensor]]]:
         """For a norm launch that applies the norm weights weights (the model's) to the step's rows: the rows of each

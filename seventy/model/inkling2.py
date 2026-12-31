@@ -54,6 +54,7 @@ import math
 
 import torch
 
+from .. import ops
 from ..checkpoint import Checkpoint
 from ..config import ModelConfig
 from ..engine.cache import ModelCache
@@ -136,6 +137,16 @@ def message_queries(ckpt: Checkpoint, core: int) -> torch.Tensor:
     qs = ckpt.tensor(f"{PREFIX}middle_cycle_cross_pass_queries").float().view(core, 2, -1)
     kvs = ckpt.tensor(f"{PREFIX}middle_cycle_cross_pass_kv_queries").float().view(core, 2, -1)
     return torch.stack((qs[:, 0], kvs[:, 0], kvs[:, 1], qs[:, 1]), dim=1).contiguous()
+
+
+def _groups(weights: tuple) -> list:
+    """ops.NORM_HOOK.norm_groups(weights) in a LoRA step whose adapters hold norm copies, else []."""
+    return ops.NORM_HOOK.norm_groups(tuple(weights)) if ops.NORM_HOOK is not None else []
+
+
+def _rows(blocks: torch.Tensor | None, rows: torch.Tensor) -> torch.Tensor | None:
+    """The rows of the block states blocks [S, T, H] (None: none)."""
+    return None if blocks is None else blocks.index_select(1, rows)
 
 
 class MessageGate:
@@ -498,11 +509,33 @@ class Inkling2TextModel(Qwen35TextModel):
 
     def _embed_norm(self, raw: torch.Tensor) -> torch.Tensor:
         """embed_tokens of the table rows raw."""
+        eps = self.ic.rms_norm_eps
         if self.fast:
             from ..ops import inkling_model as ik
 
-            return ik.rms(raw.float(), f32=(self.ic.rms_norm_eps, self.embed_norm))[0]
-        return rms(raw, self.ic.rms_norm_eps, self.embed_norm)
+            def norm(x, w):
+                return ik.rms(x.float(), f32=(eps, w))[0]
+        else:
+            def norm(x, w):
+                return rms(x, eps, w)
+        out = norm(raw, self.embed_norm)
+        for rows, (w,) in _groups((self.embed_norm,)):
+            out[rows] = norm(raw.index_select(0, rows), w)
+        return out
+
+    def lora_norms(self) -> dict[str, tuple[torch.Tensor, float]]:
+        """The norms whose whole copies LoRA adapters can hold (Qwen35TextModel.lora_norms): the embedding norm, the
+        attention input norms (attn_norm of a local layer, q/k/v_input_norm of a global one) and mlp_norm of each
+        layer, also inside the message gates of looped layers (_gates_copies), and the final norm."""
+        out = {"embed_norm": (self.embed_norm, 0.0), "norm": (self.final_norm, 0.0)}
+        for i, layer in enumerate(self.layers):
+            if layer.local:
+                out[f"layers.{i}.attn_norm"] = (layer.in_norms[0], 0.0)
+            else:
+                for m, w in zip("qkv", layer.in_norms):
+                    out[f"layers.{i}.{m}_input_norm"] = (w, 0.0)
+            out[f"layers.{i}.mlp_norm"] = (layer.mlp_norm, 0.0)
+        return out
 
     def step_inputs(self, step: StepInput) -> torch.Tensor:
         """The input rows of a step, FP32 [T, H]: the normed token embeddings (with the LoRA terms of the step's
@@ -554,7 +587,10 @@ class Inkling2TextModel(Qwen35TextModel):
                 captured[v] = cur
             msg = messages[:, i - ic.loop_start] if p > 0 else None
             cur = self._layer(self.layers[i], ic.cache_index(i, p), cur, blocks, msg, step, cache, tau, stash)
-        x = rms(mix(blocks, cur, self.final_query)[:, 0], ic.rms_norm_eps, self.final_norm).to(self.dtype)
+        mixed = mix(blocks, cur, self.final_query)[:, 0]
+        x = rms(mixed, ic.rms_norm_eps, self.final_norm).to(self.dtype)
+        for rows_c, (w,) in _groups((self.final_norm,)):
+            x[rows_c] = rms(mixed.index_select(0, rows_c), ic.rms_norm_eps, w).to(self.dtype)
         if len(self.visits) in capture:
             captured[len(self.visits)] = x.float()
         rows = x[step.logit_rows]
@@ -595,6 +631,9 @@ class Inkling2TextModel(Qwen35TextModel):
                                       stash)
         x = ik.mix(blocks[:n] if n else None, cur, self.final_query, self.final_norm, mixed=False,
                    norm_eps=ic.rms_norm_eps)[1][:, 0]
+        for rows_c, (w,) in _groups((self.final_norm,)):
+            x[rows_c] = ik.mix(_rows(blocks[:n] if n else None, rows_c), cur.index_select(0, rows_c),
+                               self.final_query, w, mixed=False, norm_eps=ic.rms_norm_eps)[1][:, 0]
         if len(self.visits) in capture:
             captured[len(self.visits)] = x.float()
         rows = x[step.logit_rows]
@@ -616,6 +655,22 @@ class Inkling2TextModel(Qwen35TextModel):
             return ik.gates_fused(x, msg, layer.gate_down16[which], layer.gate_fg16[which], layer.gate_norms[which],
                                   eps)
         return ik.message_gates(x, msg, layer.gate_down[which], layer.gate_fg[which], layer.gate_norms[which], eps)
+
+    def _gates_copies(self, layer: Inkling2Layer, which: slice, x: torch.Tensor, msg: torch.Tensor) -> torch.Tensor:
+        """_gates, and in a LoRA step whose adapters hold copies of the inputs' norms (ops.NORM_HOOK.norm_groups) the
+        rows of each such mix from _gates on those rows with the mix's norm weights."""
+        out = self._gates(layer, which, x, msg)
+        groups = _groups(layer.in_norms + (layer.mlp_norm,))
+        if not groups:
+            return out
+        saved = layer.gate_norms
+        try:
+            for rows, eff in groups:
+                layer.gate_norms = torch.stack(eff)
+                out[:, rows] = self._gates(layer, which, x.index_select(1, rows), msg.index_select(1, rows))
+        finally:
+            layer.gate_norms = saved
+        return out
 
     def _attend_fast(self, layer: Inkling2Layer, ci: int, inputs: list, step: StepInput, cache: ModelCache,
                      stash) -> torch.Tensor:
@@ -705,24 +760,33 @@ class Inkling2TextModel(Qwen35TextModel):
         push = blocks[n] if layer.boundary else None
         if layer.attn_query is None:
             x16 = ik.rms(cur, (MIX_EPS, None) if push is not None else None, (eps, layer.in_norms[0]), out=push)[1]
+            for rows, (w,) in _groups(layer.in_norms[:1]):
+                x16[rows] = ik.rms(cur.index_select(0, rows), None, (eps, w))[1]
             inputs = [x16] * 3
         elif msg is None:
             x16 = ik.mix(states, cur, layer.attn_query, layer.attn_norms, mixed=False, cur_normed=push,
                          norm_eps=eps, query_major=True)[1]
+            for rows, eff in _groups(layer.in_norms):
+                x16[:, rows] = ik.mix(_rows(states, rows), cur.index_select(0, rows), layer.attn_query,
+                                      torch.stack(eff[:1] if layer.local else eff), mixed=False, norm_eps=eps,
+                                      query_major=True)[1]
             inputs = [x16[0]] * 3 if layer.local else list(x16.unbind(0))
         else:
             x = ik.mix(states, cur, layer.attn_query, cur_normed=push, query_major=True)[0]
             x = x.expand(3, -1, -1) if layer.local else x
-            inputs = list(self._gates(layer, slice(0, 3), x, msg[:3]).unbind(0))
+            inputs = list(self._gates_copies(layer, slice(0, 3), x, msg[:3]).unbind(0))
         n += 1 if layer.boundary else 0
         out = self._attend_fast(layer, ci, inputs, step, cache, stash)
         cur = self._hidden_conv(layer.attn_conv, "conv_attn", ci, self.par.all_reduce(a.o_proj(a.owned(out))),
                                 None if layer.boundary else cur, step, cache, stash)
         if msg is None:
             m16 = ik.mix(blocks[:n], cur, layer.mlp_query, layer.mlp_norm, mixed=False, norm_eps=eps)[1][:, 0]
+            for rows, (w,) in _groups((layer.mlp_norm,)):
+                m16[rows] = ik.mix(_rows(blocks[:n], rows), cur.index_select(0, rows), layer.mlp_query, w,
+                                   mixed=False, norm_eps=eps)[1][:, 0]
         else:
             x = ik.mix(blocks[:n], cur, layer.mlp_query, query_major=True)[0]
-            m16 = self._gates(layer, slice(3, 4), x, msg[3:])[0]
+            m16 = self._gates_copies(layer, slice(3, 4), x, msg[3:])[0]
         z = self.par.all_reduce(layer.mlp(m16))
         return self._hidden_conv(layer.mlp_conv, "conv_mlp", ci, z, cur, step, cache, stash), n
 
@@ -809,6 +873,9 @@ class Inkling2TextModel(Qwen35TextModel):
         if msg is not None:
             inputs = [layer.gates[j](inputs[j], msg[:, j]) for j in range(3)]
         normed = [rms(inputs[j], eps, layer.in_norms[j]).to(self.dtype) for j in range(3)]
+        for rows, eff in _groups(layer.in_norms):
+            for j in range(3):
+                normed[j][rows] = rms(inputs[j].index_select(0, rows), eps, eff[j]).to(self.dtype)
         out = self._attend(layer, ci, normed, step, cache, tau, stash)
         y = conv_step(layer.attn_conv, self.par.all_reduce(a.o_proj(a.owned(out))), step, cache, "conv_attn", ci, None,
                       stash)
@@ -820,7 +887,10 @@ class Inkling2TextModel(Qwen35TextModel):
         mixed = mix(blocks, cur, layer.mlp_query)[:, 0]
         if msg is not None:
             mixed = layer.gates[3](mixed, msg[:, 3])
-        z = self.par.all_reduce(layer.mlp(rms(mixed, eps, layer.mlp_norm).to(self.dtype)))
+        normed = rms(mixed, eps, layer.mlp_norm).to(self.dtype)
+        for rows, (w,) in _groups((layer.mlp_norm,)):
+            normed[rows] = rms(mixed.index_select(0, rows), eps, w).to(self.dtype)
+        z = self.par.all_reduce(layer.mlp(normed))
         z = conv_step(layer.mlp_conv, z, step, cache, "conv_mlp", ci, None, stash)
         return cur + z
 
