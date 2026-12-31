@@ -409,3 +409,51 @@ def test_the_host_logprobs_equal_the_graph_logprobs_bit_for_bit():
         assert h.rank == int(graph["lp_rank"][i]), i
         assert [t for t, _ in h.top] == graph["lp_ids"][i].tolist(), i
         assert [v for _, v in h.top] == graph["lp_top"][i].tolist(), i
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
+@pytest.mark.parametrize("size", [2, 3, 4])
+def test_the_host_logprobs_of_a_split_vocabulary_equal_the_graph_logprobs_bit_for_bit(size):
+    """On tensor parallel ranks, sampling.logprobs_of and chosen_top of the gathered logits with the vocabulary parts
+    of the ranks (plain decode steps, prompt steps, host verify steps) give the bits of graph_logprobs on the ranks'
+    shards (speculative graph steps), so that a row's log probabilities do not change with the path of its step.
+    The rows have the peaked distributions of greedy text (largest probability 0.99 and above) and flat ones."""
+    from seventy.engine.sampling import chosen_top
+    from seventy.ops import kernels_available
+    from seventy.parallel import Parallel
+    from seventy.split import VOCAB_ALIGN
+
+    if not kernels_available():
+        pytest.skip("needs the kernel library")
+    vocab, rows = 131_072, 48
+    logits, _ = _gpu_logits(rows)
+    logits = logits[:, :vocab].contiguous()
+    half = torch.arange(rows // 2, device="cuda")
+    logits[: rows // 2] = logits[: rows // 2] / 3.0 - 12.0
+    logits[half, half * 2731] = 6.0 + half / rows
+    tokens = logits.argmax(-1)
+    parts = [Parallel(r, size).span(vocab, VOCAB_ALIGN) for r in range(size)]
+    board, barrier, results = {}, threading.Barrier(size), {}
+
+    def rank(r: int) -> None:
+        lo, hi = parts[r]
+        model = types.SimpleNamespace(vocab_span=(lo, hi), par=_Ranks(r, size, board, barrier),
+                                      local_logits=lambda h: h[:, lo:hi].contiguous())
+        results[r] = graph_logprobs(model, logits, tokens)
+
+    threads = [threading.Thread(target=rank, args=(r,)) for r in range(size)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    host = logprobs_of(logits, tokens, LP_TOP, rows=16, parts=parts)
+    graph = results[0]
+    for i, h in enumerate(host):
+        assert h.logprob == float(graph["lp"][i]), (i, h.logprob, float(graph["lp"][i]))
+        assert h.rank == int(graph["lp_rank"][i]), i
+        assert [t for t, _ in h.top] == graph["lp_ids"][i].tolist(), i
+        assert [v for _, v in h.top] == graph["lp_top"][i].tolist(), i
+        asked = chosen_top(h, logits[i], SamplingParams(temperature=0.0, logprobs=1,
+                                                        logprob_token_ids=(int(tokens[i]),)), parts=parts)
+        assert asked.top == [(int(tokens[i]), h.logprob)], i

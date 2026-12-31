@@ -1304,6 +1304,14 @@ class Engine:
     def has_work(self) -> bool:
         return self.scheduler.has_work()
 
+    @property
+    def vocab_parts(self) -> list[tuple[int, int]] | None:
+        """The vocabulary parts of the LM head on the tensor parallel ranks in rank order (Qwen35TextModel.
+        vocab_parts), for the log probabilities of the gathered logits (sampling.exp_sums: the bits of the
+        speculative graph steps), or None on one GPU."""
+        parts = getattr(getattr(self, "model", None), "vocab_parts", None)
+        return parts if parts is not None and len(parts) > 1 else None
+
     def _stop_reason(self, r: Request, token: int) -> str | None:
         p = r.params
         if len(r.output) >= p.min_tokens:
@@ -1339,7 +1347,7 @@ class Engine:
                 k = len(targets)
                 if k:
                     lps = logprobs_of(logits[row : row + k], torch.tensor(targets, device=self.device),
-                                      r.params.prompt_logprobs)
+                                      r.params.prompt_logprobs, parts=self.vocab_parts)
                     if not r.prompt_logprobs:
                         r.prompt_logprobs = [None]
                     r.prompt_logprobs += lps[: max(0, len(r.prompt) - len(r.prompt_logprobs))]
@@ -1362,7 +1370,7 @@ class Engine:
             if any(owners[i].params.logprobs is not None for i in bound):
                 raw = picked.clone()
             self._masks(picked, bound, [owners[i] for i in bound])
-        return owners, sample_start(picked, states, self.eos, raw=raw, keep=keep)
+        return owners, sample_start(picked, states, self.eos, raw=raw, keep=keep, parts=self.vocab_parts)
 
     def _sample_finish(self, started: tuple | None, outputs: dict[str, RequestOutput]) -> None:
         """The second part of _sample: the tokens of _sample_start into their requests and outputs."""
@@ -1833,14 +1841,14 @@ class Engine:
             r.computed = w.start + n + 1
             r.draft, r.draft_q, r.draft_cand = [], None, None
             out = outputs.setdefault(r.id, RequestOutput(r.id, [], False, None))
-            lp_rows = logprobs_of(L[: len(new)], torch.tensor(new, device=L.device), r.params.logprobs or 0) \
-                if r.params.logprobs is not None else [None] * len(new)
+            lp_rows = logprobs_of(L[: len(new)], torch.tensor(new, device=L.device), r.params.logprobs or 0,
+                                  parts=self.vocab_parts) if r.params.logprobs is not None else [None] * len(new)
             reason, before = None, len(r.output)
             for i, (t, lp) in enumerate(zip(new, lp_rows)):
                 r.output.append(t)
                 out.new_tokens.append(t)
                 if lp is not None:
-                    lp = chosen_top(lp, L[i], r.params)
+                    lp = chosen_top(lp, L[i], r.params, self.vocab_parts)
                     r.logprobs.append(lp)
                     out.new_logprobs.append(lp)
                 reason = self._stop_reason(r, t)
