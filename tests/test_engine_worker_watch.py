@@ -96,16 +96,18 @@ def test_a_worker_takes_the_row_invariant_mode_of_rank_0(monkeypatch):
     """A tensor-parallel worker loads its shard in the row-invariant mode of rank 0 (worker_main's row_invariant, the
     engine's kernels.ROW_INVARIANT), also when rank 0 set it in its process without SEVENTY_ROW_INVARIANT (an engine
     made in a test or a program): load_shard's all-to-all runs on every rank or on none (one rank without it left
-    rank 0 waiting in the collective). None keeps the worker's own setting."""
+    rank 0 waiting in the collective). None keeps the worker's own setting. --exact-drafts also sends
+    kernels.PROMPT_DEFAULT (prompt steps with the default launches)."""
     import pytest
 
     from seventy.engine import worker
     from seventy.ops import kernels
 
-    seen = []
+    seen, prompts = [], []
 
     def load(*a, **k):
         seen.append(kernels.ROW_INVARIANT)
+        prompts.append(kernels.PROMPT_DEFAULT)
         raise RuntimeError("no shard in this test")
 
     class Conn:
@@ -125,4 +127,10 @@ def test_a_worker_takes_the_row_invariant_mode_of_rank_0(monkeypatch):
         monkeypatch.setattr(kernels, "ROW_INVARIANT", False)
         with pytest.raises(SystemExit):
             worker.worker_main(1, 2, 0, "gloo", "cpu", "/path/to/model", "float32", 1.0, Conn(), row_invariant=mode)
-        assert seen[-1] is want
+        assert seen[-1] is want and prompts[-1] is False
+    monkeypatch.setattr(kernels, "PROMPT_DEFAULT", False)
+    monkeypatch.setattr(kernels, "EXACT_ATTENTION", False)
+    with pytest.raises(SystemExit):
+        worker.worker_main(1, 2, 0, "gloo", "cpu", "/path/to/model", "float32", 1.0, Conn(), row_invariant=True,
+                           exact_attention=True, prompt_default=True)
+    assert seen[-1] is True and prompts[-1] is True

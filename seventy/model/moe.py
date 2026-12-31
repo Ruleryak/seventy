@@ -2434,7 +2434,7 @@ class MoE:
     def _logits(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """(router logits FP32 [t, >= E] (strided), the shared expert's gate logit FP32 [t] (strided)) on the GPU:
         one dense GEMM of the FP16 gates up to SMALL_TOKENS tokens, else cuBLAS with FP32 sums; FP32 weights when
-        FP16 would not hold them exactly (kernels.router_rows for 1 to 8 rows)."""
+        FP16 would not hold them exactly (kernels.router_rows: 1 to 8 rows, 64 in the row-invariant mode)."""
         if self.gates is not None and x.shape[0] <= SMALL_TOKENS:
             from ..ops import kernels
 
@@ -3283,8 +3283,8 @@ class Inkling2MoE:
 
     def _logits(self, x: torch.Tensor) -> torch.Tensor:
         """The router logits, FP32 [tokens, experts] (the dense GEMM of the FP16 router when it is exact, else the FP32
-        router on kernels.router_rows for 1 to 8 rows), with the LoRA terms of the step's adapters on the router
-        (lora_router)."""
+        router on kernels.router_rows: 1 to 8 rows, 64 in the row-invariant mode), with the LoRA terms of the step's
+        adapters on the router (lora_router)."""
         from ..ops import kernels
 
         if self.gates is not None and x.dtype == torch.float16 and x.shape[0] <= SMALL_TOKENS:

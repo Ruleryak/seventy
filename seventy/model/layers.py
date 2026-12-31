@@ -185,8 +185,9 @@ class Linear:
     cols restricts W to an input column range (the shard of a row-parallel layer). NVFP4 weights stay packed;
     on the GPU, batches of up to SMALL_BATCH rows use the fused NVFP4 GEMM kernel, and larger batches (prefill)
     dequantize the weight to FP16 and use cuBLAS. Row-major FP16 weights (dense) take kernels.dense_rows for steps of
-    1 to kernels.DENSE_ROWS rows, whose sums follow k alone, so a decode step and a speculative verify step give a row
-    the same bits; cuBLAS above. On the CPU (reference runs) the weight is dequantized at each call.
+    1 to kernels.DENSE_ROWS rows (in the row-invariant mode up to kernels.ROW_INVARIANT_ROWS rows in launches of that
+    many: kernels.dense_rows_parts), whose sums follow k alone, so a decode step and a speculative verify step give a
+    row the same bits; cuBLAS above. On the CPU (reference runs) the weight is dequantized at each call.
     quantize rounds dense modules to NVFP4 on the GPU (lossy: for drafters), one global scale per source row range.
     Dense FP16 modules of checkpoints that ask for it (pack_dense: GGUF, whose dense tensors arrive dequantized) are
     kept packed for the dense GEMM kernel, which batches of up to 4 x SMALL_BATCH rows use (in parts of SMALL_BATCH)
@@ -596,13 +597,11 @@ class Linear:
             if self.fp8_tail is not None:
                 y = torch.cat((y, F.linear(x, kernels.dense_unpack(self.fp8_tail))), dim=1)
             return y if out is None else out.copy_(y)
-        if (self.dense is not None and self.dense.dtype == torch.float16 and x.is_cuda
-                and 0 < x.shape[0] <= kernels.DENSE_ROWS and not kernels.ROW_INVARIANT):
-            xr = x if kernels.dense_rows_fits(x, self.dense) else x.contiguous()
-            if kernels.dense_rows_fits(xr, self.dense):
-                if out is None or (out.stride(1) == 1 and out.dtype == torch.float16):
-                    return kernels.dense_rows(xr, self.dense, out=out)
-                return out.copy_(kernels.dense_rows(xr, self.dense))
+        if self.dense is not None and self.dense.dtype == torch.float16 and x.is_cuda:
+            direct = out is None or (out.stride(1) == 1 and out.dtype == torch.float16)
+            y = kernels.dense_rows_parts(x, self.dense, out=out if direct else None)
+            if y is not None:
+                return y if direct else out.copy_(y)
         y = F.linear(kernels.pad_rows(x), self.weight())[: x.shape[0]]
         return y if out is None else out.copy_(y)
 

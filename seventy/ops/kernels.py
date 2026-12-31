@@ -120,8 +120,8 @@ def nvfp4_gemm_rows(x: torch.Tensor, w: GemmWeight, out: torch.Tensor | None = N
 
 def nvfp4_lora_fits(w: GemmWeight, m: int) -> bool:
     """Whether a product of m rows with the weight w can run the LoRA shrink in its own launch (nvfp4_gemm_lora): up
-    to 64 rows, and k of at least 512 outside the row-invariant mode (the kernels of nvfp4_gemm for those rows)."""
-    return 0 < m <= 64 and (ROW_INVARIANT or w.k // 64 >= 8)
+    to 64 rows and k of at least 512 (the kernels of nvfp4_gemm for those rows, also in the row-invariant mode)."""
+    return 0 < m <= 64 and w.k // 64 >= 8
 
 
 def nvfp4_gemm_lora(x: torch.Tensor, w: GemmWeight, lora: "LoraGemm", out: torch.Tensor | None = None
@@ -145,12 +145,22 @@ def nvfp4_gemm_lora(x: torch.Tensor, w: GemmWeight, lora: "LoraGemm", out: torch
 
 def nvfp4_gemm(x: torch.Tensor, w: GemmWeight, splits: int | None = None, warps: int | None = None,
                out: torch.Tensor | None = None, workspace: torch.Tensor | None = None) -> torch.Tensor:
+    """FP16 x [m, k] times the NVFP4 weight w: FP16 [m, n]. splits, warps: the launch (default nvfp4_gemm_config). In
+    the row-invariant mode (ROW_INVARIANT) a row of up to 64 gets the bits of a 1-row product: nvfp4_gemm_rows for k
+    of at least 512 (the 8 k ranges of the default kernel of 1 to 8 rows), else launches of up to 8 rows (whose
+    configuration is that of 1 row)."""
     _expect(x, "x", torch.float16)
     m, k = x.shape
     if k != w.k:
         raise ValueError(f"x has k = {k}, the weight has k = {w.k}")
     if ROW_INVARIANT and 0 < m <= 64 and splits is None and warps is None:
-        return nvfp4_gemm_rows(x, w, out)
+        if w.k // 64 >= 8:
+            return nvfp4_gemm_rows(x, w, out)
+        if m > 8:
+            out = torch.empty(m, w.n, dtype=torch.float16, device=x.device) if out is None else out
+            for r in range(0, m, 8):
+                nvfp4_gemm(x[r : r + 8], w, out=out[r : r + 8], workspace=workspace)
+            return out
     auto_splits, auto_warps = nvfp4_gemm_config(w, m, x.device)
     splits = auto_splits if splits is None else splits
     warps = auto_warps if warps is None else warps
@@ -1219,13 +1229,16 @@ def _tile_counters(device: torch.device, tiles: int) -> torch.Tensor:
 
 
 ROW_INVARIANT = os.environ.get("SEVENTY_ROW_INVARIANT", "0") == "1"
-"""Row-invariant mode (SEVENTY_ROW_INVARIANT=1): each row of a decode or verify step gets the same bits in a step of
-any number of rows and sequences, so that plain steps and verify steps (and batches of other sizes) give the same
-tokens. The kernels give this for steps of 1 to ROW_INVARIANT_ROWS rows; the engine runs a decode step of more rows
-in parts of at most that many (seventy.engine.engine.step_parts). dense_gemm and dense_gemm_seg take the launch shape of 16 rows up to 64 rows, nvfp4_gemm one k
-split for every batch (seventy_nvfp4_gemm_rows), the FP8 block GEMM the configuration of 8 rows
-(latent_moe.fp8_block_config), the GDP decode kernel a fixed split count (gdp.ROW_INVARIANT_SPLITS); the attention of
-Inkling 2 Mini (seventy.ops.inkling.CANON_RANGES), of the Qwen3.5 family (canon_attention) and of heads of 128
+"""Row-invariant mode (SEVENTY_ROW_INVARIANT=1, --repeatable; also --exact-drafts, see EXACT_ATTENTION): each row of
+a decode or verify step gets the same bits in a step of any number of rows and sequences, so that plain steps and
+verify steps (and batches of other sizes) give the same tokens. These bits are the bits of the row in a decode step
+of one sequence at the default settings. The kernels give this for steps of 1 to ROW_INVARIANT_ROWS rows; the engine
+runs a decode step of more rows in parts of at most that many (seventy.engine.engine.step_parts). dense_gemm and
+dense_gemm_seg take the launch shape of 16 rows up to 64 rows, nvfp4_gemm the 8 k ranges of one row for every batch
+(seventy_nvfp4_gemm_rows), row-major 16-bit weights and FP32 routers dense_rows in launches of DENSE_ROWS_LAUNCH
+rows (dense_rows_parts), the FP8 block GEMM the configuration of 8 rows (latent_moe.fp8_block_config), the GDP decode
+kernel the split count of one sequence (gdp.ROW_INVARIANT_SPLITS); the attention of Inkling 2 Mini
+(seventy.ops.inkling.CANON_RANGES), of the Qwen3.5 family (canon_attention) and of heads of 128
 (attention_hd.decode_canon) takes key ranges from each row's own position (heads of 128 by default: each token as a
 plain step, attention_hd.decode_tokens; SEVENTY_HD_ROW_INVARIANT=ranges: decode_canon); the Inkling 2 message gates
 take the fused kernels up to 64 tokens; a prefill step holds the prompt of one request (Scheduler single_prefill). The
@@ -1236,18 +1249,35 @@ costs speed at some shapes."""
 ROW_INVARIANT_ROWS = 64
 """Most rows of a step that the row-invariant mode covers (ROW_INVARIANT)."""
 EXACT_ATTENTION = False
-"""Decode and verify steps of one sequence take the attention of the row-invariant mode also outside it
-(invariant_attention): canon_attention for the full attention of the Qwen3.5 family, attention_hd's
-ROW_INVARIANT_ATTENTION for heads of 128, inkling.CANON_RANGES for Inkling 2. Their default attention splits the keys
-by the step, so a verify row can get other bits than its plain row; with this setting a drafter keeps the tokens of
-one stream on those models too. The engine sets it in every rank from EngineConfig.exact_drafts (--exact-drafts).
-Off by default: slower at some contexts (canon_ranges)."""
+"""--exact-drafts (EngineConfig.exact_drafts), set in every rank. Decode and verify steps of one sequence take the
+attention of the row-invariant mode (invariant_attention): canon_attention for the full attention of the Qwen3.5
+family, attention_hd's ROW_INVARIANT_ATTENTION for heads of 128, inkling.CANON_RANGES for Inkling 2. Their default
+attention splits the keys by the step, so a verify row can get other bits than its plain row; with this setting a
+drafter keeps the tokens of one stream on those models too. For a model that the row-invariant mode covers, the engine
+also sets ROW_INVARIANT with PROMPT_DEFAULT (several streams). Off by default: slower at some contexts
+(canon_ranges) and with several streams."""
+PROMPT_DEFAULT = False
+"""Prompt steps take the default launches (prompt_launches) also in the row-invariant mode: set with --exact-drafts.
+The decode and verify steps then give each row the bits of a decode step of one sequence at the default settings
+(ROW_INVARIANT), and a prompt step (the chunk of one request, Scheduler single_prefill) the bits of the same chunk at
+the default settings, so a request gets the tokens that it gets alone at the default settings."""
+
+
+@contextlib.contextmanager
+def prompt_launches():
+    """The launches of a prompt step: those of the default settings inside with PROMPT_DEFAULT (row_variant), else
+    unchanged."""
+    if not PROMPT_DEFAULT:
+        yield
+        return
+    with row_variant():
+        yield
 
 
 def invariant_attention(seqs: int = 1) -> bool:
     """Whether a decode or verify step of seqs sequences takes the row-invariant attention: in the row-invariant mode
-    (ROW_INVARIANT) always, with EXACT_ATTENTION for one sequence (several streams keep the default attention: their
-    other kernels change a row's bits with the step anyway). Both off inside row_variant."""
+    (ROW_INVARIANT) always, with EXACT_ATTENTION for one sequence (with several streams --exact-drafts sets
+    ROW_INVARIANT where the mode covers the model). Both off inside row_variant."""
     return ROW_INVARIANT or (EXACT_ATTENTION and seqs <= 1)
 
 
@@ -1265,35 +1295,36 @@ def pad_rows(x: torch.Tensor) -> torch.Tensor:
 
 
 DENSE_ROWS = 8
-"""Most rows of dense_rows: the rows of a speculative verify step of one sequence (DFlash2 and DSpark blocks of 8,
-MTP drafts plus the anchor)."""
+"""Most rows of the products that take dense_rows at the default settings: the rows of a speculative verify step of
+one sequence (DFlash2 and DSpark blocks of 8, MTP drafts plus the anchor). cuBLAS is faster above."""
+DENSE_ROWS_LAUNCH = 16
+"""Most rows of one dense_rows launch (the row-invariant mode runs more rows in launches of this many,
+dense_rows_parts: one V100, Qwen4 and Qwen3.8-27B shapes, 0.62 to 0.95 of the time of launches of 8 rows)."""
 
 
 def dense_rows_fits(x: torch.Tensor, w: torch.Tensor) -> bool:
     """Whether dense_rows takes x [m, k] times the row-major weight w [n, k]: x FP16 and w FP16 or FP32 on the same
-    GPU, 1 <= m <= DENSE_ROWS, k a multiple of 8, w contiguous, x with unit column stride and a row stride that is a
-    multiple of 8, both 16-byte aligned, and outside the row-invariant mode (ROW_INVARIANT), whose products of up to
-    ROW_INVARIANT_ROWS rows take one cuBLAS shape (pad_rows)."""
-    if ROW_INVARIANT or not (x.is_cuda and w.is_cuda and x.dtype == torch.float16
-                             and w.dtype in (torch.float16, torch.float32)):
+    GPU, 1 <= m <= DENSE_ROWS_LAUNCH, k a multiple of 8, w contiguous, x with unit column stride and a row stride
+    that is a multiple of 8, both 16-byte aligned (dense_rows_parts: more rows in launches of DENSE_ROWS_LAUNCH)."""
+    if not (x.is_cuda and w.is_cuda and x.dtype == torch.float16 and w.dtype in (torch.float16, torch.float32)):
         return False
     if x.dim() != 2 or w.dim() != 2 or x.device != w.device:
         return False
     m, k = x.shape
     ldx = x.stride(0) if m > 1 else k
-    return (0 < m <= DENSE_ROWS and w.shape[1] == k and k % 8 == 0 and w.is_contiguous() and x.stride(1) == 1
+    return (0 < m <= DENSE_ROWS_LAUNCH and w.shape[1] == k and k % 8 == 0 and w.is_contiguous() and x.stride(1) == 1
             and ldx % 8 == 0 and x.data_ptr() % 16 == 0 and w.data_ptr() % 16 == 0)
 
 
 def dense_rows(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
-    """x [m, k] times w^T for a row-major weight w [n, k] and 1 <= m <= DENSE_ROWS rows (dense_rows_fits), FP32 sums
-    (seventy_dense_rows): an FP16 weight gives FP16 out [m, n], an FP32 weight (an FP32 MoE router) FP32 out with the
-    sums of x.float() @ w.T. out: a tensor of that dtype with unit column stride to write into. The order of each
+    """x [m, k] times w^T for a row-major weight w [n, k] and 1 <= m <= DENSE_ROWS_LAUNCH rows (dense_rows_fits), FP32
+    sums (seventy_dense_rows): an FP16 weight gives FP16 out [m, n], an FP32 weight (an FP32 MoE router) FP32 out with
+    the sums of x.float() @ w.T. out: a tensor of that dtype with unit column stride to write into. The order of each
     output's sums follows k alone, so each row gets the same bits in a launch of any number of rows: a plain decode
     step and a speculative verify step of one sequence give a row the same product (cuBLAS takes another kernel for 1
     and for 8 rows, so its rows differ in the last bits)."""
     if not dense_rows_fits(x, w):
-        raise ValueError("dense_rows takes FP16 x [1..8, k] and a contiguous FP16 or FP32 weight [n, k] on one GPU, "
+        raise ValueError("dense_rows takes FP16 x [1..16, k] and a contiguous FP16 or FP32 weight [n, k] on one GPU, "
                          "k % 8 == 0")
     m, k = x.shape
     n = w.shape[0]
@@ -1308,13 +1339,36 @@ def dense_rows(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor | None = None
     return out
 
 
-def router_rows(x: torch.Tensor, router: torch.Tensor) -> torch.Tensor | None:
-    """Router logits FP32 [m, E] of FP16 x [m, H] and an FP32 router [E, H] on dense_rows for 1 to DENSE_ROWS rows
-    (a decode or verify step: each row with the bits it gets alone), else None (the caller's product)."""
-    if ROW_INVARIANT or router.dtype != torch.float32 or not x.is_cuda or not 0 < x.shape[0] <= DENSE_ROWS:
+def dense_rows_parts(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor | None:
+    """dense_rows of x [m, k] for 1 to DENSE_ROWS rows, and in the row-invariant mode (ROW_INVARIANT) for up to
+    ROW_INVARIANT_ROWS rows in launches of DENSE_ROWS_LAUNCH rows: each row gets the bits of a 1-row product at the
+    default settings (a decode step of one sequence). None when dense_rows does not take x and w (a contiguous copy
+    of x is tried first). out: as dense_rows."""
+    m = x.shape[0]
+    if not 0 < m <= (ROW_INVARIANT_ROWS if ROW_INVARIANT else DENSE_ROWS):
         return None
-    xr = x if dense_rows_fits(x, router) else x.contiguous()
-    return dense_rows(xr, router) if dense_rows_fits(xr, router) else None
+    head = x[:DENSE_ROWS_LAUNCH]
+    if not dense_rows_fits(head, w):
+        x = x.contiguous()
+        head = x[:DENSE_ROWS_LAUNCH]
+        if not dense_rows_fits(head, w):
+            return None
+    if m <= DENSE_ROWS_LAUNCH:
+        return dense_rows(x, w, out=out)
+    if out is None:
+        out = torch.empty(m, w.shape[0], dtype=w.dtype, device=x.device)
+    for r in range(0, m, DENSE_ROWS_LAUNCH):
+        dense_rows(x[r : r + DENSE_ROWS_LAUNCH], w, out=out[r : r + DENSE_ROWS_LAUNCH])
+    return out
+
+
+def router_rows(x: torch.Tensor, router: torch.Tensor) -> torch.Tensor | None:
+    """Router logits FP32 [m, E] of FP16 x [m, H] and an FP32 router [E, H] on dense_rows (dense_rows_parts: 1 to
+    DENSE_ROWS rows, in the row-invariant mode up to ROW_INVARIANT_ROWS; a decode or verify step: each row with the
+    bits it gets alone), else None (the caller's product)."""
+    if router.dtype != torch.float32 or not x.is_cuda:
+        return None
+    return dense_rows_parts(x, router)
 
 
 def by_token_count(fn, q: torch.Tensor, qkv: torch.Tensor, block_tables: torch.Tensor, query_start: list[int],
@@ -3204,6 +3258,10 @@ def hc_combine(u: torch.Tensor, n: torch.Tensor, hc: int) -> torch.Tensor:
 HC_ROWS = 3
 """Most rows the model sends to hc_down and hc_up_combine (they take up to 8): above it cuBLAS is faster (measured
 with cold weights on the V100)."""
+HC_WIDE_ROWS = 16
+"""Most rows of one launch of the sliced hc_down (with work), hc_up_combine and their Q8_0 forms (hc_down_q8,
+hc_up_combine_q8): 9 to 16 rows add in groups of 8 rows as the launches of 1 to 8 rows do (the row-invariant mode's
+hyper-connections)."""
 
 
 _HC_WORK: dict = {}
@@ -3229,9 +3287,9 @@ def hc_down(h: torch.Tensor, norm: torch.Tensor, first: torch.Tensor, c_used: in
     """The norm, the first product and the act step of a hyper-connection in one launch (seventy_hc_down): of the
     streams h FP32 [rows, hc * hidden] (1 to HC_ROWS rows) with the norm weight FP32 [hc * hidden] (already 1 + w) and
     the first c_used rows of first (FP16 [>= c_used, hc * hidden], row-major), (s = silu(d / hc) FP32 [rows, rank],
-    2 sigmoid(d / hc) FP32 [rows, hc] or None, the stream scales rs FP32 [rows, hc]). work (hc_split_work, up to 8
-    rows): the weight rows in slices over more blocks (seventy_hc_down_split), the same values up to the order of
-    the FP32 sums."""
+    2 sigmoid(d / hc) FP32 [rows, hc] or None, the stream scales rs FP32 [rows, hc]). work (hc_split_work, up to
+    HC_WIDE_ROWS rows): the weight rows in slices over more blocks (seventy_hc_down_split), the same values up to the
+    order of the FP32 sums."""
     _expect(h, "h", torch.float32)
     _expect(first, "first", torch.float16)
     h = h.contiguous()
@@ -3256,7 +3314,7 @@ def hc_up_combine(s: torch.Tensor, up: torch.Tensor, h: torch.Tensor, norm: torc
                   hc: int) -> torch.Tensor:
     """The second product and the combine step of a hyper-connection in one launch (seventy_hc_up_combine): the mean
     over streams of sigmoid(up s) times the normalized streams (h rs norm, FP32), FP16 [rows, hidden], for s FP32
-    [rows, rank], up FP16 [hc * hidden, rank] (row-major) and rs from hc_down."""
+    [rows <= HC_WIDE_ROWS, rank], up FP16 [hc * hidden, rank] (row-major) and rs from hc_down."""
     _expect(s, "s", torch.float32)
     _expect(up, "up", torch.float16)
     rows, rank = s.shape

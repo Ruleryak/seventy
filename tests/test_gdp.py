@@ -226,7 +226,8 @@ def test_gdp_rows_do_not_depend_on_the_batch_in_row_invariant_mode(monkeypatch):
     """With kernels.ROW_INVARIANT, a sequence's outputs of gdp_recurrent (decode and verify) get the same bits alone and
     in a batch of other sequences: the split count no longer follows the number of (sequence, head) pairs (the blocks
     of a head add their parts of the output norm), and many sequences do not take the two-kernel path. Without the
-    mode, a sequence alone and in a batch of 9 sequences take other split counts at 8 heads."""
+    mode, a sequence alone and in a batch of 9 sequences take other split counts at 8 heads. The bits are those of the
+    sequence alone at the default settings (the split count of one sequence)."""
     from seventy.ops import kernels
 
     monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
@@ -244,3 +245,8 @@ def test_gdp_rows_do_not_depend_on_the_batch_in_row_invariant_mode(monkeypatch):
             alone = G.gdp_recurrent(to_dev(y[b * n : (b + 1) * n]), lo, d["conv_weight"], to_dev(conv_state),
                                     to_dev(state), *common, i32([0, n]), i32([ctx[b]]), i32([b]), eps, commit=False)
             assert torch.equal(alone, full[b * n : (b + 1) * n]), f"{n} rows, sequence {b}"
+            monkeypatch.setattr(kernels, "ROW_INVARIANT", False)
+            default = G.gdp_recurrent(to_dev(y[b * n : (b + 1) * n]), lo, d["conv_weight"], to_dev(conv_state),
+                                      to_dev(state), *common, i32([0, n]), i32([ctx[b]]), i32([b]), eps, commit=False)
+            monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
+            assert torch.equal(alone, default), f"{n} rows, sequence {b}: default settings"

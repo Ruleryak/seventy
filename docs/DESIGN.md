@@ -269,21 +269,34 @@ shape, and rows that other steps computed (the prefix cache).
   below in the default mode; they are slower in some steps (`docs/ADVANCED.md`, Drafters). Plain steps of one
   sequence of the Qwen3.5 family take `canon_attention` also by default (`qwen3_5.canon_step`: 0.77 to 0.89 of the
   time of `verify_attention` on one V100 at the 27B layout on 4 GPUs), so with `--exact-drafts` a drafter keeps
-  the reply of the default settings; heads of 128 do the same in CUDA graphs (`decode_tokens` of one token is the
-  default decode launch of one sequence). FP32 MoE routers take `kernels.router_rows` (the kernel of `dense_rows` on
-  FP32 weights).
+  the reply of the default settings; heads of 128 do the same (`decode_tokens` of one token gives the bits of the
+  default decode launch of one sequence, in CUDA graphs and outside them: the kernel takes a sequence's split count
+  from its own key count, and a merge of empty splits adds nothing), and Inkling 2 too (its verify rows run as
+  sequences of one token with the split count and block shape of a plain step: `inkling.token_attention`). FP32 MoE
+  routers take `kernels.router_rows` (the kernel of `dense_rows` on FP32 weights).
 - Row-invariant mode (`--repeatable`, `kernels.ROW_INVARIANT`) gives a row the same bits in
-  any step of 1 to 64 rows, as a graph or a host step:
-  - Attention splits a row's keys into aligned ranges sized by the row's own key count and merges them in order
-    (`csrc/inkling.cu`, `csrc/verify_int8.cu`, `csrc/attention_hd_verify.cu`). Heads of 256 and 128 take the SMs
-    per KV head as the most ranges (`kernels.canon_ranges`) and the fewest whole 64-key tiles per range that give at
-    most that many (`verify_canon_level`), so one sequence fills the GPU.
+  any step of 1 to 64 rows, as a graph or a host step. These are the bits of the row in a decode step of one
+  sequence at the default settings (the launches of 1 to 8 rows above, which keep a row's sums):
+  - Heads of 256 split a row's keys into aligned ranges sized by the row's own key count and merge them in order
+    (`csrc/verify_int8.cu`): the SMs per KV head as the most ranges (`kernels.canon_ranges`) and the fewest whole
+    64-key tiles per range that give at most that many (`verify_canon_level`), so one sequence fills the GPU.
+  - Inkling 2 runs each row of a step as a sequence of one token with the split count and block shape of a plain
+    step of one sequence (`inkling.token_attention`, its layout made once per step: `step_token_rows`); the kernel
+    takes the ranges from those and the row's own key count, so a row gets the bits of the default plain step. One
+    V100, 8-token verify steps of one sequence: 1.3 to 2.0 times the default attention up to 32K tokens, 3.1 times
+    at 128K (each row reads its keys; the canon form, `canon` > 0, read them once but gave other bits than a plain
+    step: 1.1 to 2.0 times).
   - Heads of 128 run each new token of a verify step as a decode step of one token by default
     (`attention_hd.decode_tokens`; `SEVENTY_HD_ROW_INVARIANT=ranges` selects the key ranges): MiniCPM5 with its
     DSpark drafter on one V100 decodes 0 to 8 % faster at 1.5K to 24K tokens of context and 32 % faster at 100K.
-  - GEMMs take launch shapes that do not depend on the rows; cuBLAS products get 64 rows (`kernels.pad_rows`),
-    and Qwen4's hyper-connection products in prompt steps run in launches of 256 rows (`mm_rows`); on Q8_0
-    weights, steps of up to 64 rows take the tensor-core kernels.
+  - GEMMs take the launch of 1 to 8 rows for every step: NVFP4 the 8 k ranges of that launch for any rows
+    (`nvfp4_gemm_rows`; k below 512: launches of 8 rows), packed 16-bit weights the launch shape of 16 rows,
+    row-major 16-bit weights and FP32 routers `dense_rows` in launches of 16 rows (`kernels.dense_rows_parts`;
+    one V100: up to 1.5 times the cuBLAS time at 9 to 16 rows, up to 3.8 times at 64 rows), Qwen4's
+    hyper-connections the fused kernels in launches of 16 rows (FP16 and Q8_0 weights; 9 to 16 rows reduce in two
+    groups of 8; one V100: FP16 0.95 to 1.2 times the default path at 9 to 16 rows, 3.6 times at 64; Q8_0 1.3 to
+    1.9 and 4.9 times), the GDP decode kernel the split count of one sequence. Other cuBLAS products get 64 rows (`kernels.pad_rows`), and Qwen4's
+    hyper-connection products in prompt steps run in launches of 256 rows (`mm_rows`).
   - A prefill step holds one prompt and starts at multiples of the prefill budget; a request reuses a prefix entry
     only when the entry holds the rows that it would compute itself (`Scheduler.exact_entry`).
   - A preempted request computes its output positions again as decode rows (`Plan.replay`).
@@ -292,6 +305,12 @@ shape, and rows that other steps computed (the prefix cache).
     a sequence gets its bits at any number of streams. Drafts are verified only in steps of at most 64 rows
     (`Scheduler.max_step_rows`). The engine refuses models that the mode does not cover
     (`Family.row_invariant_gap`).
+- `--exact-drafts` with several streams (`engine.exact_drafts_mode`): on a model that the row-invariant mode covers
+  (every family today) the engine sets the mode with `kernels.PROMPT_DEFAULT`. Decode and verify steps take the
+  row-invariant launches (the bits of a decode step of one sequence at the default settings); prompt steps and the
+  vision tower take the default launches (`kernels.prompt_launches`, the prefill message tells the workers), and a
+  prefill step holds the chunk of one request, cut as alone (`Scheduler.single_prefill`, `exact_reuse`). So each
+  request gets the tokens that it gets alone at the default settings.
 - More than 64 streams (both modes, with CUDA graphs): the largest decode graph holds 64 rows, so a decode step of
   more rows runs as whole parts of 64 rows on the graphs, the streams beyond the last whole part wait, and the ones
   that ran longest ago go first in the next step (`engine.step_parts`, `Request.ran`). Each part reads every weight,

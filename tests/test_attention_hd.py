@@ -423,3 +423,37 @@ def test_verify_per_token_blocks_in_a_graph_follow_the_context():
         torch.cuda.synchronize()
         want = attention_hd.decode(*args, verify_from=8192)
         assert torch.equal(out, want), lens
+
+
+@pytest.mark.parametrize("kv", ["int8", "fp16"])
+@pytest.mark.parametrize("hq,hkv", [(16, 1), (32, 2)])
+@pytest.mark.parametrize("ctx", [100, 700, 2047, 2600])
+def test_plain_steps_outside_and_inside_graphs_and_the_token_form_agree(kv, hq, hkv, ctx):
+    """A plain step of one sequence (MiniCPM5 layouts on 2 and 1 GPUs): decode with the split count capped by the
+    sequence's blocks (a step outside CUDA graphs), uncapped (max_blocks 0, the graph form) and decode_tokens (the
+    row-invariant form of --exact-drafts) give the same bits: the kernels take a sequence's split count from its own
+    key count, and the merge of empty splits adds nothing."""
+    needs_gpu()
+    poison_memory()
+    i32 = lambda xs: torch.tensor(xs, dtype=torch.int32, device="cuda")  # noqa: E731
+    g = torch.Generator().manual_seed(ctx + hq)
+    d, bs = 128, 16
+    per = -(-(ctx + 1) // bs)
+    if kv == "int8":
+        k = torch.randint(-127, 127, (per + 1, bs, hkv, d), generator=g, dtype=torch.int8).cuda()
+        v = torch.randint(-127, 127, (per + 1, bs, hkv, d), generator=g, dtype=torch.int8).cuda()
+        ks = (torch.rand(per + 1, bs, hkv, generator=g) * 0.02).cuda()
+        vs = (torch.rand(per + 1, bs, hkv, generator=g) * 0.02).cuda()
+    else:
+        k = torch.randn(per + 1, bs, hkv, d, generator=g).half().cuda()
+        v = torch.randn(per + 1, bs, hkv, d, generator=g).half().cuda()
+        ks = vs = None
+    bt = torch.randperm(per + 1, generator=g)[:per].int().view(1, per).cuda()
+    q = (torch.randn(1, hq, d, generator=g) * 2).half().cuda()
+    qkv = torch.randn(1, 2 * d * hq + 2 * hkv * d, generator=g).half().cuda()
+    qs, cl = i32([0, 1]), i32([ctx])
+    graph = attention_hd.decode(q, qkv, k, v, bt, qs, cl, 1, 0, d ** -0.5, ks, vs)
+    eager = attention_hd.decode(q, qkv, k, v, bt, qs, cl, 1, per, d ** -0.5, ks, vs)
+    tokens = attention_hd.decode_tokens(q, qkv, k, v, bt, qs, cl, 1, d ** -0.5, ks, vs)
+    assert not graph.isnan().any()
+    assert torch.equal(eager, graph) and torch.equal(tokens, graph)

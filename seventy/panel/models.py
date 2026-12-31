@@ -287,6 +287,13 @@ def reads_video(cfg) -> bool:
     return cfg.vision is not None and cfg.video_token_id is not None
 
 
+def exact_drafts_offered(family, cfg) -> bool:
+    """Whether --exact-drafts changes a step of the model: the attention of one stream (Family.exact_drafts_changes)
+    or the steps of several streams (a KV format that the row-invariant mode covers, Family.row_invariant_gap)."""
+    return bool(family.exact_drafts_changes(cfg)) or any(family.row_invariant_gap(cfg, kv) is None
+                                                         for kv in family.kv_formats(cfg))
+
+
 def classify(raw: dict, where: str, name: str, size: int, tokenizer: bool, mtp: bool | None = None,
              generation: dict | None = None, gpu_bytes: int = 0, gpu_count: int = 0,
              base: str | None = None, gpu_size: int | None = None, path: Path | None = None,
@@ -350,7 +357,7 @@ def classify(raw: dict, where: str, name: str, size: int, tokenizer: bool, mtp: 
         **family.panel_details(cfg),
         "repeatable": {kv: family.row_invariant_gap(cfg, kv) for kv in family.kv_formats(cfg)},
         "repeatable_tokens": family.row_invariant_tokens(cfg),
-        "exact_drafts": family.exact_drafts_changes(cfg),
+        "exact_drafts": exact_drafts_offered(family, cfg),
         "drafter_order": list(DRAFTER_ORDER.get(t.family, DEFAULT_DRAFTER_ORDER)),
         "kv_dtypes": list(family.kv_formats(cfg)), "kv_default": family.kv_dtype_default(cfg),
         "lora_kv": family.lora_kv,

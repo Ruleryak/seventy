@@ -407,7 +407,7 @@ class Inkling2Family(Family):
     0.4 GiB (0.9) to 0.8 GiB (0.5) more GPU memory on 1 GPU (memory.loop_pool_bytes)."""
 
     def row_invariant_gap(self, cfg, kv_dtype: str) -> str | None:
-        """None: the row-invariant attention (seventy.ops.inkling canon) takes INT8 and FP16 caches."""
+        """None: the row-invariant attention (seventy.ops.inkling.token_attention) takes INT8 and FP16 caches."""
         return None
 
     def exact_drafts_changes(self, cfg) -> bool:
@@ -415,8 +415,11 @@ class Inkling2Family(Family):
         return True
 
     def row_invariant_tokens(self, cfg) -> int | None:
-        """seventy.ops.inkling's canon attention covers 32 rows per KV head."""
-        return 32 // max(1, cfg.text.num_heads // cfg.text.num_kv_heads)
+        """Decode and verify steps of up to seventy.ops.inkling.MAX_ROWS rows per KV head take the attention kernel
+        (and its token form); more rows take the prefill attention."""
+        from ..ops.inkling import MAX_ROWS
+
+        return MAX_ROWS // max(1, cfg.text.num_heads // cfg.text.num_kv_heads)
 
     def graph_bytes(self, cfg, tp: int = 1, captures: bool = False, drafter: str | None = None, *,
                     streams: int | None = None, least: bool = False) -> int:
