@@ -1676,7 +1676,7 @@ void patch_plan(HostPool &hp, int e, int s, int old, bool ok, cudaStream_t strea
       for (cudaEvent_t ev : p.ready) cudaStreamWaitEvent(stream, ev, 0);
     p.waited = true;
   };
-  if (ok && e >= 0 && e < n && p.where[e] >= 0) {
+  if (ok && e >= 0 && e < n && p.where[e] != -1) {
     if (p.pos[e] >= 0) p.spare.push_back(p.pos[e]);
     p.pos[e] = -1;
     for (int a = 0; a < p.arrays; ++a)
@@ -1684,12 +1684,17 @@ void patch_plan(HostPool &hp, int e, int s, int old, bool ok, cudaStream_t strea
           p.slot_step[a] ? p.slot_addr[a] + s * p.slot_step[a] : p.base[static_cast<size_t>(a) * n + e];
     dirty = true;
   }
-  if (old >= 0 && old < n && old != e && p.where[old] >= 0 && p.pos[old] == -1) {
-    if (!p.spare.empty()) {
+  if (old >= 0 && old < n && old != e && p.where[old] != -1 && p.pos[old] == -1) {
+    const bool slotted = old < static_cast<int>(hp.held.size()) && hp.held[old] == s;
+    bool can = p.where[old] >= 0;
+    if (!can) {
+      can = slotted;
+      for (int a = 0; a < p.arrays; ++a) can = can && (!p.copied[a] || p.slot_step[a] != 0);
+    }
+    if (!p.spare.empty() && can) {
       const int q = p.spare.back();
       p.spare.pop_back();
       wait();
-      const bool slotted = old < static_cast<int>(hp.held.size()) && hp.held[old] == s;
       for (int a = 0; a < p.arrays; ++a) {
         if (p.copied[a]) {
           const int64_t src = slotted && p.slot_step[a] ? p.slot_addr[a] + s * p.slot_step[a]
@@ -2232,7 +2237,8 @@ SEVENTY_API int seventy_expert_pool_held(const int32_t *layers, int n, int32_t *
 /*
  * Register the plan of a prefill stage bank with a copy of layer `layer` (BankPlan; arrays 0: drop the layer's plan):
  * pos (int32 [experts], the bank position of each expert, -1 in a valid slot, -2 in host memory, -3 not in the store),
- * where (int32 [experts], each expert's position in the CPU store, -1: none), held (the valid slots that pos was made
+ * where (int32 [experts], each expert's position in the CPU store; -2: an expert of the pool that only a slot holds,
+ * a layer with one host copy; -1: not an expert of the pool), held (the valid slots that pos was made
  * with), capacity (bank positions), and per array a (0 .. arrays - 1): bank[a] (the bank's device address), per[a]
  * (bytes per expert), store[a] (the CPU store's host address, at its position 0), slot_addr[a] and slot_step[a]
  * (the array's rows in slot 0 and the bytes per slot; step 0: the slots do not hold it), table[a] (the device

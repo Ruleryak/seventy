@@ -480,11 +480,14 @@ class ExpertPool:
     def slot_place(self, table: torch.Tensor) -> tuple[int, int] | None:
         """(region, offset) of the rows that a pointer table of the layer (int64 [experts] on the GPU, as the GPU
         kernels read: host experts at their rows in the CPU store) gives for the experts of the store: the region of
-        the store and the bytes from the start of the expert's part of it, found at the pool's first expert; None
-        when the table does not lead into a region of a slot (or there is no first expert)."""
+        the store and the bytes from the start of the expert's part of it, found at the pool's first expert (with one
+        host copy: at an expert of the store at the start); None when the table does not lead into a region of a slot
+        (or there is no first expert)."""
         if not self.first:
             return None
         e = self.first[0]
+        if self.single:
+            e = next((x for x in self.hosted if int(self.host_parts[0][x])), e)
         value = int(table[e])
         for i, (region, _, _, size) in enumerate(self.parts):
             start = int(self.host_parts[i][e])

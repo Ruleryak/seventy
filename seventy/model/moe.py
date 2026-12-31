@@ -526,6 +526,11 @@ def _gguf_nvfp4_stacks(experts: dict, scales: dict, e0: int, e1: int, device) ->
     return out[0], out[1]
 
 
+SINGLE_SPARES = 6
+"""Spare store slots of a layer whose GPU expert pool keeps one host copy (memory.EXPERT_CACHE_COPY "single"): an
+expert that leaves a GPU slot takes one until the store slot of the expert that replaced it is free again (the fills
+in flight, ops.expert_pool.INFLIGHT, and the 2 layer calls before a store slot is free)."""
+
 BANK_PLACEHOLDER = 16
 """Bytes per expert of the second array of an offloaded 16-bit stack (ExpertStack.to_bank), which has one array of
 values: ExpertCache and PrefillStage move two arrays per projection."""
@@ -589,7 +594,15 @@ def staged_part(stack, count: int) -> None:
 
 def host_copy(stack, e: int) -> tuple[tuple, int]:
     """(host arrays, row) of local expert e in host memory: its row of the staged part (stack.host, host_index), or
-    of the whole store for an expert past it (staged_part: the warm experts that the GPU expert pool takes first)."""
+    of the whole store for an expert past it (staged_part: the warm experts that the GPU expert pool takes first).
+    With a GPU expert pool that keeps one host copy (stack.single_pool), the store slot of its table now; an expert
+    that only a GPU slot holds has no host copy (not built: ValueError)."""
+    pool = getattr(stack, "single_pool", None)
+    if pool is not None:
+        q = int(pool.cpu.slot_table()[e])
+        if q < 0:
+            raise ValueError(f"expert {e} is only in the GPU expert cache (one host copy): no host copy to read")
+        return stack.store, q
     i = stack.host_index.get(e)
     if i is not None:
         return stack.host, i
@@ -824,6 +837,10 @@ class PrefillStage:
         """Per bank: the pool layer whose plan of that bank the filler keeps (end), or None."""
         self.plan_args: dict[tuple[int, int], tuple] = {}
         """Per (pool layer, bank): the fixed arguments of seventy_expert_pool_plan (_give)."""
+        self.stores: dict[int, tuple[np.ndarray, list[np.ndarray]]] = {}
+        """Per pool layer with one host copy (ExpertPool single): the expert of each store slot (-1: none) and the
+        base pointer tables at the last snapshot (_store)."""
+        self.single = any(pool.single for pool, *_ in self.pooled.values())
         if self.pooled:
             weakref.finalize(self, _drop_plans, [int(x) for x in self.mirror_layers])
 
@@ -872,6 +889,7 @@ class PrefillStage:
         self.marks = marks
         self.passes += 1
         self.slots = {}
+        self.stores = {}
         if all(int(s.tail[0]) >= m for s, m in zip(shared.values(), marks)):
             expert_pool.held(self.mirror_layers, self.mirror)
             self.raw = None
@@ -895,6 +913,28 @@ class PrefillStage:
             self._restage(i, b)
         self.begun = True
 
+    def _store(self, i: int) -> tuple[np.ndarray, list[np.ndarray]]:
+        """(the expert of each store position, -1: none; the base pointer table of each array) of pool layer i: fixed
+        for a layer whose store keeps every expert, read from the store's slot table at the last snapshot for a layer
+        with one host copy (ExpertPool single; its experts move between the store and the GPU slots in decode
+        steps)."""
+        pool, arrays, order, _ = self.pooled[i]
+        if not pool.single:
+            return order, [base for base, _ in self.host_tables[i]]
+        got = self.stores.get(i)
+        if got is None:
+            table = pool.cpu.slot_table().copy()
+            have = table >= 0
+            order = np.full(pool.cpu.slots, -1, dtype=np.int64)
+            order[table[have]] = np.flatnonzero(have)
+            bases = []
+            for (_, _, per, _, store), (base, _) in zip(arrays, self.host_tables[i]):
+                b = base.copy()
+                b[have] = store.data_ptr() + table[have].astype(np.int64) * per
+                bases.append(b)
+            got = self.stores[i] = (order, bases)
+        return got
+
     def _held(self, i: int) -> np.ndarray:
         """The valid slot of each expert of pool layer i (-1: none) at the last snapshot (slots; made from the raw
         copy of the snapshot when a layer's copy needs it, off the path between the host sync and the products)."""
@@ -916,13 +956,16 @@ class PrefillStage:
         without a valid slot (slots), in store order, to bank positions 0, 1, ... (as many as the bank holds; _runs),
         and the layer's pointer tables for bank b (_tables; the plan: each expert's bank position, -1 in a slot, -2
         left in host memory, -3 not in the store)."""
-        _, _, order, capacity = self.pooled[i]
+        capacity = self.pooled[i][3]
+        order = self._store(i)[0]
         held = self._held(i)
-        in_slot = held[order] >= 0
-        need = np.flatnonzero(~in_slot)
+        member = order >= 0
+        in_slot = np.zeros(order.size, dtype=bool)
+        in_slot[member] = held[order[member]] >= 0
+        need = np.flatnonzero(member & ~in_slot)
         take = need[:capacity]
         pos = np.full(held.shape[0], -3, dtype=np.int32)
-        pos[order[in_slot]] = -1
+        pos[held >= 0] = -1
         pos[order[take]] = np.arange(take.size, dtype=np.int32)
         pos[order[need[capacity:]]] = -2
         if not self._tables_current(i, b, pos):
@@ -961,7 +1004,8 @@ class PrefillStage:
             self.staged[b].synchronize()
         host = self.staging[b].numpy()
         banked, slotted = pos >= 0, (pos == -1) & (held >= 0)
-        for (a, _, per, _, _), (base, slot) in zip(arrays, self.host_tables[i]):
+        bases = self._store(i)[1]
+        for (a, _, per, _, _), base, (_, slot) in zip(arrays, bases, self.host_tables[i]):
             table = host[a, :n]
             table[:] = base
             table[banked] = self.banks[b][a].data_ptr() + pos[banked].astype(np.int64) * per
@@ -977,7 +1021,7 @@ class PrefillStage:
         filler kept the plan current during the decode steps (end, _given_plan), the bank and its tables already
         hold the plan of these slots: nothing is copied or written. Else the plan starts from the filler's plan (the
         bank holds that one), or from the copy's own."""
-        order = self.pooled[i][2]
+        order = self._store(i)[0]
         held = self._held(i)
         kept = self._given_plan(i, b)
         pos, src, dst = restage_plan(order, self.planned[b][2] if kept is None else kept, held)
@@ -1001,6 +1045,12 @@ class PrefillStage:
         copy planned with this pass's slots to ExpertPool's filler (_give), which keeps it current while the decode
         steps move that layer's experts. The patches wait for the copy stream and the current stream as they are now
         (the bank copies and the products of this step)."""
+        if self.single:
+            from ..ops._lib import lib
+            from ..ops.kernels import check
+
+            cur = torch.cuda.current_stream(self.layers[0].device)
+            check("expert_pool_barrier", lib().seventy_expert_pool_barrier(self.stream.cuda_stream, cur.cuda_stream))
         visits = self.order if self.order else range(len(self.layers))
         for b in range(2):
             i, plan = self.held[b], self.planned[b]
@@ -1017,12 +1067,20 @@ class PrefillStage:
         if args is None:
             args = self.plan_args[(i, b)] = self._plan_args(i, b)
         layer, where, capacity, arrays = args[0], args[1], args[2], args[3]
+        rest = list(args[4:])
+        if self.pooled[i][0].single:
+            order, bases = self._store(i)
+            where = np.full(where.size, -1, dtype=np.int32)
+            where[self.pooled[i][0].hosted] = -2
+            member = order >= 0
+            where[order[member]] = np.flatnonzero(member).astype(np.int32)
+            rest[6] = np.ascontiguousarray(np.stack(bases), dtype=np.int64)
         pos = np.ascontiguousarray(pos, dtype=np.int32)
         held = np.ascontiguousarray(self._held(i), dtype=np.int32)
         cur = torch.cuda.current_stream(self.layers[i].device)
         check("expert_pool_plan", lib().seventy_expert_pool_plan(
             layer, pos.size, pos.ctypes.data, where.ctypes.data, held.ctypes.data, capacity, arrays,
-            *(a.ctypes.data for a in args[4:]), self.stream.cuda_stream, cur.cuda_stream))
+            *(a.ctypes.data for a in rest), self.stream.cuda_stream, cur.cuda_stream))
         self.given[b] = i
 
     def _plan_args(self, i: int, b: int) -> tuple:
@@ -1032,7 +1090,8 @@ class PrefillStage:
         pool, arrays, order, capacity = self.pooled[i]
         m = self.layers[i]
         where = np.full(pool.experts, -1, dtype=np.int32)
-        where[order] = np.arange(order.size, dtype=np.int32)
+        member = order >= 0
+        where[order[member]] = np.flatnonzero(member).astype(np.int32)
         n = len(arrays)
         slots = [slot for _, slot in self.host_tables[i]]
         return (pool.layer, where, int(capacity), n,
@@ -1147,15 +1206,16 @@ def restage_plan(order: np.ndarray, old: np.ndarray, held: np.ndarray) -> tuple[
     bank position, -1 in a slot, -2 in host memory, -3 not in the store) when its experts now have the valid slots
     held (-1: none): pos, the plan for held; the experts that lost their slot (and those left in host memory) take
     the bank positions of experts that now have a valid slot (those go to their slot), as far as there are such
-    positions, else stay in host memory; src and dst, the store positions (order: the experts in store order) and
-    bank positions of their copies, by store position."""
+    positions, else stay in host memory; src and dst, the store positions (order: the expert of each store position,
+    -1 for a free one) and bank positions of their copies, by store position."""
     pos = old.copy()
     slotted = held >= 0
     pos[(old == -2) & slotted] = -1
     want = np.flatnonzero(((old == -1) | (old == -2)) & ~slotted)
     spare = np.flatnonzero((old >= 0) & slotted)
-    where = np.empty(old.shape[0], dtype=np.int64)
-    where[order] = np.arange(order.shape[0])
+    where = np.zeros(old.shape[0], dtype=np.int64)
+    member = order >= 0
+    where[order[member]] = np.flatnonzero(member)
     want = want[np.argsort(where[want], kind="stable")]
     k = min(want.size, spare.size)
     pos[want[k:]] = -2
@@ -1819,15 +1879,23 @@ class MoE:
         host_index = {e: i for i, e in enumerate(off)}
         cached = [e for e in prefer if e not in keep]
         first = cached[: disk_tier(self.device, self.par.rank).slots(len(off), self.top_k)] if disk else []
+        single = bool(slots) and memory.EXPERT_CACHE_COPY == "single"
+        stored = off[: len(off) - len(warm)] if single else off
         self.cpu = cpu_experts.CpuExpertLayer(ukind, dkind, local, dim, width, 0.0, device=self.device,
-                                              top_k=self.top_k, slots=len(off), act=cpu_experts.ACT_SWIGLU,
-                                              gate_type=gkind, pairs=True)
+                                              top_k=self.top_k, slots=len(stored) + (SINGLE_SPARES if single else 0),
+                                              act=cpu_experts.ACT_SWIGLU, gate_type=gkind, pairs=True)
         if not disk:
-            for a in range(0, len(off), 64):
-                part = torch.tensor(off[a : a + 64], device=gw.device)
-                self.cpu.load(off[a : a + 64], gw[part].cpu().numpy(), dw[part].cpu().numpy(),
+            for a in range(0, len(stored), 64):
+                part = torch.tensor(stored[a : a + 64], device=gw.device)
+                self.cpu.load(stored[a : a + 64], gw[part].cpu().numpy(), dw[part].cpu().numpy(),
                               uw[part].cpu().numpy())
             self.cpu.pin()
+        warm_rows = None
+        if single:
+            rows = {region: {e: w[e].cpu().numpy() for e in warm} for region, w in ((0, gw), (2, uw), (1, dw))}
+
+            def warm_rows(region: int, e: int, rows=rows) -> np.ndarray:
+                return rows[region][e]
         del gw, uw, dw
         regions = {"gate": 0, "up": 2, "down": 1}
         banks, hosts, ptrs, arrays = {}, {}, {}, {}
@@ -1843,7 +1911,7 @@ class MoE:
                                           w.device)
             else:
                 host = self.cpu.expert_pointers(region)
-                table = [bank[bank_index[e]].data_ptr() if e in keep else host[e] for e in range(local)]
+                table = [bank[bank_index[e]].data_ptr() if e in keep else host.get(e, 0) for e in range(local)]
                 hosts[name] = self.cpu.host_view(region)
                 ptrs[name] = torch.tensor(table, dtype=torch.int64, device=w.device)
             banks[name] = bank
@@ -1855,7 +1923,7 @@ class MoE:
             ptrs["pad"] = expert_table([banks["pad"][bank_index[e]] if e in keep else None for e in range(local)],
                                        self.device, PAD_ALIGN)
         else:
-            hosts["pad"] = pinned.empty((len(off), 1, 16))
+            hosts["pad"] = pinned.empty((max(len(off), self.cpu.slots), 1, 16))
             hosts["pad"].zero_()
             ptrs["pad"] = torch.tensor([banks["pad"][bank_index[e]].data_ptr() if e in keep
                                         else hosts["pad"][host_index[e]].data_ptr() for e in range(local)],
@@ -1884,7 +1952,10 @@ class MoE:
             self.cpu_pool = expert_pool.ExpertPool(
                 self.cpu, off, slots, (ukind, dkind), (0, 0), 0.0, self.device, [e for e in prefer if e not in keep],
                 e0=self.e0, gated=expert_pool.Gated(cpu_experts.ACT_SWIGLU, cpu_experts.MODE_GGUF, 0, (1.0, 1.0),
-                                                    {0: gkind, 2: ukind, 1: dkind}))
+                                                    {0: gkind, 2: ukind, 1: dkind}), single=single,
+                warm_rows=warm_rows)
+            if single:
+                self.gate_up.single_pool = self.down.single_pool = self.cpu_pool
         if EXPERT_COUNT:
             self.cache = ExpertCache(self.gate_up, self.down, [], count=True)
 

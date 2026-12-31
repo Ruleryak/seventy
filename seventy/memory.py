@@ -2124,6 +2124,12 @@ cache. Measured on 1 V100 with --expert-compute cpu, prompt tok/s with the cache
 MiniCPM5 Q4_K_M (0.5) +3.6 / -1.1 / -0.1 / -0.2 %, decode +45..+67 %: off. The GGUF builds of Mistral 5 Nano: on."""
 
 
+EXPERT_CACHE_COPY = os.environ.get("SEVENTY_EXPERT_CACHE_COPY", "both")
+"""SEVENTY_EXPERT_CACHE_COPY: "both" (the CPU store keeps a copy of each expert of the GPU expert cache too) or
+"single" (one host copy: an expert that leaves the cache goes back to the store, ops.expert_pool.ExpertPool single;
+the GGUF experts of moe.MoE)."""
+
+
 def set_expert_cache(value: str) -> None:
     """Set the GPU expert cache setting (EXPERT_CACHE) of this process and of the worker processes that it starts
     (SEVENTY_EXPERT_CACHE). A value that is not in EXPERT_CACHES raises ValueError."""
