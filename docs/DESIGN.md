@@ -383,6 +383,19 @@ The planner and the engine use one memory model. Per GPU:
 - Activations: the profile run fills the largest prompt step; its peak, plus the block tables of a step at the
   longest context (`memory.table_bytes`), is the activation reserve. Before a first start,
   `memory.activation_estimate` gives it from shared terms and the family's model of its largest layer.
+- Mapped memory (`distributed.PoolProfile`): PyTorch's allocator maps more than the steps allocate (freed blocks in
+  pieces too small for a later allocation, buffers that stay between free blocks, cached blocks that serve one
+  stream only, whole pages). The profile run gives the allocator's cached blocks back, then measures on each rank
+  the most memory mapped over the whole run (vision tower, both prompt steps, their decode steps) less the most
+  allocated; the reserve adds the largest of the ranks (`fragmentation` in `/info`). Without it, a step that needs
+  more mapped memory than the reserve holds makes the allocator give back its cached blocks with a device
+  synchronization and retry: Inkling 2 Mini on one GPU mapped 0.21 to 0.54 GiB beyond an 8,192-token prompt step's
+  allocations and retried up to 23 allocations a prompt. Before a first start the plan adds the most of the
+  measured starts of the family, GPU count and drafter (`seventy/start_fragmentation.json`,
+  `memory.fragmentation_estimate`). An engine with a LoRA runtime adds `memory.lora_later_bytes` for adapters that
+  load while it runs. Retries stay visible: `start_alloc_retries`, `profile_alloc_retries` and `alloc_retries`
+  (every rank, since ready) in `/info` memory, `seventy:gpu_alloc_retries_total` (every rank), a log line when the
+  count grows, and an entry in the panel's problems.
 - Prefix-cache entries (`memory.prefix_entries`): 3 states per stream, fewer when memory is tight, never so many
   that one request at the full context does not fit (`memory.entry_floor`).
 - Checkpoints (`Scheduler` `checkpoint_tokens`, `checkpoint_tail`; `memory.checkpoint_slots`): the prefill of a long
@@ -667,7 +680,8 @@ The planner and the engine use one memory model. Per GPU:
   unloads it on all). The start's profile run measured the steps without the adapters that load later, so
   `LoraRuntime.step_bytes` bounds their work in a step of the most rows (the prefill budget or the largest graph
   step): the shrink's u, and the largest temporaries of one site (copies, added values, norm and expert copies); a
-  load whose adapters loaded later need more together than the reserve's measured margin is unloaded again and
+  load whose adapters loaded later need more together than the reserve's room for them (`memory.lora_later_bytes`:
+  the shrink's u at its widest, so adapters without whole copies) is unloaded again and
   refused. The adapter graphs are captured again on every rank (`capture_lora`, in the start's memory
   pool; the plain graphs stay) when `LoraRuntime.graph_key` is not covered by the key of the capture
   (`graphs_cover`: the same slot tables, no new site with terms, the same adapters with copies, no new expert site

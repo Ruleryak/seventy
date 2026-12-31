@@ -18,13 +18,14 @@ TOTAL = 34089730048
 @pytest.fixture
 def gpu(monkeypatch):
     """A 32 GB V100 with used bytes in use (state["used"]), of which PyTorch's pool holds state["reserved"]; the
-    memory fractions set (state["fractions"])."""
-    state = {"used": 2 * GIB, "reserved": int(1.5 * GIB), "fractions": []}
+    memory fractions set (state["fractions"]); the allocations that the allocator retried (state["retries"])."""
+    state = {"used": 2 * GIB, "reserved": int(1.5 * GIB), "fractions": [], "retries": 0}
     monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
     monkeypatch.delenv("PYTORCH_ALLOC_CONF", raising=False)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda d: SimpleNamespace(total_memory=TOTAL))
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda d=None: (TOTAL - state["used"], TOTAL))
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda d=None: state["reserved"])
+    monkeypatch.setattr(torch.cuda, "memory_stats", lambda d=None: {"num_alloc_retries": state["retries"]})
     monkeypatch.setattr(torch.cuda, "set_per_process_memory_fraction",
                         lambda f, d=None: state["fractions"].append(f))
     return state
@@ -148,7 +149,7 @@ def test_the_cap_is_held_again_while_the_engine_serves(gpu, capsys):
     def step(worker_in_use: int, due: bool = True) -> None:
         e._cap_checked = time.monotonic() - (eng.CAP_CHECK_SECONDS if due else 0)
         if due:
-            theirs.send(("cap", (worker_in_use, 0)))
+            theirs.send(("cap", (worker_in_use, 0, 0)))
         e.step()
 
     gpu["used"] = 3 * GIB
@@ -202,6 +203,57 @@ def test_the_pool_keeps_memory_free_outside_it_also_without_a_cap(gpu, monkeypat
     assert e.memory["in_use"] == 5 * GIB
 
 
+def test_a_retried_allocation_on_any_rank_shows_in_the_engine_facts_and_its_log(gpu, capsys):
+    """The memory check of a step after engine.CAP_CHECK_SECONDS also reads the allocator retries of every rank
+    (distributed.alloc_retries): memory["alloc_retries"] counts those of all ranks since the engine was ready (the
+    start's own are in memory["start_alloc_retries"]), peer_alloc_retries gives the other ranks' totals to the
+    engine's stats (seventy:gpu_alloc_retries_total), and each time the count grows one line names the ranks. Before,
+    only the first GPU's retries reached the stats, and no line showed them."""
+    import multiprocessing
+    import time
+
+    from seventy.engine import engine as eng
+
+    e = object.__new__(eng.Engine)
+    mine, theirs = multiprocessing.Pipe()
+    e.device, e._cap, e._capped, e._keep = torch.device("cuda", 0), TOTAL, False, memory.SERVE_KEEP
+    e._peers, e.workers = [mine], [SimpleNamespace(is_alive=lambda: True, name="worker-1")]
+    e._retries_ready = [3, 5]
+    e.memory, e.requests = {"cap": TOTAL, "in_use": 2 * GIB, "reserve": 3 * GIB, "alloc_retries": 0}, {}
+    e.stats = {"steps": 0, "prompt_tokens": 0, "cache_hits": 0, "cache_hit_tokens": 0, "preemptions": 0}
+    e.model, e.config = SimpleNamespace(par=SimpleNamespace(custom=None)), SimpleNamespace(expert_disk=0.0)
+    e.runner = SimpleNamespace(graphs=None, spec_graphs=None)
+    e.scheduler = SimpleNamespace(schedule=Plan,
+                                  cache=SimpleNamespace(hits=0, hit_tokens=0, host=None), preempted=0)
+
+    def step(own: int, worker: int) -> str:
+        gpu["retries"] = own
+        e._cap_checked = time.monotonic() - eng.CAP_CHECK_SECONDS
+        theirs.send(("cap", (2 * GIB, 0, worker)))
+        e.step()
+        assert theirs.recv_bytes()
+        return capsys.readouterr().out
+
+    assert step(3, 5) == ""
+    assert e.memory["alloc_retries"] == 0 and e.peer_alloc_retries == [5]
+    out = step(3, 7)
+    assert e.memory["alloc_retries"] == 2 and e.memory["alloc_retries_ranks"] == [0, 2] and e.peer_alloc_retries == [7]
+    assert "the allocator retried 2 allocation(s) since the start (rank 1: 2)" in out and "3.00 GiB" in out
+    out = step(4, 7)
+    assert e.memory["alloc_retries"] == 3 and "retried 3 allocation(s) since the start (rank 0: 1, rank 1: 2)" in out
+    assert step(4, 7) == ""
+
+
+def test_the_engine_stats_count_the_retries_of_every_rank(monkeypatch):
+    """seventy:gpu_alloc_retries_total counts the retries of the first GPU (read by AllocatorCounters) and of the
+    other ranks (Engine.peer_alloc_retries, from their last memory check)."""
+    from seventy.api.core import AllocatorCounters
+
+    monkeypatch.setattr(torch.cuda, "memory_stats", lambda d=None: {"num_alloc_retries": 4})
+    counters = AllocatorCounters(torch.device("cuda", 0))
+    assert counters.read(10.0, [2, 1])["alloc_retries"] == 7
+
+
 def test_the_steps_of_the_start_check_no_cap(gpu):
     """The start's own steps (the activation profile, Engine._measure_reserve) come before memory exists and often
     more than engine.CAP_CHECK_SECONDS after the cap was set (the weights load in between): they hold no cap. Before,
@@ -235,3 +287,14 @@ def test_info_has_the_memory_in_use_of_the_latest_check():
     assert client.info["memory"]["in_use"] == 12 * GIB + 1 and client.stats["steps"] == 5
     client.take_stats({"steps": 6})
     assert client.info["memory"]["in_use"] == 12 * GIB + 1 and client.stats == {"steps": 6}
+
+
+def test_info_has_the_allocator_retries_of_the_latest_check():
+    """/info's memory.alloc_retries and alloc_retries_ranks are those of the engine's latest memory check (every rank
+    since ready), not the zeros of the start."""
+    from seventy.api import core
+
+    client = object.__new__(core.EngineClient)
+    client.info = {"memory": {"alloc_retries": 0, "alloc_retries_ranks": [0, 0]}}
+    client.take_stats({"memory_alloc_retries": 3, "memory_alloc_retries_ranks": [1, 2]})
+    assert client.info["memory"]["alloc_retries"] == 3 and client.info["memory"]["alloc_retries_ranks"] == [1, 2]

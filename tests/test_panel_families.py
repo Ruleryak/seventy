@@ -15,6 +15,7 @@ import struct
 from pathlib import Path
 
 import pytest
+from conftest import RESERVE_MARGIN_21
 from huggingface_hub.errors import LocalEntryNotFoundError
 
 import seventy
@@ -1353,7 +1354,7 @@ def test_the_qwen27_prompt_step_is_counted_from_its_layers(tp, dflash2, measured
     graphs = families.of(cfg).graph_bytes(cfg, tp, dflash2, "DFlash2" if dflash2 else "MTP")
     image_rows = families.of(cfg).largest_image(cfg, None)[1]
     held = memory.pending_image_bytes(2 * cfg.text.hidden_size, image_rows, 8192)[0]
-    assert estimate == peak + held + graphs + max(memory.RESERVE_MARGIN, (peak + held) // 10) + memory.SERVE_KEEP
+    assert estimate == peak + held + graphs + RESERVE_MARGIN_21 + memory.SERVE_KEEP
 
 
 QWEN27_DECODE_GRAPHS = [(1, 42_807_296), (4, 42_844_160)]
@@ -1453,12 +1454,13 @@ def test_the_nano_tower_peak_is_counted_from_its_tensors(monkeypatch, tp, defaul
 def test_the_nano_image_term_binds_at_a_small_prefill_budget():
     """With a small prefill budget, the largest image is the reserve's largest activation: the estimate keeps the
     tower's peak on one GPU (471,633,920 bytes measured) with the embeddings that can wait meanwhile
-    (memory.pending_image_bytes), its CUDA graphs, the least margin and the memory kept outside PyTorch's pool."""
+    (memory.pending_image_bytes), its CUDA graphs, the allocator term (the 2.1 margin of its starts) and the memory
+    kept outside PyTorch's pool."""
     cfg = models.parse_config(models.catalog_facts()["configs"][NANO])
     family = families.of(cfg)
     graphs = family.graph_bytes(cfg, 1, False)
     waiting = memory.pending_image_bytes(2 * cfg.text.hidden_size, family.largest_image(cfg, None)[1], 1024)[1]
-    assert memory.activation_estimate(cfg, 1, 1024) == (471_633_920 + waiting + graphs + memory.RESERVE_MARGIN
+    assert memory.activation_estimate(cfg, 1, 1024) == (471_633_920 + waiting + graphs + RESERVE_MARGIN_21
                                                         + memory.SERVE_KEEP)
 
 

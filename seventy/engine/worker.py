@@ -185,7 +185,7 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
                                       lora_budget)
         upload.release()
         conn.send(("loaded", None))
-        cache = runner = graphs = None
+        cache = runner = graphs = pool_profile = None
         base = pool_peak = 0
         while True:
             msg = pickle.loads(conn.recv_bytes())
@@ -199,8 +199,8 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
             if msg[0] == "cap":
                 if device.type == "cuda":
                     distributed.hold_cap(device, cap, msg[1])
-                conn.send(("cap", (distributed.memory_in_use(device), distributed.start_peak(device, pool_peak))
-                           if device.type == "cuda" else (0, 0)))
+                conn.send(("cap", (distributed.memory_in_use(device), distributed.start_peak(device, pool_peak),
+                                   distributed.alloc_retries(device)) if device.type == "cuda" else (0, 0, 0)))
                 continue
             if msg[0] == "fallbacks":
                 conn.send(("fallbacks", fallbacks.taken()))
@@ -232,9 +232,21 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
                 runner = ModelRunner(model, cache, device, (), drafter, lora)
                 conn.send(("ok", None))
                 continue
+            if msg[0] == "profile_start":
+                torch.cuda.synchronize(device)
+                pool_peak = max(pool_peak, torch.cuda.max_memory_reserved(device))
+                pool_profile = distributed.PoolProfile(device)
+                pool_profile.start()
+                continue
+            if msg[0] == "profile":
+                conn.send(("profile", pool_profile.result()))
+                pool_profile = None
+                continue
             if msg[0] == "peak_reset":
                 torch.cuda.synchronize(device)
                 pool_peak = max(pool_peak, torch.cuda.max_memory_reserved(device))
+                if pool_profile is not None:
+                    pool_profile.note()
                 torch.cuda.reset_peak_memory_stats(device)
                 base = torch.cuda.memory_allocated(device)
                 continue

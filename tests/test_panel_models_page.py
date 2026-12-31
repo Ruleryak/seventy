@@ -637,6 +637,7 @@ def hub_repo(monkeypatch, config: dict, names: dict, shards: int, shard_bytes: i
     monkeypatch.setattr(huggingface_hub, "HfFileSystem", hub.fs)
 
 
+@pytest.mark.fragmentation_table
 def test_a_hub_check_counts_the_drafter_that_start_picks(monkeypatch, tmp_path):
     """The GPU columns of a Hub check count the drafter that the Start page picks once the repository is on this
     machine (models.remote_drafter, the rule of default_drafter): a recommended build gives its catalog rows (openbmb's

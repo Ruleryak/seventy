@@ -707,7 +707,9 @@ class Engine:
                        "host_cache": (host[0] * per_block + host[1] * per_slot) * tp,
                        "weights": weights, "drafter": drafter_bytes, "kv": num_blocks * per_block, "state": state,
                        "graphs": graphs, "budget_min": budget_min, "reserve": reserve, "second_graph_set": extra,
-                       **measured}
+                       "start_alloc_retries": sum(getattr(self, "_retries_ready", ())), "alloc_retries": 0,
+                       "alloc_retries_ranks": [0] * tp, **measured}
+        self.peer_alloc_retries = list(getattr(self, "_retries_ready", [0])[1:])
 
     def _build(self, num_blocks: int, total_slots: int, entries: int, graphs: bool,
                host: tuple[int, int] = (0, 0), narrow: bool = False, checkpoints: int = 0) -> int:
@@ -831,13 +833,15 @@ class Engine:
             return 0
         self._cap_checked = time.monotonic()
         distributed.hold_cap(self.device, self._cap, self._keep)
-        used = [(distributed.memory_in_use(self.device), distributed.start_peak(self.device, self._pool_peak))]
+        used = [(distributed.memory_in_use(self.device), distributed.start_peak(self.device, self._pool_peak),
+                 distributed.alloc_retries(self.device))]
         for conn in self._peers:
             conn.send_bytes(pickle.dumps(("cap", self._keep)))
         for conn, proc in zip(self._peers, self.workers):
             used.append(tuple(_expect(conn, "cap", proc)))
-        top, peak = max(u for u, _ in used), max(p for _, p in used)
+        top, peak = max(u[0] for u in used), max(u[1] for u in used)
         self._start_peak = peak
+        self._retries_ready = [u[2] for u in used]
         if self._cap < torch.cuda.get_device_properties(self.device).total_memory:
             gib = lambda b: f"{b / 2**30:.2f}"
             if top > self._cap or peak > self._cap:
@@ -855,17 +859,36 @@ class Engine:
         GPU's memory, a GPU above the cap gives one line with the numbers for each new highest."""
         self._cap_checked = time.monotonic()
         distributed.hold_cap(self.device, self._cap, self._keep)
-        used = [distributed.memory_in_use(self.device)]
+        used = [(distributed.memory_in_use(self.device), 0, distributed.alloc_retries(self.device))]
         for conn in self._peers:
             conn.send_bytes(pickle.dumps(("cap", self._keep)))
         for conn, proc in zip(self._peers, self.workers):
-            used.append(_expect(conn, "cap", proc)[0])
-        top = max(used)
+            used.append(tuple(_expect(conn, "cap", proc)))
+        top = max(u[0] for u in used)
         self.memory["in_use"] = top
+        self._count_retries([u[2] for u in used])
         if self._capped and top > max(self._cap, getattr(self, "_over_cap", 0)):
             self._over_cap = top
             print(f"seventy: GPU memory cap of {self._cap / 2**30:.2f} GiB: a GPU has {top / 2**30:.2f} GiB in use "
                   f"while serving (memory outside seventy's tensors grew after the start)", flush=True)
+
+    def _count_retries(self, counts: list[int]) -> None:
+        """Keep the allocator retries of every rank (counts: distributed.alloc_retries of rank 0, 1, ...):
+        peer_alloc_retries (ranks 1 and up, since their process started; the engine's stats add them to rank 0's),
+        memory["alloc_retries"] (all ranks since the engine was ready) and memory["alloc_retries_ranks"]. A retry
+        gives the allocator's cached blocks back to CUDA with a device synchronization (about 35 ms in a prompt step
+        of Inkling 2 Mini on one GPU), and the steps then needed more mapped memory than the activation reserve
+        holds: each time the count grows, one line gives the numbers."""
+        ready = getattr(self, "_retries_ready", None) or [0] * len(counts)
+        since = [max(0, c - r) for c, r in zip(counts, ready)]
+        self.peer_alloc_retries = counts[1:]
+        total = sum(since)
+        if total > self.memory.get("alloc_retries", 0):
+            ranks = ", ".join(f"rank {i}: {n}" for i, n in enumerate(since) if n)
+            print(f"seventy: GPU memory: the allocator retried {total} allocation(s) since the start ({ranks}): the "
+                  f"steps needed more mapped memory than the activation reserve of "
+                  f"{self.memory.get('reserve', 0) / 2**30:.2f} GiB holds", flush=True)
+        self.memory["alloc_retries"], self.memory["alloc_retries_ranks"] = total, since
 
     def _teardown(self) -> None:
         """Free what _build made, on every rank."""
@@ -895,8 +918,32 @@ class Engine:
             conn.send_bytes(pickle.dumps(("peak_reset",)))
         torch.cuda.synchronize(self.device)
         self._pool_peak = max(getattr(self, "_pool_peak", 0), torch.cuda.max_memory_reserved(self.device))
+        if getattr(self, "_pool_profile", None) is not None:
+            self._pool_profile.note()
         torch.cuda.reset_peak_memory_stats(self.device)
         self._peak_base = torch.cuda.memory_allocated(self.device)
+
+    def _profile_start(self) -> None:
+        """Start the measure of the profile run's mapped memory on every rank (distributed.PoolProfile)."""
+        for conn in self._peers:
+            conn.send_bytes(pickle.dumps(("profile_start",)))
+        torch.cuda.synchronize(self.device)
+        self._pool_peak = max(getattr(self, "_pool_peak", 0), torch.cuda.max_memory_reserved(self.device))
+        self._pool_profile = distributed.PoolProfile(self.device)
+        self._pool_profile.start()
+
+    def _profile_end(self) -> tuple[int, int, int]:
+        """(fragmentation, mapped, retries) of the profile run since _profile_start: the most memory that a rank
+        mapped beyond the memory that it allocated at its peak, the most that a rank mapped, and the allocations that
+        the allocators of all ranks retried (distributed.PoolProfile.result)."""
+        results = [self._pool_profile.result()]
+        self._pool_profile = None
+        for conn in self._peers:
+            conn.send_bytes(pickle.dumps(("profile",)))
+        for conn, proc in zip(self._peers, self.workers):
+            results.append(tuple(_expect(conn, "profile", proc)))
+        return (max(max(0, mapped - allocated) for mapped, allocated, _ in results),
+                max(mapped for mapped, _, _ in results), sum(n for _, _, n in results))
 
     def _peak(self) -> int:
         """The largest rise of allocated memory above the last _peak_reset on any rank."""
@@ -921,11 +968,13 @@ class Engine:
         sparse-attention selection workspace of the graphs' longest block table, 304 MiB at a context of 1,048,576
         tokens, which the graphs' warm-up makes; the KV budget already leaves it out). Reserve = the larger of the
         vision peak with the image embeddings that can wait meanwhile and the prompt step with the image embeddings
-        that it can hold (memory.pending_image_bytes), plus the graphs, plus a margin of a tenth (at least
-        memory.RESERVE_MARGIN, 512 MiB) for the cached memory that the allocator cannot give back when the GPU is
-        full (485 MiB measured at a failed allocation under a long mixed load: memory.RESERVE_MARGIN), plus the
-        memory that the pool keeps free for the allocations outside it while the engine serves (memory.SERVE_KEEP,
-        distributed.hold_cap)."""
+        that it can hold (memory.pending_image_bytes), plus the graphs, plus the fragmentation of the profile run:
+        the most memory that the allocator of a rank mapped beyond the memory that it allocated at its peak, over the
+        whole run (the vision tower, both prompt steps and their decode steps, after the allocator gave its cached
+        blocks back: distributed.PoolProfile), plus the memory that the pool keeps free for the allocations outside it
+        while the engine serves (memory.SERVE_KEEP, distributed.hold_cap). The steps then find the memory that they
+        map, not only the memory that they allocate, and the allocator does not retry allocations
+        (seventy:gpu_alloc_retries_total, memory["alloc_retries"])."""
         from .sampling import SamplingParams
         from .scheduler import PROMPT_LOGPROBS_CHUNK
 
@@ -939,6 +988,7 @@ class Engine:
         before = torch.cuda.memory_allocated(self.device)
         try:
             graphs = self._build(blocks, max(2, len(sizes)), 0, config.cuda_graphs)
+            self._profile_start()
             vision, embeddings, rows = self._vision_peak() if self.vision else (0, 0, 1)
             peaks = []
             stack = self.lora.profile_stack() if getattr(self, "lora", None) is not None else ()
@@ -951,6 +1001,7 @@ class Engine:
                 while self.has_work():
                     self.step()
                 peaks.append(self._peak())
+            fragmentation, mapped, retries = self._profile_end()
         except torch.OutOfMemoryError:
             offload = getattr(config, "expert_offload", 0.0) < 1.0 and memory.can_offload(self.model_config,
                                                                                          config.model)
@@ -959,6 +1010,8 @@ class Engine:
                                                           cap < total)) from None
         prompt = max(peaks) + memory.table_bytes(start_streams(config.max_num_seqs), config.max_model_len,
                                                  config.block_size)
+        later = memory.lora_later_bytes(max(config.prefill_budget, self._graph_rows())) \
+            if getattr(self, "lora", None) is not None else 0
         self._teardown()
         torch.cuda.synchronize(self.device)
         kept = max(0, torch.cuda.memory_allocated(self.device) - before)
@@ -966,16 +1019,20 @@ class Engine:
         held, waiting = memory.pending_image_bytes(embeddings // max(1, rows), rows, config.prefill_budget) \
             if self.vision else (0, 0)
         activations = max(vision + waiting, held + prompt)
-        margin = max(memory.RESERVE_MARGIN, activations // 10)
         keep = memory.SERVE_KEEP
-        reserve = activations + graphs + margin + keep
+        reserve = activations + graphs + fragmentation + later + keep
         gib = lambda b: f"{b / 2**30:.2f}"
+        adapters = f", LoRA adapters loaded later {gib(later)} GiB" if later else ""
         _stage("memory", f"keeping {gib(reserve)} GiB free on each GPU: prompt step {gib(prompt)} GiB (one token "
                          f"repeated {gib(peaks[0])}, spread tokens {gib(peaks[1])}), largest image {gib(vision)} GiB, "
-                         f"CUDA graphs {gib(graphs)} GiB, margin {gib(margin)} GiB, outside PyTorch's pool "
-                         f"{gib(keep)} GiB")
+                         f"CUDA graphs {gib(graphs)} GiB, mapped beyond the allocations {gib(fragmentation)} GiB"
+                         f"{adapters}, outside PyTorch's pool {gib(keep)} GiB")
+        if retries:
+            print(f"seventy: GPU memory: the allocator retried {retries} allocation(s) in the profile run (the GPU had "
+                  "no free memory to map): the activation reserve counts less than the steps map", flush=True)
         return reserve, {"activations_prompt": prompt, "activations_vision": vision, "graphs_measured": graphs,
-                         "profile_kept": kept, "margin": margin, "outside_keep": keep}
+                         "profile_kept": kept, "fragmentation": fragmentation, "profile_mapped": mapped,
+                         "profile_alloc_retries": retries, "lora_later": later, "outside_keep": keep}
 
     def _vision_peak(self) -> tuple[int, int, int]:
         """(peak bytes of the vision tower for the largest image the server takes, bytes of its embeddings, its
@@ -1093,13 +1150,13 @@ class Engine:
             raise ValueError(f"adapter {name}: {e}") from e
         rows = max(self.config.prefill_budget, self._graph_rows())
         need = sum(self.lora.step_bytes(n, rows) for n in self._loaded_later | {name})
-        margin = self.memory.get("margin", memory.RESERVE_MARGIN) if isinstance(self.memory, dict) else \
-            memory.RESERVE_MARGIN
-        if need > margin:
+        room = self.memory.get("lora_later", memory.lora_later_bytes(rows)) if isinstance(self.memory, dict) else \
+            memory.lora_later_bytes(rows)
+        if need > room:
             self.runner.lora_unload(name)
             raise ValueError(f"adapter {name}: the LoRA work of the adapters loaded while the engine runs needs up to "
                              f"{need / 2**20:.0f} MiB beside a step of {rows} rows, more than the "
-                             f"{margin / 2**20:.0f} MiB that the engine keeps beside its measured steps; start the "
+                             f"{room / 2**20:.0f} MiB that the engine keeps for it; start the "
                              "engine with this adapter (--lora-modules), which measures its work")
         self._loaded_later.add(name)
         self._lora_graphs()

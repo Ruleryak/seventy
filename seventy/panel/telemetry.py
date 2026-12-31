@@ -142,7 +142,14 @@ class Telemetry:
         g = lambda k: values.get(f"seventy:{k}", 0.0)
         out = {"running": g("num_requests_running"), "waiting": g("num_requests_waiting"),
                "kv_usage": g("kv_cache_usage"), "kv_tokens": g("kv_cache_tokens"), "step_ms": g("step_time_ms"),
-               "requests": g("requests_total"), "preemptions": g("preemptions_total")}
+               "requests": g("requests_total"), "preemptions": g("preemptions_total"),
+               "alloc_retries": g("gpu_alloc_retries_total")}
+        if out["alloc_retries"]:
+            self.problems.add("alloc_retries", f"the engine's GPU memory allocator retried {int(out['alloc_retries'])} "
+                                               "allocations: a step needed more memory than the activation reserve "
+                                               "holds, and each retry stops the GPU for a moment")
+        else:
+            self.problems.clear("alloc_retries")
         if prev is not None and now > prev[0] and g("uptime_seconds") >= prev[1].get("seventy:uptime_seconds", 0):
             dt = now - prev[0]
             d = lambda k: max(0.0, g(k) - prev[1].get(f"seventy:{k}", 0.0))

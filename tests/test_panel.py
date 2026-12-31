@@ -1772,6 +1772,30 @@ def test_a_damaged_file_is_kept_aside_reported_and_stops_the_automatic_start(tmp
     assert profiles.get(Settings(model="/m", gpus=[0]), 1) == {"weights": 7}
 
 
+def test_allocator_retries_of_the_engine_show_in_the_panels_problems(tmp_path, monkeypatch):
+    """An engine whose allocators retried allocations (seventy:gpu_alloc_retries_total: a step needed more memory than
+    the activation reserve holds) puts an entry with the count in the panel's problems; an engine without retries
+    (also a new engine run) clears it."""
+    import io
+
+    from seventy.panel import store
+
+    problems = store.Problems()
+    tele = telemetry.Telemetry(tmp_path, lambda: "http://127.0.0.1:9", problems=problems)
+    count = [3]
+
+    def urlopen(url, timeout=None):
+        return io.BytesIO(f"seventy:gpu_alloc_retries_total {count[0]}\nseventy:uptime_seconds 5\n".encode())
+
+    monkeypatch.setattr(telemetry.urllib.request, "urlopen", urlopen)
+    assert tele._engine(1.0)["alloc_retries"] == 3
+    [entry] = [p for p in problems.items() if p["key"] == "alloc_retries"]
+    assert "retried 3 allocations" in entry["text"]
+    count[0] = 0
+    tele._engine(2.0)
+    assert [p for p in problems.items() if p["key"] == "alloc_retries"] == []
+
+
 def test_failed_readings_show_as_not_read_never_as_zero_or_no_engine(tmp_path, monkeypatch):
     """A reading that fails is None with its error (sample["errors"]): the GPUs, the memory in use, the engine's
     /metrics (which then keeps the energy baseline of the run instead of reading as "no engine") and seventy's

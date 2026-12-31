@@ -66,7 +66,7 @@ Tested on four Tesla V100-PCIE-16GB GPUs (no NVLink):
 | `--kv-cache-dtype` | `int8g32` for Qwen4 and Flash-Next models, `fp16` for MiniCPM5 and Llama models with LoRA adapters, else `int8` | `int8`: one scale per token and head, about half the memory of `fp16`. `int8g32` (Qwen4 and Flash-Next models): one scale per 32 values, 4 % more memory than `int8`. `int8` moves each attention layer's output by about 1.4 % on Qwen4-35B-A3B and 1.7 % on Flash-Next, `int8g32` by about 0.6 % and 0.9 % (`fp16`: 0.02 %). |
 | `--gpu-memory` | the GPU's memory | The most memory in use on each GPU, in GiB as CUDA counts it (~0.27 GiB less than `nvidia-smi`). |
 | `--gpu-memory-utilization` | `1.0` | The share of each GPU's memory that seventy uses. |
-| `--activation-reserve` | measured | GPU memory (GiB) kept free for activations and CUDA graphs. |
+| `--activation-reserve` | measured | GPU memory (GiB) kept free for activations and CUDA graphs. The measured value counts the memory that the allocator maps for the steps, not only what they allocate. |
 | `--prefill-budget` | `8192` | Prompt tokens per step. Smaller values need less activation memory. |
 | `--cache-entries` | 3 per stream, fewer when memory is tight | Earlier conversations that the prefix cache keeps on the GPUs. |
 | `--host-cache-gib` | a quarter of the free RAM | Host memory for prefix-cache entries and waiting requests. `0`: off. |

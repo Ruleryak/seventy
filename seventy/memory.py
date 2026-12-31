@@ -901,10 +901,11 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
     wait meanwhile, or the prompt step with the embeddings that it can hold (pending_image_bytes), when that is
     more (repeatable: the engine's mode, which sets the tower's all-reduce temporaries; None: the mode of this
     process); the CUDA graphs take the family's Family.graph_bytes (drafter: the method of the drafter,
-    drafter_method; streams: --max-num-seqs, None for the automatic count); a tenth (at least 512 MiB) is kept for
-    the allocator; and SERVE_KEEP stays free outside PyTorch's pool. A start with the vision tower runs the tower's
-    profile before its prompt step (the family's layer peak then has no cuBLAS workspace: Family.layer_peak_bytes'
-    tower). least: the reserve of the high end of a plan's range, with only the parts of the family's counts that
+    drafter_method; streams: --max-num-seqs, None for the automatic count); the memory that the allocator maps beyond
+    the allocations (fragmentation_estimate: measured starts of the family, GPU count and drafter; least: the least
+    of them, else the most); and SERVE_KEEP stays free outside PyTorch's pool. A start with the vision tower runs the
+    tower's profile before its prompt step (the family's layer peak then has no cuBLAS workspace:
+    Family.layer_peak_bytes' tower). least: the reserve of the high end of a plan's range, with only the parts of the family's counts that
     every start has (Family.graph_bytes, Family.layer_peak_bytes, Family.activation_bytes: without the rest that the
     estimate takes at the most that starts measured)."""
     t = cfg.text
@@ -934,7 +935,8 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
         image = max(image, prompt + held)
     activations = max(prompt, image)
     graph = families.of(cfg).graph_bytes(cfg, tp, dflash2, drafter, streams=streams, least=least) if graphs else 0
-    return activations + graph + max(RESERVE_MARGIN, activations // 10) + SERVE_KEEP
+    pieces = fragmentation_estimate(families.of(cfg).name, tp, drafter or ("DFlash2" if dflash2 else None))
+    return activations + graph + (pieces.least if least else pieces.most) + SERVE_KEEP
 
 
 def pending_image_bytes(row_bytes: int, image_rows: int, prefill_budget: int) -> tuple[int, int]:
@@ -2936,38 +2938,67 @@ def start_overhead(family: str, tp: int, drafter: str) -> StartOverhead:
     and drafter class on the other GPU counts (the most of them) when tp is within the counts measured for the
     family, else those of all families with tp GPUs and the drafter class, else those of all families and GPU counts
     with the drafter class (8 GPUs: no start measured); basis says which."""
-    table = _start_overheads()
+    return _nearest_starts(_start_overheads(), family, tp, drafter, "drafter class", START_OVERHEADS.name)
+
+
+def _nearest_starts(table: dict[tuple[str, int, str], dict], family: str, tp: int, drafter: str, kind: str,
+                    name: str, other_drafters: bool = False) -> StartOverhead:
+    """The least and the most of the measured starts of table (keys (family, GPUs, drafter)) for a model of family on
+    tp GPUs with drafter (start_overhead's rules; kind names the drafter key in basis); other_drafters: without a
+    start of that drafter, the starts of all drafters by the same rules."""
     got = table.get((family, tp, drafter))
     if got is not None:
         return StartOverhead(got["least"], got["most"], f"{got['starts']} measured starts of this family on {tp} "
-                                                        f"GPU{'s' if tp > 1 else ''} with this drafter class")
-    counts = [n for (f, n, d) in table if f == family and d == drafter]
-    within = bool(counts) and tp < max(counts)
-    rules = ((lambda f, n: within and f == family, f"no measured start of this family on {tp} "
-                                                   f"GPU{'s' if tp > 1 else ''}; the starts of this family on other "
-                                                   f"GPU counts"),
-             (lambda f, n: n == tp, f"no measured start of this family; the starts of the other families on {tp} "
-                                    f"GPU{'s' if tp > 1 else ''}"),
-             (lambda f, n: True, f"no measured start on {tp} GPU{'s' if tp > 1 else ''}; the starts of all families "
-                                 f"and GPU counts"))
-    for keep, basis in rules:
-        near = [e for (f, n, d), e in table.items() if d == drafter and keep(f, n)]
-        if near:
-            return StartOverhead(min(e["least"] for e in near), max(e["most"] for e in near), basis)
-    raise ValueError(f"start_overheads.json has no start with the drafter class {drafter}")
+                                                        f"GPU{'s' if tp > 1 else ''} with this {kind}")
+    for same in ((lambda d: d == drafter), (lambda d: True)) if other_drafters else ((lambda d: d == drafter),):
+        counts = [n for (f, n, d) in table if f == family and same(d)]
+        within = bool(counts) and tp < max(counts)
+        rules = ((lambda f, n: within and f == family, f"no measured start of this family on {tp} "
+                                                       f"GPU{'s' if tp > 1 else ''}; the starts of this family on "
+                                                       f"other GPU counts"),
+                 (lambda f, n: n == tp, f"no measured start of this family; the starts of the other families on {tp} "
+                                        f"GPU{'s' if tp > 1 else ''}"),
+                 (lambda f, n: True, f"no measured start on {tp} GPU{'s' if tp > 1 else ''}; the starts of all "
+                                     f"families and GPU counts"))
+        for keep, basis in rules:
+            near = [e for (f, n, d), e in table.items() if same(d) and keep(f, n)]
+            if near:
+                return StartOverhead(min(e["least"] for e in near), max(e["most"] for e in near), basis)
+    raise ValueError(f"{name} has no start with the {kind} {drafter}")
 
 
-RESERVE_MARGIN = 512 << 20
-"""The least margin of the activation reserve for the allocator (Engine._measure_reserve, activation_estimate: a
-tenth of the activations, at least this). With expandable segments, PyTorch's allocator keeps the blocks that steps
-free and maps more pages while the GPU has free memory; when it has none, it gives the cached blocks back and tries
-again (seventy:gpu_alloc_retries_total). Cached memory that shares pages with live tensors stays. Measured under
-the long mixed load of tests/test_reserve_margin.py on CLI starts (2026-12-23): Inkling 2 Mini with DFlash2 on one
-GPU failed a 36 MiB allocation with 485 MiB of such cached memory while each prompt step also held the drafter
-features of the step before (288 MiB; ModelRunner._release_features drops them now). After that fix, the steps of
-Inkling 2 Mini with DFlash2, Qwen4-35B-A3B UD-Q4_K_XL with MTP and Mistral 5 Nano UD-IQ2_XXS with MTP (one GPU
-each) and of Qwen4-35B-A3B NVFP4 with DFlash2 (four GPUs) allocated at most their measured activations (sampled
-every 20 ms), no allocation failed, and the allocator gave back its cached blocks 144, 0, 254 and 0 times."""
+START_FRAGMENTATION = Path(__file__).with_name("start_fragmentation.json")
+"""The memory that the profile run of engine starts mapped beyond the memory that it allocated at its peak, on the
+rank with the most (Engine._measure_reserve, distributed.PoolProfile): the least and the most of each family, GPU
+count and drafter (fragmentation_estimate). Each entry names the builds, settings and code of its starts."""
+
+
+@functools.lru_cache(maxsize=1)
+def _start_fragmentation() -> dict[tuple[str, int, str], dict]:
+    return {(e["family"], e["gpus"], e["drafter"]): e for e in json.loads(START_FRAGMENTATION.read_text())["entries"]}
+
+
+def fragmentation_estimate(family: str, tp: int, drafter: str | None) -> StartOverhead:
+    """The least and the most memory that measured starts (START_FRAGMENTATION) of a model of family on tp GPUs with
+    drafter (the drafter's method, drafter_method; None without one) mapped beyond their allocated peak in the
+    profile run, the term of the activation reserve that Engine._measure_reserve measures in place of a margin. The
+    allocator maps more than the steps allocate: blocks that steps freed are in pieces too small for later
+    allocations, buffers that stay sit between free blocks, a stream's cached blocks serve that stream only, and an
+    expandable segment maps whole pages. Without starts of that key, the nearest starts by start_overhead's rules,
+    then those of the other drafters."""
+    return _nearest_starts(_start_fragmentation(), family, tp, drafter or "none", "drafter",
+                           START_FRAGMENTATION.name, other_drafters=True)
+
+
+def lora_later_bytes(rows: int) -> int:
+    """The activation reserve's room for the LoRA work of adapters that load while the engine runs, in a step of
+    rows rows (the prefill budget, or the most rows of a CUDA graph step): the shrink's u in FP32 at its widest
+    (lora_mix.LORA_U_COLS columns), the work of adapters without whole copies (LoraRuntime.step_bytes). The start's
+    profile run measures the adapters of the start; Engine.load_lora refuses an adapter whose work, with the other
+    adapters loaded later, needs more."""
+    from .lora_mix import LORA_U_COLS
+
+    return rows * LORA_U_COLS * 4
 
 
 SERVE_KEEP = 22 << 20
@@ -2988,10 +3019,12 @@ plus EXPANDABLE_PASS (18 MiB), which one allocation in an expandable segment can
 def start_minimum(reserve: int | None = None) -> int:
     """GPU memory that every start needs besides the weights and the drafter: the least memory outside the weights
     of all measured starts (START_OVERHEADS; MiniCPM5-1B on one V100 without a drafter: 438 MiB) and the least
-    activation reserve (RESERVE_MARGIN and SERVE_KEEP, or reserve: a reserve set by hand). A GPU that cannot hold the
-    weights with this much more cannot start the model."""
+    activation reserve (the least memory mapped beyond the allocations of all measured starts, START_FRAGMENTATION,
+    and SERVE_KEEP, or reserve: a reserve set by hand). A GPU that cannot hold the weights with this much more cannot
+    start the model."""
     least = min(e["least"] for e in _start_overheads().values())
-    return least + (RESERVE_MARGIN + SERVE_KEEP if reserve is None else reserve)
+    pieces = min(e["least"] for e in _start_fragmentation().values())
+    return least + (pieces + SERVE_KEEP if reserve is None else reserve)
 
 
 def weights_shortage(per_gpu: int, total: int, gpus: int, drafter: bool, offload: bool,

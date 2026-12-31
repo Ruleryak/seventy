@@ -27,7 +27,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "tight",
-"tokens": 33648
+"tokens": 42752
 },
 {
 "drafter": "incoai/Qwen3.8-27B-DFlash2",
@@ -59,7 +59,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 706752
+"tokens": 701248
 },
 {
 "drafter": "incoai/Qwen3.8-27B-DFlash2",
@@ -128,24 +128,24 @@
 "offload": 0.9,
 "source": "catalog",
 "state": "ram",
-"tokens": 85424
+"tokens": 79648
 },
 {
 "drafter": "MTP",
 "gpus": 3,
-"host": 88197925119,
+"host": 91395492866,
 "host_parts": {
 "buffers": 515512320,
-"experts": 57556219446,
+"experts": 60753787193,
 "prefix_cache": 1326055113,
 "tables": 28800138240
 },
 "max_len": 262144,
-"note": "with 75% of the experts in host memory (54 GiB)",
-"offload": 0.75,
+"note": "with 80% of the experts in host memory (57 GiB)",
+"offload": 0.8,
 "source": "catalog",
 "state": "ram",
-"tokens": 65616
+"tokens": 177696
 },
 {
 "drafter": "MTP",
@@ -162,7 +162,7 @@
 "offload": 0.6,
 "source": "catalog",
 "state": "ram",
-"tokens": 160896
+"tokens": 150432
 },
 {
 "drafter": "MTP",
@@ -221,7 +221,7 @@
 "offload": 0.95,
 "source": "catalog",
 "state": "ram",
-"tokens": 72048
+"tokens": 68992
 },
 {
 "drafter": "MTP",
@@ -238,7 +238,7 @@
 "offload": 0.5,
 "source": "catalog",
 "state": "ram",
-"tokens": 84768
+"tokens": 78976
 },
 {
 "drafter": "MTP",
@@ -255,7 +255,7 @@
 "offload": 0.15,
 "source": "catalog",
 "state": "ram",
-"tokens": 85120
+"tokens": 84912
 },
 {
 "drafter": "MTP",
@@ -271,7 +271,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 538992
+"tokens": 528528
 },
 {
 "drafter": "MTP",
@@ -340,7 +340,7 @@
 "offload": 0.85,
 "source": "catalog",
 "state": "ram",
-"tokens": 110880
+"tokens": 105456
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -357,7 +357,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "tight",
-"tokens": 223632
+"tokens": 216400
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -419,7 +419,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 3039088
+"tokens": 3017392
 }
 ],
 "inkling-2-mini-nvfp4": [
@@ -438,7 +438,7 @@
 "offload": 0.85,
 "source": "catalog",
 "state": "ram",
-"tokens": 4512
+"tokens": 1808
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -451,11 +451,11 @@
 "tables": 0
 },
 "max_len": 1048576,
-"note": "with 25% of the experts in host memory (7 GiB); without them the KV cache holds 41,952 tokens",
+"note": "with 25% of the experts in host memory (7 GiB); without them the KV cache holds 36,528 tokens",
 "offload": 0.25,
 "source": "catalog",
 "state": "ram",
-"tokens": 82832
+"tokens": 77408
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -472,7 +472,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "tight",
-"tokens": 454352
+"tokens": 447120
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -488,7 +488,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1138912
+"tokens": 1128064
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -534,7 +534,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 3300640
+"tokens": 3278944
 }
 ],
 "inkling-2-mini-q4": [
@@ -553,7 +553,7 @@
 "offload": 0.85,
 "source": "catalog",
 "state": "ram",
-"tokens": 4368
+"tokens": 1648
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -566,11 +566,11 @@
 "tables": 0
 },
 "max_len": 1048576,
-"note": "with 25% of the experts in host memory (7 GiB); without them the KV cache holds 41,792 tokens",
+"note": "with 25% of the experts in host memory (7 GiB); without them the KV cache holds 36,368 tokens",
 "offload": 0.25,
 "source": "catalog",
 "state": "ram",
-"tokens": 82672
+"tokens": 77248
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -587,7 +587,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "tight",
-"tokens": 454208
+"tokens": 446976
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -603,7 +603,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1138752
+"tokens": 1127904
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -649,7 +649,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 3300480
+"tokens": 3278784
 }
 ],
 "inkling-2-mini-q4km": [
@@ -668,7 +668,7 @@
 "offload": 0.95,
 "source": "catalog",
 "state": "ram",
-"tokens": 111728
+"tokens": 109024
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -681,11 +681,11 @@
 "tables": 0
 },
 "max_len": 1048576,
-"note": "with 20% of the experts in host memory (7 GiB); without them the KV cache holds 45,456 tokens",
+"note": "with 20% of the experts in host memory (7 GiB); without them the KV cache holds 40,032 tokens",
 "offload": 0.2,
 "source": "catalog",
 "state": "ram",
-"tokens": 76736
+"tokens": 71312
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -702,7 +702,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "tight",
-"tokens": 445424
+"tokens": 438192
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -718,7 +718,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1129120
+"tokens": 1118272
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -764,7 +764,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 3290832
+"tokens": 3269152
 }
 ],
 "minicpm5-15b": [
@@ -803,7 +803,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "tight",
-"tokens": 415472
+"tokens": 409264
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -819,7 +819,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 763408
+"tokens": 757200
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -878,7 +878,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "tight",
-"tokens": 199056
+"tokens": 195968
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -894,7 +894,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1069728
+"tokens": 1063536
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -910,7 +910,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1281152
+"tokens": 1274960
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -926,7 +926,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1414176
+"tokens": 1407984
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -985,7 +985,7 @@
 "offload": 0.4,
 "source": "catalog",
 "state": "ram",
-"tokens": 107584
+"tokens": 105952
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -1001,7 +1001,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 619440
+"tokens": 613248
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -1017,7 +1017,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 978032
+"tokens": 971840
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -1033,7 +1033,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1186832
+"tokens": 1180640
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -1091,7 +1091,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1136432
+"tokens": 1132816
 },
 {
 "drafter": null,
@@ -1107,7 +1107,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2308496
+"tokens": 2301264
 },
 {
 "drafter": null,
@@ -1123,7 +1123,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2315488
+"tokens": 2308256
 },
 {
 "drafter": null,
@@ -1139,7 +1139,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2319984
+"tokens": 2312752
 },
 {
 "drafter": null,
@@ -1197,7 +1197,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 477040
+"tokens": 474976
 },
 {
 "drafter": "openbmb/MiniCPM5-2B-DSpark",
@@ -1213,7 +1213,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1084672
+"tokens": 1080544
 },
 {
 "drafter": "openbmb/MiniCPM5-2B-DSpark",
@@ -1229,7 +1229,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1114144
+"tokens": 1110016
 },
 {
 "drafter": "openbmb/MiniCPM5-2B-DSpark",
@@ -1245,7 +1245,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1138944
+"tokens": 1134816
 },
 {
 "drafter": "openbmb/MiniCPM5-2B-DSpark",
@@ -1314,7 +1314,7 @@
 "offload": 0.85,
 "source": "catalog",
 "state": "ram",
-"tokens": 129776
+"tokens": 121968
 },
 {
 "drafter": "MTP",
@@ -1331,7 +1331,7 @@
 "offload": 0.6,
 "source": "catalog",
 "state": "ram",
-"tokens": 81024
+"tokens": 73216
 },
 {
 "drafter": "MTP",
@@ -1348,7 +1348,7 @@
 "offload": 0.35,
 "source": "catalog",
 "state": "ram",
-"tokens": 89312
+"tokens": 81520
 },
 {
 "drafter": "MTP",
@@ -1408,7 +1408,7 @@
 "offload": 0.95,
 "source": "catalog",
 "state": "ram",
-"tokens": 373312
+"tokens": 364528
 },
 {
 "drafter": "MTP",
@@ -1425,7 +1425,7 @@
 "offload": 0.75,
 "source": "catalog",
 "state": "ram",
-"tokens": 189984
+"tokens": 184704
 },
 {
 "drafter": "MTP",
@@ -1442,7 +1442,7 @@
 "offload": 0.5,
 "source": "catalog",
 "state": "ram",
-"tokens": 128400
+"tokens": 122272
 },
 {
 "drafter": "MTP",
@@ -1459,7 +1459,7 @@
 "offload": 0.25,
 "source": "catalog",
 "state": "ram",
-"tokens": 121376
+"tokens": 114832
 },
 {
 "drafter": "MTP",
@@ -1518,7 +1518,7 @@
 "offload": 0.9,
 "source": "catalog",
 "state": "ram",
-"tokens": 233520
+"tokens": 225712
 },
 {
 "drafter": "MTP",
@@ -1535,7 +1535,7 @@
 "offload": 0.35,
 "source": "catalog",
 "state": "ram",
-"tokens": 86560
+"tokens": 78752
 },
 {
 "drafter": "MTP",
@@ -1552,7 +1552,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "tight",
-"tokens": 233744
+"tokens": 227632
 },
 {
 "drafter": "MTP",
@@ -1569,7 +1569,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "tight",
-"tokens": 716288
+"tokens": 708480
 },
 {
 "drafter": "MTP",
@@ -1628,7 +1628,7 @@
 "offload": 0.95,
 "source": "catalog",
 "state": "ram",
-"tokens": 68016
+"tokens": 65264
 },
 {
 "drafter": "MTP",
@@ -1645,7 +1645,7 @@
 "offload": 0.7,
 "source": "catalog",
 "state": "ram",
-"tokens": 121696
+"tokens": 113888
 },
 {
 "drafter": "MTP",
@@ -1662,7 +1662,7 @@
 "offload": 0.45,
 "source": "catalog",
 "state": "ram",
-"tokens": 87728
+"tokens": 79920
 },
 {
 "drafter": "MTP",
@@ -1679,7 +1679,7 @@
 "offload": 0.2,
 "source": "catalog",
 "state": "ram",
-"tokens": 142368
+"tokens": 135824
 },
 {
 "drafter": "MTP",
@@ -1738,7 +1738,7 @@
 "offload": 0.7,
 "source": "catalog",
 "state": "ram",
-"tokens": 76144
+"tokens": 72544
 },
 {
 "drafter": "MTP",
@@ -1755,7 +1755,7 @@
 "offload": 0.1,
 "source": "catalog",
 "state": "ram",
-"tokens": 74016
+"tokens": 67168
 },
 {
 "drafter": "MTP",
@@ -1772,7 +1772,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "tight",
-"tokens": 490752
+"tokens": 483920
 },
 {
 "drafter": "MTP",
@@ -1788,7 +1788,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1487328
+"tokens": 1474976
 },
 {
 "drafter": "MTP",
@@ -1847,7 +1847,7 @@
 "offload": 0.9,
 "source": "catalog",
 "state": "ram",
-"tokens": 112304
+"tokens": 108320
 },
 {
 "drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",
@@ -1864,7 +1864,7 @@
 "offload": 0.2,
 "source": "catalog",
 "state": "ram",
-"tokens": 102848
+"tokens": 95328
 },
 {
 "drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",
@@ -1881,7 +1881,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "tight",
-"tokens": 495584
+"tokens": 488064
 },
 {
 "drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",
@@ -1897,7 +1897,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1457920
+"tokens": 1444336
 },
 {
 "drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",
@@ -1958,7 +1958,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "tight",
-"tokens": 92000
+"tokens": 90624
 },
 {
 "drafter": "incoai/Qwen3.8-27B-DFlash2",
@@ -1974,7 +1974,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 927488
+"tokens": 924736
 },
 {
 "drafter": "incoai/Qwen3.8-27B-DFlash2",
@@ -1990,7 +1990,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1160272
+"tokens": 1157520
 },
 {
 "drafter": "incoai/Qwen3.8-27B-DFlash2",
@@ -2006,7 +2006,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2684288
+"tokens": 2678784
 },
 {
 "drafter": "incoai/Qwen3.8-27B-DFlash2",
@@ -2065,7 +2065,7 @@
 "offload": 0.8,
 "source": "catalog",
 "state": "ram",
-"tokens": 98208
+"tokens": 95152
 },
 {
 "drafter": "MTP",
@@ -2099,7 +2099,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "tight",
-"tokens": 167008
+"tokens": 161216
 },
 {
 "drafter": "MTP",
@@ -2115,7 +2115,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1717472
+"tokens": 1707024
 },
 {
 "drafter": "MTP",
@@ -2174,7 +2174,7 @@
 "offload": 0.25,
 "source": "catalog",
 "state": "ram",
-"tokens": 97632
+"tokens": 94576
 },
 {
 "drafter": "MTP",
@@ -2190,7 +2190,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1299312
+"tokens": 1293536
 },
 {
 "drafter": "MTP",
@@ -2206,7 +2206,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1928592
+"tokens": 1922800
 },
 {
 "drafter": "MTP",
@@ -2222,7 +2222,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 4324576
+"tokens": 4314112
 },
 {
 "drafter": "MTP",
@@ -2281,7 +2281,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "tight",
-"tokens": 91696
+"tokens": 88976
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -2297,7 +2297,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1583616
+"tokens": 1578192
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -2313,7 +2313,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2675840
+"tokens": 2668608
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -2329,7 +2329,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 4666912
+"tokens": 4656064
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -2375,7 +2375,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 11073968
+"tokens": 11052272
 }
 ],
 "inkling-2-mini-nvfp4": [
@@ -2394,7 +2394,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "tight",
-"tokens": 300352
+"tokens": 297632
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -2410,7 +2410,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1818560
+"tokens": 1813136
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -2426,7 +2426,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2893200
+"tokens": 2885968
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -2442,7 +2442,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 4928464
+"tokens": 4917616
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -2488,7 +2488,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 11335520
+"tokens": 11313824
 }
 ],
 "inkling-2-mini-q4": [
@@ -2507,7 +2507,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "tight",
-"tokens": 300192
+"tokens": 297472
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -2523,7 +2523,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1818400
+"tokens": 1812976
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -2539,7 +2539,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2893056
+"tokens": 2885824
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -2555,7 +2555,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 4928304
+"tokens": 4917456
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -2601,7 +2601,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 11335360
+"tokens": 11313664
 }
 ],
 "inkling-2-mini-q4km": [
@@ -2620,7 +2620,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "tight",
-"tokens": 290544
+"tokens": 287840
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -2636,7 +2636,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1808768
+"tokens": 1803344
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -2652,7 +2652,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2884272
+"tokens": 2877056
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -2668,7 +2668,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 4918656
+"tokens": 4907824
 },
 {
 "drafter": "incoai/Inkling-2-Mini-DFlash2",
@@ -2714,7 +2714,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 11325712
+"tokens": 11304032
 }
 ],
 "minicpm5-15b": [
@@ -2733,7 +2733,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "tight",
-"tokens": 14064
+"tokens": 12432
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -2749,7 +2749,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2051328
+"tokens": 2045136
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -2765,7 +2765,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2718768
+"tokens": 2712576
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -2781,7 +2781,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 3079808
+"tokens": 3073600
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -2839,7 +2839,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1329344
+"tokens": 1326240
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -2855,7 +2855,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 3389024
+"tokens": 3382816
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -2871,7 +2871,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 3600448
+"tokens": 3594256
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -2887,7 +2887,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 3733472
+"tokens": 3727280
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -2945,7 +2945,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 874656
+"tokens": 871552
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -2961,7 +2961,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2934336
+"tokens": 2928128
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -2977,7 +2977,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 3297328
+"tokens": 3291120
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -2993,7 +2993,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 3506128
+"tokens": 3499936
 },
 {
 "drafter": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -3051,7 +3051,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2489344
+"tokens": 2485728
 },
 {
 "drafter": null,
@@ -3067,7 +3067,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 5014336
+"tokens": 5007104
 },
 {
 "drafter": null,
@@ -3083,7 +3083,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 5021328
+"tokens": 5014096
 },
 {
 "drafter": null,
@@ -3099,7 +3099,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 5025824
+"tokens": 5018592
 },
 {
 "drafter": null,
@@ -3157,7 +3157,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1250144
+"tokens": 1248080
 },
 {
 "drafter": "openbmb/MiniCPM5-2B-DSpark",
@@ -3173,7 +3173,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2630880
+"tokens": 2626752
 },
 {
 "drafter": "openbmb/MiniCPM5-2B-DSpark",
@@ -3189,7 +3189,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2660336
+"tokens": 2656208
 },
 {
 "drafter": "openbmb/MiniCPM5-2B-DSpark",
@@ -3205,7 +3205,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2685136
+"tokens": 2681008
 },
 {
 "drafter": "openbmb/MiniCPM5-2B-DSpark",
@@ -3264,7 +3264,7 @@
 "offload": 0.75,
 "source": "catalog",
 "state": "ram",
-"tokens": 256480
+"tokens": 248672
 },
 {
 "drafter": "MTP",
@@ -3281,7 +3281,7 @@
 "offload": 0.15,
 "source": "catalog",
 "state": "ram",
-"tokens": 180704
+"tokens": 172896
 },
 {
 "drafter": "MTP",
@@ -3297,7 +3297,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1322352
+"tokens": 1314544
 },
 {
 "drafter": "MTP",
@@ -3313,7 +3313,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2257888
+"tokens": 2250080
 },
 {
 "drafter": "MTP",
@@ -3372,7 +3372,7 @@
 "offload": 0.65,
 "source": "catalog",
 "state": "ram",
-"tokens": 369600
+"tokens": 366864
 },
 {
 "drafter": "MTP",
@@ -3385,11 +3385,11 @@
 "tables": 0
 },
 "max_len": 1048576,
-"note": "with 5% of the experts in host memory (5 GiB); without them the KV cache holds 52,176 tokens",
+"note": "with 5% of the experts in host memory (5 GiB); without them the KV cache holds 44,368 tokens",
 "offload": 0.05,
 "source": "catalog",
 "state": "ram",
-"tokens": 251792
+"tokens": 243984
 },
 {
 "drafter": "MTP",
@@ -3405,7 +3405,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1643600
+"tokens": 1635792
 },
 {
 "drafter": "MTP",
@@ -3421,7 +3421,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2501072
+"tokens": 2493264
 },
 {
 "drafter": "MTP",
@@ -3480,7 +3480,7 @@
 "offload": 0.15,
 "source": "catalog",
 "state": "ram",
-"tokens": 176688
+"tokens": 168880
 },
 {
 "drafter": "MTP",
@@ -3496,7 +3496,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2239328
+"tokens": 2231520
 },
 {
 "drafter": "MTP",
@@ -3512,7 +3512,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 3121632
+"tokens": 3113824
 },
 {
 "drafter": "MTP",
@@ -3528,7 +3528,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 3622736
+"tokens": 3614928
 },
 {
 "drafter": "MTP",
@@ -3587,7 +3587,7 @@
 "offload": 0.6,
 "source": "catalog",
 "state": "ram",
-"tokens": 274512
+"tokens": 266704
 },
 {
 "drafter": "MTP",
@@ -3604,7 +3604,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "tight",
-"tokens": 318176
+"tokens": 310368
 },
 {
 "drafter": "MTP",
@@ -3620,7 +3620,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 1807008
+"tokens": 1799200
 },
 {
 "drafter": "MTP",
@@ -3636,7 +3636,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2641296
+"tokens": 2633504
 },
 {
 "drafter": "MTP",
@@ -3695,7 +3695,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "tight",
-"tokens": 283808
+"tokens": 280192
 },
 {
 "drafter": "MTP",
@@ -3711,7 +3711,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2357760
+"tokens": 2350928
 },
 {
 "drafter": "MTP",
@@ -3727,7 +3727,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2971408
+"tokens": 2964576
 },
 {
 "drafter": "MTP",
@@ -3743,7 +3743,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 6083728
+"tokens": 6071376
 },
 {
 "drafter": "MTP",
@@ -3802,7 +3802,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "tight",
-"tokens": 262960
+"tokens": 258992
 },
 {
 "drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",
@@ -3818,7 +3818,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 2487968
+"tokens": 2480448
 },
 {
 "drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",
@@ -3834,7 +3834,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 3185792
+"tokens": 3178272
 },
 {
 "drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",
@@ -3850,7 +3850,7 @@
 "offload": 0.0,
 "source": "catalog",
 "state": "yes",
-"tokens": 6489856
+"tokens": 6476272
 },
 {
 "drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",

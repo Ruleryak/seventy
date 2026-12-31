@@ -24,9 +24,10 @@ from ..engine.sampling import SamplingParams
 
 
 class AllocatorCounters:
-    """The PyTorch allocator counters of one GPU for the engine's stats: allocations that the allocator retried after
-    it gave its cached free memory back to CUDA (memory too full or in pieces too small), allocations that failed
-    (out of memory), the most memory allocated beyond what was allocated when the engine was ready (the steps'
+    """The PyTorch allocator counters of the engine's GPUs for the engine's stats: allocations that the allocators of
+    all ranks retried after they gave their cached free memory back to CUDA (memory too full or in pieces too small;
+    rank 0's read here, the other ranks' from their last memory check, Engine.peer_alloc_retries), allocations that
+    failed (out of memory), the most memory allocated beyond what was allocated when the engine was ready (the steps'
     activations, which the activation reserve's measured activations hold), and the most growth of the memory in use
     outside PyTorch's pool since then (kernel code that CUDA loads at a kernel's first run, library buffers, other
     programs on the GPU: the pool keeps memory.SERVE_KEEP free for it). The engine builds its stats after every
@@ -54,8 +55,9 @@ class AllocatorCounters:
         self.outside = self._outside()
         torch.cuda.reset_peak_memory_stats(self.device)
 
-    def read(self, now: float) -> dict:
-        """The counters, read again when `period` seconds passed since the last read (now: time.monotonic())."""
+    def read(self, now: float, others=()) -> dict:
+        """The counters, read again when `period` seconds passed since the last read (now: time.monotonic()); others:
+        the allocator retries of the other ranks."""
         if self.at is None or now - self.at >= self.period:
             import torch
 
@@ -63,7 +65,8 @@ class AllocatorCounters:
             self.at = now
             peak = s.get("allocated_bytes.all.peak", 0) - self.ready if self.ready is not None else 0
             grown = self._outside() - self.outside if self.ready is not None else 0
-            self.values = {"alloc_retries": int(s.get("num_alloc_retries", 0)), "alloc_ooms": int(s.get("num_ooms", 0)),
+            self.values = {"alloc_retries": int(s.get("num_alloc_retries", 0)) + sum(others),
+                           "alloc_ooms": int(s.get("num_ooms", 0)),
                            "activation_peak": max(0, int(peak)),
                            "outside_growth": max(self.values["outside_growth"], int(grown))}
         return self.values
@@ -141,11 +144,13 @@ def engine_process_main(config: dict, req_addr: str, out_addr: str, ready) -> No
     def snapshot() -> dict:
         s = engine.scheduler
         return {
-            **counters, **engine.stats, **allocator.read(time.monotonic()),
+            **counters, **engine.stats, **allocator.read(time.monotonic(), getattr(engine, "peer_alloc_retries", ())),
             "running": len(s.running), "waiting": len(s.waiting),
             "kv_blocks_total": s.blocks.total, "kv_blocks_free": len(s.blocks.free),
             "block_size": engine.cache.block_size, "step_ms": step_ms, "uptime_s": time.time() - started,
             "memory_in_use": engine.memory.get("in_use"),
+            "memory_alloc_retries": engine.memory.get("alloc_retries"),
+            "memory_alloc_retries_ranks": engine.memory.get("alloc_retries_ranks"),
         }
 
     alive = True
@@ -340,12 +345,15 @@ class EngineClient:
                 parent.close()
 
     def take_stats(self, stats: dict) -> None:
-        """Keep the engine's latest counters, and the memory in use of /info current (the engine checks it again
-        while it serves under a memory cap: Engine._recheck_cap)."""
+        """Keep the engine's latest counters, and the memory in use and the allocator retries since ready of /info
+        current (the engine checks them again while it serves: Engine._recheck_cap)."""
         self.stats = stats
         memory = self.info.get("memory")
-        if isinstance(memory, dict) and stats.get("memory_in_use") is not None:
-            memory["in_use"] = stats["memory_in_use"]
+        if not isinstance(memory, dict):
+            return
+        for key in ("in_use", "alloc_retries", "alloc_retries_ranks"):
+            if stats.get(f"memory_{key}") is not None:
+                memory[key] = stats[f"memory_{key}"]
 
     async def _read(self) -> None:
         while True:

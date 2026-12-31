@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import RESERVE_MARGIN_21
 
 from seventy import __main__ as cli
 from seventy import memory
@@ -454,8 +455,10 @@ def test_weights_check_keeps_room_for_the_cuda_context_and_the_activations(monke
     """Weights that fit the GPU's memory but leave less than memory.start_minimum (a 16 GB V100 with MiniCPM5 GGUF Q8_0
     and its DSpark drafter: 15.7 GiB of 15.8 GiB) stop the start with the options that apply, instead of a CUDA
     out-of-memory error while the drafter loads. The minimum is the least memory outside the weights of the measured
-    starts (458,907,136 bytes: MiniCPM5-1B Q4 on one V100 without a drafter), the reserve's least margin (512 MiB)
-    and the memory kept outside PyTorch's pool (memory.SERVE_KEEP), or a reserve set by hand."""
+    starts (458,907,136 bytes: MiniCPM5-1B Q4 on one V100 without a drafter), the least memory that measured starts
+    mapped beyond their allocations (memory.START_FRAGMENTATION; the 2.1 margin of 512 MiB for the 2.1 starts that
+    these sizes come from) and the memory kept outside PyTorch's pool (memory.SERVE_KEEP), or a reserve set by
+    hand."""
     from seventy.engine import engine
 
     sizes = {"m": int(14.9 * 2**30), "d": int(0.8 * 2**30)}
@@ -466,7 +469,7 @@ def test_weights_check_keeps_room_for_the_cuda_context_and_the_activations(monke
     monkeypatch.setattr(torch.cuda, "get_device_properties",
                         lambda i: SimpleNamespace(total_memory=int(15.77 * 2**30)))
     monkeypatch.setattr(memory, "can_offload", lambda cfg, path: True)
-    assert memory.start_minimum() == 458_907_136 + memory.RESERVE_MARGIN + memory.SERVE_KEEP
+    assert memory.start_minimum() == 458_907_136 + RESERVE_MARGIN_21 + memory.SERVE_KEEP
     assert memory.start_minimum(256 << 20) == 458_907_136 + (256 << 20)
     plain = SimpleNamespace(model="m", draft_model=None)
     with pytest.raises(RuntimeError, match=r"it needs about 14\.9 GiB per GPU, and a start needs about 0\.9 GiB more"):
