@@ -330,6 +330,40 @@ def test_a_pool_with_one_host_copy_keeps_the_cpu_bits_while_experts_move(up_kind
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_evictions_of_one_host_copy_do_not_hold_up_the_filler():
+    """With one host copy each eviction copies the leaving expert from its GPU slot into the store (6.7 MB of Q8_0
+    rows here). The filler queues those copies and goes on: after a classify call that evicts 4 experts it has taken
+    all 4 requests (tail reaches pub) in under half the time that the copies take (wait_fills), and then each leaving
+    expert has its store slot and its GPU slot is retiring (valid 3). Before, the filler waited for each copy before
+    it took the next request, so the requests behind an eviction waited for it."""
+    from seventy.ops import expert_pool
+
+    experts, k, slots = 24, 4, 8
+    _, cpu, pool = make_single_layer("Q8_0", "Q8_0", experts, slots, list(range(slots)), 8, top_k=k, seed=3)
+    dev = torch.device("cuda")
+    cpu_ids = torch.empty(k, dtype=torch.int32, device=dev)
+    table = cpu.slot_table()
+
+    def burst(ids, fills):
+        pool.classify(torch.tensor(ids, dtype=torch.int32, device=dev), cpu_ids, max_fills=fills)
+        torch.cuda.synchronize()
+        start = time.perf_counter()
+        pool.shared.drain()
+        taken = time.perf_counter() - start
+        expert_pool.wait_fills()
+        return taken, time.perf_counter() - start
+
+    burst([8, 9, 10, 11], 4)
+    burst([8, 9, 10, 11], 0)
+    leaving = pool.owner.tolist()[4:]
+    taken, done = burst([12, 13, 14, 15], 4)
+    assert sorted(leaving) == [4, 5, 6, 7] and all(table[e] >= 0 for e in leaving)
+    assert pool.valid.tolist()[4:] == [3, 3, 3, 3]
+    assert taken < 0.5 * done, f"the filler took the 4 evictions in {taken * 1e3:.2f} ms of {done * 1e3:.2f} ms"
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 def test_prefill_pointers_lead_to_valid_slots():
     """prefill_pointers: valid slots for the experts in them, the given tables for the others."""
     experts = 6

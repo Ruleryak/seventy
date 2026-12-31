@@ -454,10 +454,13 @@ The planner and the engine use one memory model. Per GPU:
   and `Family.cpu_expert_pool_nvfp4_default` (NVFP4, MXFP4). With the disk tier a layer has no pool.
 - One host copy (`SEVENTY_EXPERT_CACHE_COPY=single`, `ExpertPool(single=True)`): the store holds the experts outside
   the slots plus `memory.CACHE_COPY_SPARES` spare store slots, and its slot table moves. A fill request marks the
-  leaving expert LEAVING (still a GPU hit) and the incoming one PENDING (the CPU computes it). The filler copies the
-  leaving expert from its slot into a spare store slot, publishes it, then marks the slot RETIRING (no hit); the
-  next classify of the layer, which runs after every kernel that read the slot, publishes the second phase, and the
-  filler copies the incoming expert in. Its old store slot is freed when the layer's classify clock is 2 past its
+  leaving expert LEAVING (still a GPU hit) and the incoming one PENDING (the CPU computes it). The filler queues the
+  leaving expert's copy from its slot into a spare store slot and takes the next request; when the copy is done it
+  publishes the store slot and marks the slot RETIRING (no hit; `swap_publish`, also in `seventy_expert_pool_sync`,
+  so a snapshot sees every eviction it waited for). The next classify of the layer, which runs after every kernel
+  that read the slot, publishes the second phase, and the filler copies the incoming expert in (synthetic pool of
+  6.7 MB experts, one V100: the filler takes a burst of 4 evictions in 0.12 ms, before 2.4 ms, the time of their
+  copies). Its old store slot is freed when the layer's classify clock is 2 past its
   value after the fill (the CPU call of a classify ends before the next classify starts); a free leaves the entry
   of an expert that left the GPU again (compare-and-swap). Classify takes an evicting fill only with a free spare.
   The prefill stage reads store positions and base tables from the slot table at each snapshot; Nano's prompt steps
