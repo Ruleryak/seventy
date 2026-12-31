@@ -126,24 +126,31 @@ class ModelRunner:
             out.append((w.ids(), w.start, r.blocks, r.slot, w.logits, r.rope(w.start, w.count), rows))
         return out
 
-    def encode(self, key: str, pixels) -> None:
+    def encode(self, key: str, pixels, lora: tuple = ()) -> None:
         """Run the vision tower on a resized image (a numpy array: uint8 [H, W, 3], a video frame pair, or a Pixtral
         tower's float32 input) on every rank; keep the embeddings as key. With tensor-parallel workers, the message
         carries only the shape and type: rank 0 copies the pixels to its GPU and broadcasts them over the process
-        group (a pipe would carry the whole array to each worker, about 0.1 s for a large Pixtral image)."""
+        group (a pipe would carry the whole array to each worker, about 0.1 s for a large Pixtral image). lora: the
+        request's adapter stack, whose terms on the vision tower apply (_vision)."""
         if not self.peers:
-            self.encode_local(key, pixels)
+            self.encode_local(key, pixels, lora)
             return
-        self._send(("encode_bcast", key, tuple(pixels.shape), str(pixels.dtype)))
-        self.images[key] = self.model.vision.encode(broadcast_pixels(torch.from_numpy(pixels), self.device))
+        self._send(("encode_bcast", key, tuple(pixels.shape), str(pixels.dtype), tuple(lora)))
+        self.images[key] = self._vision(broadcast_pixels(torch.from_numpy(pixels), self.device), lora)
 
-    def encode_local(self, key: str, pixels) -> None:
-        self.images[key] = self.model.vision.encode(torch.from_numpy(pixels))
+    def encode_local(self, key: str, pixels, lora: tuple = ()) -> None:
+        self.images[key] = self._vision(torch.from_numpy(pixels), lora)
 
-    def encode_broadcast(self, key: str, shape: tuple, dtype: str) -> None:
+    def encode_broadcast(self, key: str, shape: tuple, dtype: str, lora: tuple = ()) -> None:
         """A worker's side of encode(): receive the pixels from rank 0, then run the vision tower."""
         empty = torch.empty(shape, dtype=getattr(torch, dtype), device=self.device)
-        self.images[key] = self.model.vision.encode(broadcast_pixels(empty, self.device))
+        self.images[key] = self._vision(broadcast_pixels(empty, self.device), lora)
+
+    def _vision(self, image: torch.Tensor, lora: tuple) -> torch.Tensor:
+        """The vision tower's embeddings of image, with the terms of the adapter stack lora on its projections
+        (LoraRuntime.vision_terms) when it has any."""
+        terms = self.lora.vision_terms(lora) if self.lora is not None and lora else None
+        return self.model.vision.encode(image, lora=terms) if terms else self.model.vision.encode(image)
 
     def release(self, keys: list[str]) -> None:
         if keys:

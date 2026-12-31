@@ -88,6 +88,10 @@ class VisionBlock:
         i0, i1 = par.span(cfg.intermediate_size, 8 if cfg.intermediate_size % 8 == 0 else 1)
         rows = torch.cat([torch.arange(s * d + h0 * hd, s * d + h1 * hd) for s in range(3)])
         self.heads, self.head_dim = h1 - h0, hd
+        self.lora_shards = {"attn.qkv": (rows, None), "attn.proj": (None, (h0 * hd, h1 * hd)),
+                            "mlp.linear_fc1": (torch.arange(i0, i1), None), "mlp.linear_fc2": (None, (i0, i1))}
+        """This rank's part of each projection, for LoRA terms (VisionTower.lora_modules): (its output rows of the
+        whole weight, or None: all; its input columns, or None: all)."""
         self.norm1 = (_f32(ckpt.tensor(f"{p}.norm1.weight"), device), _f32(ckpt.tensor(f"{p}.norm1.bias"), device))
         self.norm2 = (_f32(ckpt.tensor(f"{p}.norm2.weight"), device), _f32(ckpt.tensor(f"{p}.norm2.bias"), device))
         self.qkv_w = _f16(_weight(ckpt, f"{p}.attn.qkv")[rows], device)
@@ -126,6 +130,7 @@ class VisionTower:
         self.merge_fc1_b = _f16(ckpt.tensor(f"{p}merger.linear_fc1.bias")[j0:j1], dev)
         self.merge_fc2_w = _f16(_weight(ckpt, f"{p}merger.linear_fc2")[:, j0:j1], dev)
         self.merge_fc2_b = _f32(ckpt.tensor(f"{p}merger.linear_fc2.bias"), dev)
+        self.merge_shards = {"merger.linear_fc1": (torch.arange(j0, j1), None), "merger.linear_fc2": (None, (j0, j1))}
         axis_dim = cfg.hidden_size // cfg.num_heads // 2
         self.inv_freq = 1.0 / (10000.0 ** (torch.arange(0, axis_dim, 2, dtype=torch.float32, device=dev) / axis_dim))
 
@@ -176,15 +181,34 @@ class VisionTower:
         rot = torch.cat([-xf[..., half:], xf[..., :half]], dim=-1)
         return (xf * cos[:, None] + rot * sin[:, None]).half()
 
-    def _block(self, blk: VisionBlock, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    def lora_modules(self) -> dict[str, tuple]:
+        """The projections that LoRA adapters' vision terms take (seventy.lora_runtime.LoraRuntime.vision_terms):
+        {name in the adapters' terms ("visual.blocks.N.attn.qkv", "visual.merger.linear_fc1", ...): (this rank's
+        output rows of the whole weight or None, its input columns or None)}."""
+        out = {f"visual.blocks.{i}.{name}": shard for i, blk in enumerate(self.blocks)
+               for name, shard in blk.lora_shards.items()}
+        return out | {f"visual.{name}": shard for name, shard in self.merge_shards.items()}
+
+    @staticmethod
+    def _terms(lora: dict | None, name: str, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        """y (the product of the rows x on the projection name) plus the LoRA terms of lora {name: [(A FP16 [r, in],
+        B FP16 [out, r], scale times the mix weight)]}: scale (x A^T) B^T in FP32, in place. Returns y."""
+        for a, b, s in (lora or {}).get(name, ()):
+            y += (s * ((x.float() @ a.float().T) @ b.float().T)).to(y.dtype)
+        return y
+
+    def _block(self, blk: VisionBlock, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, lora: dict | None = None,
+               name: str = "") -> torch.Tensor:
         """One transformer block on x (FP32 [n, dim], updated in place). The row-wise parts run on CHUNK rows at a
-        time, so beyond x only q, k, v and the attention output cover all rows."""
+        time, so beyond x only q, k, v and the attention output cover all rows. lora: the LoRA terms of the request's
+        adapters (_terms) on the block's projections, under name (the block's name in the terms)."""
         n, hd = x.shape[0], blk.head_dim
         q, k, v = (torch.empty(1, blk.heads, n, hd, dtype=torch.float16, device=x.device) for _ in range(3))
         for a in range(0, n, CHUNK):
             b = min(n, a + CHUNK)
             h = F.layer_norm(x[a:b], (blk.dim,), blk.norm1[0], blk.norm1[1], _EPS).half()
-            qkv = F.linear(h, blk.qkv_w, blk.qkv_b).view(b - a, 3, blk.heads, hd)
+            qkv = self._terms(lora, f"{name}attn.qkv", h, F.linear(h, blk.qkv_w, blk.qkv_b))
+            qkv = qkv.view(b - a, 3, blk.heads, hd)
             q[0, :, a:b] = self._rotate(qkv[:, 0], cos[a:b], sin[a:b]).transpose(0, 1)
             k[0, :, a:b] = self._rotate(qkv[:, 1], cos[a:b], sin[a:b]).transpose(0, 1)
             v[0, :, a:b] = qkv[:, 2].transpose(0, 1)
@@ -196,19 +220,23 @@ class VisionTower:
             b = min(n, a + CHUNK)
             xa = x[a:b]
             oa = o[0, :, a:b].transpose(0, 1).reshape(b - a, blk.heads * hd)
-            xa += self._reduce(torch.mm(oa, blk.proj_w.T, out_dtype=torch.float32))
+            xa += self._reduce(self._terms(lora, f"{name}attn.proj", oa,
+                                           torch.mm(oa, blk.proj_w.T, out_dtype=torch.float32)))
             xa += blk.proj_b
             h = F.layer_norm(xa, (blk.dim,), blk.norm2[0], blk.norm2[1], _EPS).half()
-            h = F.gelu(F.linear(h, blk.fc1_w, blk.fc1_b), approximate="tanh")
-            xa += self._reduce(torch.mm(h, blk.fc2_w.T, out_dtype=torch.float32))
+            h = F.gelu(self._terms(lora, f"{name}mlp.linear_fc1", h, F.linear(h, blk.fc1_w, blk.fc1_b)),
+                       approximate="tanh")
+            xa += self._reduce(self._terms(lora, f"{name}mlp.linear_fc2", h,
+                                           torch.mm(h, blk.fc2_w.T, out_dtype=torch.float32)))
             xa += blk.fc2_b
         return x
 
     @torch.inference_mode()
-    def encode(self, image: torch.Tensor) -> torch.Tensor:
+    def encode(self, image: torch.Tensor, lora: dict | None = None) -> torch.Tensor:
         """uint8 [H, W, 3] image or [2, H, W, 3] video frame pair (already resized) to FP16 embeddings
         [tokens, out_hidden_size] in LLM order. The patch embedding and the merger run on bands of about CHUNK
-        patches (whole merge blocks), so only the FP32 residual stream x grows with the whole image."""
+        patches (whole merge blocks), so only the FP32 residual stream x grows with the whole image. lora: the LoRA
+        terms of the request's adapters on the projections (_terms; LoraRuntime.vision_terms), or None."""
         c = self.cfg
         p, m = c.patch_size, c.spatial_merge_size
         if image.dtype != torch.uint8 or image.dim() not in (3, 4) or image.shape[-1] != 3:
@@ -228,15 +256,17 @@ class VisionTower:
             xa += self._positions(rows, cols, a, b, w)
         del rows, cols, patches, image
         cos, sin = self._rotary(h, w)
-        for blk in self.blocks:
-            x = self._block(blk, x, cos, sin)
+        for i, blk in enumerate(self.blocks):
+            x = self._block(blk, x, cos, sin, lora, f"visual.blocks.{i}.")
         del cos, sin
         out = torch.empty(h * w // (m * m), c.out_hidden_size, dtype=torch.float16, device=self.device)
         for a in range(0, h * w, CHUNK):
             b = min(h * w, a + CHUNK)
             y = F.layer_norm(x[a:b], (c.hidden_size,), self.merge_norm[0], self.merge_norm[1], _EPS).half()
             y = y.view(-1, c.hidden_size * m * m)
-            y = F.gelu(F.linear(y, self.merge_fc1_w, self.merge_fc1_b))
-            y = self._reduce(torch.mm(y, self.merge_fc2_w.T, out_dtype=torch.float32)) + self.merge_fc2_b
+            y = F.gelu(self._terms(lora, "visual.merger.linear_fc1", y,
+                                   F.linear(y, self.merge_fc1_w, self.merge_fc1_b)))
+            y = self._reduce(self._terms(lora, "visual.merger.linear_fc2", y,
+                                         torch.mm(y, self.merge_fc2_w.T, out_dtype=torch.float32))) + self.merge_fc2_b
             out[a // (m * m) : b // (m * m)] = y
         return out

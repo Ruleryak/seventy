@@ -1101,7 +1101,7 @@ class Engine:
             for _, i, _, _ in r.image_rows(w.start, w.count):
                 key = f"{r.id}/{i}"
                 if key not in self.runner.images:
-                    self.runner.encode(key, r.images.images[i].pixels)
+                    self.runner.encode(key, r.images.images[i].pixels, r.params.lora)
                     self.stats["images"] += 1
 
     def _release_images(self, r: Request, everything: bool = False) -> None:

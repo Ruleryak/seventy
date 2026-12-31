@@ -212,6 +212,9 @@ class Resident:
     host: list = field(default_factory=list)
     copies: dict[int, SiteCopy] = field(default_factory=dict)
     host_copies: list = field(default_factory=list)
+    vision: dict[str, list] = field(default_factory=dict)
+    """Its terms on the vision tower's projections: name -> [(A FP16 [rank, this rank's inputs], B FP16 [this rank's
+    outputs, rank], scale)], in GPU memory (they stay there when the parts move to host memory)."""
     norms: dict[int, torch.Tensor] = field(default_factory=dict)
     """Its whole copies of norms: id of the model's norm weight -> the weight that the copy gives (FP32, with the
     model's offset), in GPU memory."""
@@ -258,6 +261,8 @@ class LoraRuntime:
     """ids of the norm weights of which a loaded adapter holds a copy."""
     norm_sites: dict = {}
     """The model's norms that take whole copies: {name in the adapters' terms: (weight, offset)} (model.lora_norms)."""
+    vision_modules: dict = {}
+    """The vision tower's projections that take terms: {name: (output rows, input columns)} (lora_modules)."""
     base_weight = None
     """base_weight(name, r0, r1) -> the FP32 rows [r0, r1) of a checkpoint module of the base model (its full name,
     without .weight), or None when the checkpoint has no such dense weight (FP16, BF16 or FP32): add keeps the rows of
@@ -274,6 +279,8 @@ class LoraRuntime:
                    for site in expert_sites(m, prefix)]
         self.layout = SlotLayout(linears + experts)
         self.norm_sites = model.lora_norms() if hasattr(model, "lora_norms") else {}
+        vision = getattr(model, "vision", None)
+        self.vision_modules = vision.lora_modules() if hasattr(vision, "lora_modules") else {}
         self.expert_sites = {(id(s.linear.moe), s.linear.proj): s for s in self.layout.sites
                              if isinstance(s.linear, ExpertSite)}
         n = len(self.layout.sites)
@@ -341,6 +348,8 @@ class LoraRuntime:
         for term in adapter.terms:
             if term.bias is not None:
                 self._place_bias(term.module, term.bias * term.scale, res, device)
+            if term.kind == "vision" and self.vision_modules:
+                self._place_vision(term, res)
         for saved in adapter.saved:
             if saved.kind == "norm":
                 self._place_norm(saved, res, device)
@@ -437,6 +446,31 @@ class LoraRuntime:
                     torch.cat(cols).to(device), torch.cat(values).to(device, dtype).contiguous(),
                     torch.cat(bias).to(device, torch.float32) if bias else None)
         return reached
+
+    def _place_vision(self, term: lora_io.Term, res: Resident) -> None:
+        """Put a term on the vision tower's projection term.module: A's columns and B's rows of this rank, FP16 in GPU
+        memory (counted in res.nbytes). AdapterRefused when the tower has no such projection (an adapter for another
+        model). A start without the vision tower (no images) leaves the vision terms out (add)."""
+        shard = self.vision_modules.get(term.module)
+        if shard is None:
+            raise lora_io.AdapterRefused(f"The adapter changes {term.module} of the vision tower, which this model's "
+                                         "vision tower does not have. The adapter is for another model.")
+        rows, cols = shard
+        a = term.a if cols is None else term.a[:, cols[0]:cols[1]]
+        b = term.b if rows is None else term.b[rows]
+        a, b = (t.to(self.device, torch.float16).contiguous() for t in (a, b))
+        res.vision.setdefault(term.module, []).append((a, b, term.scale))
+        res.nbytes += 2 * (a.numel() + b.numel())
+
+    def vision_terms(self, mix: tuple) -> dict | None:
+        """The terms of the adapters of mix (a request's stack of (adapter, weight)) on the vision tower, for
+        VisionTower.encode: {projection: [(A, B, scale x weight)]} in stack order, or None when none has such terms."""
+        out: dict[str, list] = {}
+        for name, weight in mix:
+            res = self.adapters.get(name)
+            for module, terms in (res.vision.items() if res is not None else ()):
+                out.setdefault(module, []).extend((a, b, s * float(weight)) for a, b, s in terms)
+        return out or None
 
     def _place_norm(self, saved: lora_io.SavedWeight, res: Resident, device) -> None:
         """Put a whole copy of a norm (FP32 with the model's offset) on the model's norm of that name (norm_sites),

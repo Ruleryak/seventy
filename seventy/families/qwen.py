@@ -976,7 +976,7 @@ class QwenFamily(Family):
         import numpy as np
 
         from .. import gguf
-        from ..lora import NameMap, head_order, table_places
+        from ..lora import NameMap, head_order, table_places, with_vision
 
         t = raw.get("text_config") or raw
         layers, experts = int(t["num_hidden_layers"]), int(t.get("num_experts") or 0)
@@ -1011,10 +1011,10 @@ class QwenFamily(Family):
             return head_order(kh, vd if name == "gdn_z" else 1, vh // kh), None
 
         per_expert = {f"mlp.experts.{{e}}.{p}_proj": ("mlp.experts", p) for p in ("gate", "up", "down")}
-        peft = table_places(targets, per_expert,
-                            {"embed_tokens": ("embed_tokens", "embedding"), "lm_head": ("lm_head", "head")},
-                            {"mlp.experts": "mlp.experts", "mlp.experts.base_layer": "mlp.experts"},
-                            mtp=("mtp.", "mtp.", None))
+        peft = with_vision(table_places(targets, per_expert,
+                                        {"embed_tokens": ("embed_tokens", "embedding"), "lm_head": ("lm_head", "head")},
+                                        {"mlp.experts": "mlp.experts", "mlp.experts.base_layer": "mlp.experts"},
+                                        mtp=("mtp.", "mtp.", None)))
         joins = {"indexer.q_proj": ("self_attn.indexer.index_qk_proj", "linear", 0, 2),
                  "indexer.k_proj": ("self_attn.indexer.index_qk_proj", "linear", 1, 2)}
         gguf_places = table_places(gguf_linear, {f"ffn_{p}_exps": ("mlp.experts", p) for p in ("gate", "up", "down")},

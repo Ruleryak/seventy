@@ -244,8 +244,8 @@ def entry_folder(path: str | Path) -> Path:
 
 def lora_misfit(cfg, model: str, adapter: str) -> str | None:
     """Why the LoRA adapter folder adapter does not fit the model folder model (cfg: its ModelConfig), else None: the
-    start's header check (seventy.lora.plan), every pair has the model's hidden size on one side, and its layers
-    are layers of the model. The start checks the shapes of every projection too."""
+    start's header check (seventy.lora.plan), every pair outside the vision tower has the model's hidden size on one
+    side, and its layers are layers of the model. The start checks the shapes of every projection too."""
     from .. import lora
 
     if lora.runtime_problem(families.of(cfg)):
@@ -256,6 +256,8 @@ def lora_misfit(cfg, model: str, adapter: str) -> str | None:
         return str(e)
     hidden, layers = cfg.text.hidden_size, cfg.text.num_layers
     for item in plan.items:
+        if all(p.kind == "vision" for p in item.places):
+            continue
         if hidden not in (*item.pair.a_shape, *item.pair.b_shape):
             return f"the adapter is for a model of another size ({item.pair.a}: {list(item.pair.a_shape)})"
         for place in item.places:

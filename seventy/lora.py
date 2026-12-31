@@ -306,10 +306,11 @@ class Place:
     """Where a pair goes: the base module (its checkpoint name without the text model's prefix and .weight), the kind
     (linear: a projection of the base model; router: an FP32 projection outside the Linear products, MoE routers and
     gates; experts: the routed experts of a MoE layer, one term per projection; embedding: the token embedding;
-    head: the output head), the expert projection (part, for experts), and for pairs that a converter merged or split, the B rows of
-    the pair that belong to this module (rows) or the position of this pair among the pairs that make the module up
-    (slot of slots). order names the family's GGUF order of the module (NameMap.order). expert is the expert of a
-    PEFT per-expert module; fused marks a PEFT fused-expert parameter (its part comes from its shape)."""
+    head: the output head; vision: a projection of the vision tower; norm: a whole copy of a norm), the expert
+    projection (part, for experts), and for pairs that a converter merged or split, the B rows of the pair that belong
+    to this module (rows) or the position of this pair among the pairs that make the module up (slot of slots).
+    order names the family's GGUF order of the module (NameMap.order). expert is the expert of a PEFT per-expert
+    module; fused marks a PEFT fused-expert parameter (its part comes from its shape)."""
 
     module: str
     kind: str = "linear"
@@ -1045,6 +1046,22 @@ def table_places(linear: dict, experts: dict | None = None, top: dict | None = N
                     out = [Place(at(target), "experts", part, expert=int(e[1]))]
                     break
         return [p for p in out if p.module]
+
+    return places
+
+
+QWEN_VISION = re.compile(r"visual\.(blocks\.\d+\.(attn\.qkv|attn\.proj|mlp\.linear_fc1|mlp\.linear_fc2)|"
+                         r"merger\.linear_fc[12])")
+"""The projections of the Qwen vision tower (seventy.model.vision.VisionTower) that adapters can change, by their PEFT
+names without the model prefix."""
+
+
+def with_vision(peft, pattern=QWEN_VISION):
+    """A NameMap.peft function that also places the vision tower's projections (pattern: their names) as kind
+    "vision" Terms (LoraRuntime.vision_terms); other names as peft places them."""
+
+    def places(name: str, pair: Pair) -> list[Place]:
+        return [Place(name, "vision")] if pattern.fullmatch(name) else peft(name, pair)
 
     return places
 
