@@ -368,6 +368,114 @@ def test_prefill_reads_the_pool_slots_and_stages_the_other_host_experts(nvfp4, m
     assert torch.equal(cpu(x), want)
 
 
+def test_a_prompt_step_reads_the_slots_without_waiting_for_the_bank_copies(monkeypatch):
+    """The first layer of a prompt step reads the slots of the pool layers (moe.PrefillStage._snapshot). It waits for
+    the current stream (the decode steps that take slots) and the filler's fills, not for the copy stream: with a
+    bank copy of about 100 ms queued there (a sleep kernel), the snapshot returns before that copy ends, also when a
+    decode step published a fill since (the slots are read again). The prompt step then gives the GPU path's bits.
+    Before, the snapshot waited for the whole GPU, and the GPU then waited for the host after the copy."""
+    from seventy import memory
+
+    monkeypatch.setattr(memory, "EXPERT_CACHE", "on")
+    monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "4")
+    gpu, cpu = _pair(("Q4_K", "Q4_K", "Q6_K"), 0.5, monkeypatch)
+    stage = moe.link_prefill_stage([cpu])
+    x = _inputs(150, 3)
+    want = gpu(x)
+    assert torch.equal(cpu(x), want)
+    for publish in (False, True):
+        if publish:
+            _published(cpu.cpu_pool)
+        passes = stage.passes
+        torch.cuda.synchronize()
+        with torch.cuda.stream(stage.stream):
+            torch.cuda._sleep(150_000_000)
+            busy = torch.cuda.Event()
+            busy.record(stage.stream)
+        stage._snapshot()
+        assert not busy.query(), "the snapshot waited for the copy stream"
+        assert stage.passes == passes + publish
+        torch.cuda.synchronize()
+        assert torch.equal(cpu(x), want)
+
+
+def test_a_prompt_step_plans_its_first_copy_again_before_its_layers(monkeypatch):
+    """The copy of the first pool layer for the next prompt step starts during the step before, with its slots. When
+    a decode step then moves an expert of that layer (a published fill), the next prompt step reads the slots and
+    plans that copy again before its layers are queued (moe.prefill_pass, PrefillStage.begin): the patch copies run
+    while the GPU computes the work before the first layer's products, and that layer's acquire neither reads the
+    slots nor plans again. The step gives the GPU path's bits, the moved-out expert comes from the bank, and a step of
+    at most SMALL_TOKENS rows does not begin a pass."""
+    import gc
+
+    from seventy import memory
+    from seventy.ops import expert_pool
+
+    gc.collect()
+    monkeypatch.setattr(memory, "EXPERT_CACHE", "on")
+    monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "4")
+    pairs = [_pair(("Q4_K", "Q4_K", "Q6_K"), 0.5, monkeypatch) for _ in range(4)]
+    stage = moe.link_prefill_stage([cpu for _, cpu in pairs])
+    x = _inputs(150, 3)
+    wants = [gpu(x) for gpu, _ in pairs]
+    for (_, cpu), want in zip(pairs, wants):
+        assert torch.equal(cpu(x), want)
+    assert stage.held[0] == 0, "the copy of the first layer starts during the step before"
+    first = pairs[0][1]
+    pool = first.cpu_pool
+    out = [e for e in pool.owner.tolist() if e >= 0][0]
+    s = int(pool.slot_of[out])
+    moved = first.cpu.held[0]
+    for (region, bank, offset, size), hosts in zip(pool.parts, pool.host_parts):
+        rows = (pool.up_bank, pool.down_bank)[bank][s, offset : offset + size]
+        rows.copy_(expert_pool._host_view(int(hosts[moved]), size))
+    pool.owner[s], pool.slot_of[moved], pool.slot_of[out], pool.valid[s] = moved, s, -1, 1
+    _published(pool)
+    with moe.prefill_pass(moe.SMALL_TOKENS):
+        assert not stage.begun
+    calls = []
+    snapshot, restage = stage._snapshot, stage._restage
+    with moe.prefill_pass(x.shape[0]):
+        assert stage.begun and stage.planned[0][:2] == (0, stage.passes)
+        monkeypatch.setattr(stage, "_snapshot", lambda: calls.append("snapshot") or snapshot())
+        monkeypatch.setattr(stage, "_restage", lambda i, b: calls.append("restage") or restage(i, b))
+        assert torch.equal(first(x), wants[0])
+    assert calls == [] and not stage.begun
+    for a in range(4):
+        table, bank = first.stage_ptrs[0][a // 2][a % 2], stage.banks[0][a]
+        assert bank.data_ptr() <= int(table[out]) < bank.data_ptr() + bank.numel(), f"array {a}"
+
+
+def test_the_copies_of_a_snapshot_write_each_layers_tables_once(monkeypatch):
+    """Each pool layer has pointer tables of its own per bank. The copies of one snapshot of the slots plan the same
+    for each layer, so a second prompt step without a decode step between (the next chunk of a prompt) writes no
+    tables (PrefillStage._tables_current) and keeps the GPU path's bits; after a published fill the next step writes
+    them again (the slots of the new snapshot)."""
+    from seventy import memory
+
+    monkeypatch.setattr(memory, "EXPERT_CACHE", "on")
+    monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "4")
+    pairs = [_pair(("Q4_K", "Q4_K", "Q6_K"), 0.5, monkeypatch) for _ in range(4)]
+    stage = moe.link_prefill_stage([cpu for _, cpu in pairs])
+    x = _inputs(150, 3)
+    wants = [gpu(x) for gpu, _ in pairs]
+    tables = stage._tables
+    written = []
+    monkeypatch.setattr(stage, "_tables", lambda i, b, pos, held: written.append(i) or tables(i, b, pos, held))
+    for step in range(3):
+        if step == 2:
+            _published(pairs[0][1].cpu_pool)
+        written.clear()
+        for (_, cpu), want in zip(pairs, wants):
+            assert torch.equal(cpu(x), want), (step, len(written))
+        if step == 0:
+            assert sorted(set(written)) == [0, 1, 2, 3]
+        elif step == 1:
+            assert written == [], "a step of the same snapshot wrote tables again"
+        else:
+            assert sorted(set(written)) == [0, 1, 2, 3]
+
+
 @pytest.mark.parametrize("nvfp4", [False, True])
 def test_the_next_prefill_plans_the_early_copy_again_with_the_new_slots(nvfp4, monkeypatch):
     """Four pool layers share the prefill stage. The copy of the first layer for the next prompt step starts while

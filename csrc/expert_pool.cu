@@ -1544,6 +1544,7 @@ struct Filler {
   int max_inflight = 4;
   bool started = false;
   std::atomic<bool> stop{false};
+  std::atomic<cudaStream_t> stream{nullptr};
 };
 
 Filler g_filler;
@@ -1553,6 +1554,7 @@ void filler_main() {
   cudaSetDevice(f.device);
   cudaStream_t stream;
   cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+  f.stream.store(stream);
   int32_t *one = nullptr;
   cudaHostAlloc(reinterpret_cast<void **>(&one), sizeof(int32_t), cudaHostAllocDefault);
   *one = 1;
@@ -1850,6 +1852,17 @@ SEVENTY_API int seventy_expert_pool_merge(float *y, const float *cpu_out, const 
   if (pairs == 0) return 0;
   pool_merge_kernel<<<pairs, 256, 0, stream>>>(y, cpu_out, cpu_ids, dim);
   return launch_status();
+}
+
+/*
+ * Wait until the fills that the filler has issued are done: their copies and valid flags on the filler's stream
+ * (fills that it takes later are not waited for). Returns 0, also before the filler has made its stream; else the
+ * CUDA error of the wait.
+ */
+SEVENTY_API int seventy_expert_pool_sync() {
+  const cudaStream_t stream = seventy::g_filler.stream.load();
+  if (stream == nullptr) return SEVENTY_OK;
+  return static_cast<int>(cudaStreamSynchronize(stream));
 }
 
 /*

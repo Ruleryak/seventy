@@ -249,9 +249,10 @@ def test_q8_rows_kernels_match_fp64_with_every_launch_plan(hidden, rank):
     """kernels.hc_down_q8_rows and hc_up_q8_rows (GGUF Q8_0 weights, any number of rows) write every value of their
     outputs (s, inject and x filled with NaN first, the workspace of the slice sums too) at 9 to 700 rows and with
     several launch plans: first product kinds 1 and 2 (the library's plan, one slice: the act step in the product
-    kernel, 3 slices, 2 n-tiles per row block, 4 and 11 warps per block of kind 1: a block with no weight rows for
-    some warps); the second product (weights in registers) with the library's count of blocks per column group and
-    1, 3 and 64 (more than the row blocks). Against FP64 of the exact weights d q: the injection weights
+    kernel, 3 slices, 2 and 3 n-tiles per row block (kind 2 with 2 or 3 n-tiles skips the last warp's tile past the
+    used rows), 4 and 11 warps per block of kind 1: a block with no weight rows for some warps); the second product
+    (weights in registers) with the library's count of blocks per column group and 1, 3 and 64 (more than the row
+    blocks). Against FP64 of the exact weights d q: the injection weights
     closer than the FP16 copy of the weights through cuBLAS, s and the block input x within the FP16 output
     rounding."""
     from seventy.model import qwen4_exp
@@ -272,7 +273,7 @@ def test_q8_rows_kernels_match_fp64_with_every_launch_plan(hidden, rank):
     first = torch.cat((down, inj))
     f16 = torch.cat((first.half(), torch.zeros(4, d, dtype=torch.float16))).cuda()
     plans = [(1, 0, 0, 0), (1, 0, 1, 0), (1, 0, 3, 0), (1, 0, 0, 2), (1, 4, 0, 0), (1, 11, 2, 0), (2, 0, 0, 0),
-             (2, 4, 1, 4), (2, 2, 3, 2)]
+             (2, 4, 1, 4), (2, 2, 3, 2), (2, 0, 0, 3), (2, 0, 1, 3)]
     up_lanes = [0, 1, 3, 64]
     for rows in (9, 64, 65, 129, 700):
         h = (torch.randn(rows, d, generator=g) * 3).cuda()

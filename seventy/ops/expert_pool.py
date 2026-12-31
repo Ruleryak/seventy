@@ -140,6 +140,15 @@ class _Shared:
 _shared: dict[int, _Shared] = {}
 
 
+def wait_fills() -> None:
+    """Wait until the fills that the filler of this process has issued are done (their copies and the valid flags,
+    on the filler's own stream; nothing to wait for before it starts): no other stream of the GPU is waited for."""
+    from ._lib import lib
+    from .kernels import check
+
+    check("expert_pool_sync", lib().seventy_expert_pool_sync())
+
+
 def _hidden_table(clamp: float, mode: int, device: torch.device) -> torch.Tensor:
     """The CPU kernels' hidden values for every FP16 value (seventy_cpu_experts_hidden_table) as int16 bits on the GPU,
     one table per (clamp, mode) and device."""

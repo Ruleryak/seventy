@@ -21,9 +21,11 @@ product per picked expert.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import math
 import os
+import weakref
 
 import numpy as np
 import torch
@@ -594,6 +596,28 @@ def host_copy(stack, e: int) -> tuple[tuple, int]:
     return stack.store, stack.store_index[e]
 
 
+def prompt_rows(m: int, width: int, hidden: int, dtype, device, copy: bool = False) -> tuple:
+    """(gate and up rows [m, width] of dtype, their copy in [gate | up] order FP16 [m, width] (copy: interleaved
+    rows, Inkling2MoE.activation) or None, down rows FP32 [m, hidden]) of the m (token, expert) pairs of a prompt
+    step's expert products (MoE._large, MoE._gguf_call, Inkling2MoE._large), as views of one buffer: the first two
+    side by side, the down rows over both. The caller writes the down rows only after the activation has read the
+    first two (the same stream). The step then holds the larger of the two stages, not their sum.
+
+    Before, each stage had a tensor of its own. Other tensors of a prompt step took parts of the memory that these
+    tensors gave back, and with the pool at its limit (a KV cache that fills the GPU), the FP32 down rows (the
+    largest) did not fit: the allocator gave its cached memory back and mapped it again. Inkling 2 Mini on one GPU,
+    --expert-offload 0.5, a prompt of 8,192 tokens: 1,045 MiB in each MoE layer (288 MiB of gate and up rows, 288
+    MiB of their copy, 144 MiB of activation, 576 MiB of down rows), 2.66 GiB mapped for 2.26 GiB allocated, and
+    10 to 23 such retries in a prompt, about 35 ms each."""
+    size = torch.empty((), dtype=dtype).element_size()
+    first = -(-m * width * size // 256) * 256
+    second = m * width * 2 if copy else 0
+    rows = torch.empty(max(first + second, m * hidden * 4), dtype=torch.uint8, device=device)
+    h = rows[: m * width * size].view(dtype).view(m, width)
+    order = rows[first : first + second].view(torch.float16).view(m, width) if second else None
+    return h, order, rows[: m * hidden * 4].view(torch.float32).view(m, hidden)
+
+
 def pool_of(m) -> "expert_pool.ExpertPool | None":
     """The GPU expert pool of a MoE layer (cpu_pool of MoE and Inkling2MoE, pool of the latent MoE), or None."""
     from ..ops import expert_pool
@@ -763,11 +787,23 @@ class PrefillStage:
         self.slots: dict[int, np.ndarray] = {}
         """The valid slot of each expert (-1: none) of the pool layers at the start of the forward pass (_held)."""
         self.raw: np.ndarray | None = None
+        """The slot_of and valid arrays of every pool layer at the last snapshot, one after the other."""
+        self.raw_parts = [t for pool, *_ in self.pooled.values() for t in (pool.slot_of, pool.valid)]
+        """The tensors of raw in its order: one concatenation per snapshot (_snapshot)."""
+        self.raw_at: dict[int, tuple[int, int, int]] = {}
+        """Per pool layer: the offset of its slot_of in raw, the lengths of its slot_of and valid (_held)."""
+        at = 0
+        for j, (pool, *_) in self.pooled.items():
+            self.raw_at[j] = (at, pool.slot_of.numel(), pool.valid.numel())
+            at += pool.slot_of.numel() + pool.valid.numel()
         self.marks: tuple = ()
         """The fill requests published (pub) of each fill ring at the last snapshot."""
-        """The slot_of and valid arrays of every pool layer at the last snapshot, one after the other."""
         self.passes = 0
         """The snapshots so far (_snapshot)."""
+        self.begun = False
+        """Whether the forward pass under way read the slots at its start (begin, prefill_pass)."""
+        self.written: dict[tuple[int, int], tuple[int, np.ndarray]] = {}
+        """Per (pool layer, bank): the snapshot and the plan of the pointer tables last written (_tables_current)."""
         self.planned: list[tuple[int, int, np.ndarray] | None] = [None, None]
         """Per bank: (layer, snapshot, bank position of each expert) of the plan of its last pool copy."""
         self.start = self.order[0] if self.order else 0
@@ -789,24 +825,46 @@ class PrefillStage:
 
     def _snapshot(self) -> None:
         """The valid slot of each expert of every pool layer (slots), read once per forward pass (a wait for the
-        GPU, and for the fills that the decode steps before asked for: ExpertPool's filler; a slot that is filling
-        holds neither expert, so both would need the bank): slots change only in decode steps, so the copies of the
-        pass can plan with it. No decode step asked for a fill since the last snapshot (pub of the fill rings as
-        then): the slots are the same, and the snapshot stays (the plans of the copies made with it too)."""
+        current stream, whose decode steps ask for fills and take slots, and for the fills of ExpertPool's filler
+        on its own stream; a slot that is filling holds neither expert, so both would need the bank): slots change
+        only in decode steps, so the copies of the pass can plan with it. No decode step asked for a fill since the
+        last snapshot (pub of the fill rings as then): the slots are the same, and the snapshot stays (the plans of
+        the copies made with it too). The copy stream is not waited for: its bank copies do not change the slots,
+        and the early copy of the first layer (started by the pass before) goes on while this pass plans (a wait for
+        the whole GPU here also waited for that copy, and the GPU then waited for the host after it)."""
+        from ..ops import expert_pool
+
         dev = self.layers[0].device
-        torch.cuda.synchronize(dev)
+        torch.cuda.current_stream(dev).synchronize()
+        expert_pool.wait_fills()
         shared = {id(pool.shared): pool.shared for pool, *_ in self.pooled.values()}
         marks = tuple(int(s.pub[0]) for s in shared.values())
         if self.raw is not None and marks == self.marks and all(int(s.tail[0]) >= m for s, m in
                                                                 zip(shared.values(), marks)):
             return
         if [s for s in shared.values() if s.drain()]:
-            torch.cuda.synchronize(dev)
+            expert_pool.wait_fills()
         self.marks = marks
         self.passes += 1
-        pools = list(self.pooled.items())
-        self.raw = torch.cat([torch.cat((pool.slot_of, pool.valid)) for _, (pool, *_) in pools]).cpu().numpy()
+        self.raw = torch.cat(self.raw_parts).cpu().numpy()
         self.slots = {}
+
+    def begin(self) -> None:
+        """At the start of a prompt step, before its layers are queued (prefill_pass): the snapshot of the slots
+        (_snapshot) and, when the bank of the first layer holds an early copy planned with an older snapshot, its new
+        plan and patch copies (_restage), so that they run on the copy stream while the GPU computes the work before
+        the first layer's products; the first layer's acquire in this pass then neither reads the slots nor plans
+        again. Before, both happened at the first layer, and the GPU waited there for the patch copies (Inkling 2
+        Mini official on one V100, --expert-offload 0.5: 0.7 to 2 ms per prompt step after decode steps)."""
+        i = self.start
+        if getattr(self.layers[i], "disk_layer", None) is not None:
+            return
+        self._snapshot()
+        b = i % 2
+        if (self.held[b] == i and i in self.pooled and self.planned[b] is not None and self.planned[b][0] == i
+                and self.planned[b][1] != self.passes):
+            self._restage(i, b)
+        self.begun = True
 
     def _held(self, i: int) -> np.ndarray:
         """The valid slot of each expert of pool layer i (-1: none) at the last snapshot (slots; made from the raw
@@ -814,15 +872,9 @@ class PrefillStage:
         if self.raw is None:
             self._snapshot()
         if i not in self.slots:
-            at = 0
-            for j, (pool, *_) in self.pooled.items():
-                n, k = pool.slot_of.numel(), pool.valid.numel()
-                if j == i:
-                    slot, valid = self.raw[at : at + n], self.raw[at + n : at + n + k]
-                    self.slots[i] = np.where((slot >= 0) & (valid[np.clip(slot, 0, None)] == 1), slot,
-                                             -1).astype(np.int32)
-                    break
-                at += n + k
+            at, n, k = self.raw_at[i]
+            slot, valid = self.raw[at : at + n], self.raw[at + n : at + n + k]
+            self.slots[i] = np.where((slot >= 0) & (valid[np.clip(slot, 0, None)] == 1), slot, -1).astype(np.int32)
         return self.slots[i]
 
     def _pool_copy(self, i: int, b: int) -> None:
@@ -839,9 +891,23 @@ class PrefillStage:
         pos[order[in_slot]] = -1
         pos[order[take]] = np.arange(take.size, dtype=np.int32)
         pos[order[need[capacity:]]] = -2
-        self._tables(i, b, pos, held)
+        if not self._tables_current(i, b, pos):
+            self._tables(i, b, pos, held)
         self.planned[b] = (i, self.passes, pos)
         self._runs(i, b, take, np.arange(take.size))
+
+    def _tables_current(self, i: int, b: int, pos: np.ndarray) -> bool:
+        """Whether the pointer tables of pool layer i in bank b already hold the plan pos with the slots of this
+        snapshot (each layer has tables of its own per bank, and the plans of a snapshot repeat for the chunks of a
+        prompt and the visits of a loop): then the copy writes no tables. Else it records them as written. Before,
+        each copy wrote its 4 tables through small host-to-device copies on the copy stream, which also carries the
+        bank copies (a prompt step of 2,048 tokens of Inkling 2 Mini official, 48 MoE layer visits, is bound by
+        those copies)."""
+        last = self.written.get((i, b))
+        if last is not None and last[0] == self.passes and np.array_equal(last[1], pos):
+            return True
+        self.written[(i, b)] = (self.passes, pos.copy())
+        return False
 
     def _tables(self, i: int, b: int, pos: np.ndarray, held: np.ndarray) -> None:
         """The pointer tables of pool layer i in bank b (stage_ptrs) for the plan pos with the valid slots held, from
@@ -878,7 +944,8 @@ class PrefillStage:
         held = self._held(i)
         pos, src, dst = restage_plan(order, self.planned[b][2], held)
         with torch.cuda.stream(self.stream):
-            self._tables(i, b, pos, held)
+            if not self._tables_current(i, b, pos):
+                self._tables(i, b, pos, held)
             self._runs(i, b, src, dst)
         self.planned[b] = (i, self.passes, pos)
         ev = torch.cuda.Event()
@@ -930,7 +997,7 @@ class PrefillStage:
                 self.banks[b][a][: src.numel()].copy_(src, non_blocking=True)
             self.held[b] = None
             return b
-        if self.pooled and i == self.start and (not self.order or self.visit == 0):
+        if self.pooled and i == self.start and (not self.order or self.visit == 0) and not self.begun:
             self._snapshot()
         if self.held[b] != i:
             self._copy(i, b)
@@ -987,6 +1054,26 @@ def finish_disk_tiers(mlps: list) -> None:
             m.disk_next = nxt
 
 
+PREFILL_STAGES: "weakref.WeakSet[PrefillStage]" = weakref.WeakSet()
+"""The prefill stages of this process (link_prefill_stage), for prefill_pass."""
+
+
+@contextlib.contextmanager
+def prefill_pass(tokens: int):
+    """The forward pass of a step of `tokens` rows (Runner.run, Runner.run_payload). In a prompt step (more than
+    SMALL_TOKENS rows: the products of MoE._large) each prefill stage with pool layers reads the slots and plans the
+    copy of its first layer again before the layers are queued (PrefillStage.begin); the stages read the slots again
+    at their first layer in every other pass (decode steps between can move experts)."""
+    stages = [s for s in PREFILL_STAGES if s.pooled] if tokens > SMALL_TOKENS else []
+    try:
+        for stage in stages:
+            PrefillStage.begin(stage)
+        yield
+    finally:
+        for stage in stages:
+            stage.begun = False
+
+
 def link_prefill_stage(mlps: list, visits: list[int] | None = None) -> PrefillStage | None:
     """The PrefillStage of a model's MoE layers with offloaded experts (None without): MoE layers and layers with
     the same expert stacks (Inkling2MoE). visits: the indices into mlps in the order a forward pass visits them, when
@@ -1004,7 +1091,9 @@ def link_prefill_stage(mlps: list, visits: list[int] | None = None) -> PrefillSt
     if visits is not None:
         index = {id(m): i for i, m in enumerate(staged)}
         order = [index[id(mlps[v])] for v in visits if id(mlps[v]) in index]
-    return PrefillStage(staged, order)
+    stage = PrefillStage(staged, order)
+    PREFILL_STAGES.add(stage)
+    return stage
 
 
 def link_prefetch(mlps: list) -> int:
@@ -2174,7 +2263,8 @@ class MoE:
         kernels.gguf_int8_swiglu_config; gguf_int8: llama.cpp's int8 kernels): gate and up on the fused kernel
         (kernels.gguf_gemv_swiglu) or into the two halves of one row, SwiGLU, down with the pair weights, moe_finish;
         prefill on the exact tiled kernel (gguf_moe_gemm) with slots of 64 pairs in plan order (moe_plan_large, as
-        _large), or (other types) one expert at a time, dequantized to FP16, on cuBLAS."""
+        _large; the gate and up rows and the down rows share one buffer: prompt_rows), or (other types) one expert
+        at a time, dequantized to FP16, on cuBLAS."""
         from ..ops import kernels
 
         t, k, n = x.shape[0], self.top_k, self.cfg.num_experts
@@ -2255,16 +2345,15 @@ class MoE:
             gp = self.gguf_ptrs
             ptrs = ((self.stage_ptrs[bank][0][0], self.stage_ptrs[bank][0][1], self.stage_ptrs[bank][1][0])
                     if bank is not None else (gp.get("gate"), gp.get("up"), gp.get("down")))
-            h = torch.empty(m, 2 * gw.shape[1], dtype=torch.float16, device=x.device)
+            h, _, y = prompt_rows(m, 2 * gw.shape[1], dw.shape[1], torch.float16, x.device)
             kernels.gguf_moe_gemm(x, gw, gkind, hidden, h[:, : gw.shape[1]], plan, row_div=k, compact=2, ptrs=ptrs[0])
             kernels.gguf_moe_gemm(x, uw, ukind, hidden, h[:, gw.shape[1] :], plan, row_div=k, compact=2, ptrs=ptrs[1])
             lora = expert_lora(self)
             if lora is not None:
                 lora.moe_terms(self, "gate_up", x, h, ids, prow=rows)
             a = ops.silu_mul(h)
-            y = torch.empty(m, dw.shape[1], dtype=torch.float32, device=x.device)
-            kernels.gguf_moe_gemm(a, dw, dkind, width, y, plan, pair_weight=weights.reshape(-1),
-                                  compact=3, ptrs=ptrs[2])
+            kernels.gguf_moe_gemm(a, dw, dkind, width, y, plan, pair_weight=weights.reshape(-1), compact=3,
+                                  ptrs=ptrs[2])
             if lora is not None:
                 lora.moe_terms(self, "down", a, y, ids, prow=rows, pair_weight=weights.reshape(-1))
             if bank is not None:
@@ -2504,8 +2593,9 @@ class MoE:
     def _large(self, x: torch.Tensor, norm: tuple | None = None):
         """More than SMALL_TOKENS tokens on the GPU (prefill) with repacked NVFP4 experts or FP8 experts
         (FP8_PREFILL grouped): the same grouped expert products as _small with slots of 64 (NVFP4) or 16 (FP8)
-        pairs, on rows in plan order (only this rank's pairs; one host synchronization for their number). FP16
-        experts (BF16 checkpoints) take _loop: cuBLAS per expert."""
+        pairs, on rows in plan order (only this rank's pairs; one host synchronization for their number); the gate
+        and up rows and the down rows share one buffer (prompt_rows). FP16 experts (BF16 checkpoints) take _loop:
+        cuBLAS per expert."""
         from ..ops import kernels
 
         k = self.top_k
@@ -2520,13 +2610,12 @@ class MoE:
         m = max(1, int(local))
         bank = MoE._prompt_bank(self, ids)
         ptrs = self.stage_ptrs[bank] if bank is not None else (None, None)
-        h = torch.empty(m, self.gate_up.n, dtype=torch.float16, device=x.device)
+        h, _, y = prompt_rows(m, self.gate_up.n, x.shape[1], torch.float16, x.device)
         self._experts(x, k, self.gate_up, plan, per, h, compact=2, ptrs=ptrs[0])
         lora = LORA_HOOK.runtime
         if lora is not None:
             lora.moe_terms(self, "gate_up", x, h, ids, prow=rows)
         a = ops.silu_mul(h)
-        y = torch.empty(m, x.shape[1], dtype=torch.float32, device=x.device)
         self._experts(a, 1, self.down, plan, per, y, pair_weight=weights.reshape(-1), compact=3, ptrs=ptrs[1])
         if lora is not None:
             lora.moe_terms(self, "down", a, y, ids, prow=rows, pair_weight=weights.reshape(-1))
@@ -3305,12 +3394,18 @@ class Inkling2MoE:
             return latent_moe.moe_route_sigmoid(logits, self.top_k, self.bias, self.scale, eps=ROUTE_EPS)
         return sigmoid_route(logits, self.bias, self.top_k, self.scale)
 
-    def activation(self, gate_up: torch.Tensor) -> torch.Tensor:
+    def activation(self, gate_up: torch.Tensor, order: torch.Tensor | None = None) -> torch.Tensor:
         """The expert activation of [gate | up] rows (situ_glu; the kernel for FP16 rows on the GPU); with alternating
-        gate and up rows (interleaved), the columns are put in that order first."""
+        gate and up rows (interleaved), the columns are put in that order first, into order when it is given (a
+        tensor of gate_up's shape and type that the caller owns; else a new tensor)."""
         if self.interleaved:
             rows = gate_up.shape[0]
-            gate_up = gate_up.view(rows, -1, 2).transpose(1, 2).reshape(rows, -1)
+            pairs = gate_up.view(rows, -1, 2).transpose(1, 2)
+            if order is None:
+                gate_up = pairs.reshape(rows, -1)
+            else:
+                order.view(rows, 2, -1).copy_(pairs)
+                gate_up = order
         if gate_up.is_cuda and gate_up.dtype == torch.float16 and gate_up.dim() == 2:
             from ..ops import inkling_model
 
@@ -3535,7 +3630,8 @@ class Inkling2MoE:
 
     def _large(self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
         """More than SMALL_TOKENS tokens with repacked NVFP4 experts or GGUF experts of the exact kernels: slots of 64
-        pairs in plan order. A .scale factor (gguf_scale) applies in FP32 to each pair's product, as in _small."""
+        pairs in plan order. A .scale factor (gguf_scale) applies in FP32 to each pair's product, as in _small. The
+        gate and up rows, their [gate | up] copy and the down rows share one buffer (prompt_rows)."""
         from ..ops import kernels
 
         k = self.top_k
@@ -3547,16 +3643,16 @@ class Inkling2MoE:
         bank = self._prompt_bank(ids)
         ptrs = self.stage_ptrs[bank] if bank is not None else (None, None)
         lora = expert_lora(self)
-        if "gate_up" in self.gguf_scale:
-            h = torch.empty(m, self._rows("gate_up"), dtype=torch.float32, device=x.device)
+        scaled = "gate_up" in self.gguf_scale
+        h, order, y = prompt_rows(m, self._rows("gate_up"), x.shape[1], torch.float32 if scaled else torch.float16,
+                                  x.device, copy=self.interleaved)
+        if scaled:
             self._project("gate_up", x, k, plan, 64, h, pair_weight=self._pair_scale("gate_up", ids), compact=2,
                           ptrs=ptrs[0])
-            a = self.activation(h.half()) if lora is None else self._act_terms(lora, x, h, ids, prow=rows)
+            a = self.activation(h.half(), order) if lora is None else self._act_terms(lora, x, h, ids, prow=rows)
         else:
-            h = torch.empty(m, self._rows("gate_up"), dtype=torch.float16, device=x.device)
             self._project("gate_up", x, k, plan, 64, h, compact=2, ptrs=ptrs[0])
-            a = self.activation(h) if lora is None else self._act_terms(lora, x, h, ids, prow=rows)
-        y = torch.empty(m, x.shape[1], dtype=torch.float32, device=x.device)
+            a = self.activation(h, order) if lora is None else self._act_terms(lora, x, h, ids, prow=rows)
         pair_weight = weights.reshape(-1).float()
         if "down" in self.gguf_scale:
             pair_weight = pair_weight * self._pair_scale("down", ids)

@@ -107,17 +107,25 @@ seventy_hc_up_combine_q8; at most 8)."""
 HC_Q8_ROWS = 32
 """Most rows of the first product of a Q8_0 hyper-connection on hc_down_q8_mma (launches of kernels.HC_MMA_ROWS rows);
 more rows take HC_Q8_DOWN_PLANS."""
-HC_Q8_DOWN_PLANS = ((112, (2, 0, 0, 2)), (320, (2, 0, 0, 4)))
+HC_Q8_DOWN_PLANS = ((48, (2, 0, 0, 2)), (64, (2, 0, 0, 4)), (80, (2, 0, 0, 2)), (96, (2, 0, 0, 4)),
+                    (120, (2, 0, 0, 3)), (128, (2, 0, 0, 4)), (144, (2, 0, 0, 3)), (160, (2, 0, 0, 4)),
+                    (184, (2, 0, 0, 3)), (192, (2, 0, 0, 4)), (240, (2, 0, 0, 3)), (256, (2, 0, 0, 4)),
+                    (320, (2, 0, 0, 3)))
 """The first product of a Q8_0 hyper-connection above HC_Q8_ROWS rows: (most rows, (kind, warps, slices, n-tiles)
 of kernels.hc_down_q8_rows); above the last, cuBLAS on FP16 values that the call dequantizes (kernels.hc_q8_dequant).
-Whole calls on one V100 (hidden 2048 and 2560, all variants interleaved): the fastest plan per range or within 4 %
-of it at both hidden sizes (16-row blocks up to 112 rows, 32-row blocks above; 24-row blocks were slower at 161 to
-168 rows). Against the FP16 copies the whole call is faster at every measured row count but 161 to 176 rows at
-hidden 2048 (+0.1 to +2.3 %: one row block more than at 160 rows in both products)."""
-HC_Q8_DOWN_PLANS_K = {10240: ((112, (2, 0, 0, 2)), (768, (2, 0, 0, 4)))}
+Whole calls on one V100 at hidden 2048, n-tiles 2, 3 and 4 interleaved at every row count 8 k + 1 and 8 k + 8: per
+8-row range the fastest (the plan before where it is within 0.5 % of it). The 32-row blocks (4 n-tiles) win in the
+ranges that fill their last block, the 24-row blocks elsewhere above 96 rows. With these plans the whole call is
+faster than the FP16 copies at every row count (by 0.6 % at 177 rows, 1.0 % at 169, 1.5 % or more elsewhere);
+the plans before were 0.4 to 2.1 % slower at 97, 113 and 161 to 177 rows."""
+HC_Q8_DOWN_PLANS_K = {10240: ((48, (2, 0, 0, 3)), (64, (2, 0, 0, 4)), (72, (2, 0, 0, 3)), (80, (2, 0, 0, 2)),
+                              (120, (2, 0, 0, 3)), (128, (2, 0, 0, 4)), (144, (2, 0, 0, 3)), (160, (2, 0, 0, 4)),
+                              (240, (2, 0, 0, 3)), (256, (2, 0, 0, 4)), (624, (2, 0, 0, 3)), (640, (2, 0, 0, 4)),
+                              (768, (2, 0, 0, 3)))}
 """HC_Q8_DOWN_PLANS for the first product's width k (hc x hidden) where the measured plans differ: at hidden 2560
-(k 10240) the 32-row blocks beat the dequantized weights up to 768 rows (321 to 768 rows: 2 to 8 % faster whole
-calls), at hidden 2048 the dequantized weights win from 321 rows."""
+(k 10240), chosen in the same way up to 768 rows (the plans beat the dequantized weights there; at hidden 2048 the
+dequantized weights win from 321 rows). The plans before were 5.7 to 7.2 % slower than the FP16 copies at 641 to
+656 rows."""
 HC_Q8_UP_ROWS = 32
 """Most rows of the second product of a Q8_0 hyper-connection on hc_up_q8_mma; more rows take hc_up_q8_rows (4
 streams, rank 256 or 320; else cuBLAS on dequantized values and seventy_hc_combine)."""

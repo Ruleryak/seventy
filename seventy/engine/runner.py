@@ -16,6 +16,7 @@ import torch
 
 from ..engine.cache import ModelCache
 from ..lora_runtime import mix_at
+from ..model.moe import prefill_pass
 from ..ops import kernels
 from ..parallel import prompt_step
 from . import penalties
@@ -291,7 +292,7 @@ class ModelRunner:
         self._release_features()
         step = build_step(payload, self.cache.block_size, self.device, self.images)
         launches = kernels.prompt_launches() if prompt else contextlib.nullcontext()
-        with launches, prompt_step(step), self._lora_step(rows, payload):
+        with launches, prompt_step(step), prefill_pass(step.num_tokens), self._lora_step(rows, payload):
             logits, cap = self.model.forward(step, self.cache, capture=self.layers if capture else ())
         self._feats = torch.cat([cap[i] for i in self.layers], dim=-1) if capture else None
         self._run_step = step if capture else None
@@ -319,7 +320,7 @@ class ModelRunner:
         self._release_features()
         step = build_step(payload, self.cache.block_size, self.device, self.images)
         launches = kernels.prompt_launches() if prompt else contextlib.nullcontext()
-        with launches, prompt_step(step), self._lora_step(rows, payload):
+        with launches, prompt_step(step), prefill_pass(step.num_tokens), self._lora_step(rows, payload):
             _, cap = self.model.forward(step, self.cache, capture=self.layers if capture else ())
         self._feats = torch.cat([cap[i] for i in self.layers], dim=-1) if capture else None
         self._run_step = step if capture else None

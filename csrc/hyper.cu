@@ -650,11 +650,14 @@ __global__ void __launch_bounds__(128, 5) hc_down_split_q8_wide_kernel(float *rs
 /* hc_up_combine_q8_kernel: warp j takes column j of the block input: the weight rows g hidden + j of the hc streams.
    Lane l takes the values 256 r + 8 l .. 256 r + 8 l + 7 of each row (run r < rank / 256), then the pairs at
    256 (rank / 256) + 64 p + 2 l (p < (rank % 256) / 64), and the same values of s, and adds them in that order before
-   the sum across the warp (rank 320: 10 values per lane). */
+   the sum across the warp (rank 320: 10 values per lane). hc_up_combine_q8_8_kernel: the same for 8 rows with at
+   most 128 registers (4 blocks per SM). Without the bound the 8-row kernel took 146 registers (3 blocks per SM) and
+   20 % more time than the 7-row one (hidden 2560: 18.7 and 15.6 us); a bound on the other row counts made them
+   slower. */
 template <int R>
-__global__ void __launch_bounds__(128) hc_up_combine_q8_kernel(half *x, const float *s, const uint8_t *up,
-                                                               int64_t row_bytes, const float *h, const float *norm,
-                                                               const float *rs, int rank, int hc, int hidden) {
+__device__ __forceinline__ void hc_up_combine_q8(half *x, const float *s, const uint8_t *up, int64_t row_bytes,
+                                                 const float *h, const float *norm, const float *rs, int rank, int hc,
+                                                 int hidden) {
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   const int j = blockIdx.x * (blockDim.x >> 5) + warp;
   if (j >= hidden) return;
@@ -725,6 +728,20 @@ __global__ void __launch_bounds__(128) hc_up_combine_q8_kernel(half *x, const fl
     }
     if (own) x[static_cast<int64_t>(tt) * hidden + j] = __float2half_rn(out / hc);
   }
+}
+
+template <int R>
+__global__ void __launch_bounds__(128) hc_up_combine_q8_kernel(half *x, const float *s, const uint8_t *up,
+                                                               int64_t row_bytes, const float *h, const float *norm,
+                                                               const float *rs, int rank, int hc, int hidden) {
+  hc_up_combine_q8<R>(x, s, up, row_bytes, h, norm, rs, rank, hc, hidden);
+}
+
+__global__ void __launch_bounds__(128, 4) hc_up_combine_q8_8_kernel(half *x, const float *s, const uint8_t *up,
+                                                                    int64_t row_bytes, const float *h,
+                                                                    const float *norm, const float *rs, int rank,
+                                                                    int hc, int hidden) {
+  hc_up_combine_q8<8>(x, s, up, row_bytes, h, norm, rs, rank, hc, hidden);
 }
 
 /*
@@ -1122,7 +1139,10 @@ __global__ void __launch_bounds__(384) hc_down_q8_rows_kernel(float *part, half 
  * registers during the products of the current one (two shared-memory buffers, one block barrier per step) and the
  * weights of the next half step loaded during the products of the current half step. Same arithmetic per tile and
  * the same step order. Block (row block, slice) of W warps takes all the tiles of first (warp w: tiles 2 w and
- * 2 w + 1) over the steps of its slice; epilogue as hc_down_q8_rows_kernel.
+ * 2 w + 1) over the steps of its slice; epilogue as hc_down_q8_rows_kernel. With 2 or 3 n-tiles a tile wholly past
+ * c_used (the last warp's second tile for an odd tile count) is not decoded or multiplied, so that warp has the work
+ * of one tile (2 blocks per SM: the 3-n-tile launch 5 to 9 % faster at hidden 2048, 97 to 161 rows); with 4 n-tiles
+ * (one block per SM) the same skip made the launch slower, and the warp computes both tiles.
  */
 template <int NT, int W>
 __device__ __forceinline__ void hc_q8_rows2_fetch(uint4 (&v)[(NT * 64 + W * 32 - 1) / (W * 32)], const half *x,
@@ -1152,7 +1172,7 @@ __device__ __forceinline__ void hc_q8_rows2_store(const uint4 (&v)[(NT * 64 + W 
 template <int NT, int W>
 __device__ __forceinline__ void hc_q8_rows2_loop(float (&tot)[2][NT][8], half *xs, const half *x, int64_t ld,
                                                  int rows, const uint8_t *const (&wrow)[2], const bool (&on)[2],
-                                                 bool work, int k, int s0, int s1) {
+                                                 const bool (&live)[2], int k, int s0, int s1) {
   constexpr int kBuf = NT * 8 * kHcRowsStride;
   const int lane = threadIdx.x & 31;
   const int qp = (lane >> 2) & 3, i = (lane & 3) + 4 * (lane >> 4);
@@ -1182,6 +1202,7 @@ __device__ __forceinline__ void hc_q8_rows2_loop(float (&tot)[2][NT][8], half *x
       float sc0[2], sc1[2];
 #pragma unroll
       for (int tt = 0; tt < 2; ++tt) {
+        if (NT <= 3 && !live[tt]) continue;
         hc_q8_decode_half(wq[tt][0], wq[tt][1], a[tt]);
         const uint32_t e0 = __shfl_sync(0xffffffffu, d[tt], src0), e1 = __shfl_sync(0xffffffffu, d[tt], src1);
         sc0[tt] = __half2float(__ushort_as_half(static_cast<unsigned short>(e0 >> (16 * r))));
@@ -1196,7 +1217,7 @@ __device__ __forceinline__ void hc_q8_rows2_loop(float (&tot)[2][NT][8], half *x
           wq[tt][v] = load ? __ldg(reinterpret_cast<const uint4 *>(wrow[tt]) + at + v) : make_uint4(0, 0, 0, 0);
         if (r == 1 && load) nd[tt] = __ldg(reinterpret_cast<const uint32_t *>(wrow[tt] + k) + st + 1);
       }
-      if (work) {
+      if (live[0]) {
 #pragma unroll
         for (int t = 0; t < NT; ++t) {
           uint32_t b[16];
@@ -1210,6 +1231,7 @@ __device__ __forceinline__ void hc_q8_rows2_loop(float (&tot)[2][NT][8], half *x
           }
 #pragma unroll
           for (int tt = 0; tt < 2; ++tt) {
+            if (NT <= 3 && !live[tt]) continue;
             float c[8];
 #pragma unroll
             for (int j = 0; j < 8; ++j) c[j] = 0.0f;
@@ -1242,11 +1264,12 @@ __global__ void __launch_bounds__(W * 32) hc_down_q8_rows2_kernel(float *part, h
   const int brows = min(rows - rb * NT * 8, NT * 8);
   const int qp = (lane >> 2) & 3, i = (lane & 3) + 4 * (lane >> 4);
   const uint8_t *wrow[2];
-  bool on[2];
+  bool on[2], live[2];
 #pragma unroll
   for (int tt = 0; tt < 2; ++tt) {
     const int row = (2 * warp + tt) * 32 + 8 * qp + i;
     on[tt] = row < c_used;
+    live[tt] = (2 * warp + tt) * 32 < c_used;
     wrow[tt] = first + static_cast<int64_t>(on[tt] ? row : 0) * row_bytes;
   }
   float tot[2][NT][8];
@@ -1256,7 +1279,7 @@ __global__ void __launch_bounds__(W * 32) hc_down_q8_rows2_kernel(float *part, h
     for (int t = 0; t < NT; ++t)
 #pragma unroll
       for (int j = 0; j < 8; ++j) tot[tt][t][j] = 0.0f;
-  hc_q8_rows2_loop<NT, W>(tot, xs, x, k, brows, wrow, on, 2 * warp * 32 < c_used, k, s0, s1);
+  hc_q8_rows2_loop<NT, W>(tot, xs, x, k, brows, wrow, on, live, k, s0, s1);
 #pragma unroll
   for (int tt = 0; tt < 2; ++tt) {
     const int tile = 2 * warp + tt;
@@ -1675,9 +1698,14 @@ SEVENTY_API int seventy_hc_up_combine_q8(void *x, const float *s, const void *up
     return SEVENTY_ERR_INVALID_ARGUMENT;
   auto launch = [&](auto r) {
     constexpr int R = decltype(r)::value;
-    hc_up_combine_q8_kernel<R><<<(hidden + 3) / 4, 128, 0, stream>>>(static_cast<half *>(x), s,
-                                                                     static_cast<const uint8_t *>(up), row_bytes, h,
-                                                                     norm, rs, rank, hc, hidden);
+    if constexpr (R == 8)
+      hc_up_combine_q8_8_kernel<<<(hidden + 3) / 4, 128, 0, stream>>>(static_cast<half *>(x), s,
+                                                                      static_cast<const uint8_t *>(up), row_bytes, h,
+                                                                      norm, rs, rank, hc, hidden);
+    else
+      hc_up_combine_q8_kernel<R><<<(hidden + 3) / 4, 128, 0, stream>>>(static_cast<half *>(x), s,
+                                                                       static_cast<const uint8_t *>(up), row_bytes, h,
+                                                                       norm, rs, rank, hc, hidden);
   };
   if (!hc_rows(rows, launch)) hc_rows_wide(rows, launch);
   return launch_status();
