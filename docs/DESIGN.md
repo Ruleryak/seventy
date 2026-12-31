@@ -550,12 +550,34 @@ The planner and the engine use one memory model. Per GPU:
   those rows, and the columns of the adapters that have a row), and `torch.unique` of the copy columns is kept per
   site and adapters (`_union`), so the capture holds no wait for the device. A step whose rows' slots hold such
   adapters replays the copy set (`LoraRuntime.copy_slots`); the plain and the LoRA sets do not change. The copy
-  graphs take the adapters loaded at their capture (`mark_copy_graphs`). Norms whose copies apply per mix (the
-  launches of `norm_groups` and `norm_rows`: attn_prep again, the no-commit Gated DeltaNet launches, the
-  hyper-connections, the indexer, Nano's reads, Inkling 2's norms) are recorded by the capture (`eager_norms`), and
-  `LoraRuntime.copies_in` sends the steps of adapters with copies of them, and of adapters that the copy graphs do
-  not take, to eager steps (host-step reason `lora_copies`). In the row-invariant mode a row gets the bits of an
-  eager step; otherwise the copy products of the bucket's rows take the cuBLAS kernels of that row count.
+  graphs take the adapters loaded at their capture (`mark_copy_graphs`), norm copies included (norm lanes, below);
+  `LoraRuntime.copies_in` sends only the steps of adapters that the copy graphs do not take to eager steps
+  (host-step reason `lora_copies`). In the row-invariant mode a row gets the bits of an eager step; otherwise the
+  copy products of the bucket's rows take the cuBLAS kernels of that row count.
+- Norm lanes: copies of norms that a layer applies per mix (`norm_groups`: a launch again on the rows of each mix with
+  the mix's weights) run in the copy graphs too. The weights come from per-norm tables (`norm_tables`, FP32
+  [SLOTS + 1, *shape]: row s holds `_mix_norm` of slot s's mix, the model's weight where the mix has no copy of it
+  and in row SLOTS), written with each slot and made at the norm's first step outside a capture (the warm-up before
+  each capture makes them); eager steps and graphs read the same rows, so both launch with the same weights. A copy
+  graph with lanes takes per lane a static mix slot (`PackedInputs.lane_view`, the spec fields `lora_lane_count`
+  and `lora_lanes`); `LoraRuntime.graph_copy` makes each lane's rows in device operations (the rows of its slot,
+  then its first row again up to the step's rows, a static shape), and `norm_groups` gives the sites those rows
+  with the table rows of the lane's slot. A site's launch on a lane's rows gives those rows the bits of its eager
+  launch on the mix's rows: every site's launch is row-wise (the norm, rope and KV write of attn_prep, the
+  sequences of a no-commit gdn_recurrent / gdp_mixer launch over all rows, the hyper-connection, PLE gates, indexer
+  prep, Nano's reads, DSA indexer norms and latent norm, Inkling 2's norms and gates), and a repeated row writes
+  its own values again (keys, values and indexer keys at its slots). A lane of a slot whose mix holds no copy of a
+  site's norms takes the model's weights and writes the step's values again. The capture of the copy graph without
+  lanes records the norms of the `norm_groups` calls (`lane_norms`); when loaded adapters hold copies of them, each
+  bucket of b sequences also gets copy graphs of 1, 2, 4 .. and min(b, SLOTS) lanes (`lane_counts`), and a step
+  replays the one with the fewest lanes that hold its slots with such copies (`lanes_for`; the lanes left repeat
+  the first). Decode lane graphs write their logits into the logits of the bucket's copy graph. The indexer's
+  pooled keys and rings take a norm weight per token instead (`row_norms`: the table and the table row of each row;
+  `seventy_qsa_pool_rows`), one launch, because the pool reads and writes each sequence's ring once. The tables
+  count against the adapter memory from the load (`norm_table_bytes`, `room`; 4 (SLOTS + 1) bytes per value of each
+  copied norm that applies per mix, none for the norms that apply to the norm's output, `lora_output_norms`; the
+  start check counts every norm copy that way, `lora.saved_bytes`). Loads that add norm copies capture the adapter
+  graphs again (`graph_key` holds the norms with copies).
 - Copies of routed experts in steps of up to 64 rows (`COPY_PAIR_ROWS`) and in every graph step are per pick
   (`_expert_copy_pairs`): `seventy_lora_pool_dense` with the per-slot tables of the copies (`expert_tables`: per
   slot the address of each adapter's table of D addresses and its weight), so a row gets the same bits in a graph
@@ -568,7 +590,7 @@ The planner and the engine use one memory model. Per GPU:
   `Parallel.reduce_norm`, the fused norm of `MoE.__call__` and the loop's mixers (`ops.norm_copies`); attn_prep for
   the q/k norms (it writes the rows' keys and values again); a no-commit gdn_recurrent / gdp_mixer launch per mix
   before the step's (the same state) for the Gated DeltaNet and GDP norms; the Qwen4 hyper-connections (`hc_call`),
-  PLE gates, indexer prep and qsa_pool (per part of the sequences: `seq_parts`); Nano's stream reads, DSA indexer
+  PLE gates (`PLE.gates`), indexer prep and qsa_pool (a weight per token: `row_norms`); Nano's stream reads, DSA indexer
   layer norms and latent norm; Inkling 2's embedding, input, MLP and final norms and message gates. Steps with norm
   copies skip the Qwen4 row split of the streams (`_forward_sp`).
 - Activated LoRA: the engine gives each request the first token of each adapter (`lora.invocation_start`: the start

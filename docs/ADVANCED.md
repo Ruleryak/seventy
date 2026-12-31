@@ -287,11 +287,6 @@ Limits:
 - With `--expert-compute cpu`, the CPU also computes the adapter terms and whole copies of the routed experts that
   it computes. An adapter with terms or copies on the routed experts then takes host memory for them too (FP16, about
   its GPU size of those layers). The start check and the panel's host memory count it.
-- Requests whose adapters hold copies of norms that the model applies per adapter mix (the q and k norms, the
-  linear-attention and hyper-connection norms, the PLE and indexer norms of Qwen4 and Flash-Next, the norms of
-  Mistral 5 Nano and Inkling 2) run their steps outside the CUDA graphs (slower steps, for those requests only).
-  Whole copies, trainable tokens, biases, copies of routed experts and of the decoder layers' RMS norms run in the
-  CUDA graphs.
 - A copy keeps only the rows that differ from the base checkpoint's FP16, BF16 or FP32 weights; on quantized base
   weights every row counts, and the copy takes its full size in GPU memory (FP16; FP32 for a router).
 - Whole copies of routed experts take the GPU memory of those experts in FP16 (the copy less the model's weight).
