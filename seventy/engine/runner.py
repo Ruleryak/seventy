@@ -15,6 +15,7 @@ import numpy as np
 import torch
 
 from ..engine.cache import ModelCache
+from ..lora_runtime import mix_at
 from ..ops import kernels
 from ..parallel import prompt_step
 from . import penalties
@@ -211,10 +212,11 @@ class ModelRunner:
         return self.graphs.run(payload, updates, rebuilds, lora_slots)
 
     def lora_slots(self, work: list[Work]) -> list[int] | None:
-        """The LoRA mix slot of each work item's request (-1: no adapter), or None when no request has adapters."""
+        """The LoRA mix slot of each work item's request at its first token (-1: no adapter; lora_runtime.mix_at:
+        an activated LoRA only from the start of its invocation sequence), or None when no request has adapters."""
         if self.lora is None or not any(w.request.params.lora for w in work):
             return None
-        return self._slots([w.request.params.lora for w in work])
+        return self._slots([mix_at(w.request.params, w.start) for w in work])
 
     def _slots(self, mixes: list[tuple]) -> list[int]:
         """The slots of mixes; every rank applies the slot operations (evictions, slot writes) now, on the stream
@@ -229,17 +231,18 @@ class ModelRunner:
         """A worker's side of _slots: apply rank 0's slot operations."""
         self.lora.apply_ops(ops)
 
-    def _lora_rows(self, payload, slots: list[int] | None) -> list[int] | None:
-        """The LoRA slot of every row of an eager step (each item's slot for each of its tokens), or None."""
-        if slots is None:
+    def _lora_rows(self, work: list[Work]) -> list[int] | None:
+        """The LoRA slot of every row of an eager step (each token's mix, lora_runtime.mix_at: an activated LoRA from
+        the start of its invocation sequence on), or None when no request has adapters."""
+        if self.lora is None or not any(w.request.params.lora for w in work):
             return None
-        return [s for item, s in zip(payload, slots) for _ in item[0]]
+        return self._slots([mix_at(w.request.params, w.start + i) for w in work for i in range(w.count)])
 
     def run(self, work: list[Work], capture: bool = False) -> torch.Tensor:
         """FP32 logits for the rows each work item asked for ("last": its last token, "all": every token), in order.
         With capture (speculative decoding), the drafter's context features of every row are kept."""
         payload = self.payload(work)
-        rows = self._lora_rows(payload, self.lora_slots(work))
+        rows = self._lora_rows(work)
         self._send(("step", payload, capture, rows))
         self._release_features()
         step = build_step(payload, self.cache.block_size, self.device, self.images)
@@ -285,7 +288,7 @@ class ModelRunner:
     def verify(self, work: list[Work]) -> torch.Tensor:
         """Speculative verify step: logits of every row; state commits wait for accept()."""
         payload = self.payload(work)
-        rows = self._lora_rows(payload, self.lora_slots(work))
+        rows = self._lora_rows(work)
         self._send(("verify", payload, rows))
         self._release_features()
         self._step = build_step(payload, self.cache.block_size, self.device)

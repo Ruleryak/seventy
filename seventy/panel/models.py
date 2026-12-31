@@ -728,7 +728,7 @@ def is_gguf_lora_files(files) -> bool:
 
 def gguf_lora_header_reasons(meta: dict, tensors: list) -> list[str]:
     """Why a GGUF LoRA file whose header has metadata meta and tensors [(name, GGUF dims, type)] does not run,
-    before the download: not an adapter, an adapter of another type, an activated LoRA, an architecture of no family
+    before the download: not an adapter, an adapter of another type, an architecture of no family
     that applies adapters, tensors that are not LoRA pairs, types that seventy does not read, ranks above
     lora.MAX_RANK. The start also checks each pair against the model."""
     from .. import lora
@@ -737,8 +737,6 @@ def gguf_lora_header_reasons(meta: dict, tensors: list) -> list[str]:
         return [f"the file is not an adapter (general.type is {meta.get('general.type')!r})"]
     if meta.get("adapter.type") != "lora":
         return [f"the adapter is of type {meta.get('adapter.type')!r}, and only LoRA adapters run"]
-    if meta.get("adapter.alora.invocation_tokens") is not None:
-        return ["activated LoRA (aLoRA) adapters do not run in seventy"]
     arch = meta.get("general.architecture")
     runs = sorted(a for f in families.families() if not lora.runtime_problem(f) for a in f.gguf_architectures)
     if arch not in runs:

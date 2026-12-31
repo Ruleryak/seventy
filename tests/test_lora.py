@@ -106,7 +106,6 @@ def test_scale_rules():
 
 @pytest.mark.parametrize("field, value, words", [
     ("peft_type", "LOHA", "LOHA"), ("use_dora", True, "DoRA"),
-    ("alora_invocation_tokens", [1], "aLoRA"),
     ("fan_in_fan_out", True, "Conv1D"),
     ("init_lora_weights", "pissa", "pissa"), ("layer_replication", [[0, 2]], "layer_replication"),
     ("use_bdlora", {"x": 1}, "BD-LoRA"), ("use_qalora", True, "QALoRA"), ("kasa_config", {"x": 1}, "KaSA"),
@@ -279,6 +278,21 @@ def test_expert_copies_are_read():
     got = sorted((p.place.module, p.place.kind, p.place.part, p.place.expert) for p in plan.saved)
     assert got == [("layers.1.mlp.experts", "experts", "down", None),
                    ("layers.1.mlp.experts", "experts", "gate_up", None), ("layers.2.mlp.experts", "experts", "up", 3)]
+
+
+def test_activated_lora_takes_tokens_from_its_invocation():
+    """Activated LoRA (alora_invocation_tokens): the adapter takes a request's tokens from the start of the last
+    occurrence of the invocation sequence in the prompt (PEFT calculate_alora_offsets), none without it; a plain
+    adapter takes every token; lora_runtime.mix_at gives each position's stack."""
+    from seventy import lora_runtime
+
+    assert lora.invocation_start([5, 1, 2, 9, 1, 2, 7], (1, 2)) == 4
+    assert lora.invocation_start([5, 9, 7], (1, 2)) == -1 and lora.invocation_start([5], ()) == 0
+    params = SimpleNamespace(lora=(("a", 1.0), ("b", 0.5)), lora_starts=(4, 0))
+    assert lora_runtime.mix_at(params, 3) == (("b", 0.5),)
+    assert lora_runtime.mix_at(params, 4) == (("a", 1.0), ("b", 0.5))
+    assert lora_runtime.mix_at(SimpleNamespace(lora=(("a", 1.0),), lora_starts=(-1,)), 99) == ()
+    assert lora_runtime.mix_at(SimpleNamespace(lora=(("a", 1.0),), lora_starts=()), 0) == (("a", 1.0),)
 
 
 def test_unmapped_key_names_the_key():
@@ -569,6 +583,8 @@ def test_read_files(tmp_path):
     (pickled / lora.PICKLE).write_bytes(b"\x80")
     with pytest.raises(lora.AdapterRefused, match="pickle"):
         lora.read(pickled, family, QWEN)
+    (peft / lora.CONFIG).write_text(json.dumps({"r": 4, "lora_alpha": 8, "alora_invocation_tokens": [7, 8]}))
+    assert lora.read(peft, family, QWEN).invocation == (7, 8)
     with pytest.raises(lora.AdapterRefused, match="do not run with"):
         lora.read(peft, type("NoLora", (families.Family,), {"name": "none", "title": ""})(), LLAMA)
 

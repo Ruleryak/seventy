@@ -545,6 +545,10 @@ The planner and the engine use one memory model. Per GPU:
   PLE gates, indexer prep and qsa_pool (per part of the sequences: `seq_parts`); Nano's stream reads, DSA indexer
   layer norms and latent norm; Inkling 2's embedding, input, MLP and final norms and message gates. Steps with norm
   copies skip the Qwen4 row split of the streams (`_forward_sp`).
+- Activated LoRA: the engine gives each request the first token of each adapter (`lora.invocation_start`: the start
+  of the last invocation sequence in the prompt, -1 without one; `SamplingParams.lora_starts`), and each token takes
+  the adapters that start at or before it (`lora_runtime.mix_at`): prompt steps choose a slot per token, decode and
+  verify steps per sequence (their tokens come after the prompt).
 - Copies of routed experts: the runtime keeps, per local expert, the copy less the weight that the layer computes
   with (`lora_dense`, dequantized), FP16, and `moe_terms` adds w (x D^T) to the picks of the adapter's rows of that
   expert (gate/up before the activation, down with the routing weight; `expert_addend` for the epilogue launches).

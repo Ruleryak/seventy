@@ -215,6 +215,8 @@ class Resident:
     host: list = field(default_factory=list)
     copies: dict[int, SiteCopy] = field(default_factory=dict)
     host_copies: list = field(default_factory=list)
+    invocation: tuple[int, ...] = ()
+    """The invocation tokens of an activated LoRA (lora.Adapter.invocation), else empty."""
     vision: dict[str, list] = field(default_factory=dict)
     """Its terms on the vision tower's products: product -> [(A FP16 [rank, this rank's inputs], B FP16 [this rank's
     outputs, rank], scale, first output column)], in GPU memory (they stay there when the parts move to host
@@ -335,7 +337,7 @@ class LoraRuntime:
             raise lora_io.AdapterRefused(f"an adapter named {adapter.name} is loaded already")
         terms = {t.module: t for t in adapter.terms if t.kind in SITE_KINDS}
         expert_terms = {(t.module, t.part): t for t in adapter.terms if t.kind == "experts"}
-        res = Resident(adapter.name, adapter.sha256)
+        res = Resident(adapter.name, adapter.sha256, invocation=adapter.invocation)
         reached, shared, counted = set(), {}, set()
         device = torch.device("cpu") if host else self.device
         for site in self.layout.sites:
@@ -961,6 +963,11 @@ class LoraRuntime:
         groups = [(put(np.asarray(ts, dtype=np.int64)), dict(mix), ts) for mix, ts in by_mix.items()]
         return CopyStep(put(np.asarray(rows, dtype=np.int64)), coef, groups)
 
+    def start_of(self, name: str, prompt: list[int]) -> int:
+        """The first token of a request with the prompt prompt that the loaded adapter name takes
+        (lora.invocation_start of its invocation tokens: activated LoRA)."""
+        return lora_io.invocation_start(prompt, self.adapters[name].invocation)
+
     def copies_in(self, mixes) -> bool:
         """Whether a mix of mixes (stacks of (adapter, weight)) holds an adapter with whole module copies: the engine
         runs the steps of such rows outside the CUDA graphs, where the copies apply."""
@@ -1306,6 +1313,13 @@ class _Active:
             self.runtime.step = None
             self.runtime.host.begin(None)
         return False
+
+
+def mix_at(params, position: int) -> tuple:
+    """The adapters of a request (SamplingParams: lora with lora_starts) that its token at position takes: those
+    whose first token (activated LoRA: the start of the invocation sequence) is at or before it."""
+    starts = params.lora_starts or (0,) * len(params.lora)
+    return tuple(m for m, s in zip(params.lora, starts) if 0 <= s <= position)
 
 
 def text_prefix(model) -> str:

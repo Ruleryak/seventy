@@ -111,7 +111,6 @@ class Settings:
 REFUSED = (
     ("use_dora", lambda v: bool(v), "DoRA adapters do not run in seventy. Merge the adapter into the model with PEFT "
      "merge_and_unload, or use a plain LoRA adapter."),
-    ("alora_invocation_tokens", lambda v: bool(v), "Activated LoRA (aLoRA) adapters do not run in seventy."),
     ("fan_in_fan_out", lambda v: bool(v), "The adapter is for Conv1D layers (fan_in_fan_out), which the models of "
      "seventy do not have."),
     ("init_lora_weights", lambda v: isinstance(v, str) and v.lower() not in SAFE_INITS, "The adapter's "
@@ -569,8 +568,6 @@ def plan_gguf(metadata: dict, tensors: dict[str, tuple[tuple[int, ...], str]], n
     if arch not in architectures:
         raise AdapterRefused(f"The adapter is for the GGUF architecture {arch!r}. This model is "
                              f"{' or '.join(sorted(architectures))}.")
-    if metadata.get("adapter.alora.invocation_tokens") is not None:
-        raise AdapterRefused("Activated LoRA (aLoRA) adapters do not run in seventy.")
     alpha = float(metadata.get("adapter.lora.alpha", 0.0) or 0.0)
     items = []
     for pair in gguf_pairs(tensors):
@@ -774,10 +771,27 @@ class Adapter:
     terms: list[Term]
     sha256: str
     saved: list[SavedWeight] = field(default_factory=list)
+    invocation: tuple[int, ...] = ()
+    """Activated LoRA (aLoRA): the invocation tokens; a request's tokens from the start of their last occurrence in
+    the prompt on take the adapter (invocation_start), the earlier ones and all tokens of a prompt without them do
+    not. Empty: a plain adapter."""
 
     def nbytes(self) -> int:
         """Bytes of the Terms' A and B as FP16."""
         return sum(2 * (t.a.numel() + t.b.numel()) for t in self.terms)
+
+
+def invocation_start(prompt: list[int], invocation: tuple[int, ...]) -> int:
+    """The first token of a request that an adapter with the invocation tokens invocation takes (PEFT
+    calculate_alora_offsets): 0 for a plain adapter (no invocation tokens), the start of the last occurrence of the
+    invocation sequence in the prompt, or -1 when the prompt has none (the adapter takes no token)."""
+    if not invocation:
+        return 0
+    n = len(invocation)
+    for i in range(len(prompt) - n, -1, -1):
+        if tuple(prompt[i:i + n]) == invocation:
+            return i
+    return -1
 
 
 def safetensors_header(path: str | Path) -> dict:
@@ -859,7 +873,13 @@ def read(path: str | Path, family, raw: dict, name: str | None = None) -> Adapte
         terms = load(plan, lambda key: g.tensors[key].dequantize().reshape(shapes[key]), names)
         saved = []
     label = name or (Path(path).stem if Path(path).is_file() else Path(path).name)
-    return Adapter(label, Path(path), fmt, plan.base, terms, _sha256(file), saved)
+    if fmt == "peft":
+        tokens = json.loads((file.parent / CONFIG).read_text()).get("alora_invocation_tokens") or ()
+    else:
+        tokens = g.metadata.get("adapter.alora.invocation_tokens")
+        tokens = () if tokens is None else tokens
+    return Adapter(label, Path(path), fmt, plan.base, terms, _sha256(file), saved,
+                   tuple(int(t) for t in tokens))
 
 
 def _ld(rank: int) -> int:

@@ -227,7 +227,8 @@ none run in the same steps.
   experts, the token embedding, the output head and the vision tower (the images of its requests), of ranks up to
   2048; whole copies of modules (`modules_to_save`: projections, routers, routed experts, the embedding, the head and
   the norms; the embedding copies of `save_embedding_layers`); trainable tokens (`trainable_token_indices`); the bias
-  of lora_B (`lora_bias`) and trained biases (`bias`).
+  of lora_B (`lora_bias`) and trained biases (`bias`). An activated LoRA (`alora_invocation_tokens`) takes a request's
+  tokens from the start of the last invocation sequence in its prompt on (none without it).
 - vLLM's form: a request with `"model": "tenon"` applies the adapter. The reply's `model` names it. Another `model`
   value runs the base model.
 - llama.cpp's form: `"lora": [{"id": 0, "scale": 0.5}, {"name": "tenon", "scale": 1.0}]` applies up to 8 adapters
@@ -266,7 +267,7 @@ Limits:
   (FP16; FP32 for a router).
 - Whole copies of routed experts take the GPU memory of those experts in FP16 (the copy less the model's weight),
   and do not run with `--expert-compute cpu`.
-- The start refuses, with the reason: DoRA, LoRA variants with other math (aLoRA, BD-LoRA, QALoRA, KaSA, Arrow) and
+- The start refuses, with the reason: DoRA, LoRA variants with other math (BD-LoRA, QALoRA, KaSA, Arrow) and
   other PEFT types than LoRA, initializations that change the base weights (PiSSA, OLoRA, CorDA, LoftQ), pickle files
   (`adapter_model.bin`), and an adapter for another model (also a copy of the embedding or the output head with
   another vocabulary size).

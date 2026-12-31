@@ -23,6 +23,7 @@ import torch
 import torch.multiprocessing as mp
 
 from .. import fallbacks, families, memory, upload
+from ..lora_runtime import mix_at as lora_mix_at
 from ..memory import ROW_INVARIANT_ROWS, row_invariant_scope
 from ..config import load_config, mtp_tokens_default
 from ..ops import cpu_experts, kernels
@@ -1015,6 +1016,7 @@ class Engine:
         if params.lora:
             params.lora = self._lora_mix(params.lora)
             params.lora_key = self.lora.key(params.lora) if params.lora else ""
+            params.lora_starts = tuple(self.lora.start_of(n, prompt) for n, _ in params.lora)
             if params.lora and not self.lora.fits([params.lora]):
                 raise ValueError("the adapters of this request do not fit the LoRA GPU memory together")
         grammar = self._grammar(params.constraint) if params.constraint is not None else None
@@ -1411,7 +1413,7 @@ class Engine:
                    "temp": p.temperature, "top_k": p.top_k if p.temperature > 0 else 1, "top_p": p.top_p,
                    "min_p": p.min_p, "q": r.draft_q, "cand": r.draft_cand, "stop": stop, "limit": limit,
                    "logprobs": p.logprobs is not None, "bias": p.logit_bias, "ban": ban, "ban_rows": early,
-                   "lora": p.lora}
+                   "lora": lora_mix_at(p, w.start)}
             if penalties.has_penalty(p):
                 row.update(zip(penalties.PEN_FIELDS, penalties.values(p)))
                 if r.pen_slot != r.slot or r.pen_len != len(r.output):
