@@ -233,10 +233,11 @@ none run in the same steps.
   two PEFT files), then choose the adapter in **LoRA adapters** in **Advanced**. **Models** lists each adapter with
   the models that it fits: PEFT folders and GGUF LoRA files in the Hugging Face cache and in added folders. A GGUF
   LoRA file has the name of its file.
-- MiniCPM5 and Llama models keep the KV cache in FP16 while adapters are loaded: with INT8 their adapted replies move
-  further from full-precision results than the adapter checks allow. FP16 holds about half the tokens of INT8 in the
-  same memory. `--kv-cache-dtype int8` with adapters stops the start with the reason. In the panel, **KV cache
-  format** shows FP16 while adapters are chosen. `GET /info` gives the format (`kv_dtype`).
+- MiniCPM5 and Llama models keep the KV cache in FP16 while adapters are loaded: with INT8 the adapted replies of
+  MiniCPM5-15B-A2.5B and MiniCPM5-1B move further from full-precision results than the adapter checks allow. FP16
+  holds about half the tokens of INT8 in the same memory. `--kv-cache-dtype int8` with adapters stops the start with
+  the reason. In the panel, **KV cache format** shows FP16 while adapters are chosen. `GET /info` gives the format
+  (`kv_dtype`).
 
 Limits:
 
