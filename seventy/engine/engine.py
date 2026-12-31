@@ -85,6 +85,11 @@ class EngineConfig:
     lora_memory_gib: float | None = None
     """GPU memory for LoRA adapters (None: the start adapters' size); the others wait in pinned host memory, and a
     request waits while its adapters do not fit beside those of the running requests."""
+    exact_drafts: bool = False
+    """--exact-drafts: decode and verify steps of one sequence take the row-invariant attention
+    (kernels.EXACT_ATTENTION in every rank), so that a drafter keeps the tokens of decoding without it for one stream
+    also on the models whose default attention splits the keys by the step (Qwen3.5-family full attention, heads of
+    128, Inkling 2)."""
 
 
 @dataclass
@@ -490,6 +495,7 @@ class Engine:
         if config.vision_precision not in family.vision_precisions:
             raise ValueError(f"the vision tower of {family.display_name} models runs in "
                              f"{' or '.join(family.vision_precisions)}, not {config.vision_precision}")
+        kernels.EXACT_ATTENTION = bool(config.exact_drafts)
         gap = family.row_invariant_gap(self.model_config, config.kv_dtype) if kernels.ROW_INVARIANT else None
         if gap is not None:
             raise ValueError(f"SEVENTY_ROW_INVARIANT=1 does not cover this model: {gap}. Unset it to run the model.")
@@ -528,6 +534,7 @@ class Engine:
                                             expert_disk=config.expert_disk,
                                             memory_limit=config.gpu_memory_limit, ngram_mode=ngram,
                                             row_invariant=kernels.ROW_INVARIANT,
+                                            exact_attention=kernels.EXACT_ATTENTION,
                                             lora_modules=config.lora_modules,
                                             lora_budget=self._lora_budget(config)))
                 p.start()

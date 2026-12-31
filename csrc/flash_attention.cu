@@ -1670,7 +1670,10 @@ __global__ void verify_combine_kernel(half *out, const float *partial_o, const f
 
 /*
  * verify_combine_kernel for the row-invariant mode: row t reads the ranges of its own keys (its sequence's context
- * plus its place in the step plus one) at canon entries per row, in range order.
+ * plus its place in the step plus one) at canon entries per row, in range order. Every range below the row's count
+ * has a partial (an empty one: maximum -FLT_MAX), so the loads of 8 ranges issue at once and a select skips the
+ * empty ones (the sums of verify_combine_kernel; 8-token steps at the Qwen3.8-27B layout on 4 GPUs: the combine
+ * took about a fifth of the attention time with one load in flight).
  */
 __global__ void verify_combine_canon_kernel(half *out, const float *partial_o, const float *partial_ml,
                                             const half *qkv, int ld, int hq, const int *query_start,
@@ -1685,15 +1688,17 @@ __global__ void verify_combine_canon_kernel(half *out, const float *partial_o, c
   const int used = (tiles + level - 1) / level;
   const int64_t base = (static_cast<int64_t>(t) * hq + head) * canon;
   float m = -FLT_MAX;
+#pragma unroll 8
   for (int s = 0; s < used; ++s) m = fmaxf(m, partial_ml[(base + s) * 2]);
   float l = 0.0f, o = 0.0f;
+#pragma unroll 8
   for (int s = 0; s < used; ++s) {
     const float2 ml = *reinterpret_cast<const float2 *>(partial_ml + (base + s) * 2);
-    if (ml.x != -FLT_MAX) {
-      const float w = expf(ml.x - m);
-      l += ml.y * w;
-      o += partial_o[(base + s) * kHead + d] * w;
-    }
+    const float po = partial_o[(base + s) * kHead + d];
+    const bool live = ml.x != -FLT_MAX;
+    const float w = live ? expf(ml.x - m) : 0.0f;
+    l = live ? l + ml.y * w : l;
+    o = live ? o + po * w : o;
   }
   const float a = __half2float(__float2half_rn(o / l));
   const float g = __half2float(qkv[static_cast<int64_t>(t) * ld + head * 2 * kHead + kHead + d]);
@@ -1724,7 +1729,7 @@ SEVENTY_API int seventy_verify_attention_canon(void *out, const void *q, const v
   const int code = launch_verify_int8(po, pml, static_cast<const half *>(q), static_cast<const int8_t *>(k_cache),
                                       static_cast<const int8_t *>(v_cache), k_scale, v_scale, block_tables,
                                       table_width, table_rows, query_start, context_lens, num_seqs, block_size, hq,
-                                      hkv, canon, 1, scale, stream, 0x7fffffff, canon);
+                                      hkv, canon, 1, scale, stream, 0x7fffffff, canon, (hq / hkv) * max_query_len);
   if (code != 0) return code;
   verify_combine_canon_kernel<<<dim3(tokens, hq), kHead, 0, stream>>>(
       static_cast<half *>(out), po, pml, static_cast<const half *>(qkv), ld, hq, query_start, context_lens, num_seqs,

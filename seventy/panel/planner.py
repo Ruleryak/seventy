@@ -179,6 +179,8 @@ def profile_key(s: Settings, gpu_bytes: int) -> str:
         key.append("mxfp8 rows")
     if s.repeatable:
         key.append("repeatable")
+    if s.exact_drafts:
+        key.append("exact drafts")
     if s.lora_modules:
         key += ["lora", sorted(str(Path(p).resolve()) for p in s.lora_modules)]
         if s.lora_memory is not None:

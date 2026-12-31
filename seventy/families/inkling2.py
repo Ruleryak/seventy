@@ -410,6 +410,10 @@ class Inkling2Family(Family):
         """None: the row-invariant attention (seventy.ops.inkling canon) takes INT8 and FP16 caches."""
         return None
 
+    def exact_drafts_changes(self, cfg) -> bool:
+        """seventy.ops.inkling.attention: the split count and block shape follow the rows of the step."""
+        return True
+
     def row_invariant_tokens(self, cfg) -> int | None:
         """seventy.ops.inkling's canon attention covers 32 rows per KV head."""
         return 32 // max(1, cfg.text.num_heads // cfg.text.num_kv_heads)

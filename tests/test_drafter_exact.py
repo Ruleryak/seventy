@@ -4,8 +4,10 @@ the prefix cache on). Each request runs alone: a short and a long chat prompt (t
 length, ends its prefill one token early, so its last prompt token runs as a decode or verify row), each greedy, greedy
 with the log probability of each token, seeded at temperature 1, and greedy with a presence penalty of 1.5 (the
 penalties of a verify row count the drafts before it). Every token and every log probability must be equal in both
-starts. Models whose default attention splits the keys by the step (Qwen3.8-27B, Inkling 2 Mini, MiniCPM5) run both
-starts with SEVENTY_EXACT_ATTENTION=1 (kernels.EXACT_ATTENTION), the others at the default.
+starts. Models whose default attention splits the keys by the step (Qwen3.8-27B, Inkling 2 Mini, MiniCPM5) run the start
+with a drafter with --exact-drafts (EngineConfig.exact_drafts): Qwen3.8-27B and MiniCPM5 against a start without a
+drafter at the default settings (their plain steps of one sequence take the same attention), Inkling 2 Mini against a
+start without a drafter with --exact-drafts. The others run both starts at the default.
 
 Cases (no defaults: a case without its model variable skips): SEVENTY_TEST_EXACT_<CASE>_MODEL (a folder or a
 repository), SEVENTY_TEST_EXACT_<CASE>_DRAFT (a folder, a repository or "mtp"), SEVENTY_TEST_EXACT_<CASE>_GPUS (the
@@ -29,8 +31,9 @@ pytestmark = [pytest.mark.gpu, pytest.mark.model, pytest.mark.slow,
 CASES = {"qwen27b": 4, "qwen4": 1, "qwen4gguf": 1, "flashnext": 4, "nano": 3, "inkling": 1, "minicpm5": 2,
          "minicpm5gguf": 1}
 """The cases and their default GPU counts (the README's commands)."""
-EXACT_ATTENTION = ("qwen27b", "inkling", "minicpm5", "minicpm5gguf")
-"""The cases that run with SEVENTY_EXACT_ATTENTION=1."""
+EXACT_DRAFTS = {"qwen27b": False, "inkling": True, "minicpm5": False, "minicpm5gguf": False}
+"""The cases whose start with a drafter runs with --exact-drafts (EngineConfig.exact_drafts), and whether their start
+without a drafter runs with it too."""
 TOKENS = 128
 SEEDED = dict(temperature=1.0, top_k=0, seed=8191)
 PENALTY = dict(temperature=0.0, presence_penalty=1.5)
@@ -46,17 +49,12 @@ def long_prompt() -> str:
 
 
 def engine_start(path: str, draft: str | None, gpus: int, exact: bool, queue) -> None:
-    """One engine start at the default settings (draft: the drafter or None; exact: SEVENTY_EXACT_ATTENTION=1 here and
-    in the tensor-parallel workers). Puts {"greedy": [tokens per prompt], "logprobs": [(tokens, log probabilities) per
-    prompt], "seeded": [tokens per prompt], "penalty": [tokens per prompt]} or ("error", text) on the queue. Each
-    request runs alone."""
+    """One engine start at the default settings (draft: the drafter or None; exact: --exact-drafts, which sets
+    kernels.EXACT_ATTENTION here and in the tensor-parallel workers). Puts {"greedy": [tokens per prompt],
+    "logprobs": [(tokens, log probabilities) per prompt], "seeded": [tokens per prompt], "penalty": [tokens per
+    prompt]} or ("error", text) on the queue. Each request runs alone."""
     os.setpgrp()
     try:
-        from seventy.ops import kernels
-
-        if exact:
-            os.environ["SEVENTY_EXACT_ATTENTION"] = "1"
-            kernels.EXACT_ATTENTION = True
         from pathlib import Path
 
         from seventy import families
@@ -69,7 +67,7 @@ def engine_start(path: str, draft: str | None, gpus: int, exact: bool, queue) ->
         prompts = [chat.prompt([{"role": "user", "content": text}], None, {}, False)[0]
                    for text in (SHORT, long_prompt())]
         eng = Engine(EngineConfig(model=str(path), max_num_seqs=4, max_model_len=4096, tensor_parallel=gpus,
-                                  vision=False, draft_model=draft))
+                                  vision=False, draft_model=draft, exact_drafts=exact))
         try:
             def alone(ids, **params):
                 rid = eng.add_request(list(ids), SamplingParams(max_tokens=TOKENS, ignore_eos=True, **params))
@@ -131,10 +129,9 @@ def test_a_drafter_gives_the_tokens_of_decoding_without_it(case):
     gpus = int(os.environ.get(f"SEVENTY_TEST_EXACT_{key}_GPUS", CASES[case]))
     if torch.cuda.device_count() < gpus:
         pytest.skip(f"needs {gpus} GPUs")
-    exact = case in EXACT_ATTENTION
-    plain = run_start(path, None, gpus, exact)
+    plain = run_start(path, None, gpus, EXACT_DRAFTS.get(case, False))
     assert not isinstance(plain, tuple), plain[1]
-    drafted = run_start(path, draft, gpus, exact)
+    drafted = run_start(path, draft, gpus, case in EXACT_DRAFTS)
     assert not isinstance(drafted, tuple), drafted[1]
     report = []
     for kind in ("greedy", "seeded", "penalty"):

@@ -17,13 +17,15 @@
  *     shared memory as exact FP16 integers; V stays INT8 and is converted while its B fragments load, so each V
  *     value is converted once per block.
  *   - 12 warps compute S = Q K^T, one 16 x 16 tile each (3 row tiles x 4 key tiles), and do the softmax on the
- *     accumulator registers. Each row tile's 4 warps reduce the row maxima and sums through shared memory with a
- *     named barrier of 128 threads. The K scale multiplies each score column in FP32. The V scale times 256
- *     multiplies each P column before P is rounded to FP16; the output is divided by 256 at the end.
+ *     accumulator registers. Each row tile's 4 warps reduce the row maxima and the sums through two shared-memory
+ *     buffers with a named barrier of 128 threads after each. The K scale multiplies each score column in FP32. The
+ *     V scale times 256 multiplies each P column before P is rounded to FP16; the output is divided by 256 at the end.
  *   - 16 warps compute O += P V; warp w owns output columns 16 w .. 16 w + 15 for all row tiles.
  *   - The next tile's K, V and scales load into registers with predicated loads (a C++ "if (ok) load" compiles to
- *     load + select, and the select waits for the data). The block-table entries for the tile after it load one
- *     iteration earlier, so no load waits for a table lookup.
+ *     load + select, and the select waits for the data). Threads 0..63 load the block-table entry of one key of the
+ *     tile after it one iteration earlier and store it to shared memory with the scales, so no load waits for a
+ *     table lookup and the other threads read their entries there (fewer global loads per tile: -2 to -7 % kernel
+ *     time at 48 rows, Qwen3.8-27B layout on 4 GPUs, 8K..128K keys).
  * Precision: FP16 Q, K, V and P operands with FP32 accumulation and FP32 softmax statistics.
  *
  * Row-invariant mode (canon > 0, seventy_verify_attention_canon): a row's keys split into aligned ranges of
@@ -76,11 +78,13 @@ struct Smem {
   alignas(16) uint8_t v[kBN * kVStride];
   alignas(16) half p[kRows * kPStride];
   float red[kMTiles][kNTiles][16];
+  float red_sum[kMTiles][kNTiles][16];
   float row_max[kRows];
   float row_sum[kRows];
   float row_alpha[kRows];
   float ks[kBN];
   float vs[kBN];
+  int tab[kBN];
 };
 
 /*
@@ -125,6 +129,7 @@ __device__ __forceinline__ void ldg_f32_pred(float &r, const void *p, bool pred)
 __device__ __forceinline__ void bar_group(int id) { asm volatile("bar.sync %0, 128;" ::"r"(id) : "memory"); }
 
 
+template <bool kLateV>
 __global__ void __launch_bounds__(kThreads, 1)
     verify_int8_kernel(float *__restrict__ partial_o, float *__restrict__ partial_ml, const half *__restrict__ q,
                        const int8_t *__restrict__ k_cache, const int8_t *__restrict__ v_cache,
@@ -208,21 +213,28 @@ __global__ void __launch_bounds__(kThreads, 1)
   const int last_block = (total - 1) >> block_shift;
   const int bmask = (1 << block_shift) - 1;
   const int my_tok = tid >> 4, chunk = tid & 15;
-  int blk_next[2], blk_scale_next = 0;
+  int blk_scale_next = 0;
   auto lookup = [&](int t) {
-    const int tok0 = t * kBN;
-#pragma unroll
-    for (int j = 0; j < 2; ++j) blk_next[j] = __ldg(table + min((tok0 + my_tok + 32 * j) >> block_shift, last_block));
-    if (tid < kBN) blk_scale_next = __ldg(table + min((tok0 + tid) >> block_shift, last_block));
+    if (tid < kBN) blk_scale_next = __ldg(table + min((t * kBN + tid) >> block_shift, last_block));
   };
 
   uint4 pk[2], pv[2];
   float psk = 0.f, psv = 0.f;
+  auto load_v = [&](int t) {
+    const int tok0 = t * kBN;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      const int pos = tok0 + my_tok + 32 * j;
+      const int64_t vec = ((static_cast<int64_t>(s.tab[my_tok + 32 * j]) << block_shift) + (pos & bmask)) * hkv + kh;
+      pv[j] = make_uint4(0, 0, 0, 0);
+      ldg_cg_pred(pv[j], v_cache + vec * kD + chunk * 16, pos < total);
+    }
+  };
   auto load_tile = [&](int t) {
     const int tok0 = t * kBN;
     int blk[2];
-    blk[0] = blk_next[0];
-    blk[1] = blk_next[1];
+    blk[0] = s.tab[my_tok];
+    blk[1] = s.tab[my_tok + 32];
     const int blk_scale = blk_scale_next;
     if (t + 1 < tile0 + ntiles) lookup(t + 1);
 #pragma unroll
@@ -231,9 +243,11 @@ __global__ void __launch_bounds__(kThreads, 1)
       const bool ok = pos < total;
       const int64_t vec = ((static_cast<int64_t>(blk[j]) << block_shift) + (pos & bmask)) * hkv + kh;
       pk[j] = make_uint4(0, 0, 0, 0);
-      pv[j] = make_uint4(0, 0, 0, 0);
       ldg_cg_pred(pk[j], k_cache + vec * kD + chunk * 16, ok);
-      ldg_cg_pred(pv[j], v_cache + vec * kD + chunk * 16, ok);
+      if (!kLateV) {
+        pv[j] = make_uint4(0, 0, 0, 0);
+        ldg_cg_pred(pv[j], v_cache + vec * kD + chunk * 16, ok);
+      }
     }
     if (tid < kBN) {
       const int pos = tok0 + tid;
@@ -267,6 +281,7 @@ __global__ void __launch_bounds__(kThreads, 1)
     if (tid < kBN) {
       s.ks[tid] = psk;
       s.vs[tid] = psv * 256.f;
+      s.tab[tid] = blk_scale_next;
     }
   };
 
@@ -285,8 +300,10 @@ __global__ void __launch_bounds__(kThreads, 1)
   const int vn0 = ((lane >> 4) & 1) * 4 + ((lane >> 3) & 1) * 8;
 
   lookup(tile0);
+  if (tid < kBN) s.tab[tid] = blk_scale_next;
   __syncthreads();
   load_tile(tile0);
+  if (kLateV) load_v(tile0);
 
   for (;;) {
 #pragma unroll
@@ -369,10 +386,9 @@ __global__ void __launch_bounds__(kThreads, 1)
       sum0 += __shfl_xor_sync(0xffffffffu, sum0, 8);
       sum1 += __shfl_xor_sync(0xffffffffu, sum1, 2);
       sum1 += __shfl_xor_sync(0xffffffffu, sum1, 8);
-      bar_group(1 + mt);
       if ((lane & 0xA) == 0) {
-        s.red[mt][wn][ar] = sum0;
-        s.red[mt][wn][ar + 2] = sum1;
+        s.red_sum[mt][wn][ar] = sum0;
+        s.red_sum[mt][wn][ar + 2] = sum1;
       }
       bar_group(1 + mt);
       if (wn == 0 && (lane & 0xA) == 0) {
@@ -381,8 +397,8 @@ __global__ void __launch_bounds__(kThreads, 1)
         float ts0 = 0.f, ts1 = 0.f;
 #pragma unroll
         for (int n = 0; n < kNTiles; ++n) {
-          ts0 += s.red[mt][n][ar];
-          ts1 += s.red[mt][n][ar + 2];
+          ts0 += s.red_sum[mt][n][ar];
+          ts1 += s.red_sum[mt][n][ar + 2];
         }
         s.row_sum[grow0] = s.row_sum[grow0] * a0 + ts0;
         s.row_sum[grow1] = s.row_sum[grow1] * a1 + ts1;
@@ -393,6 +409,7 @@ __global__ void __launch_bounds__(kThreads, 1)
       }
     }
     __syncthreads();
+    if (kLateV && it + 1 < ntiles) load_v(t + 1);
 
 #pragma unroll
     for (int m = 0; m < kMTiles; ++m) {
@@ -431,7 +448,10 @@ __global__ void __launch_bounds__(kThreads, 1)
     tile0 = (slot + nb) * level;
     ntiles = min(level, last_tiles - tile0);
     lookup(tile0);
+    if (tid < kBN) s.tab[tid] = blk_scale_next;
+    __syncthreads();
     load_tile(tile0);
+    if (kLateV) load_v(tile0);
   }
   constexpr float kInv256 = 1.f / 256.f;
 #pragma unroll
@@ -471,10 +491,11 @@ int launch_verify_int8(float *partial_o, float *partial_ml, const half *q, const
                        const int8_t *v_cache, const float *k_scale, const float *v_scale, const int *block_tables,
                        int table_width, const int *table_rows, const int *query_start, const int *context_lens,
                        int num_seqs, int block_size, int hq, int hkv, int splits, int min_split_keys, float scale,
-                       cudaStream_t stream, int max_context, int canon) {
-  cudaError_t e = cudaFuncSetAttribute(verify_int8_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(Smem));
-  if (e == cudaSuccess)
-    e = cudaFuncSetAttribute(verify_int8_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                       cudaStream_t stream, int max_context, int canon, int max_rows) {
+  const bool late_v = canon > 0 && max_rows > 0 && max_rows <= 16;
+  const auto kernel = late_v ? verify_int8_kernel<true> : verify_int8_kernel<false>;
+  cudaError_t e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(Smem));
+  if (e == cudaSuccess) e = cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
   if (e != cudaSuccess) return static_cast<int>(e);
   int shift = 0;
   while ((1 << shift) < block_size) ++shift;
@@ -492,7 +513,7 @@ int launch_verify_int8(float *partial_o, float *partial_ml, const half *q, const
     const int pairs = max(1, num_seqs * hkv);
     grid = 2 * max(1, min(canon, (n + pairs - 1) / pairs));
   }
-  verify_int8_kernel<<<dim3(grid, num_seqs, hkv), kThreads, sizeof(Smem), stream>>>(
+  kernel<<<dim3(grid, num_seqs, hkv), kThreads, sizeof(Smem), stream>>>(
       partial_o, partial_ml, q, k_cache, v_cache, k_scale, v_scale, block_tables, table_width, table_rows,
       query_start, context_lens, shift, hq, hkv, splits, max(1, min_split_keys), scale, max_context, canon);
   return launch_status();

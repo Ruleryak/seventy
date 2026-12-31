@@ -205,6 +205,10 @@ class MiniCPM5Family(Family):
         (seventy.ops.attention_hd.decode_canon or decode_tokens) or an FP16 KV cache (decode_tokens)."""
         return None
 
+    def exact_drafts_changes(self, cfg) -> bool:
+        """Heads of 128 (attention_hd.decode): the split count follows the rows of the step."""
+        return True
+
     def row_invariant_tokens(self, cfg) -> int | None:
         """attention_hd's decode path (decode_canon, decode_tokens) covers memory.HD_DECODE_ROWS rows per KV head."""
         from ..memory import HD_DECODE_ROWS

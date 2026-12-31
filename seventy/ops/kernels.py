@@ -1235,18 +1235,20 @@ costs speed at some shapes."""
 
 ROW_INVARIANT_ROWS = 64
 """Most rows of a step that the row-invariant mode covers (ROW_INVARIANT)."""
-EXACT_ATTENTION = os.environ.get("SEVENTY_EXACT_ATTENTION", "0") == "1"
-"""SEVENTY_EXACT_ATTENTION=1: decode and verify steps take the attention of the row-invariant mode also outside it
+EXACT_ATTENTION = False
+"""Decode and verify steps of one sequence take the attention of the row-invariant mode also outside it
 (invariant_attention): canon_attention for the full attention of the Qwen3.5 family, attention_hd's
 ROW_INVARIANT_ATTENTION for heads of 128, inkling.CANON_RANGES for Inkling 2. Their default attention splits the keys
 by the step, so a verify row can get other bits than its plain row; with this setting a drafter keeps the tokens of
-one stream on those models too. Off by default: slower at some contexts (canon_ranges)."""
+one stream on those models too. The engine sets it in every rank from EngineConfig.exact_drafts (--exact-drafts).
+Off by default: slower at some contexts (canon_ranges)."""
 
 
-def invariant_attention() -> bool:
-    """Whether decode and verify steps take the row-invariant attention: in the row-invariant mode (ROW_INVARIANT) or
-    with EXACT_ATTENTION (both off inside row_variant)."""
-    return ROW_INVARIANT or EXACT_ATTENTION
+def invariant_attention(seqs: int = 1) -> bool:
+    """Whether a decode or verify step of seqs sequences takes the row-invariant attention: in the row-invariant mode
+    (ROW_INVARIANT) always, with EXACT_ATTENTION for one sequence (several streams keep the default attention: their
+    other kernels change a row's bits with the step anyway). Both off inside row_variant."""
+    return ROW_INVARIANT or (EXACT_ATTENTION and seqs <= 1)
 
 
 def pad_rows(x: torch.Tensor) -> torch.Tensor:

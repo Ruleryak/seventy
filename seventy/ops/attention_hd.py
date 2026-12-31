@@ -352,7 +352,7 @@ def attend(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v_cache: t
     if (q.shape[1] // k_cache.shape[2]) * step.max_query_len <= DECODE_ROWS:
         canon = canon_fits(k_cache, k_scale)
         tokens = ROW_INVARIANT_ATTENTION == "tokens" or not canon
-        invariant = kernels.invariant_attention()
+        invariant = kernels.invariant_attention(step.num_seqs)
         if invariant and step.query_start and step.num_seqs > 1 and (
                 step.query_start[-1] != step.max_query_len * (len(step.query_start) - 1)):
             variant = decode_tokens if tokens else decode_canon

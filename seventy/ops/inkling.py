@@ -202,8 +202,8 @@ def attention(q: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, k_s
     num_seqs = context_lens_t.numel()
     rows = hq // hkv * max_query_len
     if canon is None:
-        canon = (CANON_RANGES if kernels.invariant_attention() and rows <= 32 and chunk is None and table_rows is None
-                 else 0)
+        canon = (CANON_RANGES if kernels.invariant_attention(num_seqs) and rows <= 32 and chunk is None
+                 and table_rows is None else 0)
     if canon:
         heads_per_block = 1
         splits = 2 * (canon + 2)

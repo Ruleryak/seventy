@@ -55,6 +55,7 @@ class Settings:
     nano_fp8: bool = False
     mxfp8_rows: bool = False
     repeatable: bool = False
+    exact_drafts: bool = False
     ngram_table: str = "auto"
     max_model_len: int | None = None
     max_num_seqs: int | None = None
@@ -152,6 +153,8 @@ class Settings:
             cmd += ["--mxfp8-rows"]
         if self.repeatable:
             cmd += ["--repeatable"]
+        if self.exact_drafts:
+            cmd += ["--exact-drafts"]
         if self.ngram_table != "auto":
             cmd += ["--ngram-table", self.ngram_table]
         if self.served_model_name:

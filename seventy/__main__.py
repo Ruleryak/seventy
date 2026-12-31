@@ -412,6 +412,7 @@ def cmd_engine(args: argparse.Namespace) -> int:
         expert_disk=args.expert_disk, vision=not args.no_vision, vision_precision=args.vision_precision,
         max_image_pixels=args.max_image_pixels,
         loop_adapter=loop_adapter, loop_passes=passes, lora_modules=lora_modules, lora_memory_gib=args.lora_memory,
+        exact_drafts=args.exact_drafts,
     )
     server = ServerConfig(
         engine=engine, served_model_name=served,
@@ -634,6 +635,10 @@ def build_parser() -> argparse.ArgumentParser:
     eng.add_argument("--repeatable", action="store_true",
                      help="the same reply to a seeded or greedy request whatever runs beside it (slower; off by "
                           "default)")
+    eng.add_argument("--exact-drafts", action="store_true",
+                     help="one stream of Qwen3.8-27B, MiniCPM5, Llama or Inkling 2 gets the same reply with and "
+                          "without a drafter (their attention is slower at some contexts; the other models do this "
+                          "by default; off by default)")
     eng.add_argument("--ngram-table", choices=["auto", "preload", "mapped", "stream"], default="auto",
                      help="Qwen4-Exp models: how the GPUs reach the n-gram table: preload (a copy in pinned host "
                           "memory, fastest), mapped (rows read from the model file as used; the page cache keeps "

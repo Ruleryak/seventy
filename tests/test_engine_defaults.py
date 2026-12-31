@@ -31,6 +31,7 @@ FROM_ARGS = {
     "vision_precision": lambda a: a.vision_precision,
     "lora_modules": lambda a: a.lora_modules,
     "lora_memory_gib": lambda a: a.lora_memory,
+    "exact_drafts": lambda a: a.exact_drafts,
 }
 """EngineConfig fields that cmd_engine takes from one option each, and how."""
 
