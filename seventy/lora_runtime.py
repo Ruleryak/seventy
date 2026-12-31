@@ -182,6 +182,8 @@ class CopyStep:
 
     rows: torch.Tensor
     coef: dict[str, torch.Tensor]
+    groups: list = field(default_factory=list)
+    """The rows of each mix: [(rows int64 on the device, {adapter: its weight in the mix})] (norm_groups)."""
 
 
 @dataclass
@@ -493,11 +495,40 @@ class LoraRuntime:
         if not torch.equal(w, weight):
             res.norms[id(weight)] = w
 
+    def norm_groups(self, weights: tuple) -> list[tuple[torch.Tensor, list[torch.Tensor]]]:
+        """For a norm launch that applies the norm weights weights (the model's) to the step's rows: the rows of each
+        mix whose adapters hold a copy of one of them, with the weights that mix gives each: (1 - sum of w_i) W + sum
+        of w_i copy_i in FP32 over the mix's adapters i with a copy of W (W itself where none has one). A launch on
+        those rows with those weights gives the norm with the copies (linear in the weight); at weight 1 of one adapter
+        the weight is the copy as it is. [] when no row of the step needs it (also outside eager copy steps)."""
+        st = self.step
+        cs = st.copy if st is not None else None
+        if cs is None or not any(id(w) in self.norm_ids for w in weights):
+            return []
+        out = []
+        for rows, mix in cs.groups:
+            eff, hit = [], False
+            for w in weights:
+                copies = [(c, self.adapters[n].norms[id(w)]) for n, c in mix.items()
+                          if id(w) in self.adapters[n].norms]
+                if not copies:
+                    eff.append(w)
+                    continue
+                hit = True
+                acc = w.float() * (1.0 - sum(c for c, _ in copies))
+                for c, copy in copies:
+                    acc = acc + c * copy
+                eff.append(acc)
+            if hit:
+                out.append((rows, eff))
+        return out
+
     def norm(self, weight: torch.Tensor, out: torch.Tensor, norm_of) -> None:
         """The whole copies of the norm whose weight is weight, in out (the norm's output for the step's rows): the
         rows of the requests of adapters with a copy become (1 - w) out + w norm_of(rows, copy) for the adapter's
         weight w in the row's mix, in FP32, where norm_of(rows, weight) gives the norm of those rows with another
-        weight (the same kernel). A row of one adapter at weight 1 gets the norm with the copy as it is."""
+        weight (the same kernel). A row of one adapter at weight 1 gets the norm with the copy as it is. An out of k
+        rows per step row (the heads of each token, token-major) takes rows k t .. k t + k - 1 for step row t."""
         st = self.step
         cs = st.copy if st is not None else None
         if cs is None or id(weight) not in self.norm_ids:
@@ -507,6 +538,10 @@ class LoraRuntime:
         if not hits:
             return
         rows = cs.rows
+        per = out.shape[0] // st.total if st.total and out.shape[0] % st.total == 0 else 1
+        if per > 1:
+            rows = (rows[:, None] * per + torch.arange(per, device=rows.device)).reshape(-1)
+            hits = [(coef.repeat_interleave(per), w) for coef, w in hits]
         base = out.index_select(0, rows).float()
         acc = torch.zeros_like(base)
         total = torch.zeros(rows.numel(), *([1] * (base.dim() - 1)), dtype=torch.float32, device=out.device)
@@ -786,14 +821,18 @@ class LoraRuntime:
             return None
         rows: list[int] = []
         weights: dict[str, dict[int, float]] = {}
+        by_mix: dict[tuple, list[int]] = {}
         for t, s in enumerate(row_slots):
             hit = [(n, float(w)) for n, w in (self.slot_mix[s] or ()) if self.adapters[n].holds_copies()] \
                 if s >= 0 else []
             if not hit:
                 continue
+            mix: dict[str, float] = {}
             for n, w in hit:
                 at = weights.setdefault(n, {})
                 at[len(rows)] = at.get(len(rows), 0.0) + w
+                mix[n] = mix.get(n, 0.0) + w
+            by_mix.setdefault(tuple(sorted(mix.items())), []).append(t)
             rows.append(t)
         if not rows:
             return None
@@ -809,7 +848,8 @@ class LoraRuntime:
                 for i, w in weights[n].items():
                     c[i] = w
                 coef[n] = put(c)
-        return CopyStep(put(np.asarray(rows, dtype=np.int64)), coef)
+        groups = [(put(np.asarray(ts, dtype=np.int64)), dict(mix)) for mix, ts in by_mix.items()]
+        return CopyStep(put(np.asarray(rows, dtype=np.int64)), coef, groups)
 
     def copies_in(self, mixes) -> bool:
         """Whether a mix of mixes (stacks of (adapter, weight)) holds an adapter with whole module copies: the engine

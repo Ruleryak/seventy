@@ -901,3 +901,123 @@ def test_norm_copies_take_the_rows_of_their_adapters():
     assert torch.equal(out[0][1], plain[0][1]) and torch.equal(out_r[0][1], plain_r[0][1])
     assert torch.equal(out_r[1], plain_r[1]) and torch.equal(fused[1], plain_r[0][1])
     assert torch.equal(other[0], ops.rms_norm(x, w_fin, 1e-6)[0])
+
+
+def _norm_runtime(norms: dict, copies: dict):
+    """A LoRA runtime of a model with the norms {name: (weight, offset)} and one adapter "n" with copies {name: the
+    copy's checkpoint weight}; slot 0 holds it at weight 1, slot 1 at weight 0.5."""
+    from seventy import lora_runtime
+
+    model, _ = _term_model(64, 96, (0, 96), 4)
+    model.lora_norms = lambda: norms
+    rt = lora_runtime.LoraRuntime(model, "model.", 64, DEV)
+    rt.add(lora.Adapter("n", Path("n"), "peft", "", [], "0",
+                        [lora.SavedWeight(k, "norm", v, None, k) for k, v in copies.items()]))
+    rt.write(0, (("n", 1.0),))
+    rt.write(1, (("n", 0.5),))
+    return rt
+
+
+def test_q_and_k_norm_copies_rerun_the_fused_prep_on_their_rows():
+    """Copies of q_norm and k_norm in an eager step (AttentionLayer._norm_copies after attn_prep): the rows of each
+    mix take attn_prep with the mix's weights ((1 - w) W + w copy), queries and the keys and values in the cache;
+    the plain row keeps the bits of the step's launch in both."""
+    from seventy.model.qwen3_5 import AttentionLayer
+
+    g = torch.Generator().manual_seed(41)
+    hq, hkv, d, t, nblk, bs = 2, 1, 256, 4, 4, 8
+    qkv = (torch.randn(t, (2 * hq + 2 * hkv) * d, generator=g)).half().to(DEV)
+    pos = torch.arange(50, 50 + t, dtype=torch.int64, device=DEV).expand(3, t).contiguous()
+    inv = (1.0 / (1e7 ** (torch.arange(0, 64, 2).float() / 64))).to(DEV)
+    qn, kn = (torch.rand(d, generator=g) + 0.5).to(DEV), (torch.rand(d, generator=g) + 0.5).to(DEV)
+    cq, ck = torch.randn(d, generator=g) * 0.3, torch.randn(d, generator=g) * 0.3
+    slots = torch.tensor([3, 9, 17, 30], dtype=torch.int32, device=DEV)
+    layer = object.__new__(AttentionLayer)
+    layer.q_norm, layer.k_norm, layer.inv_freq, layer.section = qn, kn, inv, (11, 11, 10)
+    layer.heads, layer.kv_heads, layer.eps, layer.rope_scale = hq, hkv, 1e-6, 1.0
+    rt = _norm_runtime({"layers.0.self_attn.q_norm": (qn, 1.0), "layers.0.self_attn.k_norm": (kn, 1.0)},
+                       {"layers.0.self_attn.q_norm": cq, "layers.0.self_attn.k_norm": ck})
+    step = SimpleNamespace(positions=pos, kv_slots_t=slots)
+
+    def prep(wq, wk, cache):
+        return kernels.attn_prep(qkv, wq, wk, pos, inv, (11, 11, 10), slots, cache.k[0], cache.v[0], hq, hkv, 1e-6)
+
+    def fresh():
+        return SimpleNamespace(k={0: torch.zeros(nblk, bs, hkv, d, dtype=torch.float16, device=DEV)},
+                               v={0: torch.zeros(nblk, bs, hkv, d, dtype=torch.float16, device=DEV)})
+
+    base_c, got_c, one_c, half_c = fresh(), fresh(), fresh(), fresh()
+    base = prep(qn, kn, base_c)
+    from seventy import ops
+
+    with rt.run(rt.eager_step([0, -1, 1, 0])):
+        got = prep(qn, kn, got_c)
+        layer._norm_copies(got, qkv, step, got_c, 0, None, None)
+    assert ops.NORM_HOOK is None
+    one = prep((cq + 1).to(DEV), (ck + 1).to(DEV), one_c)
+    half_w = (0.5 * qn + 0.5 * (cq + 1).to(DEV), 0.5 * kn + 0.5 * (ck + 1).to(DEV))
+    half_out = prep(*half_w, half_c)
+    flat = [c.k[0].view(-1, hkv, d) for c in (got_c, base_c, one_c, half_c)]
+    for t_, want, wc in ((0, one, 2), (3, one, 2), (2, half_out, 3), (1, base, 1)):
+        assert torch.equal(got[t_], want[t_]), t_
+        assert torch.equal(flat[0][slots[t_]], flat[wc][slots[t_]]), t_
+
+
+@pytest.mark.parametrize("tokens", [1, 40])
+def test_gated_deltanet_norm_copies_take_the_rows_of_their_adapters(tokens):
+    """Copies of the Gated DeltaNet norm (linear_attn.norm): on the recurrent path (decode, a launch per mix without
+    a commit, then the step's launch) and on the prompt path (gated_rms_norm again on the mix's rows) the rows of each
+    mix give the layer's output with the mix's weight, the plain sequence keeps its bits, and the states equal one
+    plain step's."""
+    from seventy.model.qwen3_5 import GatedDeltaNetLayer
+
+    g = torch.Generator().manual_seed(43 + tokens)
+    hk, hv, d = 2, 4, 128
+    conv_dim = 2 * hk * d + hv * d
+    width = conv_dim + hv * d + 2 * hv
+    seqs = 3
+    t = seqs * tokens
+    y = (torch.randn(t, width, generator=g) * 0.5).half().to(DEV)
+    norm = (1.0 + torch.randn(d, generator=g) * 0.1).to(DEV)
+    copy = torch.randn(d, generator=g) * 0.2
+
+    def layer(w):
+        m = object.__new__(GatedDeltaNetLayer)
+        m.hk, m.hv, m.dk, m.dv, m.own, m.tiled_out, m.gdn_index = hk, hv, d, d, None, 0, 0
+        m.conv_weight = (torch.randn(conv_dim, 4, generator=torch.Generator().manual_seed(1)) * 0.3).to(DEV)
+        m.a_log = (torch.randn(hv, generator=torch.Generator().manual_seed(2)) * 0.5).to(DEV)
+        m.dt_bias = (torch.randn(hv, generator=torch.Generator().manual_seed(3)) * 0.5).to(DEV)
+        m.norm, m.eps, m.sigmoid_gate = w, 1e-6, False
+        m.in_proj = lambda x, out=None: y
+        m.out_proj = lambda o: o
+        return m
+
+    def cache():
+        return SimpleNamespace(conv={0: (torch.randn(4, conv_dim, 3, generator=torch.Generator().manual_seed(4)) * 0.5)
+                                         .half().to(DEV)},
+                               state={0: (torch.randn(4, hv, d, d, generator=torch.Generator().manual_seed(5)) * 0.05)
+                                          .to(DEV)})
+
+    def i32(xs):
+        return torch.tensor(xs, dtype=torch.int32, device=DEV)
+
+    step = SimpleNamespace(max_query_len=tokens, query_start_t=i32([s * tokens for s in range(seqs + 1)]),
+                           context_lens_t=i32([5, 0, 7]), state_slots_t=i32([2, 0, 3]),
+                           query_start=[s * tokens for s in range(seqs + 1)], context_lens=[5, 0, 7],
+                           state_slots=[2, 0, 3])
+    rt = _norm_runtime({"layers.0.linear_attn.norm": (norm, 0.0)}, {"layers.0.linear_attn.norm": copy})
+    x = torch.zeros(t, 8, device=DEV)
+    runs = {}
+    for name, w in (("base", norm), ("one", copy.to(DEV)), ("half", 0.5 * norm + 0.5 * copy.to(DEV))):
+        c = cache()
+        runs[name] = (layer(w)(x, step, c, 0, None, None), c)
+    c = cache()
+    slots = [0] * tokens + [-1] * tokens + [1] * tokens
+    with rt.run(rt.eager_step(slots)):
+        got = layer(norm)(x, step, c, 0, None, None)
+    torch.cuda.synchronize()
+    for rows, want in ((range(0, tokens), "one"), (range(tokens, 2 * tokens), "base"),
+                       (range(2 * tokens, 3 * tokens), "half")):
+        rows = list(rows)
+        assert torch.equal(got[rows], runs[want][0][rows]), want
+    assert torch.equal(c.state[0], runs["base"][1].state[0]) and torch.equal(c.conv[0], runs["base"][1].conv[0])

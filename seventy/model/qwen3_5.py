@@ -104,6 +104,8 @@ class AttentionLayer:
             q = kernels.attn_prep(qkv, self.q_norm, self.k_norm, step.positions, self.inv_freq, self.section,
                                   step.kv_slots_t, cache.k[layer], cache.v[layer], self.heads, self.kv_heads, self.eps,
                                   ks, vs, rope_scale=self.rope_scale)
+            if ops.NORM_HOOK is not None:
+                self._norm_copies(q, qkv, step, cache, layer, ks, vs)
             n = step.max_query_len
             invariant = kernels.invariant_attention()
             if (invariant and ks is not None and step.num_seqs > 0
@@ -148,6 +150,17 @@ class AttentionLayer:
                                 step.block_tables, self.scale, ks, vs)
         o = ops.sigmoid_gate(o.reshape(t, self.heads * d), gate)
         return self.o_proj(self._owned(o))
+
+    def _norm_copies(self, q, qkv, step: StepInput, cache: ModelCache, layer: int, ks, vs) -> None:
+        """In a LoRA step whose adapters hold copies of q_norm or k_norm (ops.NORM_HOOK.norm_groups): attn_prep again
+        on the rows of each such mix with its norm weights, which gives those rows' queries (in q) and writes their
+        keys and values to the cache over the ones of the step's launch. Rows without such adapters keep the bits of
+        that launch."""
+        for rows, (wq, wk) in ops.NORM_HOOK.norm_groups((self.q_norm, self.k_norm)):
+            q[rows] = kernels.attn_prep(qkv.index_select(0, rows), wq, wk, step.positions[:, rows].contiguous(),
+                                        self.inv_freq, self.section, step.kv_slots_t.index_select(0, rows).contiguous(),
+                                        cache.k[layer], cache.v[layer], self.heads, self.kv_heads, self.eps, ks, vs,
+                                        rope_scale=self.rope_scale)
 
     def _tokens_attention(self, q, qkv, k_cache, v_cache, step: StepInput, n: int):
         """The attention of a decode or verify step in the row-invariant mode over an FP16 cache (the canon kernel
@@ -222,10 +235,19 @@ class GatedDeltaNetLayer:
         y = self.in_proj(x, out=y_all[self.gdn_index if slot is None else slot] if y_all is not None else None)
         if y.is_cuda and step.max_query_len <= RECURRENT_MAX_TOKENS:
             tiled = self.tiled_out if self.own is None else 0
+            copies = []
+            for rows, (w,) in (ops.NORM_HOOK.norm_groups((self.norm,)) if ops.NORM_HOOK is not None else ()):
+                part = kernels.gdn_recurrent(y, self.conv_weight, cache.conv[layer], cache.state[layer], self.a_log,
+                                             self.dt_bias, w, step.query_start_t, step.context_lens_t,
+                                             step.state_slots_t, self.hk, self.hv, self.eps, commit=False,
+                                             sigmoid_gate=self.sigmoid_gate, tiled=tiled)
+                copies.append((rows, part.index_select(0, rows)))
             o = kernels.gdn_recurrent(y, self.conv_weight, cache.conv[layer], cache.state[layer], self.a_log,
                                       self.dt_bias, self.norm, step.query_start_t, step.context_lens_t,
                                       step.state_slots_t, self.hk, self.hv, self.eps, commit=stash is None,
                                       sigmoid_gate=self.sigmoid_gate, tiled=tiled)
+            for rows, part in copies:
+                o[rows] = part
             if stash is not None:
                 stash[layer] = y
             return self.out_proj(o if tiled else self._owned(o))
@@ -253,12 +275,22 @@ class GatedDeltaNetLayer:
         else:
             o = ops.gated_delta_rule(q, k, v, g, beta, cache.state[layer], step.query_start, step.context_lens,
                                      step.state_slots)
+        groups = ops.NORM_HOOK.norm_groups((self.norm,)) if ops.NORM_HOOK is not None else []
+        pre = o
         if fast:
             o = kernels.gated_rms_norm(o.view(t, self.hv, self.dv), y, conv_dim, self.norm, self.eps,
                                        self.sigmoid_gate)
+            for rows, (w,) in groups:
+                o[rows] = kernels.gated_rms_norm(pre.view(t, self.hv, self.dv).index_select(0, rows),
+                                                 y.index_select(0, rows), conv_dim, w, self.eps, self.sigmoid_gate)
         else:
             o = ops.gated_rms_norm(o.reshape(t * self.hv, self.dv), z.reshape(t * self.hv, self.dv), self.norm,
                                    self.eps, self.sigmoid_gate)
+            for rows, (w,) in groups:
+                part = ops.gated_rms_norm(pre.reshape(t, -1).index_select(0, rows).reshape(-1, self.dv),
+                                          z.reshape(t, -1).index_select(0, rows).reshape(-1, self.dv), w, self.eps,
+                                          self.sigmoid_gate)
+                o.view(t, -1)[rows] = part.view(rows.numel(), -1)
         return self.out_proj(self._owned(o.view(t, val)))
 
     def _owned(self, o: torch.Tensor) -> torch.Tensor:
@@ -412,6 +444,12 @@ class Qwen35TextModel:
         for i, layer in enumerate(self.layers):
             out[f"layers.{i}.input_layernorm"] = (layer.input_norm, self.NORM_OFFSET)
             out[f"layers.{i}.post_attention_layernorm"] = (layer.post_norm, self.NORM_OFFSET)
+            mixer = getattr(layer, "mixer", None)
+            if isinstance(mixer, AttentionLayer):
+                out[f"layers.{i}.self_attn.q_norm"] = (mixer.q_norm, 1.0)
+                out[f"layers.{i}.self_attn.k_norm"] = (mixer.k_norm, 1.0)
+            elif isinstance(mixer, GatedDeltaNetLayer):
+                out[f"layers.{i}.linear_attn.norm"] = (mixer.norm, 0.0)
         return out
 
     def lora_sites(self, hidden: int, vocab: int) -> None:
