@@ -32,4 +32,14 @@ __host__ __device__ inline int verify_canon_tiles(int tiles, int canon) {
   return r;
 }
 
+/*
+ * The 64-key tiles per range of a row with `tiles` tiles in the row-invariant attention of heads of 256
+ * (seventy_verify_attention_canon): the fewest, at least 2, that give at most canon ranges, so a long row has canon
+ * ranges or one less. The rows of a sequence in a step differ by less than a tile, so they take at most two values.
+ */
+__host__ __device__ inline int verify_canon_level(int tiles, int canon) {
+  const int r = (tiles + canon - 1) / canon;
+  return r < 2 ? 2 : r;
+}
+
 }  // namespace seventy
