@@ -466,6 +466,8 @@ def _saved_place(c: Saved, names: NameMap) -> Place:
     if found and not places:
         raise AdapterRefused(f"The adapter holds {what}, a module of the {found[0].kind} kind, which seventy does not "
                              "apply as a copy.")
+    if not places and "norm" in c.name.rsplit(".", 1)[-1]:
+        raise AdapterRefused(f"The adapter holds {what}, a norm, which seventy does not apply as a copy.")
     if not places or (c.tokens and places[0].kind not in ("embedding", "head")):
         raise AdapterRefused(f"The adapter holds {what}, but the model has no {'embedding ' if c.tokens else ''}"
                              f"module {c.name}.")

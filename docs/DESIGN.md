@@ -496,7 +496,11 @@ The planner and the engine use one memory model. Per GPU:
 - Reader (`seventy/lora.py`): a PEFT folder or a GGUF LoRA file becomes Terms (FP32 A and B) in the layout of the
   base checkpoint: its module names (`Family.lora_names`) and its row orders (the converters' GGUF orders undone).
   `plan` reads the headers only: the start, the panel and the planner check and size an adapter with it. A key with
-  no target refuses the whole adapter.
+  no target refuses the whole adapter. PEFT copies (`Saved`: `modules_to_save` weights and biases, `base_layer`
+  copies, trainable token rows, trained biases) take their places from the same name maps.
+- Panel: a Hub repository of GGUF LoRA files (`hub.lora_gguf_files`: `lora` in the name, no model variant) is checked
+  from the header of each file (`models.check_gguf_lora_remote`); its Download fetches one file
+  (`Downloads.start(lora_file=)`), and `--lora-modules OWNER/NAME[:FILE]` does the same (`hub.resolve_lora`).
 - Runtime (`seventy/lora_runtime.py`, `seventy/lora_mix.py`): each adapter's parts in GPU memory (FP16 A, FP16 B rows
   with the rank rounded up to 4); 64 slots of mixes (a request's stack with its scales); the step tables (each
   entry's slot and rows) are inputs of the CUDA graphs. A request whose adapters do not fit beside the running ones
@@ -505,6 +509,26 @@ The planner and the engine use one memory model. Per GPU:
   c u B to y. In NVFP4 GEMM launches the shrink runs in front blocks of the same launch (the same bits as its own
   launch); decode-size steps expand with `seventy_lora_expand_rows`. Routed experts: `seventy_lora_moe_shrink` and
   `seventy_lora_moe_expand` on the plan's pairs (gate_up before the activation, down with the pair weights).
+- Sites outside the Linears (`layers.LoraSite` of kind router, embedding or head): MoE routers and shared-expert gates
+  take their terms on the FP32 logits before the top k (`MoE._router_term`); a layer with router terms runs its
+  shared expert on the main stream (the terms share the step's workspace). The embedding adds A's column of each
+  token (`seventy_lora_gather`) times B to the looked-up rows, before an embedding norm. The head adds the terms to
+  this rank's span of the FP32 logits of the step's logit rows (`Qwen35TextModel.head_rows` marks the target's own
+  head calls; the drafters' heads stay plain); eager steps whose logit rows are not all their rows take tables of
+  those rows (`StepTables.head`), host logits in parts take tables of each part.
+- A term of more than 256 ranks (`lora_mix.PART_RANK`, the u values that a kernel keeps per row) runs as parts of 256
+  ranks and one part of the rest; the slot layout grows so that a region holds 8 adapters of that many parts
+  (`SlotLayout.fit`). The limit is 2048 u columns of one mix on one projection.
+- Whole copies (`modules_to_save`, `save_embedding_layers`, trainable tokens) and added values (lora_B's bias, trained
+  biases) are `SiteCopy` entries of an adapter per site, with only the rows that differ from the base checkpoint
+  (`base_reader`: FP16, BF16 or FP32 weights; a quantized base counts every row). They apply in eager steps only
+  (`StepTables.copy`: the rows of such adapters and each adapter's weight per row); the engine runs decode and
+  speculative steps with such rows outside the CUDA graphs (`LoraRuntime.copies_in`, host-step reason
+  `lora_copies`). `finish` applies them before the LoRA expand: the copy's columns become (1 - w) base + w (x copy^T)
+  in FP32 (FP16 products with FP32 sums, FP32 for a router; one row per product in the row-invariant mode), so a row
+  of one adapter at weight 1 gets the copy's product as it is; the embedding takes the copy's token rows; added
+  values add w times their values. A copy of the embedding or the head with another vocabulary size is refused: a
+  start has one vocabulary for the tokenizer, the sampler, the grammar tables and the drafters.
 - Routed experts of every format (NVFP4, MXFP4, FP8, FP16/BF16, GGUF; resident, offloaded or staged on the GPU) take
   the same parts: each MoE class gives its experts' geometry (`lora_experts`: the parts of the gate/up product in
   [gate | up] order, or `w1` alone for Nano, and of the down product), and every GPU path calls

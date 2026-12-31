@@ -220,7 +220,13 @@ none run in the same steps.
 
 - Each item of `--lora-modules` is `NAME=PATH`, `PATH`, or vLLM's JSON form `{"name": "tenon", "path": "PATH"}`.
   PATH is a PEFT folder (`adapter_config.json` and `adapter_model.safetensors`), a GGUF LoRA file, or a model ID
-  (the engine downloads only the two PEFT files). Without `NAME=` the name is the folder, file or repository name.
+  (the engine downloads only the two PEFT files). A repository of GGUF LoRA files (`-LoRA.gguf` names): the model ID
+  takes its one GGUF LoRA file, `OWNER/NAME:FILE` takes FILE (the engine downloads only that file). Without `NAME=`
+  the name is the folder, file or repository name.
+- An adapter applies in full: terms on every projection, the MoE routers and shared-expert gates, the routed
+  experts, the token embedding and the output head, of ranks up to 2048; whole copies of modules
+  (`modules_to_save`, and the embedding copies of `save_embedding_layers`); trainable tokens
+  (`trainable_token_indices`); the bias of lora_B (`lora_bias`) and trained biases (`bias`).
 - vLLM's form: a request with `"model": "tenon"` applies the adapter. The reply's `model` names it. Another `model`
   value runs the base model.
 - llama.cpp's form: `"lora": [{"id": 0, "scale": 0.5}, {"name": "tenon", "scale": 1.0}]` applies up to 8 adapters
@@ -232,9 +238,10 @@ none run in the same steps.
   them. A request whose adapters do not fit together gets HTTP 400. In the panel: **Adapter memory** in
   **Advanced** (**Set by hand**, then the size in MiB).
 - In the panel: on **Models**, **Check** the adapter's repository (`ORG/ADAPTER`) and click **Download** (only the
-  two PEFT files), then choose the adapter in **LoRA adapters** in **Advanced**. **Models** lists each adapter with
-  the models that it fits: PEFT folders and GGUF LoRA files in the Hugging Face cache and in added folders. A GGUF
-  LoRA file has the name of its file.
+  two PEFT files; in a repository of GGUF LoRA files, each file has its own **Download**, which gets only that
+  file), then choose the adapter in **LoRA adapters** in **Advanced**. **Models** lists each adapter with the models
+  that it fits: PEFT folders and GGUF LoRA files in the Hugging Face cache and in added folders. A GGUF LoRA file has
+  the name of its file.
 - MiniCPM5 and Llama models keep the KV cache in FP16 while adapters are loaded: with INT8 the adapted replies of
   MiniCPM5-15B-A2.5B and MiniCPM5-1B move further from full-precision results than the adapter checks allow. FP16
   holds about half the tokens of INT8 in the same memory. `--kv-cache-dtype int8` with adapters stops the start with
@@ -252,9 +259,14 @@ Limits:
 - With `--expert-compute cpu`, the CPU also computes the adapter terms of the routed experts that it computes. An
   adapter with terms on the routed experts then takes host memory for them too (FP16, about its GPU size of those
   layers). The start check and the panel's host memory count it.
-- The start refuses, with the reason: DoRA and other PEFT types than LoRA, `modules_to_save`, pickle files
-  (`adapter_model.bin`), ranks above 256, terms on the router, the embedding or the output head, and an adapter for
-  another model.
+- Requests whose adapters hold whole copies, trainable tokens or biases run their steps outside the CUDA graphs
+  (slower steps, for those requests only). A copy keeps only the rows that differ from the base checkpoint's FP16,
+  BF16 or FP32 weights; on quantized base weights every row counts, and the copy takes its full size in GPU memory
+  (FP16; FP32 for a router).
+- The start refuses, with the reason: DoRA, LoRA variants with other math (aLoRA, BD-LoRA, QALoRA, KaSA, Arrow) and
+  other PEFT types than LoRA, initializations that change the base weights (PiSSA, OLoRA, CorDA, LoftQ), pickle files
+  (`adapter_model.bin`), copies of norms, and an adapter for another model (also a copy of the embedding or the
+  output head with another vocabulary size).
 
 ## GGUF checkpoints
 

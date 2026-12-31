@@ -182,6 +182,9 @@ def test_modules_to_save_refusals():
     with pytest.raises(lora.AdapterRefused, match="the model has no module score"):
         lora.plan_peft({"r": 2, "lora_alpha": 2, "modules_to_save": ["score"]},
                        _saved_header({"score.weight": [3, 16]}), nm)
+    with pytest.raises(lora.AdapterRefused, match="input_layernorm \\(modules_to_save\\), a norm"):
+        lora.plan_peft({"r": 2, "lora_alpha": 2, "modules_to_save": ["input_layernorm"]},
+                       _saved_header({"model.layers.0.input_layernorm.weight": [16]}), nm)
     with pytest.raises(lora.AdapterRefused, match="lm_head.weight is not a LoRA tensor"):
         lora.plan_peft({"r": 2, "lora_alpha": 2}, _saved_header({"lm_head.weight": [40, 16]}), nm)
     plan = lora.plan_peft({"r": 2, "lora_alpha": 2, "modules_to_save": ["embed_tokens"]},
