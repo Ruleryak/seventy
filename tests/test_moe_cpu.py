@@ -601,10 +601,11 @@ def test_prompt_steps_between_decode_fills_keep_the_gpu_path_bits(nvfp4, monkeyp
 @pytest.mark.parametrize("nvfp4", [False, True])
 def test_one_host_copy_gives_the_bits_of_two_copies(nvfp4, monkeypatch):
     """GGUF and NVFP4 experts with a GPU expert cache that keeps one host copy (memory.EXPERT_CACHE_COPY "single"):
-    the store holds the hosted experts outside the 4 slots and SINGLE_SPARES spare store slots. Rounds of decode
-    steps (fills move experts between the store and the slots) and a prompt step through the prefill stage: each
-    decode step gives the bits of the same layer with two copies, each prompt step the GPU path's bits; afterwards
-    each expert of the pool is in exactly one place, the store or a valid slot."""
+    the store holds the hosted experts outside the 4 slots and memory.CACHE_COPY_SPARES spare store slots. Rounds of
+    decode steps (fills move experts between the store and the slots) and a prompt step through the prefill stage:
+    each decode step gives the bits of the same layer with two copies, each prompt step the GPU path's bits; afterwards
+    each expert of the pool is in exactly one place, the store or a valid slot, and the weight of each (lora_dense,
+    for LoRA copies of experts; an expert that only a slot holds is read from the slot) is that of two copies."""
     from seventy import memory
     from seventy.ops import expert_pool
 
@@ -616,7 +617,7 @@ def test_one_host_copy_gives_the_bits_of_two_copies(nvfp4, monkeypatch):
     ckpt = _Nvfp4Checkpoint(8) if nvfp4 else _Checkpoint(dict(zip(("gate", "up", "down"), ("Q4_K", "Q4_K", "Q6_K"))), 5)
     one = moe.MoE(CFG, ckpt, PREFIX, Parallel(), torch.float16, "cuda", False)
     pool = one.cpu_pool
-    assert pool.single and one.cpu.slots == len(pool.hosted) - 4 + moe.SINGLE_SPARES
+    assert pool.single and one.cpu.slots == len(pool.hosted) - 4 + memory.CACHE_COPY_SPARES
     stages = [moe.link_prefill_stage([layer]) for layer in (both, one)]
     assert all(stages)
     x = _inputs(150, 3) * (50 if nvfp4 else 1)
@@ -645,3 +646,7 @@ def test_one_host_copy_gives_the_bits_of_two_copies(nvfp4, monkeypatch):
             break
     assert np.array_equal(held[hosted] >= 0, table[hosted] < 0), (held[hosted].tolist(), table[hosted].tolist())
     assert len(set(int(q) for q in table if q >= 0)) == int((table >= 0).sum())
+    assert bool((table[hosted] < 0).any())
+    for e in pool.hosted:
+        for proj in ("gate_up", "down"):
+            assert torch.equal(one.lora_dense(proj, e), both.lora_dense(proj, e)), (proj, e)

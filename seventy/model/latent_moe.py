@@ -957,8 +957,11 @@ class LatentMoE(moe.MoE):
     def _pool_tables(self) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
         """The pointer tables (codes, scales) of gate_up and down for a prompt step without a prefill stage with the
         GPU expert pool of the NVFP4 GEMM tiles: an expert in a valid slot at its rows in the slot, every other expert
-        at its rows in the CPU store (ExpertPool.prefill_table; the same bytes, so the same bits)."""
+        at its rows in the CPU store (ExpertPool.prefill_table; the same bytes, so the same bits). A pool with one host
+        copy (single) moves its experts in the store: only the prefill stage reads them (RuntimeError here)."""
         pool = self.pool
+        if pool.single:
+            raise RuntimeError("a GPU expert cache with one host copy reads its store through the prefill stage only")
         if self._pool_places is None:
             self._pool_places = [pool.slot_place(s.gemm_ptrs[h]) for s in (self.gate_up, self.down) for h in range(2)]
         none = torch.full_like(pool.slot_of, -1)

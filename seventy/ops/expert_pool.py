@@ -495,6 +495,27 @@ class ExpertPool:
                 return region, value - start
         return None
 
+    def slot_copy(self, stack, e: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Views of expert e's rows in its valid slot (uint8 on the GPU, [1, ...] in the form of each host array of
+        stack, a stand-in or repacked stack over this pool's store), for an expert without a host copy (single). An
+        array that the slots do not hold gives its store row 0 (a placeholder)."""
+        s = int(self.slot_of[e])
+        if s < 0 or int(self.valid[s]) != 1:
+            raise ValueError(f"expert {e} has neither a host copy nor a valid slot")
+        out = []
+        for half in range(2):
+            store = stack.store[half]
+            place = self.slot_place(stack.gemm_ptrs[half])
+            if place is None:
+                out.append(store[:1])
+                continue
+            region, offset = place
+            bank = self.up_bank if region in UP_REGIONS else self.down_bank
+            start = self.offset[region] + offset
+            rows = bank[s, start : start + store[0].numel()]
+            out.append(rows.view(1, *store.shape[1:]))
+        return out[0], out[1]
+
     def slot_rows(self, place: tuple[int, int] | None) -> tuple[int, int] | None:
         """(address, bytes per slot): where the rows that place (slot_place) gives start in slot 0, and the step to
         the next slot; None for None."""

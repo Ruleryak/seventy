@@ -526,11 +526,6 @@ def _gguf_nvfp4_stacks(experts: dict, scales: dict, e0: int, e1: int, device) ->
     return out[0], out[1]
 
 
-SINGLE_SPARES = 6
-"""Spare store slots of a layer whose GPU expert pool keeps one host copy (memory.EXPERT_CACHE_COPY "single"): an
-expert that leaves a GPU slot takes one until the store slot of the expert that replaced it is free again (the fills
-in flight, ops.expert_pool.INFLIGHT, and the 2 layer calls before a store slot is free)."""
-
 BANK_PLACEHOLDER = 16
 """Bytes per expert of the second array of an offloaded 16-bit stack (ExpertStack.to_bank), which has one array of
 values: ExpertCache and PrefillStage move two arrays per projection."""
@@ -595,14 +590,20 @@ def staged_part(stack, count: int) -> None:
 def host_copy(stack, e: int) -> tuple[tuple, int]:
     """(host arrays, row) of local expert e in host memory: its row of the staged part (stack.host, host_index), or
     of the whole store for an expert past it (staged_part: the warm experts that the GPU expert pool takes first).
-    With a GPU expert pool that keeps one host copy (stack.single_pool), the store slot of its table now; an expert
-    that only a GPU slot holds has no host copy (not built: ValueError)."""
+    With a GPU expert pool that keeps one host copy (stack.single_pool), once the filler has taken the fill requests:
+    the store slot of its table, or for an expert that only a GPU slot holds, views of its rows in the slot (on the
+    GPU, row 0; ExpertPool.slot_copy)."""
     pool = getattr(stack, "single_pool", None)
     if pool is not None:
+        from ..ops import expert_pool
+
+        torch.cuda.current_stream(pool.device).synchronize()
+        pool.shared.drain()
+        expert_pool.wait_fills()
         q = int(pool.cpu.slot_table()[e])
-        if q < 0:
-            raise ValueError(f"expert {e} is only in the GPU expert cache (one host copy): no host copy to read")
-        return stack.store, q
+        if q >= 0:
+            return stack.store, q
+        return expert_pool.ExpertPool.slot_copy(pool, stack, e), 0
     i = stack.host_index.get(e)
     if i is not None:
         return stack.host, i
@@ -1881,9 +1882,10 @@ class MoE:
         first = cached[: disk_tier(self.device, self.par.rank).slots(len(off), self.top_k)] if disk else []
         single = bool(slots) and memory.EXPERT_CACHE_COPY == "single"
         stored = off[: len(off) - len(warm)] if single else off
+        capacity = len(stored) + (memory.CACHE_COPY_SPARES if single else 0)
         self.cpu = cpu_experts.CpuExpertLayer(ukind, dkind, local, dim, width, 0.0, device=self.device,
-                                              top_k=self.top_k, slots=len(stored) + (SINGLE_SPARES if single else 0),
-                                              act=cpu_experts.ACT_SWIGLU, gate_type=gkind, pairs=True)
+                                              top_k=self.top_k, slots=capacity, act=cpu_experts.ACT_SWIGLU,
+                                              gate_type=gkind, pairs=True)
         if not disk:
             for a in range(0, len(stored), 64):
                 part = torch.tensor(stored[a : a + 64], device=gw.device)
@@ -2212,8 +2214,8 @@ class MoE:
         warm = [e for e in prefer if e in set(hosted)][:slots]
         single = bool(warm) and memory.EXPERT_CACHE_COPY == "single"
         stored = hosted[: len(hosted) - len(warm)] if single else hosted
-        self.cpu = MoE._nvfp4_cpu_layer(self, len(stored) + (SINGLE_SPARES if single else 0), interleaved, act, clamp,
-                                        pool=slots > 0)
+        capacity = len(stored) + (memory.CACHE_COPY_SPARES if single else 0)
+        self.cpu = MoE._nvfp4_cpu_layer(self, capacity, interleaved, act, clamp, pool=slots > 0)
         shift = nvfp4.GEMM_ALPHA_SHIFT
         for a in range(0, len(hosted), 64):
             part = hosted[a : a + 64]
@@ -3261,10 +3263,11 @@ class Inkling2MoE:
         first = cached[: disk_tier(self.device, self.par.rank).slots(len(off), self.top_k)] if disk else []
         single = bool(slots) and memory.EXPERT_CACHE_COPY == "single"
         stored = off[: len(off) - len(warm)] if single else off
+        capacity = len(stored) + (memory.CACHE_COPY_SPARES if single else 0)
         self.cpu = cpu_experts.CpuExpertLayer(kind1, kind2, local, dim, width, 0.0, device=self.device,
-                                              top_k=self.top_k, slots=len(stored) + (SINGLE_SPARES if single else 0),
-                                              act=cpu_experts.ACT_SITU, gate_type=kind1, fused=cpu_experts.FUSED_ROWS,
-                                              caps=self.caps, pairs=True, scaled="gate_up" in self.gguf_scale)
+                                              top_k=self.top_k, slots=capacity, act=cpu_experts.ACT_SITU,
+                                              gate_type=kind1, fused=cpu_experts.FUSED_ROWS, caps=self.caps,
+                                              pairs=True, scaled="gate_up" in self.gguf_scale)
         if not disk:
             for a in range(0, len(stored), 64):
                 part = torch.tensor(stored[a : a + 64], device=w1.device)
