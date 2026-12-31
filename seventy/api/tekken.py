@@ -198,12 +198,6 @@ class Tekken:
             return self.special_ids[text]
         return self.bpe.token_to_id(piece_text(text.encode()))
 
-    def id_to_token(self, token_id: int) -> str | None:
-        """The text of a control token, or the byte-level BPE text of a text token."""
-        if 0 <= token_id < self.num_special:
-            return self.special_texts[token_id]
-        return self.bpe.id_to_token(token_id)
-
     def get_vocab_size(self, with_added_tokens: bool = True) -> int:
         """The number of token ids (control and text tokens)."""
         return self.vocab_size

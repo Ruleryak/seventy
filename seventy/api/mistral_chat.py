@@ -59,10 +59,6 @@ class SegmentCache:
         self.lock = threading.Lock()
         self.hits = 0
 
-    def ids(self, text: str) -> list[int]:
-        """tok.ids(text), from the cache when the text came before."""
-        return self.many([text])[0]
-
     def many(self, texts: list[str]) -> list[list[int]]:
         """The token ids of each text. The texts that the cache does not hold encode together: their parts (long
         texts cut at tekken.SAFE_CUT points) go through one encode_batch, which runs in parallel and releases the

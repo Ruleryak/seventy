@@ -95,12 +95,6 @@ class NanoConfig:
     fp8_block: int
     image_token_id: int | None = None
 
-    @property
-    def conv_dim(self) -> int:
-        """Channels of a GDP convolution: q, the householder keys and the householder values of all heads."""
-        key = self.gdp_heads * self.gdp_k_dim
-        return key + self.householder * (key + self.gdp_heads * self.gdp_v_dim)
-
     def block_kinds(self) -> tuple[str, ...]:
         """The layer type of each block (TextConfig.layer_types)."""
         return tuple(b.kind for b in self.blocks)

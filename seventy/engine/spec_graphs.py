@@ -809,10 +809,6 @@ class SpecGraphs:
         copied.record(torch.cuda.current_stream(self.device))
         return host, copied
 
-    def run(self, rows: list[dict], verify: int | None = None, mask_step: int = 0) -> dict[str, torch.Tensor]:
-        return self.run_packed(*self.pack(rows, verify, mask_step))
-
-
 
 def eligible(params, top_k_max: int = KMAX) -> bool:
     """Whether a request's sampling fits the graph's device acceptance (penalties included): greedy, a top_k of 1 ..

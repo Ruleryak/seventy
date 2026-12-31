@@ -175,10 +175,6 @@ class CacheLayout:
     token: tuple[KVSpec, ...] = ()
     slot: tuple[StateSpec, ...] = ()
 
-    def layer(self, index: int) -> LayerCache | None:
-        """The caches of a cache index, or None when it has none."""
-        return next((c for c in self.layers if c.index == index), None)
-
     def kv_groups(self) -> list[tuple[KVSpec, tuple[int, ...], dict[int, int]]]:
         """(spec, the cache indices that own a cache, {reader: owner} of the layers that read another layer's cache)
         of each KV cache name, in the order of first use."""
