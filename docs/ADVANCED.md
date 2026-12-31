@@ -74,7 +74,7 @@ Tested on four Tesla V100-PCIE-16GB GPUs (no NVLink):
 | `--no-cuda-graphs` | | Runs without CUDA graphs (slower; to find problems). |
 | `--draft-model` | none | A DFlash2 or DSpark drafter, or `mtp`: the model's MTP layer (Inkling 2: its DSpark drafter). |
 | `--mtp-tokens` | `4` (`3` Qwen4 MoE and Mistral 5 Nano, `2` Inkling 2) | Drafts per step of the MTP drafter, 1 to 7. |
-| `--exact-drafts` | off | One stream gets the same reply with and without a drafter also on Qwen3.8-27B, MiniCPM5, Llama and Inkling 2 ([Drafters](#drafters)). |
+| `--exact-drafts` | off | A request gets the same reply with and without a drafter also on Qwen3.8-27B, MiniCPM5, Llama and Inkling 2, and with several streams on every model ([Drafters](#drafters)). Slower. |
 | `--mtp-experts` | `model` | GGUF builds of Qwen4-35B-A3B and Flash-Next: `q2_0` keeps the MTP layer's experts in 2 bits (~a quarter of the memory). |
 | `--expert-offload` | `0` | MoE models: the share of routed experts in host memory ([MOE.md](MOE.md#experts-in-host-memory)). |
 | `--expert-compute` | `gpu` | `cpu`: the CPU computes the experts in host memory in decode steps. |
@@ -124,10 +124,19 @@ Tested on four Tesla V100-PCIE-16GB GPUs (no NVLink):
   The attention of their verify steps takes longer (one V100): Qwen3.8-27B up to 3 % at some contexts from 15K to
   125K tokens (8-token steps; faster below 10K), MiniCPM5 1.2 to 2.1 times, Inkling 2 1.1 to 2.1 times (and its
   plain steps up to 1.6 times).
-- Those four without `--exact-drafts`, and several streams of any model: a plain step and a verify step can give a
-  row other bits, so a token can change where two candidates are almost equal. In a MoE model, the change can also
-  come from two experts that are almost equal inside the model, so a later token can change where its two best
-  candidates are not close.
+- Several streams of any model with `--exact-drafts`: each request gets the reply that it gets alone, with the
+  drafter or without it, as above (Inkling 2: as alone with `--exact-drafts`). A prefill step then holds one prompt,
+  a prompt reuses only cached prefixes that hold the rows it would compute itself, and the products of steps of 9 to
+  64 rows take longer (one V100): 16-bit weights (the 16-bit layers of Qwen4-35B-A3B NVFP4 and of 16-bit builds) 1.2
+  to 1.9 times at 9 to 16 rows and up to 5 times at 64 rows, NVFP4 weights up to 1.75 times, the output layer up to
+  1.36 times.
+- MiniCPM5 and Llama: "as without the drafter at the default settings" holds for plain steps in CUDA graphs. Below
+  about 2,500 tokens of context, a plain step outside the graphs (`--no-cuda-graphs`, host-sampled requests) splits
+  the keys in fewer parts.
+- Without `--exact-drafts`, several streams of any model and one stream of the four models above: a plain step and a
+  verify step can give a row other bits, so a token can change where two candidates are almost equal. In a MoE
+  model, the change can also come from two experts that are almost equal inside the model, so a later token can
+  change where its two best candidates are not close.
   `--repeatable` gives the same tokens from any steps.
 - Requests with more than 32 `logit_bias` entries, more than 32 stop tokens, `min_tokens` with more than 32 end
   and stop tokens, or host-sampled fields step outside the CUDA graphs, which is slower

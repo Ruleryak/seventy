@@ -273,7 +273,8 @@ shape, and rows that other steps computed (the prefix cache).
   default decode launch of one sequence). FP32 MoE routers take `kernels.router_rows` (the kernel of `dense_rows` on
   FP32 weights).
 - Row-invariant mode (`--repeatable`, `kernels.ROW_INVARIANT`) gives a row the same bits in
-  any step of 1 to 64 rows, as a graph or a host step:
+  any step of 1 to 64 rows, as a graph or a host step. These are the bits of the row in a decode step of one
+  sequence at the default settings (the launches of 1 to 8 rows above, which keep a row's sums):
   - Attention splits a row's keys into aligned ranges sized by the row's own key count and merges them in order
     (`csrc/inkling.cu`, `csrc/verify_int8.cu`, `csrc/attention_hd_verify.cu`). Heads of 256 and 128 take the SMs
     per KV head as the most ranges (`kernels.canon_ranges`) and the fewest whole 64-key tiles per range that give at
@@ -281,9 +282,13 @@ shape, and rows that other steps computed (the prefix cache).
   - Heads of 128 run each new token of a verify step as a decode step of one token by default
     (`attention_hd.decode_tokens`; `SEVENTY_HD_ROW_INVARIANT=ranges` selects the key ranges): MiniCPM5 with its
     DSpark drafter on one V100 decodes 0 to 8 % faster at 1.5K to 24K tokens of context and 32 % faster at 100K.
-  - GEMMs take launch shapes that do not depend on the rows; cuBLAS products get 64 rows (`kernels.pad_rows`),
-    and Qwen4's hyper-connection products in prompt steps run in launches of 256 rows (`mm_rows`); on Q8_0
-    weights, steps of up to 64 rows take the tensor-core kernels.
+  - GEMMs take the launch of 1 to 8 rows for every step: NVFP4 the 8 k ranges of that launch for any rows
+    (`nvfp4_gemm_rows`; k below 512: launches of 8 rows), packed 16-bit weights the launch shape of 16 rows,
+    row-major 16-bit weights and FP32 routers `dense_rows` in launches of 8 rows (`kernels.dense_rows_parts`;
+    one V100: 1.2 to 1.9 times the cuBLAS time at 9 to 16 rows, up to 5 times at 64 rows), Qwen4's
+    hyper-connections the fused kernels in launches of 8 rows (FP16 and Q8_0 weights), the GDP decode kernel the
+    split count of one sequence. Other cuBLAS products get 64 rows (`kernels.pad_rows`), and Qwen4's
+    hyper-connection products in prompt steps run in launches of 256 rows (`mm_rows`).
   - A prefill step holds one prompt and starts at multiples of the prefill budget; a request reuses a prefix entry
     only when the entry holds the rows that it would compute itself (`Scheduler.exact_entry`).
   - A preempted request computes its output positions again as decode rows (`Plan.replay`).
@@ -292,6 +297,16 @@ shape, and rows that other steps computed (the prefix cache).
     a sequence gets its bits at any number of streams. Drafts are verified only in steps of at most 64 rows
     (`Scheduler.max_step_rows`). The engine refuses models that the mode does not cover
     (`Family.row_invariant_gap`).
+- `--exact-drafts` with several streams (`engine.exact_drafts_mode`): on a model that the row-invariant mode covers
+  (every family today) the engine sets the mode with `kernels.PROMPT_DEFAULT`. Decode and verify steps take the
+  row-invariant launches (the bits of a decode step of one sequence at the default settings); prompt steps and the
+  vision tower take the default launches (`kernels.prompt_launches`, the prefill message tells the workers), and a
+  prefill step holds the chunk of one request, cut as alone (`Scheduler.single_prefill`, `exact_reuse`). So each
+  request gets the tokens that it gets alone at the default settings. Inkling 2's plain steps take the row-invariant
+  attention with the option (its default plain split follows the step), so there the reference is a run alone with
+  the option. Heads of 128 split the keys of a plain step by the step's longest context outside CUDA graphs
+  (`attention_hd.decode`, `max_blocks`): below about 2,500 tokens a plain step outside the graphs gets fewer splits
+  than in the graphs (one V100: the graph form takes up to 15 % more attention time there), so its bits differ.
 - More than 64 streams (both modes, with CUDA graphs): the largest decode graph holds 64 rows, so a decode step of
   more rows runs as whole parts of 64 rows on the graphs, the streams beyond the last whole part wait, and the ones
   that ran longest ago go first in the next step (`engine.step_parts`, `Request.ran`). Each part reads every weight,

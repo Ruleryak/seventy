@@ -636,9 +636,10 @@ def build_parser() -> argparse.ArgumentParser:
                      help="the same reply to a seeded or greedy request whatever runs beside it (slower; off by "
                           "default)")
     eng.add_argument("--exact-drafts", action="store_true",
-                     help="one stream of Qwen3.8-27B, MiniCPM5, Llama or Inkling 2 gets the same reply with and "
-                          "without a drafter (their attention is slower at some contexts; the other models do this "
-                          "by default; off by default)")
+                     help="a request gets the same reply with and without a drafter: one stream of Qwen3.8-27B, "
+                          "MiniCPM5, Llama or Inkling 2 (the other models do this by default), and several streams "
+                          "of any model (slower: one prompt per prefill step, slower steps of more than 8 rows; off "
+                          "by default)")
     eng.add_argument("--ngram-table", choices=["auto", "preload", "mapped", "stream"], default="auto",
                      help="Qwen4-Exp models: how the GPUs reach the n-gram table: preload (a copy in pinned host "
                           "memory, fastest), mapped (rows read from the model file as used; the page cache keeps "
