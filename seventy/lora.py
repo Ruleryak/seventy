@@ -90,6 +90,8 @@ class Settings:
     alpha_pattern: dict = field(default_factory=dict)
     target_parameters: tuple[str, ...] = ()
     saved: tuple[str, ...] = ()
+    tokens: object = None
+    """trainable_token_indices: a list of token indices of the input embedding, or {module: list}, or None."""
 
     def rank(self, module: str) -> int:
         """The rank that the config gives module."""
@@ -107,8 +109,6 @@ class Settings:
 REFUSED = (
     ("use_dora", lambda v: bool(v), "DoRA adapters do not run in seventy. Merge the adapter into the model with PEFT "
      "merge_and_unload, or use a plain LoRA adapter."),
-    ("trainable_token_indices", lambda v: bool(v), "The adapter trains rows of the token embedding "
-     "(trainable_token_indices), which seventy does not load."),
     ("alora_invocation_tokens", lambda v: bool(v), "Activated LoRA (aLoRA) adapters do not run in seventy."),
     ("lora_bias", lambda v: bool(v), "The adapter has bias terms (lora_bias), which seventy does not apply."),
     ("bias", lambda v: v not in (None, "none"), "The adapter trains biases (bias: {v}), which seventy does not "
@@ -149,7 +149,8 @@ def read_settings(config: dict) -> Settings:
                     rank_pattern=dict(config.get("rank_pattern") or {}),
                     alpha_pattern=dict(config.get("alpha_pattern") or {}),
                     target_parameters=tuple(config.get("target_parameters") or ()),
-                    saved=tuple(str(m) for m in config.get("modules_to_save") or ()))
+                    saved=tuple(str(m) for m in config.get("modules_to_save") or ()),
+                    tokens=config.get("trainable_token_indices") or None)
 
 
 @dataclass(frozen=True)
@@ -175,7 +176,9 @@ _PEFT_KEY = re.compile(r"^(?P<module>.+)\.(?P<which>lora_A|lora_B)\.weight$|"
 class Saved:
     """A whole copy of a module in a PEFT file (modules_to_save, or the base_layer copy of an embedding layer that
     PEFT saves with save_embedding_layers): the module's name in the file (without base_model.model.), the key,
-    PyTorch shape and type of its weight, the key of its bias ("" without), and base_layer for the second form."""
+    PyTorch shape and type of its weight, the key of its bias ("" without), and base_layer for the second form.
+    tokens: the token rows that the weight's rows replace, for trainable tokens (trainable_token_indices); empty:
+    the weight is the whole module."""
 
     name: str
     key: str
@@ -183,6 +186,7 @@ class Saved:
     type: str
     bias: str = ""
     base_layer: bool = False
+    tokens: tuple[int, ...] = ()
 
 
 _SAVED_KEY = re.compile(r"^(?P<module>.+?)(?P<base>\.base_layer)?\.(?P<which>weight|bias)$")
@@ -208,6 +212,33 @@ def peft_saved(header: dict, saved: tuple[str, ...]) -> tuple[dict, list[Saved]]
         key, shape, kind = entry["weight"]
         copies.append(Saved(module, key, shape, kind, entry.get("bias", ("",))[0], entry["base"]))
     return rest, copies
+
+
+_TOKENS_KEY = re.compile(r"^(?P<module>.+)\.token_adapter\.trainable_tokens_delta$")
+
+
+def peft_tokens(header: dict, indices) -> tuple[dict, list[Saved]]:
+    """The header without the trainable tokens of an adapter (PEFT trainable_token_indices), and those tokens as
+    Saved copies of token rows: the key <module>.token_adapter.trainable_tokens_delta [tokens, hidden] holds the new
+    rows of the tokens that indices gives (a list: the input embedding's; {module: list}: the module's whose name
+    ends with the key). AdapterRefused for rows without their indices or of another count."""
+    rest, out = {}, []
+    for key, info in header.items():
+        m = _TOKENS_KEY.match(key) if key.startswith(PEFT_ROOT) else None
+        if m is None:
+            rest[key] = info
+            continue
+        module = m["module"][len(PEFT_ROOT):]
+        ids = (next((v for k, v in indices.items() if module == k or module.endswith(f".{k}")), None)
+               if isinstance(indices, dict) else indices)
+        if not ids:
+            raise AdapterRefused(f"The adapter has trainable tokens of {module} without their token indices "
+                                 f"(trainable_token_indices of {CONFIG}).")
+        if len(ids) != info["shape"][0]:
+            raise AdapterRefused(f"The adapter has {info['shape'][0]} trainable token rows of {module} for "
+                                 f"{len(ids)} token indices.")
+        out.append(Saved(module, key, tuple(info["shape"]), info["dtype"], tokens=tuple(int(i) for i in ids)))
+    return rest, out
 
 
 def peft_pairs(header: dict) -> list[Pair]:
@@ -384,6 +415,8 @@ def plan_peft(config: dict, header: dict, names: NameMap) -> Plan:
     """The plan of a PEFT adapter from its adapter_config.json and its safetensors header."""
     settings = read_settings(config)
     header, copies = peft_saved(header, settings.saved)
+    header, tokens = peft_tokens(header, settings.tokens)
+    copies += tokens
     items = []
     for pair in peft_pairs(header):
         places = names.peft(names.strip(pair.name), pair)
@@ -416,22 +449,43 @@ def _saved_place(c: Saved, names: NameMap) -> Place:
     pair = Pair(c.name, c.key, c.key, shape, shape, c.type, c.type, c.name.endswith("embed_tokens"))
     found = names.peft(names.strip(c.name), pair)
     places = [p for p in found if p.kind in SAVED_KINDS and p.rows is None and p.slots == 1 and len(c.shape) == 2]
+    what = (f"trainable tokens of {c.name} (trainable_token_indices)" if c.tokens else
+            f"a whole copy of {c.name} (modules_to_save)")
     if found and not places:
-        raise AdapterRefused(f"The adapter holds a whole copy of {c.name} (modules_to_save), a module of the "
-                             f"{found[0].kind} kind, which seventy does not apply as a whole copy.")
-    if not places:
-        raise AdapterRefused(f"The adapter holds a whole copy of {c.name} (modules_to_save), but the model has no "
+        raise AdapterRefused(f"The adapter holds {what}, a module of the {found[0].kind} kind, which seventy does not "
+                             "apply as a copy.")
+    if not places or (c.tokens and places[0].kind not in ("embedding", "head")):
+        raise AdapterRefused(f"The adapter holds {what}, but the model has no {'embedding ' if c.tokens else ''}"
                              f"module {c.name}.")
     return places[0]
 
 
+def tied_head(plan: Plan, raw: dict, names: NameMap) -> None:
+    """Add the output head's copies of the trainable tokens of the token embedding to plan when the model with the raw
+    configuration raw ties its head to the embedding (tie_word_embeddings): PEFT applies them to both."""
+    text = raw.get("text_config") or {}
+    if not (text.get("tie_word_embeddings") or raw.get("tie_word_embeddings")):
+        return
+    for p in list(plan.saved):
+        if p.saved.tokens and p.place.kind == "embedding":
+            pair = Pair("lm_head", p.saved.key, p.saved.key, p.saved.shape, p.saved.shape, p.saved.type, p.saved.type)
+            head = [h for h in names.peft("lm_head", pair) if h.kind == "head"]
+            if head:
+                plan.saved.append(PlannedSaved(p.saved, head[0]))
+
+
 def vocab_problem(plan: Plan, raw: dict) -> str | None:
     """Why the copies of the token embedding or the output head in plan do not fit the vocabulary of the model with
-    the raw configuration raw (another number of tokens), else None."""
+    the raw configuration raw (another number of tokens, or a trainable token outside it), else None."""
     text = raw.get("text_config") or {}
     vocab = text.get("vocab_size") or raw.get("vocab_size")
     for p in plan.saved:
         rows = p.saved.shape[0]
+        if p.saved.tokens:
+            if vocab and max(p.saved.tokens) >= int(vocab):
+                return (f"The adapter trains token {max(p.saved.tokens)} of {p.saved.name}, but the model's "
+                        f"vocabulary has {int(vocab)} tokens.")
+            continue
         if p.place.kind in ("embedding", "head") and vocab and rows != int(vocab):
             return (f"The adapter's copy of {p.saved.name} has {rows} tokens, but the model's vocabulary has "
                     f"{int(vocab)}. A start has one vocabulary for the tokenizer, the sampler, the grammar tables and "
@@ -629,21 +683,26 @@ def _term(module: str, part: str, entries: list, names: NameMap) -> Term:
 class SavedWeight:
     """A whole module copy of an adapter (Saved) with its values: the base module (Place.module), its kind (Place.kind),
     the weight FP32 in the checkpoint's layout ([out, in]; the embedding [vocab, hidden]), the bias FP32 [out] or None,
-    and the file key."""
+    the file key, and rows: for trainable tokens, the token rows (int64) that the weight's rows replace (None: the
+    weight is the whole module)."""
 
     module: str
     kind: str
     weight: torch.Tensor
     bias: torch.Tensor | None
     key: str
+    rows: torch.Tensor | None = None
 
 
 def load_saved(plan: Plan, fetch) -> list[SavedWeight]:
     """The SavedWeights of a plan's copies. fetch(key) gives a file tensor as FP32."""
     out = []
     for p in plan.saved:
+        import torch
+
         bias = _fp32(fetch(p.saved.bias)) if p.saved.bias else None
-        out.append(SavedWeight(p.place.module, p.place.kind, _fp32(fetch(p.saved.key)), bias, p.saved.key))
+        rows = torch.tensor(p.saved.tokens, dtype=torch.int64) if p.saved.tokens else None
+        out.append(SavedWeight(p.place.module, p.place.kind, _fp32(fetch(p.saved.key)), bias, p.saved.key, rows))
     return out
 
 
@@ -712,6 +771,7 @@ def _opened(path: str | Path, family, raw: dict):
     if fmt == "peft":
         config = json.loads((file.parent / CONFIG).read_text())
         plan = plan_peft(config, safetensors_header(file), names)
+        tied_head(plan, raw, names)
         problem = vocab_problem(plan, raw)
         if problem:
             raise AdapterRefused(problem)

@@ -751,3 +751,42 @@ def test_terms_of_ranks_above_one_part():
             ref[t, :24] += 2.0 * (xd[t] @ h(small[0].a).T) @ h(small[0].b).T
     assert torch.allclose(y.double().cpu(), ref, rtol=2e-3, atol=2e-3)
     assert torch.equal(y[1], y0[1])
+
+
+def test_trainable_tokens_replace_their_rows():
+    """Trainable tokens (lora.SavedWeight with rows): in the rows of the adapter's requests the embedding of a trained
+    token is its new row and the head's logit of a trained token in this rank's span is the new row's product; other
+    tokens and other rows keep their bits."""
+    from seventy import lora_runtime
+
+    hidden, vocab, span = 64, 96, (32, 96)
+    model, _ = _term_model(hidden, vocab, span, 4)
+    g = torch.Generator().manual_seed(17)
+    new = torch.randn(3, hidden, generator=g) * 0.3
+    tokens = torch.tensor([5, 40, 90])
+    saved = [lora.SavedWeight("embed_tokens", "embedding", new, None, "k", tokens),
+             lora.SavedWeight("lm_head", "head", new, None, "k", tokens)]
+    rt = lora_runtime.LoraRuntime(model, "model.", hidden, DEV)
+    rt.add(lora.Adapter("tok", Path("tok"), "peft", "", [], "0", saved))
+    head = rt.layout.by_id[id(model.lora_head)].index
+    assert rt.adapters["tok"].copies[head].cols.tolist() == [8, 58]
+    rt.write(0, (("tok", 1.0),))
+    slots = [0, -1, 0, 0]
+    ids = torch.tensor([5, 5, 7, 90], device=DEV)
+    x = half(4, hidden, seed=80)
+    with rt.run(rt.eager_step(slots)):
+        emb = half(4, hidden, seed=81)
+        emb0 = emb.clone()
+        rt.embed_terms(model.lora_embed, ids, emb)
+        out = torch.randn(4, span[1] - span[0], generator=gen(82), device=DEV)
+        out0 = out.clone()
+        rt.head_terms(model.lora_head, x, out, 0)
+    torch.cuda.synchronize()
+    assert torch.equal(emb[0], new[0].half().to(DEV)) and torch.equal(emb[3], new[2].half().to(DEV))
+    assert torch.equal(emb[1], emb0[1]) and torch.equal(emb[2], emb0[2])
+    for t in (0, 2, 3):
+        want = x[t].double().cpu() @ new[[1, 2]].half().double().T
+        assert torch.allclose(out[t, [8, 58]].double().cpu(), want, rtol=1e-4, atol=1e-4)
+        keep = [c for c in range(64) if c not in (8, 58)]
+        assert torch.equal(out[t, keep], out0[t, keep])
+    assert torch.equal(out[1], out0[1])

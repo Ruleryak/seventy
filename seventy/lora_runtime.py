@@ -347,6 +347,9 @@ class LoraRuntime:
                 reached = True
                 w = saved.weight
                 whole = getattr(lin, "module_rows", {}).get(module)
+                if saved.rows is not None:
+                    self._place_tokens(saved, site, lin, kind, (r0, r1, off), res, device)
+                    continue
                 if kind == "embedding":
                     if w.shape[0] != lin.vocab or w.shape[1] != r1:
                         raise lora_io.AdapterRefused(self._misfit(saved, w, lin.vocab))
@@ -378,6 +381,25 @@ class LoraRuntime:
                     torch.cat(cols).to(device), torch.cat(values).to(device, dtype).contiguous(),
                     torch.cat(bias).to(device, torch.float32) if bias else None)
         return reached
+
+    @staticmethod
+    def _place_tokens(saved: lora_io.SavedWeight, site, lin, kind: str, span: tuple[int, int, int], res: Resident,
+                      device) -> None:
+        """Put the trainable tokens of an adapter (saved.rows: the token rows that saved.weight's rows replace) on the
+        embedding site (its token table) or on this rank's span (r0, r1, off) of the output head."""
+        w, rows = saved.weight, saved.rows
+        if kind == "embedding":
+            if int(rows.max()) >= lin.vocab or w.shape[1] != span[1]:
+                raise lora_io.AdapterRefused(LoraRuntime._misfit(saved, w, None))
+            table = torch.full((lin.vocab,), -1, dtype=torch.int32)
+            table[rows] = torch.arange(rows.numel(), dtype=torch.int32)
+            res.copies[site.index] = SiteCopy(table.to(device), w.to(device, torch.float16).contiguous())
+            return
+        r0, r1, off = span
+        inside = (rows >= r0) & (rows < r1)
+        if bool(inside.any()):
+            res.copies[site.index] = SiteCopy((rows[inside] - r0 + off).to(device),
+                                              w[inside].to(device, torch.float16).contiguous())
 
     @staticmethod
     def _misfit(saved: lora_io.SavedWeight, w: torch.Tensor, vocab: int | None) -> str:

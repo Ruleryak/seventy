@@ -106,7 +106,7 @@ def test_scale_rules():
 
 @pytest.mark.parametrize("field, value, words", [
     ("peft_type", "LOHA", "LOHA"), ("use_dora", True, "DoRA"),
-    ("trainable_token_indices", [5], "trainable_token_indices"), ("alora_invocation_tokens", [1], "aLoRA"),
+    ("alora_invocation_tokens", [1], "aLoRA"),
     ("lora_bias", True, "lora_bias"), ("bias", "all", "bias: all"), ("fan_in_fan_out", True, "Conv1D"),
     ("init_lora_weights", "pissa", "pissa"), ("layer_replication", [[0, 2]], "layer_replication"),
     ("use_bdlora", {"x": 1}, "BD-LoRA"), ("use_qalora", True, "QALoRA"), ("kasa_config", {"x": 1}, "KaSA"),
@@ -191,6 +191,28 @@ def test_modules_to_save_refusals():
     with pytest.raises(lora.AdapterRefused, match="has 44 tokens, but the model's vocabulary has 40"):
         problem = lora.vocab_problem(plan, raw)
         raise lora.AdapterRefused(problem)
+
+
+def test_trainable_tokens_are_token_row_copies():
+    """PEFT trainable tokens (trainable_token_indices as a list or {module: list}) are copies of those token rows of
+    the embedding; a model that ties its head to the embedding gets them on the head too; rows without their
+    indices, another count and a token outside the vocabulary are refused."""
+    nm = names("qwen", QWEN)
+    key = "model.embed_tokens.token_adapter.trainable_tokens_delta"
+    header = _saved_header({key: [3, 16]})
+    for indices in ([5, 9, 39], {"embed_tokens": [5, 9, 39]}):
+        plan = lora.plan_peft({"r": 2, "lora_alpha": 2, "trainable_token_indices": indices}, dict(header), nm)
+        assert [(p.saved.tokens, p.place.kind) for p in plan.saved] == [((5, 9, 39), "embedding")]
+    tied = {**QWEN, "text_config": {**QWEN["text_config"], "tie_word_embeddings": True, "vocab_size": 40}}
+    lora.tied_head(plan, tied, nm)
+    assert [(p.place.module, p.place.kind) for p in plan.saved] == [("embed_tokens", "embedding"), ("lm_head", "head")]
+    assert lora.vocab_problem(plan, tied) is None
+    small = {**QWEN, "text_config": {**QWEN["text_config"], "vocab_size": 32}}
+    assert "trains token 39 of model.embed_tokens" in lora.vocab_problem(plan, small)
+    with pytest.raises(lora.AdapterRefused, match="without their token indices"):
+        lora.plan_peft({"r": 2, "lora_alpha": 2}, dict(header), nm)
+    with pytest.raises(lora.AdapterRefused, match="3 trainable token rows of model.embed_tokens for 2 token"):
+        lora.plan_peft({"r": 2, "lora_alpha": 2, "trainable_token_indices": [1, 2]}, dict(header), nm)
 
 
 def test_unmapped_key_names_the_key():
@@ -512,6 +534,17 @@ def test_read_whole_module_copies_and_the_base_rows(tmp_path):
     assert torch.equal(read("lm_head", 0, 40), head.bfloat16().float())
     assert read("model.layers.0.self_attn.q_proj", 0, 4) is None
     assert lora_runtime.base_reader(str(tmp_path / "none"), "model.") is None
+    tok = tmp_path / "tok"
+    tok.mkdir()
+    (tok / lora.CONFIG).write_text(json.dumps({"r": 4, "lora_alpha": 8, "trainable_token_indices": [3, 7]}))
+    rows = rnd(2, 16)
+    save_file({"base_model.model.model.layers.3.self_attn.q_proj.lora_A.weight": q_a,
+               "base_model.model.model.layers.3.self_attn.q_proj.lora_B.weight": q_b,
+               "base_model.model.model.embed_tokens.token_adapter.trainable_tokens_delta": rows}, str(tok / lora.WEIGHTS))
+    y = lora.read(tok, family, {**QWEN, "text_config": {**QWEN["text_config"], "tie_word_embeddings": True}})
+    assert [(c.module, c.kind, c.rows.tolist()) for c in y.saved] == [("embed_tokens", "embedding", [3, 7]),
+                                                                       ("lm_head", "head", [3, 7])]
+    assert torch.equal(y.saved[0].weight, rows)
 
 
 def _runtime_bytes(adapter: lora.Adapter) -> int:
