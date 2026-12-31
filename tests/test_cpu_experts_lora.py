@@ -237,3 +237,41 @@ def test_slot_parts_outside_the_layer_are_refused():
         layer.set_lora_slot(0, [cpu_experts.LoraPart(a.data_ptr(), bt.data_ptr(), 1.0, 0, WIDTH + 1, WIDTH, 4, 0)])
     layer.set_lora_slot(0, [cpu_experts.LoraPart(a.data_ptr(), bt.data_ptr(), 1.0, 0, WIDTH, WIDTH, 4, 0)])
     layer.set_lora_slot(0, [])
+
+
+def test_host_memory_counts_the_copies_of_the_cpu_expert_layers(tmp_path):
+    """The host-memory rule (memory.lora_host_bytes) counts the CPU expert layers' copies of an adapter's routed-expert
+    terms (A and B in FP16, every expert) only for those layers, besides the pinned copies of --lora-memory."""
+    import json
+
+    from safetensors.torch import save_file
+    from test_lora import QWEN, rnd
+
+    from seventy import families, lora, memory
+
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "config.json").write_text(json.dumps(QWEN))
+    adapter = tmp_path / "experts"
+    adapter.mkdir()
+    (adapter / "adapter_config.json").write_text(json.dumps({"r": 2, "lora_alpha": 4, "peft_type": "LORA"}))
+    tensors, r = {}, 2
+    for layer in (1, 3):
+        for e in range(4):
+            for k, (n_in, n_out) in {"gate": (16, 8), "up": (16, 8), "down": (8, 16)}.items():
+                key = f"base_model.model.model.language_model.layers.{layer}.mlp.experts.{e}.{k}_proj"
+                tensors[f"{key}.lora_A.weight"] = rnd(r, n_in, seed=e)
+                tensors[f"{key}.lora_B.weight"] = rnd(n_out, r, seed=e)
+    tensors["base_model.model.model.language_model.layers.3.self_attn.q_proj.lora_A.weight"] = rnd(r, 16)
+    tensors["base_model.model.model.language_model.layers.3.self_attn.q_proj.lora_B.weight"] = rnd(24, r)
+    save_file(tensors, str(adapter / "adapter_model.safetensors"))
+    raw = json.loads((model / "config.json").read_text())
+    family = families.for_raw(raw)
+    layer = 2 * 4 * r * ((16 + 8) + (16 + 8) + (8 + 16))
+    assert lora.cpu_expert_bytes(str(adapter), family, raw, frozenset({1})) == layer
+    assert lora.cpu_expert_bytes(str(adapter), family, raw, frozenset({1, 3})) == 2 * layer
+    assert lora.cpu_expert_bytes(str(adapter), family, raw, frozenset({0, 2})) == 0
+    assert memory.lora_host_bytes(str(model), [str(adapter)], None, 2, frozenset({1, 3})) == 2 * layer
+    pinned = memory.lora_host_bytes(str(model), [str(adapter)], 1 << 20, 2)
+    assert pinned > 0 and memory.lora_host_bytes(str(model), [str(adapter)], 1 << 20, 2, frozenset({3})) == \
+        pinned + layer
