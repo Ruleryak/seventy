@@ -2010,7 +2010,8 @@ def test_head_terms_of_an_eager_step_in_parts_without_head_slots():
 
 def test_norm_lane_graphs_of_a_model_that_runs_in_inference_mode(monkeypatch):
     """The models' forward runs under torch.inference_mode, so the copy graph's logits are an inference tensor: the
-    norm-lane graphs copy their logits into it inside inference mode (DecodeGraphs._capture_lora)."""
+    norm-lane graphs copy their logits into it inside inference mode (DecodeGraphs._capture_lora); the norm table
+    made at its first use in a forward is a normal tensor, so a new mix written outside inference mode updates it."""
     from seventy import families, lora_runtime
     from seventy.engine.graphs import DecodeGraphs
     from test_penalties import _StubCache
@@ -2030,3 +2031,6 @@ def test_norm_lane_graphs_of_a_model_that_runs_in_inference_mode(monkeypatch):
     lora_runtime.load(rt, "/path/to/model", "n", "/path/to/n")
     graphs.capture_lora()
     assert set(graphs.lane_graphs) == {(1, 1), (2, 1), (2, 2)}
+    rt.write(1, (("n", 0.5),))  # a new mix outside inference mode writes the norm table made in a forward
+    table = next(iter(rt.norm_tables.values()))[1]
+    assert not table.is_inference() and not torch.equal(table[1], table[lora_runtime.SLOTS])

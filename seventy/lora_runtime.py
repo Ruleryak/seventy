@@ -898,11 +898,12 @@ class LoraRuntime:
             return entry[1]
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             raise RuntimeError("a LoRA norm table was not made before the CUDA graph capture")
-        table = torch.empty(SLOTS + 1, *weight.shape, dtype=torch.float32, device=weight.device)
-        table.copy_(weight.float().expand_as(table))
-        for s, mix in enumerate(self.slot_mix):
-            if mix is not None:
-                table[s].copy_(self._mix_norm(weight, self._copy_mix(mix)))
+        with torch.inference_mode(False):  # first use is in a forward (inference mode); later writes are not
+            table = torch.empty(SLOTS + 1, *weight.shape, dtype=torch.float32, device=weight.device)
+            table.copy_(weight.float().expand_as(table))
+            for s, mix in enumerate(self.slot_mix):
+                if mix is not None:
+                    table[s].copy_(self._mix_norm(weight, self._copy_mix(mix)))
         self.norm_tables = {**self.norm_tables, id(weight): (weight, table)}
         return table
 
