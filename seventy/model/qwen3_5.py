@@ -65,6 +65,22 @@ def _norm_weight(ckpt: Checkpoint, name: str, device, offset: float) -> torch.Te
 
 LOGIT_ROWS = 64
 """Model.logits with host (prompt logprobs) computes the logits of this many rows at a time on the GPU."""
+CANON_PLAIN_SEQS = 1
+"""Plain decode steps (one new token per sequence) of at most this many sequences take the row-invariant attention
+(kernels.canon_attention) on INT8 caches also outside the row-invariant mode. One V100, one sequence, 2K to 128K keys:
+it takes 0.77 to 0.89 of the time of the default kernel (verify_attention) at the Qwen3.8-27B layout on 4 GPUs (6
+query heads, 1 KV head per GPU), 0.85 to 0.90 on 2 GPUs, 0.87 to 0.89 on 1 GPU; with 2 to 8 sequences it is up to
+1.5 times slower at 8K to 32K keys."""
+
+
+def canon_step(step: StepInput, n: int, group: int, int8: bool) -> bool:
+    """Whether a decode or verify step of n new tokens per sequence (group query heads per KV head) takes
+    kernels.canon_attention in one launch: on INT8 caches (int8), with n tokens for every sequence and at most 64 rows
+    per KV head, in the row-invariant attention (kernels.invariant_attention) and for plain steps of at most
+    CANON_PLAIN_SEQS sequences."""
+    if not (int8 and step.num_seqs > 0 and step.query_start[-1] == n * step.num_seqs and group * n <= 64):
+        return False
+    return kernels.invariant_attention() or (n == 1 and step.num_seqs <= CANON_PLAIN_SEQS)
 
 
 class AttentionLayer:
@@ -106,8 +122,7 @@ class AttentionLayer:
                                   ks, vs, rope_scale=self.rope_scale)
             n = step.max_query_len
             invariant = kernels.invariant_attention()
-            if (invariant and ks is not None and step.num_seqs > 0
-                    and step.query_start[-1] == n * step.num_seqs and (self.heads // self.kv_heads) * n <= 64):
+            if canon_step(step, n, self.heads // self.kv_heads, ks is not None):
                 o = kernels.canon_attention(q, qkv, cache.k[layer], cache.v[layer], step.block_tables,
                                             step.query_start_t, step.context_lens_t, n, self.scale, ks, vs)
             elif (invariant and ks is not None and step.num_seqs > 1

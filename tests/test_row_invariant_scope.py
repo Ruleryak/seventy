@@ -363,3 +363,34 @@ def test_exact_attention_takes_the_row_invariant_attention_outside_the_mode(monk
     monkeypatch.setattr(kernels, "EXACT_ATTENTION", False)
     attention_hd.attend(q, q, k_cache, k_cache, step, 0.1, scale, scale)
     assert calls == ["tokens", "decode"]
+
+
+def test_plain_steps_of_one_sequence_take_the_row_invariant_attention(monkeypatch):
+    """Qwen3.5-family full attention on INT8 caches (qwen3_5.canon_step): a plain step of one sequence takes
+    canon_attention also at the default (it is faster there); steps of several sequences, verify steps and FP16 caches
+    take the other kernels unless the row-invariant attention is on (kernels.invariant_attention); a step with more
+    than 64 rows per KV head never takes it."""
+    import torch
+
+    from seventy.engine.step import StepInput
+    from seventy.model.qwen3_5 import CANON_PLAIN_SEQS, canon_step
+    from seventy.ops import kernels
+
+    def step(tokens: int, seqs: int) -> StepInput:
+        starts = [b * tokens for b in range(seqs + 1)]
+        return StepInput(token_ids=torch.zeros(starts[-1]), positions=torch.zeros(3, starts[-1]),
+                         block_tables=torch.zeros(seqs, 4, dtype=torch.int32), logit_rows=torch.zeros(1),
+                         query_start=starts, context_lens=[700] * seqs, state_slots=[0] * seqs, block_size=16,
+                         query_start_t=torch.tensor(starts, dtype=torch.int32),
+                         context_lens_t=torch.tensor([700] * seqs, dtype=torch.int32))
+
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", False)
+    monkeypatch.setattr(kernels, "EXACT_ATTENTION", False)
+    assert CANON_PLAIN_SEQS == 1
+    assert canon_step(step(1, 1), 1, 6, True)
+    assert not canon_step(step(1, 2), 1, 6, True)
+    assert not canon_step(step(8, 1), 8, 6, True)
+    assert not canon_step(step(1, 1), 1, 6, False)
+    monkeypatch.setattr(kernels, "EXACT_ATTENTION", True)
+    assert canon_step(step(8, 1), 8, 6, True) and canon_step(step(1, 4), 1, 6, True)
+    assert not canon_step(step(8, 1), 8, 12, True)
