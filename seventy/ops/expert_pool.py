@@ -38,6 +38,12 @@ INFLIGHT = int(os.environ.get("SEVENTY_CPU_EXPERT_INFLIGHT", "4"))
 STATS = os.environ.get("SEVENTY_EXPERT_POOL_STATS", "0") == "1"
 """SEVENTY_EXPERT_POOL_STATS=1: count host picks, pool hits, fills and skipped fills per layer (stats(); the filler
 prints their sums every 10 s). The counts go to host memory from each decode step (a few microseconds per layer)."""
+DRAIN_LIMIT = 60.0
+"""Seconds that a wait for the filler of the pools with one host copy (_Shared.drain every) allows before it raises
+RuntimeError. A prompt step must not read their store and slots while the filler holds a request: an expert that leaves
+its slot has no store slot until the filler queues its copy, so only the slot holds its rows. The filler always takes
+a request (classify asks for an evicting fill only with a free spare store slot): only a filler that stopped reaches
+the limit."""
 RING = 16
 """Fill requests the ring holds: the most fills that wait for the filler (a decode step that finds the ring full
 skips its fills). A filling slot holds neither its old nor its new expert, and a prompt step waits for the
@@ -111,18 +117,22 @@ class _Shared:
         self.layers: list[ExpertPool] = []
         self.started = False
 
-    def drain(self, timeout: float = 2.0) -> bool:
+    def drain(self, timeout: float = 2.0, every: bool = False) -> bool:
         """After a wait for the GPU: wait until the filler has taken every fill request that the decode steps
-        published (tail reaches pub; it has issued their copies then), at most timeout seconds. Whether any was
-        left (the caller then waits for the GPU again, for the copies)."""
+        published (tail reaches pub; it has issued their copies then), at most timeout seconds; every (pools with one
+        host copy): until it has taken them, at most DRAIN_LIMIT seconds, then RuntimeError. Whether any was left (the
+        caller then waits for the GPU again, for the copies)."""
         import time
 
         pub = int(self.pub[0])
         if int(self.tail[0]) >= pub:
             return False
-        end = time.monotonic() + timeout
+        limit = DRAIN_LIMIT if every else timeout
+        end = time.monotonic() + limit
         while int(self.tail[0]) < pub and time.monotonic() < end:
             time.sleep(50e-6)
+        if every and int(self.tail[0]) < pub:
+            raise RuntimeError(f"the filler of the GPU expert cache took no fill request in {limit:.0f} s")
         return True
 
     def start(self) -> None:

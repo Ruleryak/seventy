@@ -598,7 +598,7 @@ def host_copy(stack, e: int) -> tuple[tuple, int]:
         from ..ops import expert_pool
 
         torch.cuda.current_stream(pool.device).synchronize()
-        pool.shared.drain()
+        pool.shared.drain(every=True)
         expert_pool.wait_fills()
         q = int(pool.cpu.slot_table()[e])
         if q >= 0:
@@ -875,7 +875,8 @@ class PrefillStage:
         and its fills are done: no GPU memory is read. Before, the snapshot copied the slot arrays of every pool layer
         from the GPU (a concatenation, a copy to the host and a wait: 0.21 to 0.27 ms of the host with the GPU idle
         at the start of a prompt step of Inkling 2 Mini official on one V100). The GPU arrays are read only when the
-        filler has not taken every request after drain's wait (a filler that is held up)."""
+        filler has not taken every request after drain's wait (a filler that is held up); with one host copy the wait
+        lasts until it has taken them (drain every)."""
         from ..ops import expert_pool
 
         dev = self.layers[0].device
@@ -885,7 +886,7 @@ class PrefillStage:
         marks = tuple(int(s.pub[0]) for s in shared.values())
         if self.passes and marks == self.marks and all(int(s.tail[0]) >= m for s, m in zip(shared.values(), marks)):
             return
-        if [s for s in shared.values() if s.drain()]:
+        if [s for s in shared.values() if s.drain(every=self.single)]:
             expert_pool.wait_fills()
         self.marks = marks
         self.passes += 1
@@ -1267,7 +1268,7 @@ def stageless_sync(pool) -> int:
     if PROMPT_PASS["active"] and PROMPT_PASS["synced"]:
         return PROMPT_PASS["number"]
     torch.cuda.current_stream(pool.device).synchronize()
-    pool.shared.drain()
+    pool.shared.drain(every=True)
     expert_pool.wait_fills()
     if PROMPT_PASS["active"]:
         PROMPT_PASS["synced"] = True
