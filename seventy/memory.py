@@ -3009,9 +3009,8 @@ def fragmentation_estimate(family: str, tp: int, drafter: str | None) -> StartOv
 def lora_later_bytes(rows: int) -> int:
     """The activation reserve's room for the LoRA work of adapters that load while the engine runs, in a step of
     rows rows (the prefill budget, or the most rows of a CUDA graph step): the shrink's u in FP32 at its widest
-    (lora_mix.LORA_U_COLS columns), the work of adapters without whole copies (LoraRuntime.step_bytes). The start's
-    profile run measures the adapters of the start; Engine.load_lora refuses an adapter whose work, with the other
-    adapters loaded later, needs more."""
+    (lora_mix.LORA_U_COLS columns). The start's profile run measures the adapters of the start; the work of the
+    adapters loaded later runs in row ranges that fit this room (LoraRuntime.plan_room, LoraRuntime.spans)."""
     from .lora_mix import LORA_U_COLS
 
     return rows * LORA_U_COLS * 4

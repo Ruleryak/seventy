@@ -1303,17 +1303,18 @@ def test_side_workspaces_serve_products_on_a_side_stream():
 def test_engine_loads_and_unloads_adapters_while_it_runs(monkeypatch):
     """Engine.load_lora places an adapter on every rank (runner.lora_load) and captures the adapter graphs again only
     when the loaded adapters need launches that they lack (LoraRuntime.graphs_cover); a refusal is a ValueError with
-    the reason, also the family's KV rule, a name that is loaded, and LoRA work of the adapters loaded while the
-    engine runs (LoraRuntime.step_bytes at the most rows of a step) above the measured margin of the reserve, which
-    unloads it again; an engine without a LoRA runtime says how to start one. unload_lora refuses new requests that
-    name the adapter at once (_lora_mix), and lora_unloads unloads it on every rank only once no request uses it."""
+    the reason, also the family's KV rule and a name that is loaded; an engine without a LoRA runtime says how to
+    start one. An adapter whose work needs more than the reserve's room for adapters loaded later loads too: every
+    rank gets the names of the adapters loaded while the engine runs with that room and the most rows of an eager and
+    of a graph step (runner.lora_room, LoraRuntime.plan_room), before the graphs are captured again, also after an
+    unload. unload_lora refuses new requests that name the adapter at once (_lora_mix), and lora_unloads unloads it
+    on every rank only once no request uses it."""
     from seventy import lora_runtime
     from seventy.engine import engine as engine_mod
 
     calls = []
     rt = SimpleNamespace(adapters={"a": None}, key=("t", frozenset({1}), (), frozenset(), False),
-                         graphs_cover=lora_runtime.LoraRuntime.graphs_cover,
-                         step_bytes=lambda n, rows: rows * (40 if n == "huge" else 1))
+                         graphs_cover=lora_runtime.LoraRuntime.graphs_cover)
     rt.graph_key = lambda: rt.key
 
     def load(name, path, model):
@@ -1328,6 +1329,7 @@ def test_engine_loads_and_unloads_adapters_while_it_runs(monkeypatch):
         rt.adapters.pop(name)
 
     runner = SimpleNamespace(lora_load=load, lora_unload=unload, capture_lora=lambda: calls.append("capture"),
+                             lora_room=lambda *a: calls.append(("room", *a)),
                              graphs=SimpleNamespace(buckets=(1, 128)), spec_graphs=None)
     eng = object.__new__(engine_mod.Engine)
     eng.lora, eng.runner, eng.requests, eng._leaving, eng._loaded_later = rt, runner, {}, set(), set()
@@ -1338,14 +1340,15 @@ def test_engine_loads_and_unloads_adapters_while_it_runs(monkeypatch):
     monkeypatch.setattr(engine_mod.families, "of", lambda cfg: SimpleNamespace(
         start_kv_problem=lambda c, dtype, with_lora: kv["problem"]))
     eng.load_lora("c", "/path/to/c")
-    assert calls == [("load", "c", "/path/to/c")]
+    assert calls == [("load", "c", "/path/to/c"), ("room", ("c",), 4096, 128, 128)]
     eng.load_lora("b", "/path/to/b")
-    assert calls[-2:] == [("load", "b", "/path/to/b"), "capture"] and eng._lora_key == rt.key
+    assert calls[-3:] == [("load", "b", "/path/to/b"), ("room", ("b", "c"), 4096, 128, 128), "capture"]
+    assert eng._lora_key == rt.key
     with pytest.raises(ValueError, match="adapter big: the adapter needs 900.0 MiB"):
         eng.load_lora("big", "/path/to/big")
-    with pytest.raises(ValueError, match="adapter huge: .* needs up to 0 MiB beside a step of 128 rows"):
-        eng.load_lora("huge", "/path/to/huge")
-    assert "huge" not in rt.adapters and calls[-1] == ("unload", "huge") and eng._loaded_later == {"b", "c"}
+    eng.load_lora("huge", "/path/to/huge")
+    assert "huge" in rt.adapters and calls[-1] == ("room", ("b", "c", "huge"), 4096, 128, 128)
+    assert eng._loaded_later == {"b", "c", "huge"}
     with pytest.raises(ValueError, match="The lora adapter 'b' has already been loaded"):
         eng.load_lora("b", "/path/to/b")
     kv["problem"] = "with LoRA adapters this Llama model takes only the KV cache format fp16"
@@ -1360,7 +1363,8 @@ def test_engine_loads_and_unloads_adapters_while_it_runs(monkeypatch):
         eng.unload_lora("b")
     assert eng.lora_unloads() == [] and "b" in rt.adapters
     del eng.requests["r1"]
-    assert eng.lora_unloads() == ["b"] and "b" not in rt.adapters and calls[-1] == ("unload", "b")
+    assert eng.lora_unloads() == ["b"] and "b" not in rt.adapters
+    assert calls[-2:] == [("unload", "b"), ("room", ("c", "huge"), 4096, 128, 128)]
     eng.lora = None
     with pytest.raises(ValueError, match="start it with --lora-memory GIB"):
         eng.load_lora("e", "/path/to/e")

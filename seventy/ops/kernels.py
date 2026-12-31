@@ -2004,6 +2004,14 @@ def _u(u: torch.Tensor, name: str) -> None:
         raise ValueError(f"{name}: u must be an FP32 CUDA matrix with contiguous rows")
 
 
+def _u_at(u: torch.Tensor, row0: int) -> int:
+    """The address that a kernel takes as row 0 of u when u holds the rows from row0 on (row r at u[r - row0]; the
+    kernel reads and writes no row outside u)."""
+    if row0 < 0:
+        raise ValueError("row0 must be 0 or more")
+    return u.data_ptr() - row0 * u.stride(0) * u.element_size()
+
+
 def lora_shrink(parts: torch.Tensor, part0: int, parts_stride: int, heads: torch.Tensor, head0: int,
                 heads_stride: int, steps: torch.Tensor, n_steps: int, src: torch.Tensor, dst: torch.Tensor,
                 x: torch.Tensor, u: torch.Tensor, blocks: int = 0, ws: torch.Tensor | None = None,
@@ -2115,12 +2123,13 @@ def lora_gather(parts: torch.Tensor, part0: int, parts_stride: int, heads: torch
 def lora_moe_shrink(parts: torch.Tensor, part0: int, parts_stride: int, heads: torch.Tensor, head0: int,
                     heads_stride: int, steps: torch.Tensor, n_steps: int, rows: torch.Tensor, ids: torch.Tensor,
                     top_k: int, e0: int, e1: int, prow: torch.Tensor | None, x: torch.Tensor, x_pairs: bool,
-                    u: torch.Tensor, blocks: int = 0) -> None:
+                    u: torch.Tensor, blocks: int = 0, row0: int = 0) -> None:
     """u[out row, u_col + j] = x[row] A_e[j]^T for the pairs of each step entry's token rows on an expert site
     (seventy_lora_moe_shrink; tables as lora_shrink, rows the token row list of the step table): pair p = t top_k + j
     of token t, expert ids[p] (int32, global; experts outside [e0, e1) skipped), out row prow[p] (int32, -1: none) or
     p; x rows are tokens, or the out rows when x_pairs (FP16, width and row stride divisible by 4). blocks: at most
-    this many blocks (0: the blocks that fit at once)."""
+    this many blocks (0: the blocks that fit at once). row0: u holds the out rows from row0 on (u row = out row -
+    row0), for a call whose ids name only pairs with out rows of u."""
     _tables(parts, heads, steps, n_steps)
     for t, name in ((rows, "rows"), (ids, "ids")) + (((prow, "prow"),) if prow is not None else ()):
         _int32(t, name)
@@ -2131,17 +2140,17 @@ def lora_moe_shrink(parts: torch.Tensor, part0: int, parts_stride: int, heads: t
     check("lora_moe_shrink", lib().seventy_lora_moe_shrink(
         parts.data_ptr() + 40 * part0, parts_stride, heads.data_ptr() + 8 * head0, heads_stride, steps.data_ptr(),
         n_steps, rows.data_ptr(), ids.data_ptr(), top_k, e0, e1, None if prow is None else prow.data_ptr(),
-        x.data_ptr(), x.stride(0), int(x_pairs), x.shape[1], u.data_ptr(), u.stride(0), blocks, _stream(u)))
+        x.data_ptr(), x.stride(0), int(x_pairs), x.shape[1], _u_at(u, row0), u.stride(0), blocks, _stream(u)))
 
 
 def lora_pool_shrink(parts: torch.Tensor, part0: int, parts_stride: int, heads: torch.Tensor, head0: int,
                      heads_stride: int, steps: torch.Tensor, n_steps: int, rows: torch.Tensor, ids: torch.Tensor,
                      top_k: int, e0: int, e1: int, x: torch.Tensor, x_pairs: bool, u: torch.Tensor,
-                     blocks: int) -> None:
+                     blocks: int, row0: int = 0) -> None:
     """u[p, u_col + j] = x A_e[j]^T for the GPU expert pool's picks (seventy_lora_pool_shrink: ids holds the pool picks,
     global ids, -1 elsewhere; pair p = t top_k + i of token t of the step table's rows) in the order of the CPU expert
     kernels; tables as lora_moe_shrink; x FP16 token rows, or pair rows when x_pairs. blocks: the grid (1 to
-    65535)."""
+    65535). row0: u holds the pairs from row0 on (as lora_moe_shrink)."""
     _tables(parts, heads, steps, n_steps)
     for t, name in ((rows, "rows"), (ids, "ids")):
         _int32(t, name)
@@ -2151,17 +2160,17 @@ def lora_pool_shrink(parts: torch.Tensor, part0: int, parts_stride: int, heads: 
     check("lora_pool_shrink", lib().seventy_lora_pool_shrink(
         parts.data_ptr() + 40 * part0, parts_stride, heads.data_ptr() + 8 * head0, heads_stride, steps.data_ptr(),
         n_steps, rows.data_ptr(), ids.data_ptr(), top_k, e0, e1, x.data_ptr(), x.stride(0), int(x_pairs), x.shape[1],
-        u.data_ptr(), u.stride(0), blocks, _stream(u)))
+        _u_at(u, row0), u.stride(0), blocks, _stream(u)))
 
 
 def lora_pool_expand(parts: torch.Tensor, part0: int, parts_stride: int, heads: torch.Tensor, head0: int,
                      heads_stride: int, steps: torch.Tensor, n_steps: int, rows: torch.Tensor, ids: torch.Tensor,
                      top_k: int, e0: int, e1: int, u: torch.Tensor, y: torch.Tensor, weight: torch.Tensor | None,
-                     blocks: int) -> None:
+                     blocks: int, row0: int = 0) -> None:
     """The terms of lora_pool_shrink's u for the pool's picks in the order of the CPU expert kernels
     (seventy_lora_pool_expand): weight None, y FP32 [pairs, cols] gets each W1 term (outputs that no part holds keep
     their value); else y FP32 [pairs, cols] = fma(weight[p], d, y) (weight FP32 [pairs], the routing weights). blocks
-    as lora_pool_shrink."""
+    and row0 as lora_pool_shrink."""
     _tables(parts, heads, steps, n_steps)
     for t, name in ((rows, "rows"), (ids, "ids")):
         _int32(t, name)
@@ -2172,8 +2181,9 @@ def lora_pool_expand(parts: torch.Tensor, part0: int, parts_stride: int, heads: 
         raise ValueError("lora_pool_expand: weight must be a contiguous FP32 CUDA vector")
     check("lora_pool_expand", lib().seventy_lora_pool_expand(
         parts.data_ptr() + 40 * part0, parts_stride, heads.data_ptr() + 8 * head0, heads_stride, steps.data_ptr(),
-        n_steps, rows.data_ptr(), ids.data_ptr(), top_k, e0, e1, u.data_ptr(), u.stride(0), y.data_ptr(), y.stride(0),
-        y.shape[1], int(weight is not None), None if weight is None else weight.data_ptr(), blocks, _stream(u)))
+        n_steps, rows.data_ptr(), ids.data_ptr(), top_k, e0, e1, _u_at(u, row0), u.stride(0), y.data_ptr(),
+        y.stride(0), y.shape[1], int(weight is not None), None if weight is None else weight.data_ptr(), blocks,
+        _stream(u)))
 
 
 
@@ -2209,9 +2219,10 @@ def lora_pool_dense(ids: torch.Tensor, top_k: int, e0: int, e1: int, row_slot: t
 def lora_moe_expand(parts: torch.Tensor, part0: int, parts_stride: int, heads: torch.Tensor, head0: int,
                     heads_stride: int, steps: torch.Tensor, n_steps: int, rows: torch.Tensor, ids: torch.Tensor,
                     top_k: int, e0: int, e1: int, prow: torch.Tensor | None, u: torch.Tensor, y: torch.Tensor,
-                    pair_weight: torch.Tensor | None = None, blocks: int = 0) -> None:
+                    pair_weight: torch.Tensor | None = None, blocks: int = 0, row0: int = 0) -> None:
     """The routed-expert terms of lora_moe_shrink's pairs into y (seventy_lora_moe_expand): FP16 y [out rows, n]:
-    y = round(y + d); FP32 y: y + pair_weight[p] d (FP32 [pairs], or 1). blocks as lora_moe_shrink."""
+    y = round(y + d); FP32 y: y + pair_weight[p] d (FP32 [pairs], or 1). blocks and row0 (of u) as
+    lora_moe_shrink."""
     _tables(parts, heads, steps, n_steps)
     for t, name in ((rows, "rows"), (ids, "ids")) + (((prow, "prow"),) if prow is not None else ()):
         _int32(t, name)
@@ -2223,7 +2234,7 @@ def lora_moe_expand(parts: torch.Tensor, part0: int, parts_stride: int, heads: t
     check("lora_moe_expand", lib().seventy_lora_moe_expand(
         parts.data_ptr() + 40 * part0, parts_stride, heads.data_ptr() + 8 * head0, heads_stride, steps.data_ptr(),
         n_steps, rows.data_ptr(), ids.data_ptr(), top_k, e0, e1, None if prow is None else prow.data_ptr(),
-        u.data_ptr(), u.stride(0), y.data_ptr(), y.stride(0), int(y.dtype == torch.float32),
+        _u_at(u, row0), u.stride(0), y.data_ptr(), y.stride(0), int(y.dtype == torch.float32),
         None if pair_weight is None else pair_weight.data_ptr(), y.shape[1], blocks, _stream(u)))
 
 

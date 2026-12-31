@@ -252,7 +252,8 @@ class GatedDeltaNetLayer:
         if y.is_cuda and step.max_query_len <= RECURRENT_MAX_TOKENS:
             tiled = self.tiled_out if self.own is None else 0
             copies = []
-            for rows, (w,) in (ops.NORM_HOOK.norm_groups((self.norm,)) if ops.NORM_HOOK is not None else ()):
+            for rows, (w,) in (ops.NORM_HOOK.norm_groups((self.norm,), whole=True) if ops.NORM_HOOK is not None
+                               else ()):
                 part = kernels.gdn_recurrent(y, self.conv_weight, cache.conv[layer], cache.state[layer], self.a_log,
                                              self.dt_bias, w, step.query_start_t, step.context_lens_t,
                                              step.state_slots_t, self.hk, self.hv, self.eps, commit=False,

@@ -293,6 +293,8 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
                     conn.send(("lora_refused", str(e)))
             elif msg[0] == "lora_unload":
                 lora.remove(msg[1])
+            elif msg[0] == "lora_room":
+                lora.plan_room(*msg[1:])
             elif msg[0] == "capture_lora":
                 if graphs is not None:
                     graphs.capture_lora()

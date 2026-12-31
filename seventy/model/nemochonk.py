@@ -317,7 +317,7 @@ class GDPMixer:
                                         commit=commit, decay_min=self.lower)
 
             copies = [(rows, mixer(w, False).index_select(0, rows)) for rows, (w,) in
-                      (ops.NORM_HOOK.norm_groups((self.norm,)) if ops.NORM_HOOK is not None else ())]
+                      (ops.NORM_HOOK.norm_groups((self.norm,), whole=True) if ops.NORM_HOOK is not None else ())]
             o = mixer(self.norm, stash is None)
             for rows, part in copies:
                 o[rows] = part
