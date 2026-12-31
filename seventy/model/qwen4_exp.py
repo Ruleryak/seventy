@@ -101,6 +101,9 @@ def grouped_rms_norm(x: torch.Tensor, weight: torch.Tensor, group: int, eps: flo
     return f.view(x.shape[0], -1) * weight
 
 
+HC_SIDE = 8
+"""The first side stream (model.layers.side_stream) of the parts of a row-invariant hyper-connection that run at once
+(HyperConnection._parts: HC_SIDE to HC_SIDE + kernels.HC_PARTS - 1)."""
 HC_Q8_FUSED_ROWS = 8
 """Most rows of a Q8_0 hyper-connection on the fused kernels with FP32 activations (seventy_hc_down_split_q8,
 seventy_hc_up_combine_q8; at most 8)."""
@@ -170,6 +173,7 @@ class HyperConnection:
             from ..ops import kernels
 
             self.work = kernels.hc_split_work(device, self.used, first.shape[1])
+            self.works = self._part_works(device, first.shape[1])
             self.down.dense = self.up.dense = None
             if self.inject is not None:
                 self.inject.dense = None
@@ -192,8 +196,54 @@ class HyperConnection:
                    kernels.gguf_planar(to_device(torch.from_numpy(parts[-1][0]), device), "Q8_0"))
         self.k, self.combine = k, combine
         self.work = kernels.hc_split_work(device, self.used, k)
+        self.works = self._part_works(device, k)
         self.packed = self.down = self.up = self.inject = None
         return True
+
+    def _part_works(self, device, k: int) -> list:
+        """The split workspaces of the launches of a row-invariant step that run at once (kernels.HC_PARTS, slots 1
+        on; slot 0 is self.work): made at load in the row-invariant mode, else none."""
+        from ..ops import kernels
+
+        if not kernels.ROW_INVARIANT:
+            return []
+        return [kernels.hc_split_work(device, self.used, k, slot) for slot in range(1, kernels.HC_PARTS)]
+
+    def _parts(self, h: torch.Tensor, call):
+        """call(rows, work) on the parts of kernels.HC_WIDE_ROWS rows of h (a row-invariant step), concatenated: with
+        the workspaces of _part_works, up to kernels.HC_PARTS parts at once, each on side stream HC_SIDE + slot, which
+        waits for the current stream and which it waits for (each part's bits are those of its launch alone). One
+        V100, Qwen4-35B-A3B and Flash-Next shapes, FP16 and Q8_0 weights: 0.69 to 0.92 of the time of the parts one
+        after another at 17 to 64 rows."""
+        from ..ops import kernels
+        from .layers import side_stream
+
+        step = kernels.HC_WIDE_ROWS
+        starts = list(range(0, h.shape[0], step))
+        works = [self.work] + list(getattr(self, "works", None) or [])
+        if len(starts) == 1 or len(works) == 1:
+            parts = [call(h[r : r + step], self.work) for r in starts]
+        else:
+            cur = torch.cuda.current_stream(h.device)
+            parts, sides = [], []
+            for j, r in enumerate(starts):
+                side = side_stream(h.device, HC_SIDE + j % len(works))
+                if j < len(works):
+                    side.wait_stream(cur)
+                    sides.append(side)
+                with torch.cuda.stream(side):
+                    parts.append(call(h[r : r + step], works[j % len(works)]))
+            for side in sides:
+                cur.wait_stream(side)
+            if not torch.cuda.is_current_stream_capturing():
+                for x, inject in parts:
+                    x.record_stream(cur)
+                    if inject is not None:
+                        inject.record_stream(cur)
+        if len(parts) == 1:
+            return parts[0]
+        inject = None if parts[0][1] is None else torch.cat([p[1] for p in parts])
+        return torch.cat([p[0] for p in parts]), inject
 
     def _call_q8(self, h: torch.Tensor):
         """__call__ on the Q8_0 weights. Up to HC_Q8_FUSED_ROWS rows: the fused kernels with FP32 activations
@@ -269,16 +319,12 @@ class HyperConnection:
                 kernels.hc_up_q8_mma(s[a:b], up, n[a:b], self.hc, x[a:b])
             return x, inject
         if rows <= kernels.ROW_INVARIANT_ROWS:
-            parts = []
-            for r in range(0, rows, kernels.HC_WIDE_ROWS):
-                part = h[r : r + kernels.HC_WIDE_ROWS]
+            def call(part, work):
                 s, inject, rs = kernels.hc_down_q8(part, self.norm, first, self.used, self.rank, self.hc, self.eps,
-                                                   self.work)
-                parts.append((kernels.hc_up_combine_q8(s, up, part, self.norm, rs, self.hc), inject))
-            if len(parts) == 1:
-                return parts[0]
-            inject = None if parts[0][1] is None else torch.cat([p[1] for p in parts])
-            return torch.cat([p[0] for p in parts]), inject
+                                                   work)
+                return kernels.hc_up_combine_q8(s, up, part, self.norm, rs, self.hc), inject
+
+            return self._parts(h, call)
         n = kernels.hc_norm(h, self.norm, self.hc, self.eps)
         w1 = kernels.hc_q8_dequant(first, self.k, -(-self.used // 32) * 32)
         s, inject = kernels.hc_act(mm_rows(n, w1.T), self.rank, self.hc, self.used > self.rank)
@@ -286,14 +332,15 @@ class HyperConnection:
         u = mm_rows(s, kernels.hc_q8_dequant(up, self.rank, up.shape[0]).T)
         return kernels.hc_combine(u, n, self.hc), inject
 
-    def _fused(self, h: torch.Tensor):
+    def _fused(self, h: torch.Tensor, work=None):
         """__call__ of rows on the fused kernels with FP32 activations (hc_down, hc_up_combine; with the split
-        workspace up to kernels.HC_WIDE_ROWS rows, else up to kernels.HC_ROWS): a row's sums do not depend on the
-        other rows of the launch."""
+        workspace (work, default self.work) up to kernels.HC_WIDE_ROWS rows, else up to kernels.HC_ROWS): a row's
+        sums do not depend on the other rows of the launch."""
         from ..ops import kernels
 
         first, up = self.packed
-        s, inject, rs = kernels.hc_down(h, self.norm, first, self.used, self.rank, self.hc, self.eps, work=self.work)
+        work = self.work if work is None else work
+        s, inject, rs = kernels.hc_down(h, self.norm, first, self.used, self.rank, self.hc, self.eps, work=work)
         return kernels.hc_up_combine(s, up, h, self.norm, rs, self.hc), inject
 
     def __call__(self, h: torch.Tensor):
@@ -309,10 +356,9 @@ class HyperConnection:
             return self._call_q8(h)
         fused = 8 if self.work is not None else kernels_hc_rows()
         if self.packed is not None and fused < h.shape[0] <= 64 and _row_invariant():
-            from ..ops import kernels
-
-            step = kernels.HC_WIDE_ROWS if self.work is not None else fused
-            parts = [self._fused(h[r : r + step]) for r in range(0, h.shape[0], step)]
+            if self.work is not None:
+                return self._parts(h, self._fused)
+            parts = [self._fused(h[r : r + fused]) for r in range(0, h.shape[0], fused)]
             if len(parts) == 1:
                 return parts[0]
             inject = None if parts[0][1] is None else torch.cat([p[1] for p in parts])

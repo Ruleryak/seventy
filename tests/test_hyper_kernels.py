@@ -312,8 +312,9 @@ def test_q8_rows_kernels_match_fp64_with_every_launch_plan(hidden, rank):
 @pytest.mark.parametrize("hidden,rank", [(2048, 256), (HIDDEN, RANK)])
 def test_fp16_hyper_connection_rows_in_row_invariant_mode_have_the_default_one_row_bits(monkeypatch, hidden, rank):
     """model.qwen4_exp.HyperConnection on FP16 weights with the split workspace: in the row-invariant mode a step of 2
-    to 64 rows (launches of kernels.HC_WIDE_ROWS rows on the fused kernels) gives every row the bits (block input and
-    injection weights) of the row in a 1-row step at the default settings; outputs and workspace NaN before."""
+    to 64 rows (launches of kernels.HC_WIDE_ROWS rows on the fused kernels, up to kernels.HC_PARTS of them at once on
+    their own streams and workspaces) gives every row the bits (block input and injection weights) of the row in a
+    1-row step at the default settings; outputs and workspaces NaN before."""
     from types import SimpleNamespace
 
     from seventy.model import qwen4_exp
@@ -329,7 +330,9 @@ def test_fp16_hyper_connection_rows_in_row_invariant_mode_have_the_default_one_r
                  (torch.randn(d, rank, generator=g) * 0.01).half().cuda())
     hc.inject = SimpleNamespace()
     hc.work = kernels.hc_split_work(torch.device("cuda"), hc.used, d)
-    hc.work[0].fill_(float("nan"))
+    hc.works = [kernels.hc_split_work(torch.device("cuda"), hc.used, d, slot) for slot in range(1, kernels.HC_PARTS)]
+    for work in [hc.work] + hc.works:
+        work[0].fill_(float("nan"))
     h = (torch.randn(64, d, generator=g) * 3).cuda()
     monkeypatch.setattr(kernels, "ROW_INVARIANT", False)
     alone = [hc(h[j : j + 1]) for j in range(64)]

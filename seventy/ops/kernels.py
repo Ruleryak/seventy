@@ -3296,18 +3296,26 @@ hyper-connections)."""
 _HC_WORK: dict = {}
 
 
-def hc_split_work(device: torch.device, c_used: int, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+HC_PARTS = 4
+"""Most launches of HC_WIDE_ROWS rows of a row-invariant hyper-connection that run at once, each on its own stream and
+split workspace (hc_split_work slot): one V100, FP16 and Q8_0 weights at 17 to 64 rows, 0.69 to 0.92 of the time of
+the same launches one after another (the same bits)."""
+
+
+def hc_split_work(device: torch.device, c_used: int, k: int, slot: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
     """The workspace and zeroed counters of the sliced hc_down (seventy_hc_down_split, seventy_hc_down_split_q8) and of
-    hc_down_q8_mma on device, shared by the hyper-connections of the device (one stream at a time) and grown to fit
-    c_used rows of k values. Call it when the model loads: a CUDA graph capture must not make it."""
+    hc_down_q8_mma on device, shared by the hyper-connections of the device (one stream at a time per slot: slots 1 to
+    HC_PARTS - 1 for the launches that run beside slot 0) and grown to fit c_used rows of k values. Call it when the
+    model loads: a CUDA graph capture must not make it."""
     device = torch.device(device)
     need = max(lib().seventy_hc_split_workspace(c_used, k), lib().seventy_hc_q8_mma_workspace(c_used, k))
     groups = (c_used + 7) // 8
-    have = _HC_WORK.get(device)
+    key = device if slot == 0 else (device, slot)
+    have = _HC_WORK.get(key)
     if have is None or have[0].numel() * 4 < need or have[1].numel() < groups:
-        _HC_WORK[device] = (torch.empty(need // 4 + 4, dtype=torch.float32, device=device),
-                            torch.zeros(max(groups, 64), dtype=torch.int32, device=device))
-    return _HC_WORK[device]
+        _HC_WORK[key] = (torch.empty(need // 4 + 4, dtype=torch.float32, device=device),
+                         torch.zeros(max(groups, 64), dtype=torch.int32, device=device))
+    return _HC_WORK[key]
 
 
 def hc_down(h: torch.Tensor, norm: torch.Tensor, first: torch.Tensor, c_used: int, rank: int, hc: int,
