@@ -128,8 +128,9 @@ Tested on four Tesla V100-PCIE-16GB GPUs (no NVLink):
   and a prompt reuses only cached prefixes that hold the rows it would compute itself. Steps of several streams take
   longer (one V100, per kernel): products of 9 to 64 rows on 16-bit weights (the 16-bit layers of Qwen4-35B-A3B
   NVFP4 and of 16-bit builds) up to 1.5 times at 9 to 16 rows and up to 3.8 times at 64 rows, on NVFP4 weights up to
-  1.75 times, the output layer up to 1.36 times; the sparse attention of Qwen4-35B-A3B and Flash-Next up to 1.46
-  times; the attention of 2 to 8 streams of Qwen3.8-27B up to 2.0 times, MiniCPM5 and Llama up to 3.3 times and
+  1.75 times, the output layer up to 1.36 times; the hyper-connections of Qwen4-35B-A3B and Flash-Next up to 1.2
+  times at 9 to 16 rows (GGUF builds 1.9 times) and up to 3.6 times at 64 rows (GGUF builds 4.9 times); their sparse
+  attention up to 1.46 times; the attention of 2 to 8 streams of Qwen3.8-27B up to 2.0 times, MiniCPM5 and Llama up to 3.3 times and
   Inkling 2 up to 2.6 times up to 32K tokens and 4.1 times at 128K in verify steps (up to 1.6 times in plain steps).
   Mistral 5 Nano's attention keeps its time.
 - Without `--exact-drafts`, several streams of any model and one stream of the four models above: a plain step and a

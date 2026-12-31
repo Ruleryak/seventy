@@ -3229,8 +3229,9 @@ HC_ROWS = 3
 """Most rows the model sends to hc_down and hc_up_combine (they take up to 8): above it cuBLAS is faster (measured
 with cold weights on the V100)."""
 HC_WIDE_ROWS = 16
-"""Most rows of one launch of the sliced hc_down (with work) and of hc_up_combine: 9 to 16 rows add in groups of 8
-rows as the launches of 1 to 8 rows do (the row-invariant mode's hyper-connections)."""
+"""Most rows of one launch of the sliced hc_down (with work), hc_up_combine and their Q8_0 forms (hc_down_q8,
+hc_up_combine_q8): 9 to 16 rows add in groups of 8 rows as the launches of 1 to 8 rows do (the row-invariant mode's
+hyper-connections)."""
 
 
 _HC_WORK: dict = {}

@@ -247,8 +247,8 @@ class HyperConnection:
 
     def _call_q8_invariant(self, h: torch.Tensor):
         """_call_q8 in the row-invariant mode (kernels.ROW_INVARIANT), where each row gets the bits of a 1-row step
-        (the fused kernels of HC_Q8_FUSED_ROWS rows, whose rows do not depend on the other rows of the launch). Up to
-        kernels.ROW_INVARIANT_ROWS rows: the fused kernels in launches of up to HC_Q8_FUSED_ROWS rows. More rows
+        (the fused kernels, whose rows do not depend on the other rows of the launch). Up to
+        kernels.ROW_INVARIANT_ROWS rows: the fused kernels in launches of up to kernels.HC_WIDE_ROWS rows. More rows
         (prompt steps): cuBLAS on the dequantized weights in launches of HC_LAUNCH_ROWS rows (mm_rows)."""
         from ..ops import kernels
 
@@ -256,8 +256,8 @@ class HyperConnection:
         rows = h.shape[0]
         if rows <= kernels.ROW_INVARIANT_ROWS:
             parts = []
-            for r in range(0, rows, HC_Q8_FUSED_ROWS):
-                part = h[r : r + HC_Q8_FUSED_ROWS]
+            for r in range(0, rows, kernels.HC_WIDE_ROWS):
+                part = h[r : r + kernels.HC_WIDE_ROWS]
                 s, inject, rs = kernels.hc_down_q8(part, self.norm, first, self.used, self.rank, self.hc, self.eps,
                                                    self.work)
                 parts.append((kernels.hc_up_combine_q8(s, up, part, self.norm, rs, self.hc), inject))

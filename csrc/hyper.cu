@@ -528,6 +528,8 @@ __device__ __forceinline__ void hc_down_split_q8(float *rs_out, float *s, float 
                                                  int hidden, int c_used, int rank, int hc, float eps, float *dot_part,
                                                  float *ss_part, int *counters) {
   constexpr int kRuns = T / 256;
+  constexpr int kG = R <= 8 ? 1 : 2;
+  constexpr int kCellRows = R <= 8 ? 8 : kHcWideRows;
   __shared__ float rs_s[R][kHcMaxStreams];
   __shared__ int last;
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -547,9 +549,9 @@ __device__ __forceinline__ void hc_down_split_q8(float *rs_out, float *s, float 
       wd[u][q] = on ? q8_scale(row, k, k0 + 8 * (lane + 32 * q)) : 0.0f;
     }
   }
-  float acc[2][8], sq[8];
+  float acc[2][8 * kG], sq[8 * kG];
 #pragma unroll
-  for (int t = 0; t < 8; ++t) acc[0][t] = acc[1][t] = sq[t] = 0.0f;
+  for (int t = 0; t < 8 * kG; ++t) acc[0][t] = acc[1][t] = sq[t] = 0.0f;
   const float4 *hn = reinterpret_cast<const float4 *>(norm + k0);
 #pragma unroll
   for (int q = 0; q < kRuns; ++q) {
@@ -575,16 +577,17 @@ __device__ __forceinline__ void hc_down_split_q8(float *rs_out, float *s, float 
       }
     }
   }
-  const int tt = (lane >> 2) & 7;
   const int64_t cell = static_cast<int64_t>(grp) * slices + z;
 #pragma unroll
-  for (int u = 0; u < 2; ++u) {
-    const float dot = warp_sum8(acc[u], lane);
-    if ((lane & 3) == 0 && tt < R) dot_part[cell * 64 + tt * 8 + 2 * warp + u] = dot;
-  }
-  {
-    const float tot = warp_sum8(sq, lane);
-    if (warp == 0 && (lane & 3) == 0 && tt < R) ss_part[cell * 8 + tt] = tot;
+  for (int q = 0; q < kG; ++q) {
+    const int tt = 8 * q + ((lane >> 2) & 7);
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+      const float dot = warp_sum8(*reinterpret_cast<const float(*)[8]>(&acc[u][8 * q]), lane);
+      if ((lane & 3) == 0 && tt < R) dot_part[cell * 8 * kCellRows + tt * 8 + 2 * warp + u] = dot;
+    }
+    const float tot = warp_sum8(*reinterpret_cast<const float(*)[8]>(&sq[8 * q]), lane);
+    if (warp == 0 && (lane & 3) == 0 && tt < R) ss_part[cell * kCellRows + tt] = tot;
   }
   __threadfence();
   __syncthreads();
@@ -597,7 +600,7 @@ __device__ __forceinline__ void hc_down_split_q8(float *rs_out, float *s, float 
   if (tid < R * hc) {
     const int t = tid / hc, g = tid % hc;
     float ss = 0.0f;
-    for (int zz = g * per; zz < (g + 1) * per; ++zz) ss += __ldcg(ss_part + (base + zz) * 8 + t);
+    for (int zz = g * per; zz < (g + 1) * per; ++zz) ss += __ldcg(ss_part + (base + zz) * kCellRows + t);
     const float r = rsqrtf(ss / hidden + eps);
     rs_s[t][g] = r;
     if (grp == 0) rs_out[t * hc + g] = r;
@@ -609,7 +612,8 @@ __device__ __forceinline__ void hc_down_split_q8(float *rs_out, float *s, float 
       float d = 0.0f;
       for (int g = 0; g < hc; ++g) {
         float part = 0.0f;
-        for (int zz = g * per; zz < (g + 1) * per; ++zz) part += __ldcg(dot_part + (base + zz) * 64 + t * 8 + w);
+        for (int zz = g * per; zz < (g + 1) * per; ++zz)
+          part += __ldcg(dot_part + (base + zz) * 8 * kCellRows + t * 8 + w);
         d = fmaf(rs_s[t][g], part, d);
       }
       const float v = d / hc;
@@ -655,11 +659,12 @@ __global__ void __launch_bounds__(128) hc_up_combine_q8_kernel(half *x, const fl
   const int j = blockIdx.x * (blockDim.x >> 5) + warp;
   if (j >= hidden) return;
   const int runs = rank / 256, pairs = (rank % 256) / 64;
-  float acc[kUpStreams][8];
+  constexpr int kG = R <= 8 ? 1 : 2;
+  float acc[kUpStreams][8 * kG];
 #pragma unroll
   for (int g = 0; g < kUpStreams; ++g)
 #pragma unroll
-    for (int t = 0; t < 8; ++t) acc[g][t] = 0.0f;
+    for (int t = 0; t < 8 * kG; ++t) acc[g][t] = 0.0f;
   for (int r = 0; r < runs; ++r) {
     const int c = 256 * r + 8 * lane;
     float w[kUpStreams][8];
@@ -703,20 +708,23 @@ __global__ void __launch_bounds__(128) hc_up_combine_q8_kernel(half *x, const fl
       for (int g = 0; g < kUpStreams; ++g) acc[g][t] = fmaf(w[g][1], sv.y, fmaf(w[g][0], sv.x, acc[g][t]));
     }
   }
-  const int tt = (lane >> 2) & 7;
-  const bool own = (lane & 3) == 0 && tt < R;
-  float out = 0.0f;
 #pragma unroll
-  for (int g = 0; g < kUpStreams; ++g) {
-    if (g >= hc) break;
-    const float u = warp_sum8(acc[g], lane);
-    if (own) {
-      const int row = g * hidden + j;
-      const float n = h[(static_cast<int64_t>(tt) * hc + g) * hidden + j] * rs[tt * hc + g] * norm[row];
-      out += n / (1.0f + expf(-u));
+  for (int q = 0; q < kG; ++q) {
+    const int tt = 8 * q + ((lane >> 2) & 7);
+    const bool own = (lane & 3) == 0 && tt < R;
+    float out = 0.0f;
+#pragma unroll
+    for (int g = 0; g < kUpStreams; ++g) {
+      if (g >= hc) break;
+      const float u = warp_sum8(*reinterpret_cast<const float(*)[8]>(&acc[g][8 * q]), lane);
+      if (own) {
+        const int row = g * hidden + j;
+        const float n = h[(static_cast<int64_t>(tt) * hc + g) * hidden + j] * rs[tt * hc + g] * norm[row];
+        out += n / (1.0f + expf(-u));
+      }
     }
+    if (own) x[static_cast<int64_t>(tt) * hidden + j] = __float2half_rn(out / hc);
   }
-  if (own) x[static_cast<int64_t>(tt) * hidden + j] = __float2half_rn(out / hc);
 }
 
 /*
@@ -1429,7 +1437,7 @@ __global__ void hc_q8_dequant_kernel(half *out, const uint8_t *rows, int64_t row
 }
 
 
-/* hc_rows for the kernels that take up to kHcWideRows rows (hc_down_split_kernel, hc_up_combine_kernel). */
+/* hc_rows for the kernels that take up to kHcWideRows rows (the sliced hc_down and hc_up_combine, FP16 and Q8_0). */
 template <class Fn>
 bool hc_rows_wide(int rows, Fn &&f) {
   switch (rows) {
@@ -1628,7 +1636,7 @@ SEVENTY_API int seventy_hc_down_split_q8(float *rs, float *s, float *inject, con
                                          int *counters, cudaStream_t stream) {
   using namespace seventy;
   if (rs == nullptr || s == nullptr || h == nullptr || norm == nullptr || first == nullptr || rows < 1 ||
-      rows > kHcMaxRows || hc_tile(hidden) == 0 || k != hc * hidden || hc < 1 || hc > kHcMaxStreams || rank < 1 ||
+      rows > kHcWideRows || hc_tile(hidden) == 0 || k != hc * hidden || hc < 1 || hc > kHcMaxStreams || rank < 1 ||
       c_used < rank || (c_used > rank && inject == nullptr) || !aligned(h, 16) || !aligned(first, 16) ||
       row_bytes < k + k / 16 || row_bytes % 16 || workspace == nullptr || counters == nullptr ||
       !aligned(workspace, 16) ||
@@ -1636,12 +1644,12 @@ SEVENTY_API int seventy_hc_down_split_q8(float *rs, float *s, float *inject, con
     return SEVENTY_ERR_INVALID_ARGUMENT;
   const int groups = (c_used + 7) / 8, slices = k / hc_tile(hidden);
   float *dot_part = static_cast<float *>(workspace);
-  float *ss_part = dot_part + static_cast<int64_t>(groups) * slices * 64;
+  float *ss_part = dot_part + static_cast<int64_t>(groups) * slices * 8 * kHcWideRows;
   hc_tiles(hc_tile(hidden), [&](auto tile) {
     constexpr int T = decltype(tile)::value;
-    hc_rows(rows, [&](auto r) {
+    auto launch = [&](auto r) {
       constexpr int R = decltype(r)::value;
-      if constexpr (T == kHcTileWide)
+      if constexpr (T == kHcTileWide && R <= kHcMaxRows)
         hc_down_split_q8_wide_kernel<R, T><<<dim3(groups, slices), 128, 0, stream>>>(
             rs, s, inject, h, norm, static_cast<const uint8_t *>(first), row_bytes, k, hidden, c_used, rank, hc, eps,
             dot_part, ss_part, counters);
@@ -1649,7 +1657,8 @@ SEVENTY_API int seventy_hc_down_split_q8(float *rs, float *s, float *inject, con
         hc_down_split_q8_kernel<R, T><<<dim3(groups, slices), 128, 0, stream>>>(
             rs, s, inject, h, norm, static_cast<const uint8_t *>(first), row_bytes, k, hidden, c_used, rank, hc, eps,
             dot_part, ss_part, counters);
-    });
+    };
+    if (!hc_rows(rows, launch)) hc_rows_wide(rows, launch);
   });
   return launch_status();
 }
@@ -1661,15 +1670,16 @@ SEVENTY_API int seventy_hc_up_combine_q8(void *x, const float *s, const void *up
                                          cudaStream_t stream) {
   using namespace seventy;
   if (x == nullptr || s == nullptr || up == nullptr || h == nullptr || norm == nullptr || rs == nullptr || rows < 1 ||
-      rows > kHcMaxRows || rank % 64 || rank < 64 || hc < 1 || hc > kUpStreams || hidden < 1 ||
+      rows > kHcWideRows || rank % 64 || rank < 64 || hc < 1 || hc > kUpStreams || hidden < 1 ||
       row_bytes < rank + rank / 16 || row_bytes % 16 || !aligned(up, 16) || !aligned(s, 16))
     return SEVENTY_ERR_INVALID_ARGUMENT;
-  hc_rows(rows, [&](auto r) {
+  auto launch = [&](auto r) {
     constexpr int R = decltype(r)::value;
     hc_up_combine_q8_kernel<R><<<(hidden + 3) / 4, 128, 0, stream>>>(static_cast<half *>(x), s,
                                                                      static_cast<const uint8_t *>(up), row_bytes, h,
                                                                      norm, rs, rank, hc, hidden);
-  });
+  };
+  if (!hc_rows(rows, launch)) hc_rows_wide(rows, launch);
   return launch_status();
 }
 

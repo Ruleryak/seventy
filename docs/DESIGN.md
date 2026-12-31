@@ -293,8 +293,9 @@ shape, and rows that other steps computed (the prefix cache).
     (`nvfp4_gemm_rows`; k below 512: launches of 8 rows), packed 16-bit weights the launch shape of 16 rows,
     row-major 16-bit weights and FP32 routers `dense_rows` in launches of 16 rows (`kernels.dense_rows_parts`;
     one V100: up to 1.5 times the cuBLAS time at 9 to 16 rows, up to 3.8 times at 64 rows), Qwen4's
-    hyper-connections the fused kernels in launches of 8 rows (FP16 and Q8_0 weights), the GDP decode kernel the
-    split count of one sequence. Other cuBLAS products get 64 rows (`kernels.pad_rows`), and Qwen4's
+    hyper-connections the fused kernels in launches of 16 rows (FP16 and Q8_0 weights; 9 to 16 rows reduce in two
+    groups of 8; one V100: FP16 0.95 to 1.2 times the default path at 9 to 16 rows, 3.6 times at 64; Q8_0 1.3 to
+    1.9 and 4.9 times), the GDP decode kernel the split count of one sequence. Other cuBLAS products get 64 rows (`kernels.pad_rows`), and Qwen4's
     hyper-connection products in prompt steps run in launches of 256 rows (`mm_rows`).
   - A prefill step holds one prompt and starts at multiples of the prefill budget; a request reuses a prefix entry
     only when the entry holds the rows that it would compute itself (`Scheduler.exact_entry`).
