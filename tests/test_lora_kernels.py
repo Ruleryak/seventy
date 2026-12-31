@@ -790,3 +790,54 @@ def test_trainable_tokens_replace_their_rows():
         keep = [c for c in range(64) if c not in (8, 58)]
         assert torch.equal(out[t, keep], out0[t, keep])
     assert torch.equal(out[1], out0[1])
+
+
+def test_biases_and_two_copies_on_one_projection():
+    """On a projection of two sources: the scaled bias of lora_B (Term.bias) and a trained bias (a SavedWeight
+    without a weight, less the base bias) add to the rows of their adapters' requests with the mix weight, after
+    LoRA terms of the same adapter; whole copies of both sources of one adapter replace both column ranges; rows
+    without these adapters keep their bits."""
+    from seventy import lora_runtime
+    from seventy.model.layers import LoraSite
+
+    hidden = 64
+    model, _ = _term_model(hidden, 96, (0, 96), 4)
+    q = LoraSite()
+    q.row_map = [("model.layers.0.self_attn.q_proj", 0, 24, 0), ("model.layers.0.self_attn.k_proj", 0, 8, 24)]
+    q.module_rows, q.cols = {"model.layers.0.self_attn.q_proj": 24, "model.layers.0.self_attn.k_proj": 8}, None
+    model.q = q
+    g = torch.Generator().manual_seed(21)
+
+    def rn(*shape, scale=0.2):
+        return torch.randn(*shape, generator=g) * scale
+
+    term = lora.Term("layers.0.self_attn.q_proj", "linear", "", rn(4, hidden), rn(24, 4), 2.0, bias=rn(24))
+    trained, base_k = rn(8), rn(8)
+    rt = lora_runtime.LoraRuntime(model, "model.", hidden, DEV)
+    rt.base_weight = lambda m, a, b, what="weight": base_k[a:b] if (m.removeprefix("model."), what) == (
+        "layers.0.self_attn.k_proj", "bias") else None
+    rt.add(lora.Adapter("b", Path("b"), "peft", "", [term], "0",
+                        [lora.SavedWeight("layers.0.self_attn.k_proj", "linear", None, trained, "kb")]))
+    copies = [lora.SavedWeight("layers.0.self_attn.q_proj", "linear", rn(24, hidden), None, "q"),
+              lora.SavedWeight("layers.0.self_attn.k_proj", "linear", rn(8, hidden), None, "k")]
+    rt.add(lora.Adapter("c", Path("c"), "peft", "", [], "1", copies))
+    site = rt.layout.by_id[id(q)].index
+    assert rt.adapters["c"].copies[site].cols.tolist() == list(range(32))
+    rt.write(0, (("b", 0.5),))
+    rt.write(1, (("c", 1.0),))
+    slots = [0, -1, 1, 0]
+    x = half(4, hidden, seed=90)
+    y = half(4, 32, seed=91)
+    y0 = y.clone()
+    with rt.run(rt.eager_step(slots)):
+        q.add_terms(x, y)
+    torch.cuda.synchronize()
+    xd = x.double().cpu()
+    for t in (0, 3):
+        ref = y0[t].double().cpu()
+        ref[:24] += 0.5 * 2.0 * ((xd[t] @ term.a.half().double().T) @ term.b.half().double().T + term.bias.double())
+        ref[24:] += 0.5 * (trained - base_k).double()
+        assert torch.allclose(y[t].double().cpu(), ref, rtol=2e-3, atol=2e-3)
+    want = xd[2] @ torch.cat([copies[0].weight, copies[1].weight]).half().double().T
+    assert torch.allclose(y[2].double().cpu(), want, rtol=2e-3, atol=2e-3)
+    assert torch.equal(y[1], y0[1])

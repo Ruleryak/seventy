@@ -90,6 +90,8 @@ class Settings:
     alpha_pattern: dict = field(default_factory=dict)
     target_parameters: tuple[str, ...] = ()
     saved: tuple[str, ...] = ()
+    biases: bool = False
+    """PEFT bias "all" or "lora_only": the adapter holds trained biases of base modules."""
     tokens: object = None
     """trainable_token_indices: a list of token indices of the input embedding, or {module: list}, or None."""
 
@@ -110,9 +112,6 @@ REFUSED = (
     ("use_dora", lambda v: bool(v), "DoRA adapters do not run in seventy. Merge the adapter into the model with PEFT "
      "merge_and_unload, or use a plain LoRA adapter."),
     ("alora_invocation_tokens", lambda v: bool(v), "Activated LoRA (aLoRA) adapters do not run in seventy."),
-    ("lora_bias", lambda v: bool(v), "The adapter has bias terms (lora_bias), which seventy does not apply."),
-    ("bias", lambda v: v not in (None, "none"), "The adapter trains biases (bias: {v}), which seventy does not "
-     "apply."),
     ("fan_in_fan_out", lambda v: bool(v), "The adapter is for Conv1D layers (fan_in_fan_out), which the models of "
      "seventy do not have."),
     ("init_lora_weights", lambda v: isinstance(v, str) and v.lower() not in SAFE_INITS, "The adapter's "
@@ -150,13 +149,15 @@ def read_settings(config: dict) -> Settings:
                     alpha_pattern=dict(config.get("alpha_pattern") or {}),
                     target_parameters=tuple(config.get("target_parameters") or ()),
                     saved=tuple(str(m) for m in config.get("modules_to_save") or ()),
+                    biases=config.get("bias") not in (None, "none"),
                     tokens=config.get("trainable_token_indices") or None)
 
 
 @dataclass(frozen=True)
 class Pair:
     """One low-rank pair of an adapter file: its module name in the file (PEFT: without base_model.model.; GGUF: the
-    base tensor name), the keys of A and B, their PyTorch shapes, and their type names."""
+    base tensor name), the keys of A and B, their PyTorch shapes, and their type names; bias: the key of B's bias
+    (PEFT lora_bias, [out]; "" without)."""
 
     name: str
     a: str
@@ -166,9 +167,10 @@ class Pair:
     a_type: str
     b_type: str
     embedding: bool = False
+    bias: str = ""
 
 
-_PEFT_KEY = re.compile(r"^(?P<module>.+)\.(?P<which>lora_A|lora_B)\.weight$|"
+_PEFT_KEY = re.compile(r"^(?P<module>.+)\.(?P<which>lora_A|lora_B)\.(?P<what>weight|bias)$|"
                        r"^(?P<emodule>.+)\.(?P<ewhich>lora_embedding_A|lora_embedding_B)$")
 
 
@@ -178,7 +180,8 @@ class Saved:
     PEFT saves with save_embedding_layers): the module's name in the file (without base_model.model.), the key,
     PyTorch shape and type of its weight, the key of its bias ("" without), and base_layer for the second form.
     tokens: the token rows that the weight's rows replace, for trainable tokens (trainable_token_indices); empty:
-    the weight is the whole module."""
+    the weight is the whole module. A trained bias alone (PEFT bias "all" or "lora_only") has no weight key (key
+    ""); shape is then the bias's."""
 
     name: str
     key: str
@@ -192,15 +195,18 @@ class Saved:
 _SAVED_KEY = re.compile(r"^(?P<module>.+?)(?P<base>\.base_layer)?\.(?P<which>weight|bias)$")
 
 
-def peft_saved(header: dict, saved: tuple[str, ...]) -> tuple[dict, list[Saved]]:
+def peft_saved(header: dict, saved: tuple[str, ...], biases: bool = False) -> tuple[dict, list[Saved]]:
     """The LoRA tensors of a PEFT safetensors header (a header without the copies) and its whole module copies: the
     keys <module>.weight and <module>.bias of a module whose name ends with an entry of saved (modules_to_save, as
-    PEFT matches them), and <module>.base_layer.weight. Other keys stay in the header (peft_pairs refuses them)."""
+    PEFT matches them), and <module>.base_layer.weight; with biases (PEFT bias "all" or "lora_only"), a
+    <module>.bias or <module>.base_layer.bias of another module is its trained bias (a Saved without a weight key).
+    Other keys stay in the header (peft_pairs refuses them)."""
     rest, found = {}, {}
     for key, info in header.items():
         m = None if key == "__metadata__" or _PEFT_KEY.match(key) else _SAVED_KEY.match(key)
         module = m["module"][len(PEFT_ROOT):] if m is not None and key.startswith(PEFT_ROOT) else ""
-        if not module or not (m["base"] and m["which"] == "weight" or any(module.endswith(s) for s in saved)):
+        whole = bool(module) and any(module.endswith(s) for s in saved)
+        if not module or not (whole or m["base"] and m["which"] == "weight" or biases and m["which"] == "bias"):
             rest[key] = info
             continue
         entry = found.setdefault(module, {"base": bool(m["base"])})
@@ -208,7 +214,9 @@ def peft_saved(header: dict, saved: tuple[str, ...]) -> tuple[dict, list[Saved]]
     copies = []
     for module, entry in sorted(found.items()):
         if "weight" not in entry:
-            raise AdapterRefused(f"The adapter has the bias of {module} without its weight.")
+            key, shape, kind = entry["bias"]
+            copies.append(Saved(module, "", shape, kind, key))
+            continue
         key, shape, kind = entry["weight"]
         copies.append(Saved(module, key, shape, kind, entry.get("bias", ("",))[0], entry["base"]))
     return rest, copies
@@ -250,11 +258,11 @@ def peft_pairs(header: dict) -> list[Pair]:
         if key == "__metadata__":
             continue
         m = _PEFT_KEY.match(key)
-        if m is None or not key.startswith(PEFT_ROOT):
+        if m is None or not key.startswith(PEFT_ROOT) or (m["what"] == "bias" and m["which"] == "lora_A"):
             raise AdapterRefused(f"The adapter tensor {key} is not a LoRA tensor that seventy reads (PEFT "
                                  f"{PEFT_ROOT}<module>.lora_A.weight / lora_B.weight).")
         module = (m["module"] or m["emodule"])[len(PEFT_ROOT):]
-        which = "a" if (m["which"] or m["ewhich"]).endswith("A") else "b"
+        which = "bias" if m["what"] == "bias" else "a" if (m["which"] or m["ewhich"]).endswith("A") else "b"
         entry = parts.setdefault(module, {"embedding": m["emodule"] is not None})
         entry[which] = (key, tuple(info["shape"]), info["dtype"])
     pairs = []
@@ -262,7 +270,10 @@ def peft_pairs(header: dict) -> list[Pair]:
         if "a" not in entry or "b" not in entry:
             raise AdapterRefused(f"The adapter has only one tensor of the pair of {module}.")
         (ka, sa, ta), (kb, sb, tb) = entry["a"], entry["b"]
-        pairs.append(Pair(module, ka, kb, sa, sb, ta, tb, entry["embedding"]))
+        bias = entry.get("bias")
+        if bias is not None and tuple(bias[1]) != (sb[0],):
+            raise AdapterRefused(f"The bias of lora_B of {module} has shape {list(bias[1])}, not [{sb[0]}].")
+        pairs.append(Pair(module, ka, kb, sa, sb, ta, tb, entry["embedding"], bias[0] if bias else ""))
     return pairs
 
 
@@ -414,7 +425,7 @@ def _no_target(name: str, key: str) -> AdapterRefused:
 def plan_peft(config: dict, header: dict, names: NameMap) -> Plan:
     """The plan of a PEFT adapter from its adapter_config.json and its safetensors header."""
     settings = read_settings(config)
-    header, copies = peft_saved(header, settings.saved)
+    header, copies = peft_saved(header, settings.saved, settings.biases)
     header, tokens = peft_tokens(header, settings.tokens)
     copies += tokens
     items = []
@@ -448,9 +459,10 @@ def _saved_place(c: Saved, names: NameMap) -> Place:
     shape = c.shape if len(c.shape) == 2 else (c.shape[0], 1)
     pair = Pair(c.name, c.key, c.key, shape, shape, c.type, c.type, c.name.endswith("embed_tokens"))
     found = names.peft(names.strip(c.name), pair)
-    places = [p for p in found if p.kind in SAVED_KINDS and p.rows is None and p.slots == 1 and len(c.shape) == 2]
+    flat = len(c.shape) == 2 or (not c.key and len(c.shape) == 1)
+    places = [p for p in found if p.kind in SAVED_KINDS and p.rows is None and p.slots == 1 and flat]
     what = (f"trainable tokens of {c.name} (trainable_token_indices)" if c.tokens else
-            f"a whole copy of {c.name} (modules_to_save)")
+            f"a whole copy of {c.name} (modules_to_save)" if c.key else f"a trained bias of {c.name} (bias)")
     if found and not places:
         raise AdapterRefused(f"The adapter holds {what}, a module of the {found[0].kind} kind, which seventy does not "
                              "apply as a copy.")
@@ -559,6 +571,8 @@ class Term:
     b: torch.Tensor
     scale: float
     keys: tuple[str, ...] = ()
+    bias: torch.Tensor | None = None
+    """B's bias FP32 [out] (PEFT lora_bias): the term adds scale * bias too."""
 
     @property
     def rank(self) -> int:
@@ -628,7 +642,14 @@ def load(plan: Plan, fetch, names: NameMap) -> list[Term]:
             groups.setdefault((place.module, place.part), []).append((place, pa, pb, item.scale, item.pair))
     terms = []
     for (module, part), entries in groups.items():
-        terms.append(_term(module, part, entries, names))
+        term = _term(module, part, entries, names)
+        biased = [e for e in entries if e[4].bias]
+        if biased:
+            if len(entries) > 1 or entries[0][0].rows is not None or term.kind not in ("linear", "router", "head"):
+                raise AdapterRefused(f"The adapter has a bias of lora_B of {module}, which seventy applies on whole "
+                                     "projections, the routers and the output head only.")
+            term.bias = _fp32(fetch(entries[0][4].bias))
+        terms.append(term)
     return terms
 
 
@@ -684,11 +705,11 @@ class SavedWeight:
     """A whole module copy of an adapter (Saved) with its values: the base module (Place.module), its kind (Place.kind),
     the weight FP32 in the checkpoint's layout ([out, in]; the embedding [vocab, hidden]), the bias FP32 [out] or None,
     the file key, and rows: for trainable tokens, the token rows (int64) that the weight's rows replace (None: the
-    weight is the whole module)."""
+    weight is the whole module). A trained bias alone (PEFT bias "all" or "lora_only") has no weight (None)."""
 
     module: str
     kind: str
-    weight: torch.Tensor
+    weight: torch.Tensor | None
     bias: torch.Tensor | None
     key: str
     rows: torch.Tensor | None = None
@@ -702,7 +723,8 @@ def load_saved(plan: Plan, fetch) -> list[SavedWeight]:
 
         bias = _fp32(fetch(p.saved.bias)) if p.saved.bias else None
         rows = torch.tensor(p.saved.tokens, dtype=torch.int64) if p.saved.tokens else None
-        out.append(SavedWeight(p.place.module, p.place.kind, _fp32(fetch(p.saved.key)), bias, p.saved.key, rows))
+        weight = _fp32(fetch(p.saved.key)) if p.saved.key else None
+        out.append(SavedWeight(p.place.module, p.place.kind, weight, bias, p.saved.key or p.saved.bias, rows))
     return out
 
 
@@ -900,7 +922,9 @@ def saved_bytes(p: PlannedSaved) -> int:
     """GPU bytes of a whole module copy when every row differs from the base (lora_runtime keeps the rows that
     differ): FP16 values, FP32 for a router, and the bias."""
     size = 4 if p.place.kind == "router" else 2
-    return size * (math.prod(p.saved.shape) + (p.saved.shape[0] if p.saved.bias else 0))
+    if not p.saved.key:
+        return 4 * p.saved.shape[0]
+    return size * math.prod(p.saved.shape) + (4 * p.saved.shape[0] if p.saved.bias else 0)
 
 
 def cpu_expert_bytes(path: str | Path, family, raw: dict, layers: frozenset[int]) -> int:

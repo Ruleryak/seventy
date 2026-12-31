@@ -128,16 +128,38 @@ def expert_parts(site: ExpertSite, terms: dict, device) -> list[LinearPart]:
 class SiteCopy:
     """An adapter's whole module copies on one site (lora.SavedWeight), only the rows that differ from the base
     module: a product site (linear, router, head) has cols, the output columns of the product that they replace
-    (int64), values [cols, inputs] (FP16; FP32 on a router) and bias (FP32 [cols] or None); the embedding site has
-    cols, the row of values of each token (int32 [vocab], -1: the base row), and values [rows, hidden] FP16."""
+    (int64), values [cols, inputs] (FP16; FP32 on a router; None: no column is replaced) and bias (FP32 [cols] or
+    None); the embedding site has cols, the row of values of each token (int32 [vocab], -1: the base row), and values
+    [rows, hidden] FP16. add_cols and add: FP32 values that the adapter adds to those columns (a trained bias, or
+    the scaled bias of lora_B), or None."""
 
-    cols: torch.Tensor
-    values: torch.Tensor
+    cols: torch.Tensor | None
+    values: torch.Tensor | None
     bias: torch.Tensor | None = None
+    add_cols: torch.Tensor | None = None
+    add: torch.Tensor | None = None
 
     def tensors(self) -> list[str]:
-        """The names of the tensor fields (for the moves between GPU and host memory)."""
-        return ["cols", "values"] + (["bias"] if self.bias is not None else [])
+        """The names of the tensor fields that are set (for the moves between GPU and host memory)."""
+        return [n for n in ("cols", "values", "bias", "add_cols", "add") if getattr(self, n) is not None]
+
+    def replaced(self, cols: torch.Tensor, values: torch.Tensor, bias: torch.Tensor | None) -> None:
+        """Replace the columns cols of the product too, with the product of values (and bias: FP32 or None)."""
+        if self.values is None:
+            self.cols, self.values, self.bias = cols, values, bias
+            return
+        if bias is not None or self.bias is not None:
+            zeros = torch.zeros
+            bias = bias if bias is not None else zeros(cols.numel(), dtype=torch.float32, device=cols.device)
+            self.bias = self.bias if self.bias is not None else zeros(self.cols.numel(), dtype=torch.float32,
+                                                                       device=cols.device)
+            self.bias = torch.cat([self.bias, bias])
+        self.cols, self.values = torch.cat([self.cols, cols]), torch.cat([self.values, values])
+
+    def added(self, cols: torch.Tensor, values: torch.Tensor) -> None:
+        """Add values (FP32) to the columns cols of the product too."""
+        self.add_cols = cols if self.add_cols is None else torch.cat([self.add_cols, cols])
+        self.add = values if self.add is None else torch.cat([self.add, values])
 
     def nbytes(self) -> int:
         """Bytes of the tensors."""
@@ -295,7 +317,16 @@ class LoraRuntime:
                          for key in set(terms) | set(expert_terms) if key not in reached)
         if missing:
             raise lora_io.AdapterRefused(f"{missing[0]}: no projection of this model takes this adapter term")
+        for term in adapter.terms:
+            if term.bias is not None:
+                self._place_bias(term.module, term.bias * term.scale, res, device)
         for saved in adapter.saved:
+            if saved.weight is None:
+                base = self.base_weight(saved.module, 0, saved.bias.shape[0], "bias") if self.base_weight else None
+                if not self._place_bias(saved.module, saved.bias - (0 if base is None else base), res, device):
+                    raise lora_io.AdapterRefused(f"The adapter holds a trained bias of {saved.module}, but the model "
+                                                 f"has no module {saved.module}.")
+                continue
             if not self._place_saved(saved, res, device):
                 raise lora_io.AdapterRefused(f"The adapter holds a whole copy of {saved.module}, but the model has no "
                                              f"module {saved.module}.")
@@ -377,9 +408,28 @@ class LoraRuntime:
                     bias.append(saved.bias[keep])
             if values and sum(v.shape[0] for v in values):
                 dtype = torch.float32 if kind == "router" else torch.float16
-                res.copies[site.index] = SiteCopy(
+                res.copies.setdefault(site.index, SiteCopy(None, None)).replaced(
                     torch.cat(cols).to(device), torch.cat(values).to(device, dtype).contiguous(),
                     torch.cat(bias).to(device, torch.float32) if bias else None)
+        return reached
+
+    def _place_bias(self, module: str, values: torch.Tensor, res: Resident, device) -> bool:
+        """Put values (FP32 [rows of module]) that an adapter adds to the output of module on the sites of the module
+        (this rank's rows of each, SiteCopy.add); whether a site of this model has the module."""
+        reached = False
+        for site in self.layout.sites:
+            lin = site.linear
+            if isinstance(lin, ExpertSite) or getattr(lin, "kind", "linear") == "embedding":
+                continue
+            for name, r0, r1, off in lin.row_map:
+                if term_name(name, self.prefix) != module:
+                    continue
+                reached = True
+                if values.shape[0] < r1:
+                    raise lora_io.AdapterRefused(f"The adapter's bias of {module} has {values.shape[0]} values, which "
+                                                 "do not fit the model's module. The adapter is for another model.")
+                copy = res.copies.setdefault(site.index, SiteCopy(None, None))
+                copy.added(torch.arange(off, off + r1 - r0).to(device), values[r0:r1].to(device, torch.float32))
         return reached
 
     @staticmethod
@@ -398,8 +448,8 @@ class LoraRuntime:
         r0, r1, off = span
         inside = (rows >= r0) & (rows < r1)
         if bool(inside.any()):
-            res.copies[site.index] = SiteCopy((rows[inside] - r0 + off).to(device),
-                                              w[inside].to(device, torch.float16).contiguous())
+            res.copies.setdefault(site.index, SiteCopy(None, None)).replaced(
+                (rows[inside] - r0 + off).to(device), w[inside].to(device, torch.float16).contiguous(), None)
 
     @staticmethod
     def _misfit(saved: lora_io.SavedWeight, w: torch.Tensor, vocab: int | None) -> str:
@@ -843,12 +893,28 @@ class LoraRuntime:
         """The product of the whole module copies on site for the rows of their adapters, in y (the base product of
         the input x, FP16 or FP32): in each such row, the columns c of a copy become (1 - w) y_c + w (x copy_c^T) for
         the adapter's weight w in the row's mix, in FP32 (several adapters: their weights and products summed, in
-        load order). A row of one adapter at weight 1 gets the copy's product as it is."""
-        hits = [(cs.coef[n], self.adapters[n].copies[site.index]) for n in cs.coef
-                if site.index in self.adapters[n].copies]
-        if not hits:
-            return
+        load order). A row of one adapter at weight 1 gets the copy's product as it is. Then the values that the
+        adapters add (SiteCopy.add, times the weight) go on top."""
+        found = [(cs.coef[n], self.adapters[n].copies[site.index]) for n in cs.coef
+                 if site.index in self.adapters[n].copies]
+        hits = [(coef, c) for coef, c in found if c.values is not None]
         rows = cs.rows
+        if hits:
+            self._replace(rows, x, y, hits)
+        adds = [(coef, c) for coef, c in found if c.add is not None]
+        if adds:
+            union, inverse = torch.unique(torch.cat([c.add_cols for _, c in adds]), sorted=True, return_inverse=True)
+            at = (rows[:, None], union[None, :])
+            out = y[at].float()
+            first = 0
+            for coef, c in adds:
+                pos = inverse[first:first + c.add_cols.numel()]
+                first += c.add_cols.numel()
+                out[:, pos] += coef[:, None] * c.add
+            y[at] = out.to(y.dtype)
+
+    def _replace(self, rows: torch.Tensor, x: torch.Tensor, y: torch.Tensor, hits: list) -> None:
+        """The replacing part of _apply_copies: hits [(coef, SiteCopy with values)] in load order."""
         xr = x.index_select(0, rows)
         union, inverse = torch.unique(torch.cat([c.cols for _, c in hits]), sorted=True, return_inverse=True)
         at = (rows[:, None], union[None, :])
@@ -988,8 +1054,8 @@ def text_prefix(model) -> str:
 
 def base_reader(model_path: str, prefix: str):
     """LoraRuntime.base_weight for the checkpoint at model_path (prefix: its text prefix): the FP32 rows of a module
-    that the checkpoint holds as an FP16, BF16 or FP32 weight (the name as it is, or with the prefix), else None.
-    None for a GGUF folder."""
+    that the checkpoint holds as an FP16, BF16 or FP32 weight (the name as it is, or with the prefix; what "bias":
+    its bias), else None. None for a GGUF folder."""
     from .checkpoint import Checkpoint
 
     try:
@@ -999,9 +1065,9 @@ def base_reader(model_path: str, prefix: str):
     if not isinstance(ckpt, Checkpoint):
         return None
 
-    def read(module: str, r0: int, r1: int) -> torch.Tensor | None:
+    def read(module: str, r0: int, r1: int, what: str = "weight") -> torch.Tensor | None:
         for name in (module, f"{prefix}{module}"):
-            key = f"{name}.weight"
+            key = f"{name}.{what}"
             if key in ckpt and ckpt.kind(name) == "dense" and \
                     ckpt._handle(key).get_slice(key).get_dtype() in ("BF16", "F16", "F32"):
                 return ckpt.rows(key, r0, r1).float()

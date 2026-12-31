@@ -107,7 +107,7 @@ def test_scale_rules():
 @pytest.mark.parametrize("field, value, words", [
     ("peft_type", "LOHA", "LOHA"), ("use_dora", True, "DoRA"),
     ("alora_invocation_tokens", [1], "aLoRA"),
-    ("lora_bias", True, "lora_bias"), ("bias", "all", "bias: all"), ("fan_in_fan_out", True, "Conv1D"),
+    ("fan_in_fan_out", True, "Conv1D"),
     ("init_lora_weights", "pissa", "pissa"), ("layer_replication", [[0, 2]], "layer_replication"),
     ("use_bdlora", {"x": 1}, "BD-LoRA"), ("use_qalora", True, "QALoRA"), ("kasa_config", {"x": 1}, "KaSA"),
     ("arrow_config", {"x": 1}, "Arrow"), ("r", 4096, "ranks 1 to 2048"), ("rank_pattern", {"q_proj": 0}, "q_proj"),
@@ -213,6 +213,30 @@ def test_trainable_tokens_are_token_row_copies():
         lora.plan_peft({"r": 2, "lora_alpha": 2}, dict(header), nm)
     with pytest.raises(lora.AdapterRefused, match="3 trainable token rows of model.embed_tokens for 2 token"):
         lora.plan_peft({"r": 2, "lora_alpha": 2, "trainable_token_indices": [1, 2]}, dict(header), nm)
+
+
+def test_lora_bias_and_trained_biases_are_read(tmp_path):
+    """PEFT lora_bias (a bias of lora_B) becomes the Term's bias; with bias "all" a module's .bias key is its trained
+    bias (a SavedWeight without a weight); without that setting such a key is not a tensor that seventy reads."""
+    nm = names("qwen", QWEN)
+    family = families.named("qwen")
+    q_a, q_b, q_bias, o_bias = rnd(4, 16), rnd(48, 4), rnd(48), rnd(16)
+    peft = tmp_path / "peft"
+    peft.mkdir()
+    (peft / lora.CONFIG).write_text(json.dumps({"r": 4, "lora_alpha": 8, "lora_bias": True, "bias": "all"}))
+    keys = {"base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight": q_a,
+            "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight": q_b,
+            "base_model.model.model.layers.0.self_attn.q_proj.lora_B.bias": q_bias,
+            "base_model.model.model.layers.0.self_attn.o_proj.bias": o_bias}
+    save_file(keys, str(peft / lora.WEIGHTS))
+    x = lora.read(peft, family, QWEN)
+    assert torch.equal(x.terms[0].bias, q_bias) and x.terms[0].scale == 2.0
+    assert [(c.module, c.weight, c.key) for c in x.saved] == [
+        ("layers.0.self_attn.o_proj", None, "base_model.model.model.layers.0.self_attn.o_proj.bias")]
+    assert torch.equal(x.saved[0].bias, o_bias)
+    header = {k: {"dtype": "F32", "shape": list(v.shape)} for k, v in keys.items()}
+    with pytest.raises(lora.AdapterRefused, match="o_proj.bias is not a LoRA tensor"):
+        lora.plan_peft({"r": 4, "lora_alpha": 8, "lora_bias": True}, header, nm)
 
 
 def test_unmapped_key_names_the_key():
@@ -540,7 +564,8 @@ def test_read_whole_module_copies_and_the_base_rows(tmp_path):
     rows = rnd(2, 16)
     save_file({"base_model.model.model.layers.3.self_attn.q_proj.lora_A.weight": q_a,
                "base_model.model.model.layers.3.self_attn.q_proj.lora_B.weight": q_b,
-               "base_model.model.model.embed_tokens.token_adapter.trainable_tokens_delta": rows}, str(tok / lora.WEIGHTS))
+               "base_model.model.model.embed_tokens.token_adapter.trainable_tokens_delta": rows},
+              str(tok / lora.WEIGHTS))
     y = lora.read(tok, family, {**QWEN, "text_config": {**QWEN["text_config"], "tie_word_embeddings": True}})
     assert [(c.module, c.kind, c.rows.tolist()) for c in y.saved] == [("embed_tokens", "embedding", [3, 7]),
                                                                        ("lm_head", "head", [3, 7])]
