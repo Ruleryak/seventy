@@ -224,7 +224,8 @@ none run in the same steps.
   takes its one GGUF LoRA file, `OWNER/NAME:FILE` takes FILE (the engine downloads only that file). Without `NAME=`
   the name is the folder, file or repository name.
 - An adapter applies in full: terms on every projection, the MoE routers and shared-expert gates, the routed
-  experts, the token embedding and the output head, of ranks up to 2048; whole copies of modules
+  experts, the token embedding, the output head and the vision tower (the images of its requests), of ranks up to
+  2048; whole copies of modules
   (`modules_to_save`, and the embedding copies of `save_embedding_layers`); trainable tokens
   (`trainable_token_indices`); the bias of lora_B (`lora_bias`) and trained biases (`bias`).
 - vLLM's form: a request with `"model": "tenon"` applies the adapter. The reply's `model` names it. Another `model`

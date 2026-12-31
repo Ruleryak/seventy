@@ -516,6 +516,12 @@ The planner and the engine use one memory model. Per GPU:
   this rank's span of the FP32 logits of the step's logit rows (`Qwen35TextModel.head_rows` marks the target's own
   head calls; the drafters' heads stay plain); eager steps whose logit rows are not all their rows take tables of
   those rows (`StepTables.head`), host logits in parts take tables of each part.
+- Vision towers (Qwen, Mistral 5 Nano, Inkling 2): each lists its projections (`lora_modules`: `vision.LoraShard`,
+  this rank's rows in the order of its fused product, its input columns, the product, the first column there, a layer
+  scale folded into the weight). The runtime keeps each adapter's A and B of the rank (B times the layer scale) in GPU
+  memory (`Resident.vision`); the engine sends the request's stack with each image (`ModelRunner.encode`), and the
+  tower adds s w (x A^T) B^T in FP32 after each product of that image (`vision.lora_terms`). A start without the
+  tower leaves the vision terms out.
 - A term of more than 256 ranks (`lora_mix.PART_RANK`, the u values that a kernel keeps per row) runs as parts of 256
   ranks and one part of the rest; the slot layout grows so that a region holds 8 adapters of that many parts
   (`SlotLayout.fit`). The limit is 2048 u columns of one mix on one projection.
