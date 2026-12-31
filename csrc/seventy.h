@@ -10,7 +10,7 @@
 #endif
 #define SEVENTY_API SEVENTY_EXTERN __attribute__((visibility("default")))
 
-#define SEVENTY_ABI_VERSION 4
+#define SEVENTY_ABI_VERSION 5
 
 /*
  * Every function returns 0 on success. A value below 10000 is a cudaError_t from the launch. A value from
@@ -1048,6 +1048,18 @@ SEVENTY_API int seventy_gguf_gate_up(void *hq, const void *xq, int row_div, int 
                                      int max_slots, cudaStream_t stream);
 
 /*
+ * seventy_gguf_gate_up with the LoRA terms of the gate and up products (add: FP32 [pairs, 2 inter], gate columns
+ * then up columns; a term that is not zero goes into the FP16 product with one rounding before SwiGLU) and the FP16
+ * SwiGLU rows before their Q8_1 rounding (act: FP16 [pairs, inter], or null), for the terms of the down product.
+ */
+SEVENTY_API int seventy_gguf_gate_up_lora(void *hq, const void *xq, int row_div, int k, int inter, int type,
+                                          const void *gptrs, const void *gbase, const void *uptrs, const void *ubase,
+                                          int64_t w_stride, const int32_t *order, const int32_t *slot_expert,
+                                          const int32_t *slot_start, const int32_t *slot_count,
+                                          const int32_t *num_slots, int max_slots, const float *add, void *act,
+                                          cudaStream_t stream);
+
+/*
  * Exact GGUF products at memory speed (csrc/gguf_gemv.cu): the arguments of seventy_gguf_mmvq with FP16 activations x
  * [*, k] instead of Q8_1 blocks (FP32 sums of the decoded weights). seventy_gguf_gemv_type: 1 when the kernel takes
  * the type and k. compact >> 16 (with a plan of slots of up to 8 pairs): an int8 config, the products of the layouts
@@ -1156,7 +1168,9 @@ SEVENTY_API int seventy_moe_latent_norm(void *out, float *sums, const float *y, 
 
 /*
  * seventy_moe_mma_act: seventy_moe_mma (csrc/nvfp4_gemm.cu), then for act 1 the clamped squared ReLU of each output,
- * relu(clamp * tanh(v / clamp))^2 (clamp <= 0: relu(v)^2), before the pair weight and the rounding. Slots of up to
+ * relu(clamp * tanh(v / clamp))^2 (clamp <= 0: relu(v)^2), before the pair weight and the rounding. act 3: act 1 with
+ * the LoRA terms of each output in pair_weight (FP32 [rows of out, n], the plan's rows as out; a term that is not zero
+ * is added to the product before the activation), FP16 out without pair weights. Slots of up to
  * 16 rows take the warp-split kernel (moe_mma_wk_kernel) from wk_steps 64-k steps (0: never); seventy_moe_mma uses 8.
  * scale_group 32: the scales hold one E4M3 byte per 32 values (MXFP4 experts), [tiles, k / 64, 32 lanes, 2 bytes] per
  * expert, s_stride still in 32-bit words; 16: the NVFP4 layout of seventy.nvfp4.pack_for_gemm.
@@ -1174,7 +1188,17 @@ SEVENTY_API int seventy_moe_mma_act(void *out, const void *x, int row_div, const
  * wk_steps 64-k steps) of experts whose gate and up rows alternate (row 2 i the gate row and row 2 i + 1 the up row
  * of output i), with the SiTU-GLU activation of each pair in the epilogue: out FP16 [pairs, n / 2] = gate_cap
  * tanh(g / gate_cap) sigmoid(g) up_cap tanh(u / up_cap), from the FP32 products (Inkling 2 experts).
+ * seventy_moe_mma_situ_lora with add (FP32 [rows of out, n], the gate terms of output i at i, its up terms at
+ * n / 2 + i): a term that is not zero is added to its FP32 product before the activation (null: seventy_moe_mma_situ).
  */
+SEVENTY_API int seventy_moe_mma_situ_lora(void *out, const void *x, int row_div, const void *wpk, const void *wsc,
+                                          const float *alpha, const void *wpk_ptrs, const void *wsc_ptrs,
+                                          int64_t w_stride, int64_t s_stride, int n, int n_padded, int k,
+                                          const int32_t *order, const int32_t *slot_expert,
+                                          const int32_t *slot_start, const int32_t *slot_count,
+                                          const int32_t *num_slots, int max_slots, int rows, int compact,
+                                          float gate_cap, float up_cap, int wk_steps, int scale_group,
+                                          const float *add, cudaStream_t stream);
 SEVENTY_API int seventy_moe_mma_situ(void *out, const void *x, int row_div, const void *wpk, const void *wsc,
                                      const float *alpha, const void *wpk_ptrs, const void *wsc_ptrs,
                                      int64_t w_stride, int64_t s_stride, int n, int n_padded, int k,

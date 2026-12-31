@@ -60,6 +60,18 @@ constexpr uint32_t kMagic = 0x64006400u;
 
 __device__ __forceinline__ float h2f(uint32_t u) { return __half2float(__ushort_as_half(static_cast<uint16_t>(u))); }
 
+/*
+ * The LoRA terms of one output of the fused gate, up and SwiGLU epilogues (seventy_gguf_gemv_swiglu_lora): add holds
+ * the terms of the output row (FP32, gate columns 0 .. n - 1, then up columns n .. 2 n - 1). A term that is not zero
+ * goes into the FP16 product before the activation with one rounding, as seventy_lora_moe_expand adds it to the FP16
+ * rows of the separate products; a zero term leaves the product as it is.
+ */
+__device__ __forceinline__ void lora_gate_up(float &g16, float &u16, const float *add, int c, int n) {
+  const float dg = add[c], du = add[n + c];
+  if (dg != 0.0f) g16 = __half2float(__float2half_rn(g16 + dg));
+  if (du != 0.0f) u16 = __half2float(__float2half_rn(u16 + du));
+}
+
 __device__ __forceinline__ uint32_t hsub2_bits(uint32_t a, uint32_t b) {
   __half2 r = __hsub2(*reinterpret_cast<__half2 *>(&a), *reinterpret_cast<__half2 *>(&b));
   return *reinterpret_cast<uint32_t *>(&r);
@@ -1760,7 +1772,7 @@ __device__ __forceinline__ void mma_run(float (&c)[8], const uint32_t *a, const 
 }
 
 /* The body of gguf_gemv_kernel and gguf_gemv_short_kernel. */
-template <class F, int NT, int R, bool kStage, bool kTail, int W, bool kPre, int G = 1, bool kDual = false>
+template <class F, int NT, int R, bool kStage, bool kTail, int W, bool kPre, int G = 1, int kDual = 0>
 __device__ __forceinline__ void gguf_gemv_body(
     void *out, int out_ld, const half *x, int row_div, int k, int n, int cols, const uint8_t *const *wptrs,
     const uint8_t *wbase, int64_t w_stride, const int32_t *order, const int32_t *slot_expert,
@@ -1960,7 +1972,8 @@ __device__ __forceinline__ void gguf_gemv_body(
         if (wr >= n || c >= m) continue;
         const int pr = order == nullptr ? c : order[start + c];
         const int64_t orow = order == nullptr ? c : (compact & 2) ? start + c : pr;
-        const float g16 = __half2float(__float2half_rn(gv)), u16 = __half2float(__float2half_rn(uv));
+        float g16 = __half2float(__float2half_rn(gv)), u16 = __half2float(__float2half_rn(uv));
+        if constexpr (kDual == 2) lora_gate_up(g16, u16, pair_weight + orow * 2 * n, wr, n);
         static_cast<half *>(out)[orow * out_ld + wr] = __float2half_rn(g16 / (1.0f + expf(-g16)) * u16);
       }
   }
@@ -1991,7 +2004,7 @@ __device__ __forceinline__ void gguf_gemv_body(
   }
 }
 
-template <class F, int NT, int R, bool kStage, bool kTail, int W, bool kPre, int G = 1, bool kDual = false>
+template <class F, int NT, int R, bool kStage, bool kTail, int W, bool kPre, int G = 1, int kDual = 0>
 __global__ void __launch_bounds__(W * G * 32) gguf_gemv_kernel(
     void *out, int out_ld, const half *x, int row_div, int k, int n, int cols, const uint8_t *const *wptrs,
     const uint8_t *wbase, int64_t w_stride, const int32_t *order, const int32_t *slot_expert,
@@ -2036,7 +2049,7 @@ enum IqX { kXDirect = 0, kXChunks = 1, kXWhole = 2 };
  * after the staging (with kEarly the fused gate and up of IQ3_S do not spill in the step loop: a spill store of a
  * loaded word waits for its load). MINB blocks per SM bound the registers (__launch_bounds__).
  */
-template <class F, int W, int G, int MINB, int X, bool kEarly, bool kDual>
+template <class F, int W, int G, int MINB, int X, bool kEarly, int kDual>
 __global__ void __launch_bounds__(W * G * 32, MINB) gguf_iq_kernel(
     void *out, int out_ld, const half *x, int row_div, int k, int n, const uint8_t *const *wptrs,
     const uint8_t *wbase, const uint8_t *const *wptrs2, const uint8_t *wbase2, int64_t w_stride,
@@ -2228,7 +2241,8 @@ __global__ void __launch_bounds__(W * G * 32, MINB) gguf_iq_kernel(
         const int pr = order[start + c];
         const int64_t orow = (compact & 2) ? start + c : pr;
         if constexpr (kDual) {
-          const float g16 = __half2float(__float2half_rn(v[0])), u16 = __half2float(__float2half_rn(v[D - 1]));
+          float g16 = __half2float(__float2half_rn(v[0])), u16 = __half2float(__float2half_rn(v[D - 1]));
+          if constexpr (kDual == 2) lora_gate_up(g16, u16, pair_weight + orow * 2 * n, wr, n);
           static_cast<half *>(out)[orow * out_ld + wr] = __float2half_rn(g16 / (1.0f + expf(-g16)) * u16);
         } else if (pair_weight != nullptr) {
           static_cast<float *>(out)[orow * n + wr] = v[0] * pair_weight[pr];
@@ -3142,7 +3156,7 @@ int kt_dense_splits(int n, int k) {
  * gguf_moe_gemm_kernel). splits follows k only (dense products: kt_dense_splits), so each pair's sums come out the
  * same in any step.
  */
-template <class K, bool kDual>
+template <class K, int kDual>
 __global__ void __launch_bounds__(32 * kKtWarps) gguf_kt_kernel(
     void *out, int out_ld, const half *x, int row_div, int k, int n, const uint8_t *const *wptrs,
     const uint8_t *wbase, const uint8_t *const *wptrs2, const uint8_t *wbase2, int64_t w_stride,
@@ -3249,7 +3263,8 @@ __global__ void __launch_bounds__(32 * kKtWarps) gguf_kt_kernel(
     const int pr = dense ? 0 : order[start + c];
     const int64_t orow = (dense || (compact & 2)) ? start + c : pr;
     if constexpr (kDual) {
-      const float g16 = __half2float(__float2half_rn(gv)), u16 = __half2float(__float2half_rn(uv));
+      float g16 = __half2float(__float2half_rn(gv)), u16 = __half2float(__float2half_rn(uv));
+      if constexpr (kDual == 2) lora_gate_up(g16, u16, pair_weight + orow * 2 * n, row, n);
       static_cast<half *>(out)[orow * out_ld + row] = __float2half_rn(g16 / (1.0f + expf(-g16)) * u16);
     } else if (pair_weight != nullptr) {
       static_cast<float *>(out)[orow * n + row] = gv * pair_weight[pr];
@@ -3278,7 +3293,7 @@ __global__ void __launch_bounds__(32 * kKtWarps) gguf_kt_kernel(
   }
 }
 
-template <class K, bool kDual>
+template <class K, int kDual>
 void kt_launch(void *out, int out_ld, const half *x, int row_div, int k, int n, const uint8_t *const *wptrs,
                const uint8_t *wbase, const uint8_t *const *wptrs2, const uint8_t *wbase2, int64_t w_stride,
                const int32_t *order, const int32_t *slot_expert, const int32_t *slot_start, const int32_t *slot_count,
@@ -3417,7 +3432,7 @@ constexpr bool iq_dual_type() {
 constexpr int kIqWholeBytes = 48 * 1024;
 
 /* Launches gguf_iq_kernel<F, W, G, MINB, X, kEarly, kDual> for a plan (ch: all steps with kXWhole, else W). */
-template <class F, int W, int G, int MINB, int X, bool kEarly, bool kDual>
+template <class F, int W, int G, int MINB, int X, bool kEarly, int kDual>
 void iq_launch(void *out, int out_ld, const half *x, int row_div, int k, int n, const uint8_t *const *wptrs,
                const uint8_t *wbase, const uint8_t *const *wptrs2, const uint8_t *wbase2, int64_t w_stride,
                const int32_t *order, const int32_t *slot_expert, const int32_t *slot_start, const int32_t *slot_count,
@@ -3443,7 +3458,7 @@ void iq_launch(void *out, int out_ld, const half *x, int row_div, int k, int n, 
  * fits; 3 staged in chunks of 2 steps, the first weight step of a slot loading early. All of them add the same sums.
  * Returns false when the general kernel takes the products.
  */
-template <class F>
+template <class F, int kMode = 1>
 bool iq_decode(bool dual, void *out, int out_ld, const half *x, int row_div, int k, int n,
                const uint8_t *const *wptrs, const uint8_t *wbase, const uint8_t *const *wptrs2, const uint8_t *wbase2,
                int64_t w_stride, const int32_t *order, const int32_t *slot_expert, const int32_t *slot_start,
@@ -3462,9 +3477,9 @@ bool iq_decode(bool dual, void *out, int out_ld, const half *x, int row_div, int
       const bool even = steps > 4 && steps % 2 == 0;
       const bool whole = even && 8 * iq_pitch(steps) * 16 + 4 * F::kGrid + 4 * 8 * 16 * 4 <= kIqWholeBytes;
       if (variant == 3 && even)
-        SEVENTY_IQ(2, 4, 2, kXChunks, true, true);
+        SEVENTY_IQ(2, 4, 2, kXChunks, true, kMode);
       else if (whole && (variant == 2 || (variant == 0 && iq_dual_type<F>())))
-        SEVENTY_IQ(2, 4, 2, kXWhole, true, true);
+        SEVENTY_IQ(2, 4, 2, kXWhole, true, kMode);
       else
         return false;
     } else {
@@ -5332,13 +5347,15 @@ SEVENTY_API int seventy_gguf_gemv(void *out, int out_ld, const void *x, int row_
   return launch_status();
 }
 
-SEVENTY_API int seventy_gguf_gemv_swiglu(void *out, int out_ld, const void *x, int row_div, int k, int n, int cols,
-                                         int type, const void *gptrs, const void *gbase, const void *uptrs,
-                                         const void *ubase, int64_t w_stride, const int32_t *order,
-                                         const int32_t *slot_expert, const int32_t *slot_start,
-                                         const int32_t *slot_count, const int32_t *num_slots, int max_slots,
-                                         int compact, cudaStream_t stream) {
-  using namespace seventy;
+namespace seventy {
+namespace {
+/* The body of seventy_gguf_gemv_swiglu_lora: the dual launches in mode D (1: SwiGLU; 2: with the LoRA terms of add). */
+template <int D>
+int gemv_swiglu(void *out, int out_ld, const void *x, int row_div, int k, int n, int cols, int type,
+                const void *gptrs, const void *gbase, const void *uptrs, const void *ubase, int64_t w_stride,
+                const int32_t *order, const int32_t *slot_expert, const int32_t *slot_start,
+                const int32_t *slot_count, const int32_t *num_slots, int max_slots, int compact, const float *add,
+                cudaStream_t stream) {
   const bool planned = order != nullptr;
   if (out == nullptr || x == nullptr || (gptrs == nullptr && gbase == nullptr) ||
       (uptrs == nullptr && ubase == nullptr) || k <= 0 || n <= 0 || row_div < 1 || out_ld < n ||
@@ -5355,14 +5372,14 @@ SEVENTY_API int seventy_gguf_gemv_swiglu(void *out, int out_ld, const void *x, i
     const auto *ub = static_cast<const uint8_t *>(ubase);
     const auto *xh = static_cast<const half *>(x);
     if (type == 212)
-      kt_launch<KtQ4, true>(out, out_ld, xh, row_div, k, n, gp, gb, up, ub, w_stride, order, slot_expert, slot_start,
-                            slot_count, num_slots, max_slots, nullptr, compact, stream);
+      kt_launch<KtQ4, D>(out, out_ld, xh, row_div, k, n, gp, gb, up, ub, w_stride, order, slot_expert, slot_start,
+                         slot_count, num_slots, max_slots, add, compact, stream);
     else if (type == 213)
-      kt_launch<KtQ5, true>(out, out_ld, xh, row_div, k, n, gp, gb, up, ub, w_stride, order, slot_expert, slot_start,
-                            slot_count, num_slots, max_slots, nullptr, compact, stream);
+      kt_launch<KtQ5, D>(out, out_ld, xh, row_div, k, n, gp, gb, up, ub, w_stride, order, slot_expert, slot_start,
+                         slot_count, num_slots, max_slots, add, compact, stream);
     else
-      kt_launch<KtQ6, true>(out, out_ld, xh, row_div, k, n, gp, gb, up, ub, w_stride, order, slot_expert, slot_start,
-                            slot_count, num_slots, max_slots, nullptr, compact, stream);
+      kt_launch<KtQ6, D>(out, out_ld, xh, row_div, k, n, gp, gb, up, ub, w_stride, order, slot_expert, slot_start,
+                         slot_count, num_slots, max_slots, add, compact, stream);
 
     return launch_status();
   }
@@ -5383,8 +5400,8 @@ SEVENTY_API int seventy_gguf_gemv_swiglu(void *out, int out_ld, const void *x, i
     const auto *xh = static_cast<const half *>(x);
     if constexpr (iq_kernel_type<F>()) {
       if (planned && !(compact & 8) &&
-          iq_decode<F>(true, out, out_ld, xh, row_div, k, n, gp, gb, up, ub, w_stride, order, slot_expert, slot_start,
-                       slot_count, num_slots, max_slots, nullptr, compact, stream))
+          iq_decode<F, D>(true, out, out_ld, xh, row_div, k, n, gp, gb, up, ub, w_stride, order, slot_expert,
+                          slot_start, slot_count, num_slots, max_slots, add, compact, stream))
         return;
     }
     const bool tail = F::kValues < 256 && k % 256;
@@ -5393,28 +5410,53 @@ SEVENTY_API int seventy_gguf_gemv_swiglu(void *out, int out_ld, const void *x, i
     const int columns = ((n + 7) / 8 + groups - 1) / groups;
     const dim3 grid(columns, planned ? planned_rows(max_slots, columns) : 1);
     if (short_rows && tail)
-      gguf_gemv_kernel<F, 1, 2, false, F::kValues < 256, 1, false, 4, true><<<grid, 128, 0, stream>>>(
+      gguf_gemv_kernel<F, 1, 2, false, F::kValues < 256, 1, false, 4, D><<<grid, 128, 0, stream>>>(
           out, out_ld, xh, row_div, k, n, cols, gp, gb, w_stride, order, slot_expert, slot_start, slot_count,
-          num_slots, nullptr, compact, up, ub);
+          num_slots, add, compact, up, ub);
     else if (short_rows)
-      gguf_gemv_kernel<F, 1, 2, false, false, 1, false, 4, true><<<grid, 128, 0, stream>>>(
+      gguf_gemv_kernel<F, 1, 2, false, false, 1, false, 4, D><<<grid, 128, 0, stream>>>(
           out, out_ld, xh, row_div, k, n, cols, gp, gb, w_stride, order, slot_expert, slot_start, slot_count,
-          num_slots, nullptr, compact, up, ub);
+          num_slots, add, compact, up, ub);
     else if (tail)
-      gguf_gemv_kernel<F, 1, 2, false, F::kValues < 256, 2, false, 2, true><<<grid, 128, 0, stream>>>(
+      gguf_gemv_kernel<F, 1, 2, false, F::kValues < 256, 2, false, 2, D><<<grid, 128, 0, stream>>>(
           out, out_ld, xh, row_div, k, n, cols, gp, gb, w_stride, order, slot_expert, slot_start, slot_count,
-          num_slots, nullptr, compact, up, ub);
+          num_slots, add, compact, up, ub);
     else if (planned && F::kPlanar && !iq_kernel_type<F>())
-      gguf_gemv_kernel<F, 1, 2, false, false, 2, true, 2, true><<<grid, 128, 0, stream>>>(
+      gguf_gemv_kernel<F, 1, 2, false, false, 2, true, 2, D><<<grid, 128, 0, stream>>>(
           out, out_ld, xh, row_div, k, n, cols, gp, gb, w_stride, order, slot_expert, slot_start, slot_count,
-          num_slots, nullptr, compact, up, ub);
+          num_slots, add, compact, up, ub);
     else
-      gguf_gemv_kernel<F, 1, 2, false, false, 2, false, 2, true><<<grid, 128, 0, stream>>>(
+      gguf_gemv_kernel<F, 1, 2, false, false, 2, false, 2, D><<<grid, 128, 0, stream>>>(
           out, out_ld, xh, row_div, k, n, cols, gp, gb, w_stride, order, slot_expert, slot_start, slot_count,
-          num_slots, nullptr, compact, up, ub);
+          num_slots, add, compact, up, ub);
   });
   if (code != SEVENTY_OK || bad) return SEVENTY_ERR_INVALID_ARGUMENT;
   return launch_status();
+}
+}  // namespace
+}  // namespace seventy
+
+SEVENTY_API int seventy_gguf_gemv_swiglu_lora(void *out, int out_ld, const void *x, int row_div, int k, int n,
+                                              int cols, int type, const void *gptrs, const void *gbase,
+                                              const void *uptrs, const void *ubase, int64_t w_stride,
+                                              const int32_t *order, const int32_t *slot_expert,
+                                              const int32_t *slot_start, const int32_t *slot_count,
+                                              const int32_t *num_slots, int max_slots, int compact, const float *add,
+                                              cudaStream_t stream) {
+  auto run = add != nullptr ? seventy::gemv_swiglu<2> : seventy::gemv_swiglu<1>;
+  return run(out, out_ld, x, row_div, k, n, cols, type, gptrs, gbase, uptrs, ubase, w_stride, order, slot_expert,
+             slot_start, slot_count, num_slots, max_slots, compact, add, stream);
+}
+
+SEVENTY_API int seventy_gguf_gemv_swiglu(void *out, int out_ld, const void *x, int row_div, int k, int n, int cols,
+                                         int type, const void *gptrs, const void *gbase, const void *uptrs,
+                                         const void *ubase, int64_t w_stride, const int32_t *order,
+                                         const int32_t *slot_expert, const int32_t *slot_start,
+                                         const int32_t *slot_count, const int32_t *num_slots, int max_slots,
+                                         int compact, cudaStream_t stream) {
+  return seventy_gguf_gemv_swiglu_lora(out, out_ld, x, row_div, k, n, cols, type, gptrs, gbase, uptrs, ubase, w_stride,
+                                       order, slot_expert, slot_start, slot_count, num_slots, max_slots, compact,
+                                       nullptr, stream);
 }
 
 SEVENTY_API int seventy_gguf_moe_gemm(void *out, int out_ld, const void *x, int row_div, int k, int n, int type,

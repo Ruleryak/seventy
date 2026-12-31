@@ -241,18 +241,24 @@ __global__ void __launch_bounds__(W * 32) moe_mma_wide_kernel(void *out, const h
       for (int row = lane >> 4; row < m; row += 2) {
         float v0 = tile_out[row * kWideOutStride + pc] * al0;
         float v1 = tile_out[row * kWideOutStride + pc + 1] * al1;
-        if constexpr (ACT == 1) {
+        if constexpr (ACT == 3) {
+          const int64_t at = ((compact & 2) ? start + row : pair_of[row]) * static_cast<int64_t>(n) + col;
+          const float *add = pair_weight + at;
+          if (add[0] != 0.0f) v0 += add[0];
+          if (col + 1 < n && add[1] != 0.0f) v1 += add[1];
+        }
+        if constexpr (ACT == 1 || ACT == 3) {
           v0 = relu2_tanh_clamp(v0, clamp, inv_clamp);
           v1 = relu2_tanh_clamp(v1, clamp, inv_clamp);
         }
         const int p = pair_of[row];
-        if (pair_weight != nullptr) {
+        if (ACT != 3 && pair_weight != nullptr) {
           const float wgt = __ldg(pair_weight + p);
           v0 *= wgt;
           v1 *= wgt;
         }
         const int64_t o = (compact & 2) ? start + row : p;
-        if (pair_weight != nullptr) {
+        if (ACT != 3 && pair_weight != nullptr) {
           float *dst = static_cast<float *>(out) + o * n + col;
           if (pair) {
             *reinterpret_cast<float2 *>(dst) = make_float2(v0, v1);
@@ -306,7 +312,9 @@ SEVENTY_API int seventy_moe_mma_wide(void *out, const void *x, int row_div, cons
                                      const float *pair_weight, int compact, int act, float clamp, int scale_group,
                                      cudaStream_t stream) {
   using namespace seventy;
-  if (act < 0 || act > 1 || (scale_group != 16 && scale_group != 32)) return SEVENTY_ERR_INVALID_ARGUMENT;
+  if (act < 0 || act == 2 || act > 3 || (scale_group != 16 && scale_group != 32) ||
+      (act == 3 && pair_weight == nullptr))
+    return SEVENTY_ERR_INVALID_ARGUMENT;
   if (out == nullptr || x == nullptr || alpha == nullptr || order == nullptr ||
       ((wpk == nullptr || wsc == nullptr) && (wpk_ptrs == nullptr || wsc_ptrs == nullptr)) || n <= 0 ||
       n_padded < n || n_padded % 32 || k <= 0 || k % kWideStepK || max_slots < 1 || row_div < 1)
@@ -322,7 +330,11 @@ SEVENTY_API int seventy_moe_mma_wide(void *out, const void *x, int row_div, cons
     launch(out, xh, row_div, wp, sp, alpha, wptrs, sptrs, w_stride, s_stride, n, n_tiles, k, order, slot_expert,
            slot_start, slot_count, num_slots, max_slots, pair_weight, compact, clamp, stream);
   };
-  if (act == 1 && scale_group == 32)
+  if (act == 3 && scale_group == 32)
+    go(moe_mma_wide_launch<3, 32>);
+  else if (act == 3)
+    go(moe_mma_wide_launch<3, 16>);
+  else if (act == 1 && scale_group == 32)
     go(moe_mma_wide_launch<1, 32>);
   else if (act == 1)
     go(moe_mma_wide_launch<1, 16>);

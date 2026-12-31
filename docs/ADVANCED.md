@@ -243,11 +243,13 @@ Limits:
 
 - Tested with Qwen3.8-27B, Qwen4-35B-A3B NVFP4, Inkling 2 Mini NVFP4, the Mistral 5 Nano checkpoint,
   MiniCPM5-15B-A2.5B Q4_K_M, MiniCPM5-2B Q8_0 and MiniCPM5-1B Q8_0.
-- Adapters on routed experts need NVFP4 experts on the GPU of a Qwen MoE model.
 - HTTP 400: an unknown adapter id or name, an adapter in both `model` and `lora`, more than 8 adapters, and
   `POST /lora-adapters` (seventy has no global scales). Adapters load only at start.
 - With `--lora-memory`, every adapter keeps a copy in host memory, and the size must hold the largest adapter. A
   move between host and GPU memory delays the steps of that moment.
+- With `--expert-compute cpu`, the CPU also computes the adapter terms of the routed experts that it computes. An
+  adapter with terms on the routed experts then takes host memory for them too (FP16, about its GPU size of those
+  layers). The start check and the panel's host memory count it.
 - The start refuses, with the reason: DoRA and other PEFT types than LoRA, `modules_to_save`, pickle files
   (`adapter_model.bin`), ranks above 256, terms on the router, the embedding or the output head, and an adapter for
   another model.

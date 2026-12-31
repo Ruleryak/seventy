@@ -1945,6 +1945,48 @@ def lora_moe_shrink(parts: torch.Tensor, part0: int, parts_stride: int, heads: t
         x.data_ptr(), x.stride(0), int(x_pairs), x.shape[1], u.data_ptr(), u.stride(0), blocks, _stream(u)))
 
 
+def lora_pool_shrink(parts: torch.Tensor, part0: int, parts_stride: int, heads: torch.Tensor, head0: int,
+                     heads_stride: int, steps: torch.Tensor, n_steps: int, rows: torch.Tensor, ids: torch.Tensor,
+                     top_k: int, e0: int, e1: int, x: torch.Tensor, x_pairs: bool, u: torch.Tensor,
+                     blocks: int) -> None:
+    """u[p, u_col + j] = x A_e[j]^T for the GPU expert pool's picks (seventy_lora_pool_shrink: ids holds the pool picks,
+    global ids, -1 elsewhere; pair p = t top_k + i of token t of the step table's rows) in the order of the CPU expert
+    kernels; tables as lora_moe_shrink; x FP16 token rows, or pair rows when x_pairs. blocks: the grid (1 to
+    65535)."""
+    _tables(parts, heads, steps, n_steps)
+    for t, name in ((rows, "rows"), (ids, "ids")):
+        _int32(t, name)
+    _u(u, "lora_pool_shrink")
+    if x.dtype != torch.float16 or not x.is_cuda or x.dim() != 2 or x.stride(1) != 1:
+        raise ValueError("lora_pool_shrink: x must be FP16 CUDA rows")
+    check("lora_pool_shrink", lib().seventy_lora_pool_shrink(
+        parts.data_ptr() + 40 * part0, parts_stride, heads.data_ptr() + 8 * head0, heads_stride, steps.data_ptr(),
+        n_steps, rows.data_ptr(), ids.data_ptr(), top_k, e0, e1, x.data_ptr(), x.stride(0), int(x_pairs), x.shape[1],
+        u.data_ptr(), u.stride(0), blocks, _stream(u)))
+
+
+def lora_pool_expand(parts: torch.Tensor, part0: int, parts_stride: int, heads: torch.Tensor, head0: int,
+                     heads_stride: int, steps: torch.Tensor, n_steps: int, rows: torch.Tensor, ids: torch.Tensor,
+                     top_k: int, e0: int, e1: int, u: torch.Tensor, y: torch.Tensor, weight: torch.Tensor | None,
+                     blocks: int) -> None:
+    """The terms of lora_pool_shrink's u for the pool's picks in the order of the CPU expert kernels
+    (seventy_lora_pool_expand): weight None, y FP32 [pairs, cols] gets each W1 term (outputs that no part holds keep
+    their value); else y FP32 [pairs, cols] = fma(weight[p], d, y) (weight FP32 [pairs], the routing weights). blocks
+    as lora_pool_shrink."""
+    _tables(parts, heads, steps, n_steps)
+    for t, name in ((rows, "rows"), (ids, "ids")):
+        _int32(t, name)
+    _u(u, "lora_pool_expand")
+    if y.dtype != torch.float32 or not y.is_cuda or y.dim() != 2 or y.stride(1) != 1:
+        raise ValueError("lora_pool_expand: y must be FP32 CUDA rows")
+    if weight is not None and (weight.dtype != torch.float32 or not weight.is_cuda or not weight.is_contiguous()):
+        raise ValueError("lora_pool_expand: weight must be a contiguous FP32 CUDA vector")
+    check("lora_pool_expand", lib().seventy_lora_pool_expand(
+        parts.data_ptr() + 40 * part0, parts_stride, heads.data_ptr() + 8 * head0, heads_stride, steps.data_ptr(),
+        n_steps, rows.data_ptr(), ids.data_ptr(), top_k, e0, e1, u.data_ptr(), u.stride(0), y.data_ptr(), y.stride(0),
+        y.shape[1], int(weight is not None), None if weight is None else weight.data_ptr(), blocks, _stream(u)))
+
+
 def lora_moe_expand(parts: torch.Tensor, part0: int, parts_stride: int, heads: torch.Tensor, head0: int,
                     heads_stride: int, steps: torch.Tensor, n_steps: int, rows: torch.Tensor, ids: torch.Tensor,
                     top_k: int, e0: int, e1: int, prow: torch.Tensor | None, u: torch.Tensor, y: torch.Tensor,
@@ -2277,10 +2319,14 @@ def dense_gemm_seg(xs: tuple, w: DenseWeight, seg_ends: tuple[int, int], out_fp3
 
 
 def moe_mma_situ(x: torch.Tensor, row_div: int, stack, plan: tuple, out: torch.Tensor, rows: int, gate_cap: float,
-                 up_cap: float, compact: int = 0, ptrs=None, wk_steps: int = 8) -> torch.Tensor:
+                 up_cap: float, compact: int = 0, ptrs=None, wk_steps: int = 8,
+                 addend: torch.Tensor | None = None) -> torch.Tensor:
     """moe_mma of experts whose gate and up rows alternate, with the SiTU-GLU activation in the epilogue
     (seventy_moe_mma_situ): out FP16 [rows of out, n / 2]; slots of 8 or 16 pairs (rows). wk_steps: at most the k
-    steps of 64 values that the rows hold (the kernel refuses more)."""
+    steps of 64 values that the rows hold (the kernel refuses more). addend: the LoRA terms of the gate and up
+    products (FP32 [rows of out, n], [gate | up] order; LoraRuntime.expert_addend), added to the FP32 products before
+    the activation in the same launch (seventy_moe_mma_situ_lora); rows with no term keep the bits of the plain
+    launch."""
     _expect(x, "x", torch.float16)
     x = x.contiguous()
     g = stack.gemm
@@ -2289,13 +2335,19 @@ def moe_mma_situ(x: torch.Tensor, row_div: int, stack, plan: tuple, out: torch.T
     n_padded = g.alpha.numel() // e
     order, slot_expert, slot_start, slot_count, num, max_slots = plan
     ptrs = ptrs if ptrs is not None else stack.gemm_ptrs
-    check("moe_mma_situ", lib().seventy_moe_mma_situ(
-        out.data_ptr(), x.data_ptr(), row_div, g.wpk.data_ptr() if g.wpk.numel() else None,
-        g.wsc.data_ptr() if g.wsc.numel() else None, g.alpha.data_ptr(),
-        ptrs[0].data_ptr() if ptrs is not None else None, ptrs[1].data_ptr() if ptrs is not None else None,
-        stack.gemm_strides[0], stack.gemm_strides[1], g.n, n_padded, g.k, order.data_ptr(), slot_expert.data_ptr(),
-        slot_start.data_ptr(), slot_count.data_ptr(), num.data_ptr(), max_slots, rows, compact, gate_cap, up_cap,
-        wk_steps, getattr(stack, "scale_group", 16), _stream(x)))
+    args = (out.data_ptr(), x.data_ptr(), row_div, g.wpk.data_ptr() if g.wpk.numel() else None,
+            g.wsc.data_ptr() if g.wsc.numel() else None, g.alpha.data_ptr(),
+            ptrs[0].data_ptr() if ptrs is not None else None, ptrs[1].data_ptr() if ptrs is not None else None,
+            stack.gemm_strides[0], stack.gemm_strides[1], g.n, n_padded, g.k, order.data_ptr(),
+            slot_expert.data_ptr(), slot_start.data_ptr(), slot_count.data_ptr(), num.data_ptr(), max_slots, rows,
+            compact, gate_cap, up_cap, wk_steps, getattr(stack, "scale_group", 16))
+    if addend is None:
+        check("moe_mma_situ", lib().seventy_moe_mma_situ(*args, _stream(x)))
+        return out
+    if addend.dtype != torch.float32 or not addend.is_cuda or not addend.is_contiguous() or \
+            tuple(addend.shape) != (out.shape[0], g.n):
+        raise ValueError(f"moe_mma_situ: addend must be a contiguous FP32 CUDA tensor {[out.shape[0], g.n]}")
+    check("moe_mma_situ_lora", lib().seventy_moe_mma_situ_lora(*args, addend.data_ptr(), _stream(x)))
     return out
 
 
@@ -2630,17 +2682,30 @@ def gguf_mmvq_rows(xq: torch.Tensor, weight: torch.Tensor, kind: str, k: int, ou
 
 
 def gguf_gate_up(xq: torch.Tensor, gate: torch.Tensor, up: torch.Tensor, kind: str, k: int, plan: tuple, pairs: int,
-                 row_div: int, gate_ptrs: torch.Tensor | None = None, up_ptrs: torch.Tensor | None = None):
+                 row_div: int, gate_ptrs: torch.Tensor | None = None, up_ptrs: torch.Tensor | None = None,
+                 addend: torch.Tensor | None = None, act: torch.Tensor | None = None):
     """The Q8_1 blocks [pairs, inter / 32 * 36] of silu(gate) * up of a plan's experts (seventy_gguf_gate_up): gate
-    and up uint8 [experts, inter, bytes per row] of one GGUF type, xq the Q8_1 rows of the tokens."""
+    and up uint8 [experts, inter, bytes per row] of one GGUF type, xq the Q8_1 rows of the tokens. addend: the LoRA
+    terms of the gate and up products (FP32 [pairs, 2 inter], gate then up; LoraRuntime.expert_addend), added to the
+    FP16 products before SwiGLU (seventy_gguf_gate_up_lora); act: FP16 [pairs, inter] for the SwiGLU rows before their
+    Q8_1 rounding (the input of the down product's terms)."""
     order, slot_expert, slot_start, slot_count, num, max_slots = plan
     inter = gate.shape[-2]
     hq = torch.empty(pairs, inter // 32 * 36, dtype=torch.uint8, device=xq.device)
-    check("gguf_gate_up", lib().seventy_gguf_gate_up(
-        hq.data_ptr(), xq.data_ptr(), row_div, k, inter, GGUF_MMVQ_TYPE_IDS[kind],
-        gate_ptrs.data_ptr() if gate_ptrs is not None else None, gate.data_ptr(),
-        up_ptrs.data_ptr() if up_ptrs is not None else None, up.data_ptr(), gate.stride(0), order.data_ptr(),
-        slot_expert.data_ptr(), slot_start.data_ptr(), slot_count.data_ptr(), num.data_ptr(), max_slots, _stream(xq)))
+    args = (hq.data_ptr(), xq.data_ptr(), row_div, k, inter, GGUF_MMVQ_TYPE_IDS[kind],
+            gate_ptrs.data_ptr() if gate_ptrs is not None else None, gate.data_ptr(),
+            up_ptrs.data_ptr() if up_ptrs is not None else None, up.data_ptr(), gate.stride(0), order.data_ptr(),
+            slot_expert.data_ptr(), slot_start.data_ptr(), slot_count.data_ptr(), num.data_ptr(), max_slots)
+    if addend is None and act is None:
+        check("gguf_gate_up", lib().seventy_gguf_gate_up(*args, _stream(xq)))
+        return hq
+    for t, shape, dtype in ((addend, (pairs, 2 * inter), torch.float32), (act, (pairs, inter), torch.float16)):
+        if t is not None and (tuple(t.shape) != shape or t.dtype != dtype or not t.is_contiguous() or not t.is_cuda):
+            raise ValueError(f"gguf_gate_up: addend must be FP32 {[pairs, 2 * inter]} and act FP16 {[pairs, inter]} "
+                             "contiguous CUDA tensors")
+    check("gguf_gate_up_lora", lib().seventy_gguf_gate_up_lora(
+        *args, addend.data_ptr() if addend is not None else None, act.data_ptr() if act is not None else None,
+        _stream(xq)))
     return hq
 
 
@@ -2662,22 +2727,30 @@ def gguf_moe_gemm(x: torch.Tensor, weight: torch.Tensor, kind: str, k: int, out:
 
 def gguf_gemv_swiglu(x: torch.Tensor, gate: torch.Tensor, up: torch.Tensor, kind: str, k: int, out: torch.Tensor,
                      plan: tuple, row_div: int = 1, compact: int = 0, gate_ptrs: torch.Tensor | None = None,
-                     up_ptrs: torch.Tensor | None = None, variant: int = 0) -> torch.Tensor:
+                     up_ptrs: torch.Tensor | None = None, variant: int = 0,
+                     addend: torch.Tensor | None = None) -> torch.Tensor:
     """silu(x gate^T) * (x up^T) of a plan's experts in one launch of the exact kernel (seventy_gguf_gemv_swiglu):
     gate and up uint8 [experts, n, bytes per row] of one GGUF type, out FP16 [pairs, n] (as gguf_gemv into the two
     halves of one row, then silu_mul, bit for bit). variant: the kernel of the i-quant tiles (gguf_swiglu_variant;
-    every variant gives the same bits)."""
+    every variant gives the same bits). addend: the LoRA terms of the gate and up products (FP32 [rows of out, 2 n],
+    gate then up; LoraRuntime.expert_addend), added to the FP16 products before SwiGLU in the same launch
+    (seventy_gguf_gemv_swiglu_lora), as moe_terms adds them to the halves of the separate products."""
     _expect(x, "x", torch.float16)
     x = x.contiguous()
     n = gate.shape[-2]
     compact |= variant << 16
     order, slot_expert, slot_start, slot_count, num, max_slots = plan
-    check("gguf_gemv_swiglu", lib().seventy_gguf_gemv_swiglu(
-        out.data_ptr(), out.stride(0), x.data_ptr(), row_div, k, n, 0, GGUF_TYPE_IDS[kind],
-        gate_ptrs.data_ptr() if gate_ptrs is not None else None, gate.data_ptr(),
-        up_ptrs.data_ptr() if up_ptrs is not None else None, up.data_ptr(), gate.stride(0), order.data_ptr(),
-        slot_expert.data_ptr(), slot_start.data_ptr(),
-        slot_count.data_ptr(), num.data_ptr(), max_slots, compact, _stream(x)))
+    args = (out.data_ptr(), out.stride(0), x.data_ptr(), row_div, k, n, 0, GGUF_TYPE_IDS[kind],
+            gate_ptrs.data_ptr() if gate_ptrs is not None else None, gate.data_ptr(),
+            up_ptrs.data_ptr() if up_ptrs is not None else None, up.data_ptr(), gate.stride(0), order.data_ptr(),
+            slot_expert.data_ptr(), slot_start.data_ptr(), slot_count.data_ptr(), num.data_ptr(), max_slots, compact)
+    if addend is None:
+        check("gguf_gemv_swiglu", lib().seventy_gguf_gemv_swiglu(*args, _stream(x)))
+        return out
+    if addend.dtype != torch.float32 or not addend.is_cuda or not addend.is_contiguous() or \
+            tuple(addend.shape) != (out.shape[0], 2 * n):
+        raise ValueError(f"gguf_gemv_swiglu: addend must be a contiguous FP32 CUDA tensor {[out.shape[0], 2 * n]}")
+    check("gguf_gemv_swiglu_lora", lib().seventy_gguf_gemv_swiglu_lora(*args, addend.data_ptr(), _stream(x)))
     return out
 
 

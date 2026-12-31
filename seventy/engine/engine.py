@@ -331,8 +331,9 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> str | N
     (memory.expert_host_share; in the layers that the CPU computes, memory.cpu_expert_layers, those of their GPU
     expert pool, which keeps a second copy of the row factors of NVFP4 experts on the GPU: memory.pool_factor_bytes),
     and each GPU keeps two banks of its host experts for prefill (moe.PrefillStage). The host-memory
-    check counts these experts, a GGUF embedding table, the logits buffer and the copies of the LoRA adapters with
-    --lora-memory in page-locked memory (memory.host_memory, the rule of the panel's figure), and the n-gram tables
+    check counts these experts, a GGUF embedding table, the logits buffer, the copies of the LoRA adapters with
+    --lora-memory in page-locked memory and those of their routed-expert terms in the layers that the CPU computes
+    (memory.host_memory, the rule of the panel's figure), and the n-gram tables
     when they are preloaded. When the copies of the GPU expert
     pool's experts make the host memory short (the available memory less memory.CPU_POOL_SPARE) and the start fits
     without them, the pool turns off (memory.cpu_pool_off) with a note, and the weights are those without the pool. An
@@ -365,7 +366,8 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> str | N
     hand = int(gib * 2**30) if gib and getattr(config, "prefix_cache", True) else 0
     lora_gib = getattr(config, "lora_memory_gib", None)
     lora = memory.lora_host_bytes(config.model, [p for _, p in getattr(config, "lora_modules", None) or ()],
-                                  None if lora_gib is None else int(lora_gib * 2**30), len(devices))
+                                  None if lora_gib is None else int(lora_gib * 2**30), len(devices),
+                                  layers.cpu if layers is not None and offload > 0 else frozenset())
 
     def table_mode(pinned: memory.HostMemory, free: int | None) -> tuple[str | None, int]:
         """The n-gram table mode with the page-locked memory pinned, and the table bytes that it keeps in host

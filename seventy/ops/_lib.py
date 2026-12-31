@@ -7,7 +7,7 @@ import os
 import sys
 from pathlib import Path
 
-ABI_VERSION = 4
+ABI_VERSION = 5
 LIB_NAME = "libseventy_kernels.so"
 
 _P = ctypes.c_void_p
@@ -155,6 +155,10 @@ SIGNATURES = {
                                        _I32, _P, _I64, _I32, _P]),
     "seventy_lora_moe_expand": (_I32, [_P, _I64, _P, _I64, _P, _I32, _P, _P, _I32, _I32, _I32, _P, _P, _I64, _P,
                                        _I64, _I32, _P, _I32, _I32, _P]),
+    "seventy_lora_pool_shrink": (_I32, [_P, _I64, _P, _I64, _P, _I32, _P, _P, _I32, _I32, _I32, _P, _I64, _I32, _I32,
+                                        _P, _I64, _I32, _P]),
+    "seventy_lora_pool_expand": (_I32, [_P, _I64, _P, _I64, _P, _I32, _P, _P, _I32, _I32, _I32, _P, _I64, _P, _I64,
+                                        _I32, _I32, _P, _I32, _P]),
     "seventy_attention_combine": (_I32, [_P, _P, _P, _I32, _I32, _I32, _I32, _P]),
     "seventy_qsa_pool": (_I32, [_P, _P, _P, _I32, _P, _P, _P, _I32, _P, _P, _I32, _I32, _P, _P, _F32, _I32, _I32,
                                 _I32, _I32, _I32, _F32, _P]),
@@ -226,6 +230,8 @@ SIGNATURES = {
                                _I32, _I32, _I32, _P, _I32, _P]),
     "seventy_moe_mma_situ": (_I32, [_P, _P, _I32, _P, _P, _P, _P, _P, _I64, _I64, _I32, _I32, _I32, _P, _P, _P, _P,
                                     _P, _I32, _I32, _I32, _F32, _F32, _I32, _I32, _P]),
+    "seventy_moe_mma_situ_lora": (_I32, [_P, _P, _I32, _P, _P, _P, _P, _P, _I64, _I64, _I32, _I32, _I32, _P, _P, _P,
+                                         _P, _P, _I32, _I32, _I32, _F32, _F32, _I32, _I32, _P, _P]),
     "seventy_moe_finish": (_I32, [_P, _P, _P, _P, _I32, _I32, _I32, _I32, _P, _P, _I64, _I32, _P]),
     "seventy_moe_finish_norm": (_I32, [_P, _P, _P, _P, _P, _P, _I32, _I32, _I32, _I32, _P, _P, _I64, _I32, _P, _F32,
                                        _P]),
@@ -238,8 +244,8 @@ SIGNATURES = {
                                             _P]),
     "seventy_expert_pool_rows": (_I32, [_I32, _P, _P, _I32, _I32, _I32, _I64, _I32, _P, _I64, _I64, _I32, _P, _P, _P,
                                          _P, _P, _I32, _P, _P, _P, _I32, _P]),
-    "seventy_expert_pool_gated": (_I32, [_P, _P, _P, _I32, _I32, _I32, _P, _P, _I32, _I32, _I32, _F32, _F32, _P]),
-    "seventy_expert_pool_relu2": (_I32, [_P, _P, _I32, _I32, _P, _I32, _F32, _F32, _I32, _P]),
+    "seventy_expert_pool_gated": (_I32, [_P, _P, _P, _I32, _I32, _I32, _P, _P, _I32, _I32, _I32, _F32, _F32, _P, _P]),
+    "seventy_expert_pool_relu2": (_I32, [_P, _P, _I32, _I32, _P, _I32, _F32, _F32, _I32, _P, _P]),
     "seventy_expert_pool_merge": (_I32, [_P, _P, _P, _I32, _I32, _P]),
     "seventy_copy_runs": (_I32, [_I32, _P, _P, _P, _I32, _P, _P, _P, _P]),
     "seventy_expert_pool_start": (_I32, [_I32, _P, _I32, _P, _P, _I32]),
@@ -257,11 +263,15 @@ SIGNATURES = {
                                       _I32, _P, _I32, _P]),
     "seventy_gguf_gate_up": (_I32, [_P, _P, _I32, _I32, _I32, _I32, _P, _P, _P, _P, _I64, _P, _P, _P, _P, _P, _I32,
                                     _P]),
+    "seventy_gguf_gate_up_lora": (_I32, [_P, _P, _I32, _I32, _I32, _I32, _P, _P, _P, _P, _I64, _P, _P, _P, _P, _P,
+                                         _I32, _P, _P, _P]),
     "seventy_gguf_moe_gemm": (_I32, [_P, _I32, _P, _I32, _I32, _I32, _I32, _P, _P, _I64, _P, _P, _P, _P, _P, _I32, _P,
                                       _I32, _P]),
     "seventy_gguf_untile_k": (_I32, [_P, _P, _I64, _I32, _I32, _P]),
     "seventy_gguf_gemv_swiglu": (_I32, [_P, _I32, _P, _I32, _I32, _I32, _I32, _I32, _P, _P, _P, _P, _I64, _P, _P, _P,
                                          _P, _P, _I32, _I32, _P]),
+    "seventy_gguf_gemv_swiglu_lora": (_I32, [_P, _I32, _P, _I32, _I32, _I32, _I32, _I32, _P, _P, _P, _P, _I64, _P, _P,
+                                              _P, _P, _P, _I32, _I32, _P, _P]),
     "seventy_gguf_gemv_type": (_I32, [_I32, _I32]),
     "seventy_gguf_gemv": (_I32, [_P, _I32, _P, _I32, _I32, _I32, _I32, _I32, _P, _P, _I64, _P, _P, _P, _P, _P, _I32,
                                  _P, _I32, _P]),
