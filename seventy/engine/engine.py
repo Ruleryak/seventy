@@ -178,8 +178,14 @@ def profile_prompts(budget: int, max_model_len: int, max_num_seqs: int, logprobs
     """The prompt lengths of the engine's profile run: together the largest prompt step that the scheduler makes
     (the prefill budget, or fewer tokens when max_num_seqs prompts of the longest length, max_model_len - 1, take
     less), each at most that long. The first prompt has prompt_logprobs and takes at most logprobs_chunk tokens.
-    single (prefill steps of one request, the row-invariant mode): the prompt_logprobs prompt, then one prompt of the
-    whole budget (each its own step, the largest step of one request)."""
+    The scheduler runs at most max_num_seqs prompts in a step, the first max_num_seqs in the first step: when the
+    prompts are more, the first max_num_seqs of them stay, and prompts of the largest step follow (at most
+    max_num_seqs of them, so they run in one step). With one stream the steps were the chunk and the budget less the
+    chunk, and the step of one request of the whole budget was not measured: Qwen3.8 27B QUASAR NVFP4 on one GPU
+    measured prompt steps of 1,451,873,792 bytes with one stream and 1,549,125,632 bytes with eight (seventy 2.1.0,
+    2026-12-25). single (prefill steps of one request, the row-invariant
+    mode): the prompt_logprobs prompt, then one prompt of the whole budget (each its own step, the largest step of
+    one request)."""
     longest = max(1, max_model_len - 1)
     if single:
         return [min(logprobs_chunk, budget, longest), min(budget, longest)]
@@ -189,6 +195,12 @@ def profile_prompts(budget: int, max_model_len: int, max_num_seqs: int, logprobs
     while rest > 0:
         sizes.append(min(rest, longest))
         rest -= sizes[-1]
+    if len(sizes) > max_num_seqs:
+        sizes = sizes[:max_num_seqs]
+        rest = total
+        while rest > 0:
+            sizes.append(min(rest, longest))
+            rest -= sizes[-1]
     return sizes
 
 

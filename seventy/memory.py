@@ -905,8 +905,8 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
     the allocator; and SERVE_KEEP stays free outside PyTorch's pool. A start with the vision tower runs the tower's
     profile before its prompt step (the family's layer peak then has no cuBLAS workspace: Family.layer_peak_bytes'
     tower). least: the reserve of the high end of a plan's range, with only the parts of the family's counts that
-    every start has (Family.graph_bytes, Family.layer_peak_bytes: without the rest that the estimate takes at the
-    most that starts measured)."""
+    every start has (Family.graph_bytes, Family.layer_peak_bytes, Family.activation_bytes: without the rest that the
+    estimate takes at the most that starts measured)."""
     t = cfg.text
     from .model.qwen3_5 import LOGIT_ROWS
 
@@ -917,7 +917,7 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
         prompt += prefill_budget * t.hidden_size * 5 * 2
     from . import families
 
-    base = prompt + families.of(cfg).activation_bytes(cfg, prefill_budget, tp, gguf)
+    base = prompt + families.of(cfg).activation_bytes(cfg, prefill_budget, tp, gguf, least=least)
     tower = vision and cfg.vision is not None
     prompt = max(base, families.of(cfg).layer_peak_bytes(cfg, prefill_budget, tp, dflash2, gguf, scaled, tower=tower,
                                                          least=least))

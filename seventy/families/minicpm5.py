@@ -270,7 +270,9 @@ class MiniCPM5Family(Family):
         """Family.graph_bytes: the most that MiniCPM5's CUDA graphs took in starts with 8 streams (the 15B, 2B and 1B
         models, BF16 and GGUF builds): without a drafter 0 to 34 MiB on 1 to 4 GPUs (GRAPHS_PLAIN); with DSpark (its
         blocks of verify rows and their logits, which split over the GPUs) up to 208, 150, 106 and 104 MiB on 1, 2, 3
-        and 4 GPUs: GRAPHS_DRAFT plus GRAPHS_DRAFT_SPLIT over the GPU count."""
+        and 4 GPUs: GRAPHS_DRAFT plus GRAPHS_DRAFT_SPLIT over the GPU count. least: Family.graph_bytes' least."""
+        if least:
+            return super().graph_bytes(cfg, tp, captures, drafter, streams=streams, least=True)
         return GRAPHS_DRAFT + GRAPHS_DRAFT_SPLIT // tp if captures else GRAPHS_PLAIN
 
     def layer_peak_bytes(self, cfg, rows: int, tp: int = 1, captures: bool = False, gguf: bool = False,
@@ -354,14 +356,14 @@ class MiniCPM5Family(Family):
                 counted_bytes(path, lambda name: KV_PROJECTIONS.search(name) is not None),
                 routed_expert_bytes(path) if moe else 0)
 
-    def activation_bytes(self, cfg, rows: int, tp: int = 1, gguf: bool = False) -> int:
+    def activation_bytes(self, cfg, rows: int, tp: int = 1, gguf: bool = False, least: bool = False) -> int:
         """The expert buffers of a prompt step of a mixture-of-experts model (0 for the dense models). GGUF experts:
         0.96 of memory.moe_gguf_pair_bytes, fitted to starts of MiniCPM5-15B-A2.5B GGUF with DSpark on 16 GB V100s
         (prompt step of 8192 rows: 1.73 GiB on one GPU, 1.23 GiB with Q4_K_M and 1.27 GiB with Q8_0 on two, 1.02 GiB
         on three, 0.96 GiB on four). BF16 experts: 10 bytes per hidden value of each row: MiniCPM5-15B-A2.5B with
         DSpark measured a prompt step of 0.56 GiB at 8192 rows on 1, 2, 3 and 4 GPUs, 0.15 GiB more than the shared
         terms of memory.activation_estimate (0.41 GiB); without this term the estimate on one GPU was 0.08 GiB below
-        the measured reserve (CUDA graphs 0.18 GiB there)."""
+        the measured reserve (CUDA graphs 0.18 GiB there). least: the same count."""
         from ..memory import moe_gguf_pair_bytes
 
         if not cfg.text.is_moe:

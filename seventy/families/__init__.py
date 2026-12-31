@@ -565,10 +565,10 @@ class Family:
         is an attention layer of the model's cache layout."""
         return 0
 
-    def activation_bytes(self, cfg, rows: int, tp: int = 1, gguf: bool = False) -> int:
+    def activation_bytes(self, cfg, rows: int, tp: int = 1, gguf: bool = False, least: bool = False) -> int:
         """The memory of a prompt step of rows tokens on one GPU of tp beyond the shared terms of
-        memory.activation_estimate (the family's own buffers, fitted to measured starts; gguf: a GGUF checkpoint);
-        0 by default."""
+        memory.activation_estimate (the family's own buffers, fitted to measured starts; gguf: a GGUF checkpoint;
+        least: only the parts that every start has, as graph_bytes); 0 by default."""
         return 0
 
     graph_reserve: int = 256 << 20
@@ -582,7 +582,15 @@ class Family:
         "DFlash2" or "DSpark"; "MTP": the model's MTP layer; None: no drafter or not known); streams: --max-num-seqs
         (None: the automatic count, memory.AUTO_STREAMS), which sets the buckets of the graphs; least: only the parts
         that every start has, without the rest that the estimate takes at the most that starts measured (the high end
-        of a plan's range). graph_reserve by default, for every setting."""
+        of a plan's range). graph_reserve by default, for every setting. least, for every family: the logits and block
+        tables of the decode buckets (memory.decode_graph_bytes), which the graphs of every start keep (the
+        speculative graphs keep the logits of at least as many rows). The families' rules take the most that starts
+        measured: with them the high end of a plan's range was below 11 of 36 starts of seventy 2.1.0 (RANGE_STARTS
+        of tests/test_panel_families.py)."""
+        from ..memory import decode_graph_bytes
+
+        if least:
+            return decode_graph_bytes(cfg.text.vocab_size, streams, cfg.text.max_context)
         return self.graph_reserve
 
     def mtp_pass_bytes(self, cfg, rows: int, tp: int = 1, gguf: bool = False, scaled: bool = False) -> int:

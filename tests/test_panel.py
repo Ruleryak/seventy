@@ -201,8 +201,9 @@ def test_plan_for_the_mtp_drafter(model_path, tmp_path):
     """MTP: no drafter checkpoint, the MTP layer's weights on each GPU with what the drafter keeps beyond them (a plan
     without the MTP drafter leaves both out): the NVFP4 copies of its 16-bit projections (QwenFamily.mtp_drafter_
     growth; 260,641,536 bytes on each of 4 GPUs for the 261,091,840 of the drafter of a real start), one more attention
-    layer in the KV cache, a profile of its own; the first plan never promises more KV cache than that start holds
-    (MEASURED_KV_MTP_4_GPUS); a model without an MTP layer, or a draft count out of range, cannot start."""
+    layer in the KV cache, a profile of its own; the first plan never promises more KV cache than that start holds,
+    and its high end holds it (MEASURED_KV_MTP_4_GPUS); a model without an MTP layer, or a draft count out of range,
+    cannot start."""
     from seventy import families
     from seventy.panel import models
 
@@ -214,7 +215,7 @@ def test_plan_for_the_mtp_drafter(model_path, tmp_path):
     cfg = load_config(model_path)
     assert p["weights"] - plain["weights"] == (memory.mtp_layer_bytes(cfg, model_path) // 4
                                                + families.of(cfg).mtp_drafter_growth(cfg, model_path, 4))
-    assert p["kv_tokens"] <= MEASURED_KV_MTP_4_GPUS, p["kv_tokens"]
+    assert p["kv_tokens"] <= MEASURED_KV_MTP_4_GPUS <= p["kv_tokens_high"], (p["kv_tokens"], p["kv_tokens_high"])
     t = load_config(model_path).text
     layers = len(t.attention_layers)
     assert p["kv"] / p["kv_tokens"] == pytest.approx(plain["kv"] / plain["kv_tokens"] * (layers + 1) / layers,
