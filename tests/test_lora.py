@@ -173,6 +173,23 @@ def test_modules_to_save_and_base_layer_copies_have_places():
     assert lora.saved_bytes(next(p for p in plan.saved if p.place.kind == "head")) == 2 * 40 * 16
 
 
+def test_qwen_family_knows_the_norms_whose_copies_take_no_table():
+    """The planner's rule for the copies that take no norm table (Family.lora_output_norm, lora.saved_bytes) gives the
+    norms of Qwen35TextModel.lora_output_norms, and not the q/k norms or the Gated DeltaNet norm (norm tables)."""
+    from seventy.model.qwen3_5 import AttentionLayer, GatedDeltaNetLayer, Qwen35TextModel
+
+    m = object.__new__(Qwen35TextModel)
+    m.layers = [SimpleNamespace(input_norm=torch.ones(4), post_norm=torch.ones(4), mixer=object.__new__(kind))
+                for kind in (AttentionLayer, GatedDeltaNetLayer)]
+    m.layers[0].mixer.q_norm = m.layers[0].mixer.k_norm = torch.ones(4)
+    m.layers[1].mixer.norm = torch.ones(4)
+    m.final_norm = torch.ones(4)
+    family = families.named("qwen")
+    outputs = set(m.lora_output_norms())
+    assert len(outputs) == 5 and outputs < set(m.lora_norms())
+    assert all(family.lora_output_norm(n) == (n in outputs) for n in m.lora_norms())
+    assert not families.named("inkling2").lora_output_norm("norm")
+
 def test_modules_to_save_refusals():
     """A copy of a module that the model does not have names the module; a copy of the embedding or the head with
     another number of tokens than the model's vocabulary gives both sizes; a weight key of a module outside
@@ -186,6 +203,7 @@ def test_modules_to_save_refusals():
     assert sorted((p.place.module, p.place.kind) for p in plan.saved) == [("layers.0.input_layernorm", "norm"),
                                                                           ("norm", "norm")]
     assert [lora.saved_bytes(p) for p in plan.saved] == [4 * (1 + lora.NORM_TABLE_ROWS) * 16] * 2
+    assert [lora.saved_bytes(p, True) for p in plan.saved] == [4 * 16] * 2
     with pytest.raises(lora.AdapterRefused, match="lm_head.weight is not a LoRA tensor"):
         lora.plan_peft({"r": 2, "lora_alpha": 2}, _saved_header({"lm_head.weight": [40, 16]}), nm)
     plan = lora.plan_peft({"r": 2, "lora_alpha": 2, "modules_to_save": ["embed_tokens"]},

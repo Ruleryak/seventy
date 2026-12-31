@@ -703,6 +703,11 @@ class Family:
         the family's folder_config), or None when LoRA adapters do not run with the family."""
         return None
 
+    def lora_output_norm(self, module: str) -> bool:
+        """Whether an adapter's copy of the norm module (its name in the adapter's terms) applies to the norm's
+        output, so that it takes no norm table at run time (the model's lora_output_norms): none by default."""
+        return False
+
     @property
     def display_name(self) -> str:
         """title, else name."""
