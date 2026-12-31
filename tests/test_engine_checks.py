@@ -330,6 +330,29 @@ def test_weights_check_counts_the_dense_weights_in_q8_with_dense_q8(monkeypatch)
         engine._check_weights_fit(config, [0], tiny_config(False))
 
 
+def test_weights_check_counts_the_gpu_memory_of_the_lora_adapters(monkeypatch):
+    """The weights check counts the GPU memory of the LoRA adapters as the plan does (memory.lora_adapter_bytes:
+    the --lora-memory room, or the adapters of --lora-modules, and the runtime's tables): a start whose weights fit
+    the GPU only without that memory stops before the load, not after it (the KV cache check after the load)."""
+    from seventy.engine import distributed, engine
+
+    monkeypatch.setattr(memory, "start_weights", lambda *a, **k: 28 << 30)
+    monkeypatch.setattr(memory, "host_table_bytes", lambda path: 0)
+    monkeypatch.setattr(memory, "lora_sizes", lambda model, adapters: [512 << 20 for _ in adapters])
+    cap = (29 << 30) + memory.start_minimum(None)
+    monkeypatch.setattr(distributed, "memory_cap", lambda i, utilization, limit: cap)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda i: SimpleNamespace(total_memory=32 << 30))
+    base = dict(model="m", draft_model=None, expert_offload=0.0, vision=True)
+    engine._check_weights_fit(SimpleNamespace(**base), [0], tiny_config(False))
+    engine._check_weights_fit(SimpleNamespace(**base, lora_memory_gib=0.5), [0], tiny_config(False))
+    engine._check_weights_fit(SimpleNamespace(**base, lora_modules=(("a", "/path/a"),)), [0], tiny_config(False))
+    with pytest.raises(RuntimeError, match=r"not fit on 1 GPU: it needs about 30\.0 GiB per GPU"):
+        engine._check_weights_fit(SimpleNamespace(**base, lora_memory_gib=2.0 - 22 / 1024), [0], tiny_config(False))
+    with pytest.raises(RuntimeError, match=r"not fit on 1 GPU: it needs about 29\.5 GiB per GPU"):
+        engine._check_weights_fit(SimpleNamespace(**base, lora_modules=(("a", "/a"), ("b", "/b"), ("c", "/c"))),
+                                  [0], tiny_config(False))
+
+
 def test_host_check_counts_the_logits_buffer_and_the_gguf_embedding_table(tmp_path, monkeypatch):
     """The page-locked host memory besides the experts (memory.host_memory, the rule of the engine's check and of the
     panel's figure): rank 0's buffer of the logits of whole prompts (the profile run made 513 rows with 8 streams:

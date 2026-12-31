@@ -353,9 +353,10 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> str | N
     take about the size of the checkpoint files, less the experts kept in host memory (--expert-offload) and the
     tensors that the start does not load (the MTP layer without the MTP drafter, the vision tower with --no-vision),
     plus the copy of the output head of a model with tied embeddings and the parts that every GPU holds
-    (memory.start_weights, the rule of the panel's first plan) and a loop adapter (memory.loop_adapter_bytes); a
-    DFlash2 or DSpark drafter takes memory.drafter_gpu_bytes on each GPU. With
-    offload, host memory holds the offloaded experts and the ones that take turns in the GPU slots
+    (memory.start_weights, the rule of the panel's first plan), a loop adapter (memory.loop_adapter_bytes) and the
+    LoRA adapters (memory.lora_adapter_bytes: the --lora-memory room, or the adapters of --lora-modules, and the
+    runtime's tables, as the plan counts them); a DFlash2 or DSpark drafter takes memory.drafter_gpu_bytes on each
+    GPU. With offload, host memory holds the offloaded experts and the ones that take turns in the GPU slots
     (memory.expert_host_share; in the layers that the CPU computes, memory.cpu_expert_layers, those of their GPU
     expert pool, which keeps a second copy of the row factors of NVFP4 experts on the GPU: memory.pool_factor_bytes),
     and each GPU keeps two banks of its host experts for prefill (moe.PrefillStage). The host-memory
@@ -454,7 +455,9 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> str | N
     mtp = config.draft_model == "mtp"
     drafter = drafter or (mtp and families.of(cfg).gguf_mtp_bytes(config.model) > 0)
     per_gpu = (memory.start_weights(cfg, need, len(devices), config.model, mtp, vision, offload)
-               + memory.loop_adapter_bytes(cfg) + own)
+               + memory.loop_adapter_bytes(cfg) + own
+               + memory.lora_adapter_bytes(config.model, [p for _, p in getattr(config, "lora_modules", None) or ()],
+                                           None if lora_gib is None else int(lora_gib * 2**30)))
     if os.environ.get("SEVENTY_DENSE_Q8") == "1":
         per_gpu += memory.dense_q8_change(config.model, cfg, len(devices), mtp)
     utilization = getattr(config, "gpu_memory_utilization", 1.0)
