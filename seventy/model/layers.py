@@ -410,11 +410,6 @@ class Linear:
         lin.gguf, lin.gguf_native = None, False
         return lin if lin._q8(w) else None
 
-    @property
-    def n(self) -> int:
-        """Output features (as DenseWeight.n and GemmWeight.n, for the LM head)."""
-        return self.out_features
-
     def gguf_logits(self, x: torch.Tensor) -> torch.Tensor:
         """FP32 x W^T of a GGUF weight on the exact kernel, GGUF_ROWS rows per launch (the LM head: its weight is
         never dequantized)."""

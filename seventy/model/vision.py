@@ -129,10 +129,6 @@ class VisionTower:
         axis_dim = cfg.hidden_size // cfg.num_heads // 2
         self.inv_freq = 1.0 / (10000.0 ** (torch.arange(0, axis_dim, 2, dtype=torch.float32, device=dev) / axis_dim))
 
-    def tokens(self, grid: tuple[int, int, int]) -> int:
-        t, h, w = grid
-        return t * h * w // (self.cfg.spatial_merge_size ** 2)
-
     def _row_taps(self, h: int, w: int) -> tuple:
         """The position table resampled over the h patch rows ([h, side, dim], FP32) and the column taps for w: the
         two halves of the bilinear resample (corners aligned); _positions finishes it for a band of rows."""

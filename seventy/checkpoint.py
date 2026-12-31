@@ -136,10 +136,6 @@ class Checkpoint:
         """Rows [start, stop) of a tensor (dimension 0)."""
         return self._handle(name).get_slice(name)[start:stop]
 
-    def cols(self, name: str, start: int, stop: int) -> torch.Tensor:
-        """Columns [start, stop) of a tensor of two or more dimensions (dimension 1)."""
-        return self._handle(name).get_slice(name)[:, start:stop]
-
     def kind(self, module: str) -> str:
         """The weight format of a linear module: "nvfp4" (compressed-tensors: weight_packed, weight_scale and
         weight_global_scale), "modelopt-nvfp4" (weight as packed uint8, weight_scale, weight_scale_2; the block

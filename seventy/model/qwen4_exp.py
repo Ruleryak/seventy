@@ -934,14 +934,6 @@ class ExpAttention:
         idx = (table[:, None] * per + torch.arange(per, device=pooled.device)).view(-1)[:blocks]
         return torch.index_select(pooled.view(-1, pooled.shape[-1]), 0, idx, out=out)
 
-    def dense(self, step: StepInput) -> bool:
-        """Whether every query of the step attends to all its visible tokens (each sequence has no more than
-        indexer_budget tokens in whole blocks), so that QSA is plain causal attention."""
-        e = self.cfg.exp
-        top = e.indexer_budget // e.indexer_compress
-        return all((step.context_lens[b] + step.query_start[b + 1] - step.query_start[b]) // e.indexer_compress <= top
-                   for b in range(len(step.context_lens)))
-
     def __call__(self, x, step: StepInput, cache: ModelCache, layer: int, rope, slots, model) -> torch.Tensor:
         a = self.attn
         t, d = x.shape[0], a.head_dim

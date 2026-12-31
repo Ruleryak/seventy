@@ -354,11 +354,6 @@ class Fp8BlockWeight:
             _stream(self.wpk)))
         return out
 
-    @property
-    def nbytes(self) -> int:
-        """Bytes of GPU memory of the packed weight."""
-        return self.wpk.numel() + self.wex.numel() + 4 * self.col_scale.numel() + 4 * self.counters.numel()
-
 
 def fp8_block_config(m: int, tiles: int, ksteps: int) -> tuple[int, int, int]:
     """(warps per block, k splits, staged) of seventy_fp8_block_gemm for m rows, tiles 32-column tiles and ksteps

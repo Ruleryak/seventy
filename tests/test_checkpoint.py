@@ -30,7 +30,6 @@ def test_slices_match_full_tensor(model_path):
         name = "model.language_model.layers.0.linear_attn.in_proj_a.weight_packed"
         full = ckpt.tensor(name)
         assert torch.equal(ckpt.rows(name, 8, 20), full[8:20])
-        assert torch.equal(ckpt.cols(name, 64, 128), full[:, 64:128])
 
 
 def test_matches_compressed_tensors(model_path):

@@ -422,10 +422,6 @@ class ExpertPool:
         start, size = (self.up_bank, self.up_bytes) if region in UP_REGIONS else (self.down_bank, self.down_bytes)
         return torch.where(same, start.data_ptr() + slot * size + (self.offset[region] + offset), table)
 
-    def stats(self) -> tuple[int, ...] | None:
-        """(host picks, pool hits, fills, skipped fills) of this layer so far (STATS), or None."""
-        return tuple(self.stats_host.tolist()) if self.stats_host is not None else None
-
 
 def _rows(up: bool, x: torch.Tensor, plan: tuple, out: torch.Tensor, row_div: int, k: int, n: int, kind: str,
           row_bytes: int, ptrs: torch.Tensor, offset: int, scale_offset: int, scale_row: int,
