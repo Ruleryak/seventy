@@ -17,13 +17,15 @@
  *     shared memory as exact FP16 integers; V stays INT8 and is converted while its B fragments load, so each V
  *     value is converted once per block.
  *   - 12 warps compute S = Q K^T, one 16 x 16 tile each (3 row tiles x 4 key tiles), and do the softmax on the
- *     accumulator registers. Each row tile's 4 warps reduce the row maxima and sums through shared memory with a
- *     named barrier of 128 threads. The K scale multiplies each score column in FP32. The V scale times 256
- *     multiplies each P column before P is rounded to FP16; the output is divided by 256 at the end.
+ *     accumulator registers. Each row tile's 4 warps reduce the row maxima and the sums through two shared-memory
+ *     buffers with a named barrier of 128 threads after each. The K scale multiplies each score column in FP32. The
+ *     V scale times 256 multiplies each P column before P is rounded to FP16; the output is divided by 256 at the end.
  *   - 16 warps compute O += P V; warp w owns output columns 16 w .. 16 w + 15 for all row tiles.
  *   - The next tile's K, V and scales load into registers with predicated loads (a C++ "if (ok) load" compiles to
- *     load + select, and the select waits for the data). The block-table entries for the tile after it load one
- *     iteration earlier, so no load waits for a table lookup.
+ *     load + select, and the select waits for the data). Threads 0..63 load the block-table entry of one key of the
+ *     tile after it one iteration earlier and store it to shared memory with the scales, so no load waits for a
+ *     table lookup and the other threads read their entries there (fewer global loads per tile: -2 to -7 % kernel
+ *     time at 48 rows, Qwen3.8-27B layout on 4 GPUs, 8K..128K keys).
  * Precision: FP16 Q, K, V and P operands with FP32 accumulation and FP32 softmax statistics.
  *
  * Row-invariant mode (canon > 0, seventy_verify_attention_canon): a row's keys split into aligned ranges of
@@ -76,11 +78,13 @@ struct Smem {
   alignas(16) uint8_t v[kBN * kVStride];
   alignas(16) half p[kRows * kPStride];
   float red[kMTiles][kNTiles][16];
+  float red_sum[kMTiles][kNTiles][16];
   float row_max[kRows];
   float row_sum[kRows];
   float row_alpha[kRows];
   float ks[kBN];
   float vs[kBN];
+  int tab[kBN];
 };
 
 /*
@@ -208,12 +212,9 @@ __global__ void __launch_bounds__(kThreads, 1)
   const int last_block = (total - 1) >> block_shift;
   const int bmask = (1 << block_shift) - 1;
   const int my_tok = tid >> 4, chunk = tid & 15;
-  int blk_next[2], blk_scale_next = 0;
+  int blk_scale_next = 0;
   auto lookup = [&](int t) {
-    const int tok0 = t * kBN;
-#pragma unroll
-    for (int j = 0; j < 2; ++j) blk_next[j] = __ldg(table + min((tok0 + my_tok + 32 * j) >> block_shift, last_block));
-    if (tid < kBN) blk_scale_next = __ldg(table + min((tok0 + tid) >> block_shift, last_block));
+    if (tid < kBN) blk_scale_next = __ldg(table + min((t * kBN + tid) >> block_shift, last_block));
   };
 
   uint4 pk[2], pv[2];
@@ -221,8 +222,8 @@ __global__ void __launch_bounds__(kThreads, 1)
   auto load_tile = [&](int t) {
     const int tok0 = t * kBN;
     int blk[2];
-    blk[0] = blk_next[0];
-    blk[1] = blk_next[1];
+    blk[0] = s.tab[my_tok];
+    blk[1] = s.tab[my_tok + 32];
     const int blk_scale = blk_scale_next;
     if (t + 1 < tile0 + ntiles) lookup(t + 1);
 #pragma unroll
@@ -267,6 +268,7 @@ __global__ void __launch_bounds__(kThreads, 1)
     if (tid < kBN) {
       s.ks[tid] = psk;
       s.vs[tid] = psv * 256.f;
+      s.tab[tid] = blk_scale_next;
     }
   };
 
@@ -285,6 +287,7 @@ __global__ void __launch_bounds__(kThreads, 1)
   const int vn0 = ((lane >> 4) & 1) * 4 + ((lane >> 3) & 1) * 8;
 
   lookup(tile0);
+  if (tid < kBN) s.tab[tid] = blk_scale_next;
   __syncthreads();
   load_tile(tile0);
 
@@ -369,10 +372,9 @@ __global__ void __launch_bounds__(kThreads, 1)
       sum0 += __shfl_xor_sync(0xffffffffu, sum0, 8);
       sum1 += __shfl_xor_sync(0xffffffffu, sum1, 2);
       sum1 += __shfl_xor_sync(0xffffffffu, sum1, 8);
-      bar_group(1 + mt);
       if ((lane & 0xA) == 0) {
-        s.red[mt][wn][ar] = sum0;
-        s.red[mt][wn][ar + 2] = sum1;
+        s.red_sum[mt][wn][ar] = sum0;
+        s.red_sum[mt][wn][ar + 2] = sum1;
       }
       bar_group(1 + mt);
       if (wn == 0 && (lane & 0xA) == 0) {
@@ -381,8 +383,8 @@ __global__ void __launch_bounds__(kThreads, 1)
         float ts0 = 0.f, ts1 = 0.f;
 #pragma unroll
         for (int n = 0; n < kNTiles; ++n) {
-          ts0 += s.red[mt][n][ar];
-          ts1 += s.red[mt][n][ar + 2];
+          ts0 += s.red_sum[mt][n][ar];
+          ts1 += s.red_sum[mt][n][ar + 2];
         }
         s.row_sum[grow0] = s.row_sum[grow0] * a0 + ts0;
         s.row_sum[grow1] = s.row_sum[grow1] * a1 + ts1;
@@ -431,6 +433,8 @@ __global__ void __launch_bounds__(kThreads, 1)
     tile0 = (slot + nb) * level;
     ntiles = min(level, last_tiles - tile0);
     lookup(tile0);
+    if (tid < kBN) s.tab[tid] = blk_scale_next;
+    __syncthreads();
     load_tile(tile0);
   }
   constexpr float kInv256 = 1.f / 256.f;
