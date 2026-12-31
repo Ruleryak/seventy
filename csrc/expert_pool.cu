@@ -1660,7 +1660,7 @@ struct HostPool {
   std::vector<int64_t> part_offset, part_bytes, host;
   std::vector<int32_t> held;
   BankPlan plan;
-  std::shared_ptr<SwapState> swap;
+  SwapState *swap = nullptr;  // owned by Filler::swaps
 };
 
 struct Filler {
@@ -1672,7 +1672,8 @@ struct Filler {
   int ring_size = 0;
   int device = 0;
   int max_inflight = 4;
-  std::vector<std::shared_ptr<SwapState>> swaps;
+  // Every swap state, never freed: the filler thread may still read them while the process exits.
+  std::vector<SwapState *> swaps;
   bool started = false;
   std::atomic<bool> stop{false};
   std::atomic<cudaStream_t> stream{nullptr};
@@ -1862,7 +1863,7 @@ void filler_main() {
   *one = 1;
   int32_t *scratch = nullptr;
   cudaHostAlloc(reinterpret_cast<void **>(&scratch), 4 * sizeof(int32_t) * f.max_inflight, cudaHostAllocDefault);
-  std::vector<std::shared_ptr<SwapState>> swaps;
+  std::vector<SwapState *> swaps;
   std::vector<cudaEvent_t> events(f.max_inflight);
   for (auto &e : events) cudaEventCreateWithFlags(&e, cudaEventDisableTiming);
   long issued = 0;
@@ -1919,7 +1920,7 @@ void filler_main() {
       } copies[kPoolParts];
       int n_copies = 0;
       int32_t *valid = nullptr;
-      std::shared_ptr<SwapState> w;
+      SwapState *w = nullptr;
       {
         std::lock_guard<std::mutex> lock(f.mu);
         if (layer >= 0 && layer < static_cast<int>(f.pools.size())) {
@@ -2196,7 +2197,7 @@ SEVENTY_API int seventy_expert_pool_sync() {
   if (stream == nullptr) return SEVENTY_OK;
   cudaError_t err = cudaStreamSynchronize(stream);
   if (err != cudaSuccess) return static_cast<int>(err);
-  std::vector<std::shared_ptr<SwapState>> swaps;
+  std::vector<SwapState *> swaps;
   {
     std::lock_guard<std::mutex> lock(g_filler.mu);
     swaps = g_filler.swaps;
@@ -2396,7 +2397,7 @@ SEVENTY_API int seventy_expert_pool_swap(int layer, int *store, const int32_t *f
       freed == nullptr || clock == nullptr)
     return SEVENTY_ERR_INVALID_ARGUMENT;
   HostPool &hp = g_filler.pools[layer];
-  auto w = std::make_shared<SwapState>();
+  SwapState *w = new SwapState();
   w->store = store;
   w->experts = hp.experts;
   w->up_base = hp.up_base;
@@ -2414,8 +2415,10 @@ SEVENTY_API int seventy_expert_pool_swap(int layer, int *store, const int32_t *f
   w->freed = freed;
   w->clock = clock;
   w->free.assign(free, free + n_free);
-  if (cudaHostAlloc(reinterpret_cast<void **>(&w->consts), 2 * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess)
+  if (cudaHostAlloc(reinterpret_cast<void **>(&w->consts), 2 * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+    delete w;
     return static_cast<int>(cudaGetLastError());
+  }
   w->consts[0] = 3;
   w->consts[1] = -1;
   hp.swap = w;

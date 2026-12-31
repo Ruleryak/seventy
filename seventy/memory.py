@@ -2776,14 +2776,21 @@ def gguf_gpu_bytes(tensors, fp16_tables: bool = False, fp16_names: tuple[str, ..
     return gpu, host
 
 
+@per_folder_state
+def _all_header_meta(path: str | Path) -> dict[str, tuple[str, tuple[int, ...], int]]:
+    """(dtype, shape, bytes) of every tensor of a checkpoint's safetensors files (name: tuple), read once per state of
+    the folder: each count that filters it (_header_meta) reads no header again."""
+    meta: dict[str, tuple[str, tuple[int, ...], int]] = {}
+    for f in _shard_files(Path(path)):
+        meta.update({name: (dtype, dims, nbytes) for name, dtype, dims, nbytes in shard_header(f, _shard_meta)})
+    return meta
+
+
 def _header_meta(path: str | Path, keep=None) -> dict[str, tuple[str, tuple[int, ...], int]]:
     """(dtype, shape, bytes) of each tensor of a checkpoint's safetensors files (name: tuple) whose name keep(name)
     accepts (default all); shard_header gives UnreadableFile for a file that cannot be read."""
-    meta: dict[str, tuple[str, tuple[int, ...], int]] = {}
-    for f in _shard_files(Path(path)):
-        meta.update({name: (dtype, dims, nbytes) for name, dtype, dims, nbytes in shard_header(f, _shard_meta)
-                     if keep is None or keep(name)})
-    return meta
+    meta = _all_header_meta(path)
+    return meta if keep is None else {name: v for name, v in meta.items() if keep(name)}
 
 
 def fp8_growth(path: str | Path, keep=None) -> int:

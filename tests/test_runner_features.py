@@ -23,7 +23,8 @@ class Model:
 
 
 def make_runner(monkeypatch):
-    monkeypatch.setattr(runner_module, "build_step", lambda payload, block_size, device, images=None: object())
+    monkeypatch.setattr(runner_module, "build_step",
+                        lambda payload, block_size, device, images=None: types.SimpleNamespace(num_tokens=0))
     model = Model()
     drafter = types.SimpleNamespace(cfg=types.SimpleNamespace(target_layers=(1, 3)))
     runner = runner_module.ModelRunner(model, types.SimpleNamespace(block_size=16), torch.device("cpu"),
