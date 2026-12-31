@@ -39,6 +39,23 @@ def _positions(rope, ctx: int, n: int):
     return rope
 
 
+def _head_slots(payload, rows: list[int] | None) -> list[int] | None:
+    """The LoRA slot of each logit row of an eager step of payload whose row t uses slot rows[t]: every row of an
+    item that asks for the logits of all its rows, the last row of an item that asks for its last one, in order
+    (the rows of StepInput.build's logit_rows)."""
+    if rows is None:
+        return None
+    out, at = [], 0
+    for item in payload:
+        n, mode = len(item[0]), item[4]
+        if mode == "all":
+            out += rows[at:at + n]
+        elif mode == "last" and n:
+            out.append(rows[at + n - 1])
+        at += n
+    return out
+
+
 def build_step(payload, block_size: int, device, images: dict | None = None) -> StepInput:
     chunks = [SequenceChunk(list(ids), ctx, list(table), slot, positions=_positions(rope, ctx, len(ids)), logits=mode)
               for ids, ctx, table, slot, mode, rope, _ in payload]
@@ -217,7 +234,7 @@ class ModelRunner:
         self._send(("step", payload, capture, rows))
         self._release_features()
         step = build_step(payload, self.cache.block_size, self.device, self.images)
-        with prompt_step(step), self._lora_step(rows):
+        with prompt_step(step), self._lora_step(rows, payload):
             logits, cap = self.model.forward(step, self.cache, capture=self.layers if capture else ())
         self._feats = torch.cat([cap[i] for i in self.layers], dim=-1) if capture else None
         self._run_step = step if capture else None
@@ -233,16 +250,17 @@ class ModelRunner:
         self._run_step = None
         self._mtp_out = None
 
-    def _lora_step(self, rows: list[int] | None):
-        """The LoRA context of an eager step whose row t uses slot rows[t] (seventy.lora_runtime; None: none)."""
+    def _lora_step(self, rows: list[int] | None, payload):
+        """The LoRA context of an eager step of payload whose row t uses slot rows[t] (seventy.lora_runtime; None:
+        none), with the slots of its logit rows (_head_slots)."""
         if self.lora is None:
             return contextlib.nullcontext()
-        return self.lora.run(self.lora.eager_step(rows) if rows is not None else None)
+        return self.lora.run(self.lora.eager_step(rows, _head_slots(payload, rows)) if rows is not None else None)
 
     def run_payload(self, payload, capture: bool, rows: list[int] | None = None) -> None:
         self._release_features()
         step = build_step(payload, self.cache.block_size, self.device, self.images)
-        with prompt_step(step), self._lora_step(rows):
+        with prompt_step(step), self._lora_step(rows, payload):
             _, cap = self.model.forward(step, self.cache, capture=self.layers if capture else ())
         self._feats = torch.cat([cap[i] for i in self.layers], dim=-1) if capture else None
         self._run_step = step if capture else None
@@ -251,7 +269,7 @@ class ModelRunner:
         self._release_features()
         self._step = build_step(payload, self.cache.block_size, self.device)
         self._stash = {}
-        with self._lora_step(rows):
+        with self._lora_step(rows, payload):
             _, cap = self.model.forward(self._step, self.cache, capture=self.layers, stash=self._stash)
         self._feats = torch.cat([cap[i] for i in self.layers], dim=-1)
 
@@ -263,7 +281,7 @@ class ModelRunner:
         self._release_features()
         self._step = build_step(payload, self.cache.block_size, self.device)
         self._stash = {}
-        with self._lora_step(rows):
+        with self._lora_step(rows, payload):
             logits, cap = self.model.forward(self._step, self.cache, capture=self.layers, stash=self._stash)
         self._feats = torch.cat([cap[i] for i in self.layers], dim=-1)
         return logits

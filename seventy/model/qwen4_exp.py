@@ -1072,6 +1072,7 @@ class Qwen4ExpTextModel(Qwen35TextModel):
         v0, v1 = par.span(t.vocab_size, VOCAB_ALIGN)
         self.vocab_span = (v0, v1)
         self.vocab_parts = [Parallel(r, par.size).span(t.vocab_size, VOCAB_ALIGN) for r in range(par.size)]
+        self.lora_sites(t.hidden_size, t.vocab_size)
         self.embed, self.embed_gguf = load_embedding(ckpt, f"{p}embed_tokens", v0, v1, dtype, device)
         eos = t.eos_token_ids[0] if t.eos_token_ids else 0
         count = t.num_layers if layers is None else layers
@@ -1149,7 +1150,7 @@ class Qwen4ExpTextModel(Qwen35TextModel):
         both states for the accepted rows."""
         t = self.cfg
         e = t.exp
-        x0 = self.embed_tokens(step.token_ids).float()
+        x0 = self.lora_embedding(step.token_ids, self.embed_tokens(step.token_ids)).float()
         for start, rows in step.embeds.items():
             x0[start : start + rows.shape[0]] = rows.float()
         if x0.is_cuda:
@@ -1197,8 +1198,10 @@ class Qwen4ExpTextModel(Qwen35TextModel):
             captured[FINAL] = x
         self._taps(captured)
         if top:
-            return self.head_top(x[step.logit_rows], top), captured
-        return self.logits(x[step.logit_rows], host=step.all_logits), captured
+            with self.head_rows():
+                return self.head_top(x[step.logit_rows], top), captured
+        with self.head_rows():
+            return self.logits(x[step.logit_rows], host=step.all_logits), captured
 
     tap = False
     _tap_layers = ()
@@ -1356,8 +1359,10 @@ class Qwen4ExpTextModel(Qwen35TextModel):
             captured[FINAL] = x
         self._taps(captured)
         if top:
-            return self.head_top(x[step.logit_rows], top), captured
-        return self.logits(x[step.logit_rows], host=step.all_logits), captured
+            with self.head_rows():
+                return self.head_top(x[step.logit_rows], top), captured
+        with self.head_rows():
+            return self.logits(x[step.logit_rows], host=step.all_logits), captured
 
     @torch.inference_mode()
     def commit(self, step: StepInput, cache: ModelCache, stash: dict, commit_lens: torch.Tensor) -> None:

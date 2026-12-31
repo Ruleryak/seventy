@@ -36,7 +36,7 @@ from ..expert_profiles import PROFILE_VERSION, builtin_profile, load_profile, pr
 from ..parallel import MLP_ALIGN, Parallel
 from ..split import balanced
 from ..upload import to_device
-from .layers import ACTIVE_LORA, LORA_HOOK, Linear, Source, _to_dtype, device_index, side_stream
+from .layers import ACTIVE_LORA, LORA_HOOK, Linear, LoraSite, Source, _to_dtype, device_index, side_stream
 
 SMALL_TOKENS = 64
 FUSED_ROUTE_TOKENS = 8
@@ -1128,6 +1128,10 @@ class MoE:
     pf_open = False
     SHARED = "shared_expert"
     """The name of the shared expert's module under the MLP."""
+    lora_router = LoraSite()
+    """The LoRA site of the router logits (layers.LoraSite.term, kind router; empty: none)."""
+    lora_shared_gate = LoraSite()
+    """The LoRA site of the shared expert's gate logit (one column; empty: none)."""
 
     def __init__(self, cfg: TextConfig, ckpt: Checkpoint, p: str, par: Parallel, dtype, device, keep_dense):
         self.cfg, self.par, self.dtype, self.device = cfg, par, dtype, torch.device(device)
@@ -1316,6 +1320,9 @@ class MoE:
         router = ckpt.tensor(f"{p}.gate.weight")
         self.router = to_device(router[: self.cfg.num_experts].float(), device)
         self.shared_gate = to_device(ckpt.tensor(f"{p}.shared_expert_gate.weight").float(), device)
+        n = self.router.shape[0]
+        self.lora_router = LoraSite.term(f"{p}.gate", (0, n), n, "router")
+        self.lora_shared_gate = LoraSite.term(f"{p}.shared_expert_gate", (0, 1), 1, "router")
 
     def _route_logits(self, logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """(expert ids int32 [tokens, k], weights FP32 [tokens, k]) of router logits FP32 [tokens, >= E] on the GPU
@@ -2060,8 +2067,10 @@ class MoE:
     def _shared_side(self, x: torch.Tensor):
         """(the shared expert's output, join) for a decode step: on the GPU the shared expert runs on the device's side
         stream, beside the router and the routed experts on the current stream (in a CUDA graph two branches);
-        join(shared) makes the current stream wait for it and returns it. On the CPU both run on the current stream."""
-        if not x.is_cuda:
+        join(shared) makes the current stream wait for it and returns it. On the CPU both run on the current stream, and
+        so they do in a step that adds LoRA terms to the router or the shared expert's gate (_router_terms): those
+        terms use the LoRA runtime's workspaces on the current stream, which the shared expert's own terms use too."""
+        if not x.is_cuda or self._router_terms():
             return self.shared_down(ops.silu_mul(self.shared_gate_up(x))), lambda v: v
         cur = torch.cuda.current_stream(x.device)
         side = side_stream(x.device, 3)
@@ -2274,7 +2283,7 @@ class MoE:
             g = torch.mm(x, self.shared_gate.T, out_dtype=torch.float32)
         else:
             g = x.float() @ self.shared_gate.float().T
-        return shared.float() * torch.sigmoid(g * self.gate_scale)
+        return shared.float() * torch.sigmoid(self.lora_shared_gate.add_terms(x, g * self.gate_scale))
 
     fuses_norm = True
     """With norm, __call__ also applies the next RMS norm (one GPU: the MoE output is complete)."""
@@ -2308,7 +2317,9 @@ class MoE:
 
             lg = kernels.dense_gemm(x, self.gates, row_scale=self.gate_rows[: x.shape[0]])
             self._router_term(x, lg)
-            return lg, lg[:, self.cfg.num_experts]
+            n = self.cfg.num_experts
+            self.lora_shared_gate.add_terms(x, lg[:, n : n + 1])
+            return lg, lg[:, n]
         from ..ops import kernels
 
         t, xp = x.shape[0], kernels.pad_rows(x)
@@ -2319,13 +2330,20 @@ class MoE:
             logits = (xp.float() @ self.router.T)[:t]
             gate = (xp.float() @ self.shared_gate.T)[:t]
         self._router_term(x, logits)
-        return logits, gate[:, 0]
+        return logits, self.lora_shared_gate.add_terms(x, gate)[:, 0]
 
     def _router_term(self, x: torch.Tensor, logits: torch.Tensor) -> None:
-        """Adds the active loop adapter's low-rank term of this router (model.layers.ACTIVE_LORA) to its logits."""
+        """Adds the active loop adapter's low-rank term of this router (model.layers.ACTIVE_LORA) and the LoRA terms
+        of the step's adapters on the router (lora_router, LORA_HOOK) to its logits FP32 [t, >= E], before the top k."""
         term = ACTIVE_LORA.get(id(self)) if ACTIVE_LORA else None
         if term is not None:
             term.apply(x, logits)
+        self.lora_router.add_terms(x, logits)
+
+    def _router_terms(self) -> bool:
+        """Whether the step that runs now adds LoRA terms to the router or to the shared expert's gate."""
+        return LORA_HOOK.runtime is not None and (self.lora_router.takes_terms() or
+                                                  self.lora_shared_gate.takes_terms())
 
     def _small(self, x: torch.Tensor, norm: tuple | None = None):
         """Up to SMALL_TOKENS tokens on the GPU, without host synchronization (with experts on the CPU:
@@ -2424,7 +2442,11 @@ class MoE:
         nxt = self.disk_next
         if nxt is None or not expert_disk.AHEAD:
             return
-        score = nxt._predict_score(nxt._logits(x)[0][:, : nxt.cfg.num_experts])
+        runtime, LORA_HOOK.runtime = LORA_HOOK.runtime, None
+        try:
+            score = nxt._predict_score(nxt._logits(x)[0][:, : nxt.cfg.num_experts])
+        finally:
+            LORA_HOOK.runtime = runtime
         ids = torch.topk(score, nxt.top_k, dim=1).indices.to(torch.int32).reshape(-1)
         self._disk_ahead = (nxt.disk_layer, ids, nxt.cache.slot_of if nxt.cache is not None else None)
 
@@ -2583,6 +2605,7 @@ class Inkling2MoE:
         self.e0, self.e1 = par.span(self.experts) if par is not None else (0, self.experts)
         local = self.e1 - self.e0
         self.router = to_device(ckpt.tensor(f"{p}.gate.weight").float(), device)
+        self.lora_router = LoraSite.term(f"{p}.gate", (0, self.router.shape[0]), self.router.shape[0], "router")
         self.bias = to_device(ckpt.tensor(f"{p}.gate.bias").float(), device)
         self.scale = cfg.route_scale
         self.caps = (cfg.gate_softcap, cfg.up_softcap)
@@ -3087,12 +3110,14 @@ class Inkling2MoE:
         self.gate_rows = torch.full((SMALL_TOKENS,), 2.0**-e, device=self.router.device)
 
     def _logits(self, x: torch.Tensor) -> torch.Tensor:
-        """The router logits, FP32 [tokens, experts] (the dense GEMM of the FP16 router when it is exact)."""
+        """The router logits, FP32 [tokens, experts] (the dense GEMM of the FP16 router when it is exact), with the
+        LoRA terms of the step's adapters on the router (lora_router)."""
         if self.gates is not None and x.dtype == torch.float16 and x.shape[0] <= SMALL_TOKENS:
             from ..ops import kernels
 
-            return kernels.dense_gemm(x.contiguous(), self.gates, row_scale=self.gate_rows[: x.shape[0]])
-        return x.float() @ self.router.T
+            return self.lora_router.add_terms(x, kernels.dense_gemm(x.contiguous(), self.gates,
+                                                                    row_scale=self.gate_rows[: x.shape[0]]))
+        return self.lora_router.add_terms(x, x.float() @ self.router.T)
 
     def route(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """(expert ids [tokens, k], weights FP32 [tokens, k]) of each token: int32 from the kernel on the GPU

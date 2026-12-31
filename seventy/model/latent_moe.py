@@ -366,6 +366,7 @@ class LatentMoE(moe.MoE):
         self.c0, self.c1 = par.span(spec.latent, MLP_ALIGN)
         router = ckpt.tensor(f"{p}.gate.weight").float()
         self._set_router(to_device(router, device))
+        self.lora_router = LoraSite.term(f"{p}.gate", (0, router.shape[0]), router.shape[0], "router")
         bias = ckpt.tensor(f"{p}.router_biases").float() if spec.router_bias else None
         self.bias = to_device(bias, device) if bias is not None else None
         self.route_counter = torch.zeros(1, dtype=torch.int32, device=device)
@@ -813,12 +814,15 @@ class LatentMoE(moe.MoE):
         return sums + y_cpu
 
     def logits(self, r: torch.Tensor) -> torch.Tensor:
-        """Router logits FP32 [T, E] of the routed input r FP16 [T, H]."""
+        """Router logits FP32 [T, E] of the routed input r FP16 [T, H], with the LoRA terms of the step's adapters on
+        the router (lora_router)."""
         if self.gates is not None and 0 < r.shape[0] <= SMALL_TOKENS:
-            return kernels.dense_gemm(r.contiguous(), self.gates, row_scale=self.gate_rows[: r.shape[0]])
-        if self.router.dtype == torch.float16:
-            return torch.mm(r, self.router.T, out_dtype=torch.float32) * self.gate_scale
-        return r.float() @ self.router.float().T
+            lg = kernels.dense_gemm(r.contiguous(), self.gates, row_scale=self.gate_rows[: r.shape[0]])
+        elif self.router.dtype == torch.float16:
+            lg = torch.mm(r, self.router.T, out_dtype=torch.float32) * self.gate_scale
+        else:
+            lg = r.float() @ self.router.float().T
+        return self.lora_router.add_terms(r, lg)
 
     def route(self, r: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """(ids int32 [T, k], weights FP32 [T, k]) of the routed input r (moe_route_sigmoid; reference on the CPU)."""
@@ -849,7 +853,7 @@ class LatentMoE(moe.MoE):
                 and kernels.dense_wk_splits(t, packed) is not None):
             logits, lat = kernels.dense_gemm_group([(r, self.gates, True, self.gate_rows[:t]),
                                                     (r, packed, False, None)])
-            return logits, self.lora_down.add_terms(r, lat)
+            return self.lora_router.add_terms(r, logits), self.lora_down.add_terms(r, lat)
         return self.logits(r), self.latent(r)
 
     def _expert_pairs(self, r: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:

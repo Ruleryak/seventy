@@ -439,6 +439,9 @@ class Inkling2TextModel(Qwen35TextModel):
     layers (tests and the probe). The output head and the sampling helpers are those of Qwen35TextModel; local_logits
     adds the softcap."""
 
+    LORA_EMBED = "embed"
+    LORA_HEAD = "unembed"
+
     def __init__(self, cfg: ModelConfig, ckpt: Checkpoint, device, dtype: torch.dtype = torch.float16,
                  par: Parallel = SINGLE, layers: int | None = None, keep_dense: bool = False):
         t = cfg.text
@@ -449,6 +452,7 @@ class Inkling2TextModel(Qwen35TextModel):
             raise ValueError("; ".join(problems))
         self.vocab_span = par.span(t.vocab_size, VOCAB_ALIGN)
         self.vocab_parts = [Parallel(r, par.size).span(t.vocab_size, VOCAB_ALIGN) for r in range(par.size)]
+        self.lora_sites(t.hidden_size, t.vocab_size)
         self.vision = None
         self.loop = None
         self.gdn = []
@@ -490,16 +494,22 @@ class Inkling2TextModel(Qwen35TextModel):
     def embed_tokens(self, ids: torch.Tensor) -> torch.Tensor:
         """The normed embeddings, FP32 [T, H]. The GPU path norms each row on its own (ops.inkling_model.rms), so
         that a row gets the same bits in a step of any number of rows."""
+        return self._embed_norm(self.embed[ids])
+
+    def _embed_norm(self, raw: torch.Tensor) -> torch.Tensor:
+        """embed_tokens of the table rows raw."""
         if self.fast:
             from ..ops import inkling_model as ik
 
-            return ik.rms(self.embed[ids].float(), f32=(self.ic.rms_norm_eps, self.embed_norm))[0]
-        return rms(self.embed[ids], self.ic.rms_norm_eps, self.embed_norm)
+            return ik.rms(raw.float(), f32=(self.ic.rms_norm_eps, self.embed_norm))[0]
+        return rms(raw, self.ic.rms_norm_eps, self.embed_norm)
 
     def step_inputs(self, step: StepInput) -> torch.Tensor:
-        """The input rows of a step, FP32 [T, H]: the normed token embeddings, with the vision tower's embeddings
-        (step.embeds) in place of the image tokens' rows (they skip the embedding norm, as in the reference)."""
-        rows = self.embed_tokens(step.token_ids)
+        """The input rows of a step, FP32 [T, H]: the normed token embeddings (with the LoRA terms of the step's
+        adapters on the embedding before the norm, as the reference adds them to the table rows), with the vision
+        tower's embeddings (step.embeds) in place of the image tokens' rows (they skip the embedding norm, as in the
+        reference)."""
+        rows = self._embed_norm(self.lora_embedding(step.token_ids, self.embed[step.token_ids]))
         for start, image in step.embeds.items():
             rows[start : start + image.shape[0]] = image.to(rows.dtype)
         return rows
@@ -548,9 +558,10 @@ class Inkling2TextModel(Qwen35TextModel):
         if len(self.visits) in capture:
             captured[len(self.visits)] = x.float()
         rows = x[step.logit_rows]
-        if top:
-            return self.head_top(rows, top), captured
-        return self.logits(rows, host=step.all_logits), captured
+        with self.head_rows():
+            if top:
+                return self.head_top(rows, top), captured
+            return self.logits(rows, host=step.all_logits), captured
 
     def _forward_fast(self, step: StepInput, cache: ModelCache, capture: tuple[int, ...], stash: dict | None,
                       top: int) -> tuple[torch.Tensor, dict[int, torch.Tensor]]:
@@ -587,9 +598,10 @@ class Inkling2TextModel(Qwen35TextModel):
         if len(self.visits) in capture:
             captured[len(self.visits)] = x.float()
         rows = x[step.logit_rows]
-        if top:
-            return self.head_top(rows, top), captured
-        return self.logits(rows, host=step.all_logits), captured
+        with self.head_rows():
+            if top:
+                return self.head_top(rows, top), captured
+            return self.logits(rows, host=step.all_logits), captured
 
     def _gates(self, layer: Inkling2Layer, which: slice, x: torch.Tensor, msg: torch.Tensor) -> torch.Tensor:
         """Message gates `which` (of query, key, value, MLP) of x and msg (FP32 [G, T, H]): FP16 [G, T, H], normed with

@@ -1769,7 +1769,7 @@ LORA_PART_DTYPE = np.dtype([("a", "<u8"), ("b", "<u8"), ("scale", "<f4"), ("rank
 """A part of the LoRA products as a numpy record (SeventyLoraPart of csrc/seventy.h, 40 bytes): a, the address of
 FP16 A [rank, k]; b, the address of FP16 B [n, ld] with ld = rank rounded up to a multiple of 4 (lora_b_rows);
 scale; the shrink writes u columns u_col .., the expand adds scale times the sums into y columns y_col ..
-y_col + n - 1 (y_col and n even)."""
+y_col + n - 1 (y_col and n even for FP16 y)."""
 
 LORA_STEPS = 64
 """Most entries of a step table (mixes of one launch)."""
@@ -1891,15 +1891,17 @@ def lora_expand(parts: torch.Tensor, part0: int, parts_stride: int, heads: torch
                 y: torch.Tensor, blocks: int = 0, row_weight: torch.Tensor | None = None, unit_rows: int = 32
                 ) -> None:
     """y[dst[t], y_col + c] += w * sum_p scale_p (u[dst[t], u_col_p ..] B_p^T) for the parts of each step entry
-    (seventy_lora_expand; tables as lora_shrink), y FP16 or FP32 rows, w = row_weight[dst[t]] (FP32) or 1; blocks: at
-    most this many blocks (0: the blocks that fit on the GPU at once); unit_rows: rows per unit, 8 (more blocks at once,
-    for steps of few rows) or 32 (B read once per 32 rows). Every grid and both unit sizes give the same bits."""
+    (seventy_lora_expand; tables as lora_shrink), y FP16 rows with an even row stride (column pairs) or FP32 rows of
+    any row stride (each column on its own: odd widths and views such as one column of a wider matrix), w =
+    row_weight[dst[t]] (FP32) or 1; blocks: at most this many blocks (0: the blocks that fit on the GPU at once);
+    unit_rows: rows per unit, 8 (more blocks at once, for steps of few rows) or 32 (B read once per 32 rows). Every
+    grid and both unit sizes give the same bits."""
     _tables(parts, heads, steps, n_steps)
     _int32(dst, "dst")
     _u(u, "lora_expand")
     if y.dtype not in (torch.float16, torch.float32) or not y.is_cuda or y.dim() != 2 or y.stride(1) != 1 or \
-            y.stride(0) % 2:
-        raise ValueError("lora_expand: y must be FP16 or FP32 CUDA rows with an even row stride")
+            (y.dtype == torch.float16 and y.stride(0) % 2):
+        raise ValueError("lora_expand: y must be FP16 CUDA rows with an even row stride or FP32 CUDA rows")
     if row_weight is not None and (row_weight.dtype != torch.float32 or not row_weight.is_cuda):
         raise ValueError("lora_expand: row_weight must be an FP32 CUDA vector")
     check("lora_expand", lib().seventy_lora_expand(

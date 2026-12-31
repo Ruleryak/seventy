@@ -10,6 +10,11 @@ capture. Steps without adapter rows replay the plain graphs, which hold no LoRA 
 
 Products that run on a side stream beside other hooked products (LoraSite.side) take the side workspaces in
 LoraRuntime.side(): the shrink of one product and its expand use one u, so two streams need two.
+
+Terms outside the decoder Linears go through LoraSite sites of their kind (layers.LoraSite.kind): router (the FP32
+router and gate logits of the MoE layers, before the top k: shrink and expand as a Linear's), embedding (embed_terms:
+A's columns of each step token, then the expand) and head (head_terms: this rank's span of the logits, with the step
+table of the logit rows).
 """
 
 from __future__ import annotations
@@ -21,7 +26,8 @@ import numpy as np
 import torch
 
 from . import lora as lora_io
-from .lora_mix import LORA_U_COLS, LinearPart, SlotLayout, find_linears, linear_parts, stack_key, step_entries
+from .lora_mix import (LORA_STACK, LORA_U_COLS, LinearPart, SlotLayout, find_linears, linear_parts, stack_key,
+                       step_entries)
 from .model import layers
 from .ops import kernels
 
@@ -36,6 +42,17 @@ GEMM_SHRINK_BLOCKS = 160
 8 warps of a decode GEMM block): the 160 blocks that a V100 holds at once of that kernel. A GEMM of one full wave (160
 column tiles) starts the tiles that the front blocks displace when they finish, so more front blocks, each with
 fewer items, cost less there."""
+
+
+SITE_KINDS = ("linear", "router", "embedding", "head")
+"""The kinds of lora.Term that sites take (layers.LoraSite.kind); "experts" terms go to the ExpertSite of their
+layer."""
+
+
+def term_name(module: str, prefix: str) -> str:
+    """The name of a site's module in the adapters' terms (lora.Term.module): without the text prefix when it starts
+    with it (the decoder layers), else as it is (the output head of a model whose head is outside the text model)."""
+    return module[len(prefix):] if prefix and module.startswith(prefix) else module
 
 
 class ExpertSite:
@@ -122,8 +139,10 @@ class StepTables:
     """The LoRA inputs of one step: the step table (int32 [entries, 4]), its row list (int32), the entry count of
     the launches, whether every entry has at most kernels.LORA_TILE_ROWS rows (split shrink), u for its rows, the
     rows of the step (a hooked Linear must take them all), the expand's rows per unit (8 for steps of up to
-    SMALL_STEP rows: more blocks at once; else 32: B read once per 32 rows) and the u of the side workspaces (None:
-    the step has none, so hooked products with terms run on one stream)."""
+    SMALL_STEP rows: more blocks at once; else 32: B read once per 32 rows), the u of the side workspaces (None:
+    the step has none, so hooked products with terms run on one stream), head_slots: the slot of each logit row
+    of an eager step whose logit rows are not all its rows (None: they are, as in every graph step), and head: the
+    tables of those logit rows (None: none of them has an adapter)."""
 
     entries: torch.Tensor
     rows: torch.Tensor
@@ -133,6 +152,8 @@ class StepTables:
     total: int
     unit_rows: int = 32
     side_u: torch.Tensor | None = None
+    head_slots: list[int] | None = None
+    head: "StepTables | None" = None
 
 
 class LoraRuntime:
@@ -146,7 +167,8 @@ class LoraRuntime:
         self.budget = budget
         self.prefix = prefix
         linears = [lin for lin in find_linears(model)
-                   if lin.row_map and all(m.startswith(f"{prefix}layers.") for m, *_ in lin.row_map)]
+                   if lin.row_map and (getattr(lin, "kind", "linear") in ("embedding", "head") or
+                                       all(m.startswith(f"{prefix}layers.") for m, *_ in lin.row_map))]
         experts = [ExpertSite(m, proj, f"{m.prefix[len(prefix):]}.experts") for m in find_moes(model)
                    if m.prefix.startswith(f"{prefix}layers.") for proj in ("gate_up", "down")]
         self.layout = SlotLayout(linears + experts)
@@ -191,11 +213,8 @@ class LoraRuntime:
         for _to_gpu). AdapterRefused when a term reaches no hooked Linear (an adapter never runs in part)."""
         if adapter.name in self.adapters:
             raise lora_io.AdapterRefused(f"an adapter named {adapter.name} is loaded already")
-        terms = {t.module: t for t in adapter.terms if t.kind == "linear"}
+        terms = {t.module: t for t in adapter.terms if t.kind in SITE_KINDS}
         expert_terms = {(t.module, t.part): t for t in adapter.terms if t.kind == "experts"}
-        bad = [t for t in adapter.terms if t.kind not in ("linear", "experts")]
-        if bad:
-            raise lora_io.AdapterRefused(f"{bad[0].module}: {bad[0].kind} terms do not run in this model yet")
         res = Resident(adapter.name, adapter.sha256)
         reached, shared, counted = set(), {}, set()
         device = torch.device("cpu") if host else self.device
@@ -205,8 +224,8 @@ class LoraRuntime:
                 reached.update(key for key in site.linear.row_map if key in expert_terms)
             else:
                 parts = linear_parts(site.linear, terms, self.prefix, device, shared)
-                reached.update(m[len(self.prefix):] for m, *_ in site.linear.row_map
-                               if m[len(self.prefix):] in terms)
+                reached.update(term_name(m, self.prefix) for m, *_ in site.linear.row_map
+                               if term_name(m, self.prefix) in terms)
             if parts:
                 res.parts[site.index] = parts
                 for p in parts:
@@ -383,9 +402,19 @@ class LoraRuntime:
         n = len(self.layout.sites)
         self.heads[slot * n * 2:(slot + 1) * n * 2].copy_(torch.from_numpy(heads.reshape(-1)))
 
-    def eager_step(self, row_slots: list[int]) -> StepTables | None:
+    def eager_step(self, row_slots: list[int], head_slots: list[int] | None = None) -> StepTables | None:
         """The step tables of an eager step (prefill, steps without a graph) whose row t uses slot row_slots[t]
-        (-1: none), or None without adapter rows; u holds every row."""
+        (-1: none), or None without adapter rows; u holds every row. head_slots: the slot of each logit row (None: the
+        logit rows are the step's rows, in order)."""
+        st = self._tables(row_slots)
+        if st is not None and head_slots is not None and list(head_slots) != list(row_slots):
+            st.head_slots = list(head_slots)
+            st.head = self._tables(st.head_slots)
+        return st
+
+    def _tables(self, row_slots: list[int], pinned: bool = False) -> StepTables | None:
+        """The StepTables of rows whose row t uses slot row_slots[t] (eager_step), or None without adapter rows.
+        pinned: copy the tables from page-locked memory without a wait (for tables made while the step runs)."""
         if all(s < 0 for s in row_slots):
             return None
         used = sorted({s for s in row_slots if s >= 0})
@@ -397,7 +426,10 @@ class LoraRuntime:
         else:
             cols = max(self.slot_cols[s] for s in used)
             u = torch.empty(len(row_slots), max(cols, 4), dtype=torch.float32, device=self.device)
-        return StepTables(torch.from_numpy(entries).to(self.device), torch.from_numpy(rows).to(self.device),
+        entries, rows = torch.from_numpy(entries), torch.from_numpy(rows)
+        if pinned:
+            entries, rows = entries.pin_memory(), rows.pin_memory()
+        return StepTables(entries.to(self.device, non_blocking=pinned), rows.to(self.device, non_blocking=pinned),
                           len(used), split, u, len(row_slots), side_u=self.side_u if split else None)
 
     def graph_step(self, entries: torch.Tensor, rows: torch.Tensor, n: int, total: int | None = None) -> StepTables:
@@ -447,17 +479,19 @@ class LoraRuntime:
         site = self.layout.by_id.get(id(linear))
         return site is not None and self.site_groups.get(site.index, 0) > 0
 
-    def begin(self, linear, x: torch.Tensor):
-        """Start the LoRA terms of linear for the step: the shrink, before the base product (the expand in finish
-        adds to it). Returns what finish takes, or None when linear takes no LoRA term (also when no loaded adapter has
-        terms on it: then nothing launches)."""
+    def begin(self, linear, x: torch.Tensor, st: StepTables | None = None):
+        """Start the LoRA terms of linear for the step (st: other step tables than the step's, as head_terms gives):
+        the shrink, before the base product (the expand in finish adds to it). Returns what finish takes, or None when
+        linear takes no LoRA term (also when no loaded adapter has terms on it: then nothing launches)."""
         site = self.layout.by_id.get(id(linear))
-        st = self.step
+        st = self.step if st is None else st
         if site is None or st is None or not x.is_cuda or not self.site_groups.get(site.index):
             return None
         if x.shape[0] != st.total:
             raise RuntimeError(f"a LoRA projection ({linear.row_map[0][0]}) took {x.shape[0]} rows of a step of "
                                f"{st.total}")
+        if x.dtype != torch.float16:
+            x = x.half()
         if x.stride(-1) != 1 or x.stride(0) % 4:
             x = x.contiguous()
         bound = self._shrink_bound(site, st, x.shape[1] if st.split else 1)
@@ -522,15 +556,53 @@ class LoraRuntime:
                                 proj == "down", u, min(picks * groups, 65535))
         kernels.lora_moe_expand(*args, u, y, pair_weight, min(-(-picks * -(-y.shape[1] // 32) // 4), 65535))
 
-    def finish(self, site, y: torch.Tensor) -> None:
-        """Add the LoRA terms that begin started to the base product y (after the shrink)."""
-        st = self.step
+    def finish(self, site, y: torch.Tensor, st: StepTables | None = None) -> None:
+        """Add the LoRA terms that begin started to the base product y (after the shrink; st as begin took it)."""
+        st = self.step if st is None else st
         if y.shape[0] != st.total:
             raise RuntimeError(f"a LoRA projection gave {y.shape[0]} rows of a step of {st.total}")
         units = min(st.total, st.n + st.total // st.unit_rows)
         kernels.lora_expand(self.parts, site.offset, self.layout.stride, self.heads, site.index,
                             len(self.layout.sites), st.entries, st.n, st.rows, self._work(st)[0], y,
                             min(units * -(-y.shape[1] // 128), 65535), unit_rows=st.unit_rows)
+
+    def embed_terms(self, linear, ids: torch.Tensor, y: torch.Tensor) -> None:
+        """Add the step's LoRA terms on the token embedding (linear: its LoraSite) to y, the embedding rows of the
+        step's tokens ids (FP16 [rows, hidden]): u = A[:, token] for each row (lora_gather), then the expand as for a
+        Linear. Nothing when no loaded adapter has such terms."""
+        site = self.layout.by_id.get(id(linear))
+        st = self.step
+        if site is None or st is None or not y.is_cuda or not self.site_groups.get(site.index):
+            return
+        if y.shape[0] != st.total or ids.numel() != st.total:
+            raise RuntimeError(f"LoRA embedding terms took {y.shape[0]} rows of a step of {st.total}")
+        tokens = ids.reshape(-1)
+        tokens = (tokens if tokens.dtype == torch.int32 else tokens.int()).contiguous()
+        kernels.lora_gather(self.parts, site.offset, self.layout.stride, self.heads, site.index,
+                            len(self.layout.sites), st.entries, st.n, tokens, st.rows, st.rows, linear.vocab,
+                            self._work(st)[0], min(st.n * LORA_STACK, 65535))
+        self.finish(site, y)
+
+    def head_terms(self, linear, x: torch.Tensor, y: torch.Tensor, row0: int) -> None:
+        """Add the step's LoRA terms on the output head (linear: its LoraSite, this rank's span of the vocabulary) to
+        y, this rank's FP32 logits of x, the step's logit rows row0 .. row0 + rows - 1 (the head's input, FP16).
+        A graph step's logit rows are its rows; an eager step's are its head_slots. Nothing when no loaded adapter
+        has such terms or no row of x has an adapter."""
+        site = self.layout.by_id.get(id(linear))
+        st = self.step
+        if site is None or st is None or not x.is_cuda or not self.site_groups.get(site.index):
+            return
+        if st.head_slots is not None:
+            whole = row0 == 0 and x.shape[0] == len(st.head_slots)
+            st = st.head if whole else self._tables(st.head_slots[row0:row0 + x.shape[0]], pinned=True)
+            if st is None:
+                return
+        elif row0 or x.shape[0] != st.total:
+            raise RuntimeError(f"LoRA head terms took the logit rows {row0} .. {row0 + x.shape[0] - 1} of a step of "
+                               f"{st.total} rows")
+        token = self.begin(linear, x, st)
+        if token is not None:
+            self.finish(token, y, st)
 
     def run(self, step: StepTables | None):
         """A context in which hooked Linears add the LoRA terms of step (None: no LoRA)."""

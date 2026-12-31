@@ -7,6 +7,7 @@ filled with NaN before each launch, so a value that a launch does not write show
 from __future__ import annotations
 
 import math
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -166,6 +167,37 @@ def test_expand_stacks_and_fused_columns(dtype):
     alone = [-1] * rows
     alone[9] = row_index[9]
     assert torch.equal(run(2, alone)[9], y[9])
+
+
+def test_expand_fp32_odd_columns_and_views():
+    """FP32 y takes each column on its own: a part of 257 columns (a router of 257 logits), a part of 1 column at an
+    odd column (the shared expert's gate) into a one-column view of a matrix with an odd row stride, and the columns
+    and rows that no part holds keep their bits (NaN and -0.0 included)."""
+    rows, width = 12, 259
+    u = torch.randn(rows, U_LD, generator=gen(40), device=DEV)
+    b_router, b_gate = half(16, 257, seed=41, scale=0.1), half(8, 1, seed=42, scale=0.1)
+    rb_router, rb_gate = kernels.lora_b_rows(b_router.T), kernels.lora_b_rows(b_gate.T)
+    base = torch.randn(rows, width, generator=gen(43), device=DEV)
+    base[:, 258] = math.nan
+    base[:, 257] = -0.0
+    row_index = [2 if t % 3 else -1 for t in range(rows)]
+    e, r, n = step(row_index)
+    router = tables({2: [(None, rb_router, 0.75, 16, 0, 0, 257)]})
+    gate = tables({2: [(None, rb_gate, 1.25, 8, 16, 0, 1)]})
+    y = base.clone()
+    kernels.lora_expand(router[0], 0, 8, router[1], 0, 1, e, n, r, u, y)
+    view = y[:, 257:258]
+    assert view.stride(0) == width and width % 2
+    kernels.lora_expand(gate[0], 0, 8, gate[1], 0, 1, e, n, r, u, view)
+    torch.cuda.synchronize()
+    on = torch.tensor([t for t in range(rows) if row_index[t] >= 0], device=DEV)
+    off = torch.tensor([t for t in range(rows) if row_index[t] < 0], device=DEV)
+    ref = base.double().clone()
+    ref[on, :257] += 0.75 * (u[on, :16].double() @ b_router.double())
+    ref[on, 257:258] += 1.25 * (u[on, 16:24].double() @ b_gate.double())
+    assert torch.allclose(y[on, :258].double(), ref[on, :258], rtol=1e-5, atol=1e-5 * ref[:, :258].abs().max().item())
+    assert torch.equal(y[off].view(torch.int32), base[off].view(torch.int32))
+    assert torch.equal(y[:, 258].isnan(), torch.ones(rows, dtype=torch.bool, device=DEV))
 
 
 def test_gather_takes_the_token_columns():
@@ -472,3 +504,88 @@ def test_moe_terms_match_fp64_and_are_row_invariant(tokens):
     bound = (k + 64) * 2 ** -24 * w.double()[:, None] * size + 2 ** -23 * want.abs()
     assert bool(((got - want).abs() <= bound).all())
     assert torch.equal(y[order][size == 0], y0[order][size == 0])
+
+
+def _term_model(hidden: int, vocab: int, span: tuple[int, int], experts: int):
+    """A model object with the three sites of terms outside the decoder Linears (layers.LoraSite.term): a router
+    with a shared-expert gate under the text prefix, the token embedding and this rank's span of the output head."""
+    from seventy.model.layers import LoraSite
+
+    node = type("Node", (), {"__module__": "seventy.model.test"})
+    model, mlp = node(), node()
+    mlp.lora_router = LoraSite.term("model.layers.0.mlp.gate", (0, experts), experts, "router")
+    mlp.lora_shared_gate = LoraSite.term("model.layers.0.mlp.shared_expert_gate", (0, 1), 1, "router")
+    model.layers = [mlp]
+    model.lora_embed = LoraSite.term("embed_tokens", (0, hidden), hidden, "embedding", vocab=vocab)
+    model.lora_head = LoraSite.term("lm_head", span, vocab, "head")
+    return model, mlp
+
+
+def test_router_embedding_and_head_terms_of_the_runtime():
+    """The runtime places an adapter's router, shared-expert gate, embedding and head terms (the head's B rows of the
+    rank's vocabulary span, A and the embedding's A whole) and adds them as the FP64 reference does: router logits
+    FP32 before the top k, the gate's one column, the embedding rows (A's column of each token), and the logits of
+    an eager step's logit rows, also from a row offset (host logits in parts). Rows without an adapter keep their
+    bits; an embedding of another vocabulary size is refused."""
+    from seventy import lora_runtime
+
+    hidden, vocab, experts, span = 64, 96, 10, (32, 96)
+    model, mlp = _term_model(hidden, vocab, span, experts)
+    g = torch.Generator().manual_seed(5)
+
+    def rn(*shape, scale=0.2):
+        return torch.randn(*shape, generator=g) * scale
+
+    def h16(t):
+        return t.half().double()
+
+    terms = [lora.Term("layers.0.mlp.gate", "router", "", rn(8, hidden), rn(experts, 8), 1.5),
+             lora.Term("layers.0.mlp.shared_expert_gate", "router", "", rn(4, hidden), rn(1, 4), 0.5),
+             lora.Term("embed_tokens", "embedding", "", rn(16, vocab), rn(hidden, 16), 2.0),
+             lora.Term("lm_head", "head", "", rn(8, hidden), rn(vocab, 8), 0.75)]
+    rt = lora_runtime.LoraRuntime(model, "model.", hidden, DEV)
+    assert {s.linear.kind for s in rt.layout.sites} == {"router", "embedding", "head"}
+    rt.add(lora.Adapter("t", Path("t"), "peft", "", terms, "0"))
+    rt.write(0, (("t", 1.0),))
+    rows, slots = 6, [0, -1, 0, 0, -1, 0]
+    logit_rows = [1, 2, 5]
+    st = rt.eager_step(slots, [slots[r] for r in logit_rows])
+    x = half(rows, hidden, seed=50)
+    ids = torch.tensor([3, 7, 95, 0, 40, 64], device=DEV)
+    on = [t for t in range(rows) if slots[t] >= 0]
+    with rt.run(st):
+        logits = torch.randn(rows, experts + 1, generator=gen(51), device=DEV)
+        base = logits.clone()
+        mlp.lora_router.add_terms(x, logits)
+        mlp.lora_shared_gate.add_terms(x, logits[:, experts:experts + 1])
+        emb = half(rows, hidden, seed=52)
+        emb0 = emb.clone()
+        rt.embed_terms(model.lora_embed, ids, emb)
+        h = x[logit_rows]
+        out = torch.randn(len(logit_rows), span[1] - span[0], generator=gen(53), device=DEV)
+        out0 = out.clone()
+        rt.head_terms(model.lora_head, h, out, 0)
+        part = out0[1:].clone()
+        rt.head_terms(model.lora_head, h[1:], part, 1)
+    torch.cuda.synchronize()
+    xd = x.double().cpu()
+    ref = base.double().cpu()
+    for t in on:
+        ref[t, :experts] += 1.5 * (xd[t] @ h16(terms[0].a).T) @ h16(terms[0].b).T
+        ref[t, experts] += 0.5 * float((xd[t] @ h16(terms[1].a).T) @ h16(terms[1].b).T)
+    assert torch.allclose(logits.double().cpu(), ref, rtol=1e-5, atol=1e-5)
+    off = [t for t in range(rows) if slots[t] < 0]
+    assert torch.equal(logits[off], base[off]) and torch.equal(emb[off], emb0[off])
+    eref = emb0.double().cpu()
+    for t in on:
+        eref[t] += 2.0 * h16(terms[2].a)[:, int(ids[t])] @ h16(terms[2].b).T
+    assert torch.allclose(emb.double().cpu(), eref, rtol=2e-3, atol=2e-3)
+    href = out0.double().cpu()
+    for i, t in enumerate(logit_rows):
+        if slots[t] >= 0:
+            href[i] += 0.75 * (xd[t] @ h16(terms[3].a).T) @ h16(terms[3].b)[span[0]:span[1]].T
+    assert torch.allclose(out.double().cpu(), href, rtol=1e-5, atol=1e-5)
+    assert torch.equal(out[0], out0[0]) and torch.equal(part, out[1:])
+    wide = lora.Term("embed_tokens", "embedding", "", rn(16, vocab + 4), rn(hidden, 16), 2.0)
+    with pytest.raises(lora.AdapterRefused, match="vocabulary"):
+        rt.add(lora.Adapter("w", Path("w"), "peft", "", [wide], "1"))

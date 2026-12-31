@@ -34,7 +34,7 @@ FINAL = -1
 HEAD_ARGMAX = os.environ.get("SEVENTY_HEAD_ARGMAX", "1") != "0"
 """A draft head's NVFP4 logits (up to 64 rows) give head_top with k = 1 its argmax in one launch on their FP16 values
 (kernels.argmax_rows; the same value and id as the FP32 copy and topk); SEVENTY_HEAD_ARGMAX=0: the copy and topk."""
-from .layers import ACTIVE_LORA, HadamardInput, Linear, Source, _to_dtype
+from .layers import ACTIVE_LORA, LORA_HOOK, HadamardInput, Linear, LoraSite, Source, _to_dtype
 from .loop import loop_cd
 from .moe import join_prefetch
 
@@ -329,6 +329,17 @@ class Qwen35TextModel:
     """The offset of the RMS norm weights (1.0: zero-centered norms, weight 1 + w; 0.0: weight w)."""
     embed_rot: HadamardInput | None = None
     """The rotation of the latent rows of a GGUF token table in its blocks (prism.hadamard; None: none)."""
+    LORA_EMBED = "embed_tokens"
+    """The name of the token embedding in the LoRA adapters' terms (lora.Term.module)."""
+    LORA_HEAD = "lm_head"
+    """The name of the output head in the LoRA adapters' terms."""
+    lora_embed = LoraSite()
+    """The LoRA site of the token embedding (lora_sites; empty: none)."""
+    lora_head = LoraSite()
+    """The LoRA site of this rank's span of the output head (lora_sites; empty: none)."""
+    lora_row0: int | None = None
+    """In head_rows: the first logit row of the step that local_logits computes now; None: outside it (the heads of
+    the drafters, which run without adapter terms)."""
 
     def __init__(
         self,
@@ -346,6 +357,7 @@ class Qwen35TextModel:
         v0, v1 = par.span(t.vocab_size, VOCAB_ALIGN)
         self.vocab_span = (v0, v1)
         self.vocab_parts = [Parallel(r, par.size).span(t.vocab_size, VOCAB_ALIGN) for r in range(par.size)]
+        self.lora_sites(t.hidden_size, t.vocab_size)
         self.embed, self.embed_gguf = load_embedding(ckpt, f"{p}embed_tokens", v0, v1, dtype, device)
         rot = ckpt.embedding_rotation() if self.embed_gguf is not None and hasattr(ckpt, "embedding_rotation") else None
         self.embed_rot = HadamardInput(rot, device, after=True) if rot is not None else None
@@ -386,6 +398,34 @@ class Qwen35TextModel:
     def make_layer(self, cfg: TextConfig, ckpt: Checkpoint, index: int, par: Parallel, dtype, device, keep_dense):
         """Layer index of the model (a subclass of another architecture gives its own layers)."""
         return Layer(cfg, ckpt, index, par, dtype, device, keep_dense)
+
+    def lora_sites(self, hidden: int, vocab: int) -> None:
+        """The LoRA sites of the token embedding (hidden rows; an adapter's A covers the vocab tokens) and of this
+        rank's span of the output head (vocab_span of the vocab rows), for the adapters' embedding and head terms."""
+        self.lora_embed = LoraSite.term(self.LORA_EMBED, (0, hidden), hidden, "embedding", vocab=vocab)
+        self.lora_head = LoraSite.term(self.LORA_HEAD, tuple(self.vocab_span), vocab, "head")
+
+    def lora_embedding(self, ids: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+        """rows (the token embeddings of the step's tokens ids, every rank's whole rows) plus the LoRA terms of the
+        step's adapters on the embedding (LORA_HOOK: A's columns of each token times B), in place. Returns rows."""
+        runtime = LORA_HOOK.runtime
+        if runtime is not None:
+            runtime.embed_terms(self.lora_embed, ids, rows)
+        return rows
+
+    def head_rows(self):
+        """A context in which local_logits adds the LoRA terms of the step's adapters on the output head: the
+        target's own logits of the step's logit rows (forward, spec.graph_logprobs), from the first of them
+        (lora_row0; logits(host=True) moves it per part). Outside it the head runs without them (drafters)."""
+        return _HeadRows(self)
+
+    def _head_terms(self, x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        """out (this rank's FP32 logits of the rows x) plus the LoRA terms of the step's adapters on the output head
+        inside head_rows; out as it is outside it or without such terms. Returns out."""
+        runtime = LORA_HOOK.runtime
+        if runtime is not None and self.lora_row0 is not None:
+            runtime.head_terms(self.lora_head, x, out, self.lora_row0)
+        return out
 
     def embed_tokens(self, ids: torch.Tensor) -> torch.Tensor:
         v0, v1 = self.vocab_span
@@ -438,14 +478,15 @@ class Qwen35TextModel:
         return parts[0] if len(parts) == 1 else torch.cat(parts)
 
     def local_logits(self, x: torch.Tensor) -> torch.Tensor:
-        """This rank's FP32 logits [rows, vocab shard] of final hidden states (FP16 products, FP32 accumulation)."""
+        """This rank's FP32 logits [rows, vocab shard] of final hidden states (FP16 products, FP32 accumulation), with
+        the LoRA terms of the step's adapters on the output head in head_rows (_head_terms)."""
         if self.lm_head_packed is not None:
-            return self.head(x)
+            return self._head_terms(x, self.head(x))
         out = torch.empty(x.shape[0], self.lm_head.shape[0], dtype=torch.float32, device=x.device)
         xf = x.float()
         for s in range(0, self.lm_head.shape[0], 32768):
             out[:, s : s + 32768] = xf @ self.lm_head[s : s + 32768].float().T
-        return out
+        return self._head_terms(x, out)
 
     def logits(self, x: torch.Tensor, host: bool = False) -> torch.Tensor:
         """FP32 logits [rows, vocab] of final hidden states (FP16 products, FP32 accumulation and output). host (the
@@ -456,7 +497,10 @@ class Qwen35TextModel:
             from .. import pinned
 
             out = None
+            row0 = self.lora_row0
             for r0 in range(0, x.shape[0], LOGIT_ROWS):
+                if row0 is not None:
+                    self.lora_row0 = row0 + r0
                 part = self._gathered_logits(x[r0 : r0 + LOGIT_ROWS])
                 if self.par.rank == 0:
                     if out is None:
@@ -466,6 +510,7 @@ class Qwen35TextModel:
                             buf = self._host_logits = pinned.empty(need, dtype=torch.float32)
                         out = buf[:need].view(x.shape[0], part.shape[1])
                     out[r0 : r0 + part.shape[0]].copy_(part, non_blocking=True)
+            self.lora_row0 = row0
             torch.cuda.current_stream(x.device).synchronize()
             return out
         return self._gathered_logits(x)
@@ -567,7 +612,7 @@ class Qwen35TextModel:
         With stash (a dict, speculative verify): Gated DeltaNet layers leave their state unchanged and keep their
         in_proj outputs in stash; commit() then writes the state for the accepted rows."""
         t = self.cfg
-        h = self.embed_tokens(step.token_ids)
+        h = self.lora_embedding(step.token_ids, self.embed_tokens(step.token_ids))
         for start, rows in step.embeds.items():
             h[start : start + rows.shape[0]] = rows.to(h.dtype)
         if h.is_cuda:
@@ -591,9 +636,10 @@ class Qwen35TextModel:
             join_prefetch(x.device)
         if FINAL in capture:
             captured[FINAL] = x
-        if top:
-            return self.head_top(x[step.logit_rows], top), captured
-        return self.logits(x[step.logit_rows], host=step.all_logits), captured
+        with self.head_rows():
+            if top:
+                return self.head_top(x[step.logit_rows], top), captured
+            return self.logits(x[step.logit_rows], host=step.all_logits), captured
 
     def _gdn_and_loop(self, ckpt: Checkpoint, device, dtype, width: int) -> None:
         """The Gated DeltaNet layers (gdn, each one's gdn_index, their visits and the stacked parameters of the visits,
@@ -711,3 +757,18 @@ class Qwen35TextModel:
             kernels.gdn_recurrent(stash[ci], m.conv_weight, cache.conv[ci], cache.state[ci], m.a_log, m.dt_bias,
                                   m.norm, step.query_start_t, step.context_lens_t, step.state_slots_t, m.hk, m.hv,
                                   m.eps, commit_lens=commit_lens)
+
+
+class _HeadRows:
+    """Qwen35TextModel.head_rows: sets the model's lora_row0 to 0 and back to what it was."""
+
+    def __init__(self, model: Qwen35TextModel):
+        self.model, self.before = model, None
+
+    def __enter__(self):
+        self.before, self.model.lora_row0 = self.model.lora_row0, 0
+        return self
+
+    def __exit__(self, *exc):
+        self.model.lora_row0 = self.before
+        return False

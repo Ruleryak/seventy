@@ -704,6 +704,7 @@ class NemoChonkTextModel(Qwen35TextModel):
         v0, v1 = par.span(t.vocab_size, VOCAB_ALIGN)
         self.vocab_span = (v0, v1)
         self.vocab_parts = [Parallel(r, par.size).span(t.vocab_size, VOCAB_ALIGN) for r in range(par.size)]
+        self.lora_sites(t.hidden_size, t.vocab_size)
         self.embed, self.embed_gguf = load_embedding(ckpt, "tok_embeddings", v0, v1, dtype, device)
         count = t.num_layers if layers is None else layers
         self.layers = [NanoLayer(t, nano, ckpt, i, par, dtype, device, keep_dense) for i in range(count)]
@@ -820,7 +821,7 @@ class NemoChonkTextModel(Qwen35TextModel):
         """Run one step: the logits of step.logit_rows (or head_top of them), and the captured hidden states (block
         i: its output streams [T, 3, H]; FINAL: the final hidden states, the MTP's input). With stash (speculative
         verify) the GDP states stay as they are; commit() writes them for the accepted rows."""
-        h = self.embed_tokens(step.token_ids)
+        h = self.lora_embedding(step.token_ids, self.embed_tokens(step.token_ids))
         for start, rows in step.embeds.items():
             h[start : start + rows.shape[0]] = rows.to(h.dtype)
         streams = h.float()[:, None, :].repeat(1, self.nano.streams, 1).contiguous()
@@ -842,8 +843,10 @@ class NemoChonkTextModel(Qwen35TextModel):
         if FINAL in capture:
             captured[FINAL] = x
         if top:
-            return self.head_top(x[step.logit_rows], top), captured
-        return self.logits(x[step.logit_rows], host=step.all_logits), captured
+            with self.head_rows():
+                return self.head_top(x[step.logit_rows], top), captured
+        with self.head_rows():
+            return self.logits(x[step.logit_rows], host=step.all_logits), captured
 
     @torch.inference_mode()
     def commit(self, step: StepInput, cache: ModelCache, stash: dict, commit_lens: torch.Tensor) -> None:

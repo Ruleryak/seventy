@@ -42,8 +42,9 @@ class LinearPart:
 
 
 def linear_parts(linear, terms: dict, prefix: str, device, shared: dict | None = None) -> list[LinearPart]:
-    """The parts of one adapter on a Linear (its row_map, its input column range cols, and tiled: the tile-major input
-    columns of a GGUF Gated DeltaNet output projection, as the loop adapters read it). terms maps a module name without
+    """The parts of one adapter on a Linear or LoraSite (its row_map, its input column range cols, tiled: the
+    tile-major input columns of a GGUF Gated DeltaNet output projection, as the loop adapters read it, and vocab: the
+    tokens of an embedding site, the columns that A must have). terms maps a module name without
     the text model's prefix (lora.Term.module) to its linear Term; prefix is the checkpoint's text prefix of the
     row_map names. A source without a term has no part. AdapterRefused when a term's B rows are not the module's
     (Linear.module_rows) or its A has fewer input columns than the Linear's range: an adapter for another model.
@@ -66,6 +67,10 @@ def linear_parts(linear, terms: dict, prefix: str, device, shared: dict | None =
             raise AdapterRefused(f"The adapter's {name} is {[term.b.shape[0], term.a.shape[1]]}, which does not fit "
                                  f"the model's weight of {rows if rows is not None else r1} rows. The adapter is for "
                                  "another model.")
+        vocab = getattr(linear, "vocab", None)
+        if vocab is not None and term.a.shape[1] != vocab:
+            raise AdapterRefused(f"The adapter's {name} covers {term.a.shape[1]} tokens, but the model's vocabulary "
+                                 f"has {vocab}. The adapter is for another model.")
         key = (name, cols, tuple(tiled) if tiled else None)
         a = None if shared is None else shared.get(key)
         if a is None:
