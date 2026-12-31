@@ -990,8 +990,21 @@ def verify_attention(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, 
 
 
 VERIFY_CANON = 40
-"""Most key ranges per row of the row-invariant attention (canon_attention): at one sequence, about as many blocks
-per KV head as the decode kernel takes at every context length."""
+"""Most key ranges per row of the row-invariant attention of heads of 128 (attention_hd.decode_canon)."""
+CANON_MIN_RANGES = 16
+"""Fewest key ranges per row of canon_attention (canon_ranges)."""
+
+
+def canon_ranges(hkv: int, device: torch.device) -> int:
+    """Most key ranges per row of canon_attention on device for hkv KV heads per GPU: the SMs per KV head (at least
+    CANON_MIN_RANGES), so that one sequence takes about one block per SM at long contexts. The kernel takes a block per
+    range up to that many blocks, and its ranges are powers of 2 of 64-key tiles, so a row has between half of this
+    and this many ranges. The value depends on the GPU and the model's KV heads per GPU only, so it is the same in
+    every step of an engine. On one V100, one sequence, against verify_attention (plain / 8-token steps): 27B layout
+    on 4 GPUs (6 query heads, 1 KV head, 80 ranges) 0.84 / 0.99 at 2K, 1.06 / 1.16 at 32K, 1.18 / 1.27 at 128K (40
+    ranges: 2.11 / 2.28 at 128K); 2 GPUs (2 KV heads, 40 ranges) 0.96..1.31; 1 GPU (4 KV heads, 20 ranges)
+    1.01..1.35."""
+    return max(CANON_MIN_RANGES, _sm_count(device) // max(1, hkv))
 _canon_groups: dict = {}
 
 
@@ -1000,8 +1013,9 @@ def canon_attention(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v
                     scale: float, k_scale: torch.Tensor, v_scale: torch.Tensor) -> torch.Tensor:
     """Gated causal attention [T, hq * 256] over INT8 caches for steps with `tokens` new tokens per sequence (decode
     and verify steps, at most 64 rows per KV head) in the row-invariant mode (seventy_verify_attention_canon): a row
-    gets the same bits in a step of any number of rows and sequences. A sequence with more than 48 rows per KV head
-    runs its tokens in groups (rows of their own that share the sequence's block-table row)."""
+    gets the same bits in a step of any number of rows and sequences, with at most canon_ranges key ranges per row. A
+    sequence with more than 48 rows per KV head runs its tokens in groups (rows of their own that share the sequence's
+    block-table row)."""
     t, hq, _ = q.shape
     hkv, block_size = k_cache.shape[2], k_cache.shape[1]
     seqs = context_lens_t.numel()
@@ -1020,14 +1034,15 @@ def canon_attention(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v
         query_start, offsets, table_rows = fixed
         context = (context_lens_t.view(seqs, 1) + offsets.view(1, groups)).reshape(-1).contiguous()
         num, longest = seqs * groups, per
-    ws = torch.empty(t * hq * VERIFY_CANON * 258, dtype=torch.float32, device=q.device)
+    canon = canon_ranges(hkv, q.device)
+    ws = torch.empty(t * hq * canon * 258, dtype=torch.float32, device=q.device)
     out = torch.empty(t, hq * 256, dtype=torch.float16, device=q.device)
     code = lib().seventy_verify_attention_canon(
         out.data_ptr(), q.data_ptr(), k_cache.data_ptr(), v_cache.data_ptr(),
         *_kv_args(k_cache, v_cache, k_scale, v_scale)[:2],
         qkv.data_ptr(), qkv.shape[1], block_tables.data_ptr(), block_tables.shape[1],
         table_rows.data_ptr() if table_rows is not None else None, query_start.data_ptr(), context.data_ptr(), num,
-        t, longest, block_size, hq, hkv, VERIFY_CANON, scale, ws.data_ptr(), ws.numel() * 4, _stream(q),
+        t, longest, block_size, hq, hkv, canon, scale, ws.data_ptr(), ws.numel() * 4, _stream(q),
     )
     check("verify_attention_canon", code)
     return out

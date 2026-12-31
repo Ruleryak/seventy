@@ -315,3 +315,15 @@ def test_qwen_fp16_attention_runs_each_token_as_a_decode_row(monkeypatch):
     seen.clear()
     layer._tokens_attention(q[:4], q[:4], cache, cache, _fp16_step([0, 1, 4], [5, 9]), 3)
     assert sorted((s[2], s[4]) for s in seen) == [([5], one), ([9, 10, 11], one)]
+
+
+def test_canon_ranges_follow_the_sms_per_kv_head(monkeypatch):
+    """kernels.canon_ranges: SMs per KV head of the GPU (80 SMs: 80 ranges for 1 KV head per GPU, 40 for 2, 20 for 4),
+    at least CANON_MIN_RANGES; a constant per GPU and model, so every step of an engine takes the same ranges."""
+    import torch
+
+    from seventy.ops import kernels
+
+    monkeypatch.setattr(kernels, "_sm_count", lambda device: 80)
+    dev = torch.device("cuda", 0)
+    assert [kernels.canon_ranges(h, dev) for h in (1, 2, 4, 8)] == [80, 40, 20, kernels.CANON_MIN_RANGES]
