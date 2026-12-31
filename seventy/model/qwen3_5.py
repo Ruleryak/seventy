@@ -404,10 +404,9 @@ class Qwen35TextModel:
         """The RMS norms whose whole copies (modules_to_save) LoRA adapters can hold: {the name in the adapters'
         terms: (the weight that the model applies, the offset that the model adds to a checkpoint weight)}. The input
         and post-attention norms of each layer and the final norm, which this class's forward applies through
-        ops.rms_norm, Parallel.reduce_norm or the norm of MoE.__call__ (each takes the copies, ops.norm_copies); none
-        for a subclass with its own forward and for a looped model (the loop's mixers apply the norms in their own
-        launches)."""
-        if type(self).forward is not Qwen35TextModel.forward or self.loop is not None:
+        ops.rms_norm, Parallel.reduce_norm, the norm of MoE.__call__ or a loop's mixers (_looped; each takes the
+        copies, ops.norm_copies); none for a subclass with its own forward."""
+        if type(self).forward is not Qwen35TextModel.forward:
             return {}
         out = {"norm": (self.final_norm, self.NORM_OFFSET)}
         for i, layer in enumerate(self.layers):
@@ -740,6 +739,7 @@ class Qwen35TextModel:
                 for j, i in enumerate(core):
                     if mixers is not None:
                         x, stream = mixers.mix(j, stream, state, self.layers[i].input_norm, eps)
+                        ops.norm_copies(self.layers[i].input_norm, x, stream, eps)
                     else:
                         x = ops.rms_norm(stream, self.layers[i].input_norm, eps)[0]
                     ACTIVE_LORA.clear()

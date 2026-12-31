@@ -843,6 +843,18 @@ def test_biases_and_two_copies_on_one_projection():
     assert torch.equal(y[1], y0[1])
 
 
+def test_looped_models_list_their_decoder_norms():
+    """A looped model (a loop adapter) lists the input, post-attention and final norms for copies too: its loop's
+    mixers take the copies after their fused norm (Qwen35TextModel._looped, ops.norm_copies)."""
+    from seventy.model.qwen3_5 import Qwen35TextModel
+
+    m = object.__new__(Qwen35TextModel)
+    m.layers = [SimpleNamespace(input_norm=torch.ones(4), post_norm=torch.ones(4)) for _ in range(2)]
+    m.final_norm, m.loop = torch.ones(4), object()
+    assert sorted(m.lora_norms()) == ["layers.0.input_layernorm", "layers.0.post_attention_layernorm",
+                                      "layers.1.input_layernorm", "layers.1.post_attention_layernorm", "norm"]
+
+
 def test_norm_copies_take_the_rows_of_their_adapters():
     """Whole copies of RMS norms (lora.SavedWeight of kind norm) on a model's norms (lora_norms: weight and offset):
     in an eager step whose adapters hold them, ops.rms_norm (with and without a residual) and ops.norm_copies (the

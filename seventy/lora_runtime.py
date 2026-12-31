@@ -484,7 +484,7 @@ class LoraRuntime:
             raise lora_io.AdapterRefused(
                 f"The adapter holds a whole copy of the norm {saved.module} (modules_to_save). seventy applies copies "
                 "of the input, post-attention and final norms of Qwen3.5-family dense models (Qwen3.8-27B) and of "
-                "MiniCPM5 and Llama models, without a loop adapter.")
+                "MiniCPM5 and Llama models.")
         weight, offset = site
         w = saved.weight.float() + offset
         if tuple(w.shape) != tuple(weight.shape):
