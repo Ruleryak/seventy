@@ -57,6 +57,7 @@ Object.assign(TIPS, {
   ctk: ["More chat template options", "Extra options for the model's chat template, as a JSON object, for every request."],
   profile: ["Expert profile", "Tells the engine which experts the model uses most, so that those stay on the GPU."],
   expertcache: ["GPU expert cache", "Keeps the experts that the last tokens used on the GPU, for faster decoding."],
+  expertcopy: ["Expert cache copies", "One copy keeps each expert either in host memory or in the GPU expert cache, so it needs less host memory. Two copies also keep the experts of the cache in host memory."],
   prefetch: ["Expert prefetch", "Copies the experts that the next layers will likely need to the GPU ahead of time."],
   images: ["Images per request", "The most images that one request can contain."],
   videos: ["Videos per request", "The most videos that one request can contain."],
@@ -129,6 +130,16 @@ function expertCacheBlock(s, d) {
   const layers = d.cpu_expert_layers;
   if (layers && !layers.cache_on) return "The expert layers that the CPU computes in this build have no GPU expert cache.";
   if (s.expert_disk > 0) return "Not with Experts on disk (below): the CPU reads those experts from the disk buffer, without the cache.";
+  return null;
+}
+
+/* Why the host copies of the GPU expert cache do not apply to settings s of the model with details d
+   (--expert-cache-copy), or null. */
+function expertCopyBlock(s, d) {
+  const why = expertCacheBlock(s, d), layers = d.cpu_expert_layers;
+  if (why) return why;
+  if (s.expert_cache === "off") return "On with the GPU expert cache (above).";
+  if (s.expert_cache !== "on" && layers && !layers.cache_auto) return "On with the GPU expert cache (above): Automatic is off for this model.";
   return null;
 }
 
@@ -303,7 +314,7 @@ function modelDefaults(m) {
     ngram_table: "auto", gpus: firstGpus(n), max_model_len: null, max_num_seqs: null, gpu_memory_utilization: 1, prefill_budget: 8192,
     kv_cache_dtype: d.kv_default || "int8", host: "127.0.0.1", port: 8000, api_key: null, served_model_name: null, thinking: true,
     preserve_thinking: d.preserve !== false, max_image_pixels: null, max_images_per_request: 20, max_videos_per_request: 1,
-    cuda_graphs: true, prefix_cache: true, vision: true, vision_precision: "fp16", expert_offload: 0, expert_profile: null, expert_compute: "gpu", expert_cache: "auto", expert_disk: 0, expert_prefetch: 0, yarn_factor: null,
+    cuda_graphs: true, prefix_cache: true, vision: true, vision_precision: "fp16", expert_offload: 0, expert_profile: null, expert_compute: "gpu", expert_cache: "auto", expert_cache_copy: "both", expert_disk: 0, expert_prefetch: 0, yarn_factor: null,
     activation_reserve: null, cache_entries: 0, host_cache_gib: null, max_tokens_default: null,
     temperature: null, top_p: null, top_k: null, min_p: null, presence_penalty: null, frequency_penalty: null, repetition_penalty: null,
     penalty_window: null, thinking_budget: null, chat_template_kwargs: null, reasoning_effort: null, loop_adapter: null, loop_passes: 1,
@@ -579,6 +590,12 @@ const FIELDS = [
       "GPU expert cache", { "data-key": "expert_cache" });
     return [pills, why || (v !== "auto" ? "" : layers && layers.cache_auto ? "Automatic is on for this model." : "Automatic is off for this model."), { na: !!why }];
   } },
+  { id: "expert_cache_copy", g: "gpus", label: "Expert cache copies", tip: "expertcopy", render(s, d, set) {
+    const why = expertCopyBlock(s, d), v = why ? "both" : s.expert_cache_copy || "both";
+    const pills = pillsEl([["both", "Two copies"], ["single", "One copy", why]], v, (x) => set("expert_cache_copy", x),
+      "Expert cache copies", { "data-key": "expert_cache_copy" });
+    return [pills, why || "", { na: !!why }];
+  } },
   { id: "expert_disk", g: "gpus", label: "Experts on disk", tip: "disk", render(s, d, set) {
     const why = diskBlock(s, d), v = why ? 0 : s.expert_disk || 0;
     const opts = [[0, "Off"], [0.25, "25 %", why], [0.5, "50 %", why], [0.75, "75 %", why], [1, "All", why]];
@@ -847,6 +864,7 @@ function body() {
   const d = details();
   if (out.expert_compute === "cpu" && cpuExpertsBlock(out, d)) out.expert_compute = "gpu";
   if (out.expert_cache !== "auto" && expertCacheBlock(out, d)) out.expert_cache = "auto";
+  if (out.expert_cache_copy !== "both" && expertCopyBlock(out, d)) out.expert_cache_copy = "both";
   if (out.expert_disk > 0 && diskBlock(out, d)) out.expert_disk = 0;
   if (out.expert_prefetch && prefetchBlock(out, d)) out.expert_prefetch = 0;
   if (out.gguf_int8 && int8Block(out, d)) out.gguf_int8 = false;

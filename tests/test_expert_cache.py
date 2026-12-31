@@ -135,3 +135,41 @@ def test_the_panel_passes_the_setting_only_with_cpu_experts():
         assert cmd[cmd.index("--expert-cache") + 1] == value
         for other in ({"expert_offload": 0.5}, {"expert_compute": "cpu"}):
             assert "--expert-cache" not in Settings(model="/m", gpus=[0], expert_cache=value, **other).command()
+
+
+def test_the_cache_copy_option_reaches_the_engine_before_the_checks(monkeypatch, capsys):
+    """seventy engine --expert-cache-copy: both by default; both and single reach memory.EXPERT_CACHE_COPY and the
+    worker processes' environment before the start's checks; other values are refused by the parser."""
+    from seventy.__main__ import build_parser, main
+
+    for name in ("PYTORCH_CUDA_ALLOC_CONF", "NCCL_GRAPH_REGISTER", "CUDA_DEVICE_ORDER", "SEVENTY_NGRAM_TABLE",
+                 "SEVENTY_EXPERT_CACHE", "SEVENTY_EXPERT_CACHE_COPY"):
+        monkeypatch.setenv(name, "x")
+    monkeypatch.setattr(memory, "EXPERT_CACHE", "auto")
+    monkeypatch.setattr(memory, "EXPERT_CACHE_COPY", "both")
+    assert build_parser().parse_args(["engine", "--model", "m"]).expert_cache_copy == "both"
+    for value in ("single", "both"):
+        assert main(["engine", "--model", "m", "--expert-cache-copy", value, "--gpu-memory-utilization", "1.5"]) == 1
+        assert memory.EXPERT_CACHE_COPY == value and os.environ["SEVENTY_EXPERT_CACHE_COPY"] == value
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["engine", "--model", "m", "--expert-cache-copy", "none"])
+    with pytest.raises(ValueError):
+        memory.set_expert_cache_copy("none")
+    capsys.readouterr()
+
+
+def test_the_panel_passes_the_cache_copy_only_with_the_cache():
+    """Settings.expert_cache_copy: both by default (no option); single goes to the start command as
+    --expert-cache-copy with experts in host memory that the CPU computes and the cache not off."""
+    from seventy.panel.supervisor import Settings
+
+    assert Settings(model="/m", gpus=[0]).expert_cache_copy == "both"
+    base = {"model": "/m", "gpus": [0], "expert_offload": 0.5, "expert_compute": "cpu"}
+    assert "--expert-cache-copy" not in Settings(**base).command()
+    for cache in ("auto", "on"):
+        cmd = Settings(**base, expert_cache=cache, expert_cache_copy="single").command()
+        assert cmd[cmd.index("--expert-cache-copy") + 1] == "single"
+    assert "--expert-cache-copy" not in Settings(**base, expert_cache="off", expert_cache_copy="single").command()
+    for other in ({"expert_offload": 0.5}, {"expert_compute": "cpu"}):
+        assert "--expert-cache-copy" not in Settings(model="/m", gpus=[0], expert_cache_copy="single",
+                                                     **other).command()

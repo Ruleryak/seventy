@@ -1601,10 +1601,12 @@ struct BankPlan {
 /*
  * A pool layer that keeps a single host copy of each expert (seventy_expert_pool_swap): the CPU store holds the experts
  * that are not in a GPU slot, in store slots that move (store: the CPU store's slot of each expert, -1: none; the
- * layer calls read it once per expert). A request (E into slot s, F out of it) first copies F from the slot into a
- * free store slot (device to host; F stays a GPU hit meanwhile, valid 2), publishes F's store slot, then on the
- * filler's stream sets valid[s] = 0 and slot_of[F] = -1 (the CPU computes F from then on), copies E in and sets
- * slot_of[E] = s, owner[s] = E, valid[s] = 1. E's store slot is freed when a layer call that started after that can
+ * layer calls read it once per expert). A request (E into slot s, F out of it) first queues F's copy from the slot
+ * into a free store slot (device to host; F stays a GPU hit meanwhile, valid 2) and goes on to the next request; when
+ * that copy is done (swap_publish, in the filler's loop or in seventy_expert_pool_sync) F's store slot is published
+ * and the filler's stream sets slot_of[F] = -1 and valid[s] = 3 (the CPU computes F from then on). The next classify
+ * of the layer publishes the second phase; the filler then copies E in and sets slot_of[E] = s, owner[s] = E,
+ * valid[s] = 1. E's store slot is freed when a layer call that started after that can
  * no longer be preceded by one that read E as pending: when the classify clock has gone 2 past its value after the
  * fill (the CPU's call of a classify ends before the next classify of the layer starts). Each freed slot adds 1 to
  * freed (mapped), which classify reads with its own count of taken spares.
@@ -1620,6 +1622,8 @@ struct SwapState {
   int32_t *slot_dev = nullptr, *owner_dev = nullptr;
   int64_t *freed = nullptr;
   const int32_t *clock = nullptr;
+  int32_t *consts = nullptr;
+  std::mutex mu;
   std::vector<int> free;
   struct Out {
     int expert, slot;
@@ -1627,7 +1631,23 @@ struct SwapState {
     int64_t after;
   };
   std::deque<Out> out;
+  struct Leave {
+    int expert, slot, store;
+    cudaEvent_t done;
+  };
+  std::deque<Leave> leaving;
   std::vector<cudaEvent_t> events;
+
+  cudaEvent_t event() {
+    cudaEvent_t ev = nullptr;
+    if (!events.empty()) {
+      ev = events.back();
+      events.pop_back();
+    } else {
+      cudaEventCreateWithFlags(&ev, cudaEventDisableTiming);
+    }
+    return ev;
+  }
 };
 
 /* The filler (host thread): copies requested experts from the CPU store into their slots. */
@@ -1726,21 +1746,32 @@ void patch_plan(HostPool &hp, int e, int s, int old, bool ok, cudaStream_t strea
  */
 void swap_free(SwapState &w);
 
+/*
+ * The request (E into slot s, F out of it or -1) of a swap layer (SwapState) on stream, without a wait for the GPU.
+ * Phase 1 (F >= 0): F's copy from its slot into a free store slot; F stays a GPU hit (valid 2) until swap_publish
+ * finds the copy done. Else E's copy into the slot and the slot's flags (values from scratch: pinned int32 [4], free
+ * when the fill's event is done). Returns whether E had a store slot (else nothing of E is copied and E stays
+ * pending).
+ */
 bool swap_request(SwapState &w, int e, int s, int old, cudaStream_t stream, int32_t *scratch, const int32_t *one) {
   Filler &f = g_filler;
   const size_t parts = w.part_bytes.size();
   auto slot_part = [&](size_t i) {
     return (w.part_bank[i] ? w.down_base + s * w.down_bytes : w.up_base + s * w.up_bytes) + w.part_offset[i];
   };
-  scratch[0] = 3;
-  scratch[1] = -1;
-  scratch[2] = s;
-  scratch[3] = e;
   if (old >= 0) {
     if (old >= w.experts) return false;
-    while (w.free.empty()) {
-      swap_free(w);
-      if (w.free.empty()) {
+    int h = -1;
+    while (h < 0) {
+      {
+        std::lock_guard<std::mutex> lock(w.mu);
+        if (!w.free.empty()) {
+          h = w.free.back();
+          w.free.pop_back();
+        }
+      }
+      if (h < 0) {
+        swap_free(w);
         struct timespec ts = {0, 50000};
         nanosleep(&ts, nullptr);
       }
@@ -1752,17 +1783,17 @@ bool swap_request(SwapState &w, int e, int s, int old, cudaStream_t stream, int3
         f.barrier_waited = f.barrier_set;
       }
     }
-    const int h = w.free.back();
-    w.free.pop_back();
     for (size_t i = 0; i < parts; ++i)
       cudaMemcpyAsync(reinterpret_cast<void *>(w.base[i] + h * w.per[i]), reinterpret_cast<const void *>(slot_part(i)),
                       w.part_bytes[i], cudaMemcpyDeviceToHost, stream);
-    cudaStreamSynchronize(stream);
-    __atomic_store_n(w.store + old, h, __ATOMIC_RELEASE);
-    cudaMemcpyAsync(w.slot_dev + old, scratch + 1, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
-    cudaMemcpyAsync(w.valid + s, scratch, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+    std::lock_guard<std::mutex> lock(w.mu);
+    cudaEvent_t done = w.event();
+    cudaEventRecord(done, stream);
+    w.leaving.push_back({old, s, h, done});
     return true;
   }
+  scratch[2] = s;
+  scratch[3] = e;
   const int h = e >= 0 && e < w.experts ? __atomic_load_n(w.store + e, __ATOMIC_ACQUIRE) : -1;
   if (h < 0) return false;
   for (size_t i = 0; i < parts; ++i)
@@ -1771,22 +1802,39 @@ bool swap_request(SwapState &w, int e, int s, int old, cudaStream_t stream, int3
   cudaMemcpyAsync(w.slot_dev + e, scratch + 2, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
   cudaMemcpyAsync(w.owner_dev + s, scratch + 3, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
   cudaMemcpyAsync(w.valid + s, one, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
-  cudaEvent_t done = nullptr;
-  if (!w.events.empty()) {
-    done = w.events.back();
-    w.events.pop_back();
-  } else {
-    cudaEventCreateWithFlags(&done, cudaEventDisableTiming);
-  }
+  std::lock_guard<std::mutex> lock(w.mu);
+  cudaEvent_t done = w.event();
   cudaEventRecord(done, stream);
   w.out.push_back({e, h, done, -1});
   return true;
+}
+
+/*
+ * Phase 1 ends (in order): for each leaving expert F whose copy into its store slot is done, publish that store slot,
+ * then on stream slot_of[F] = -1 and valid 3 (RETIRING: no hit, no victim; the next classify publishes phase 2).
+ * The filler thread and seventy_expert_pool_sync call it. Returns how many it published.
+ */
+int swap_publish(SwapState &w, cudaStream_t stream) {
+  std::lock_guard<std::mutex> lock(w.mu);
+  int n = 0;
+  while (!w.leaving.empty()) {
+    const SwapState::Leave &l = w.leaving.front();
+    if (cudaEventQuery(l.done) != cudaSuccess) break;
+    __atomic_store_n(w.store + l.expert, l.store, __ATOMIC_RELEASE);
+    cudaMemcpyAsync(w.slot_dev + l.expert, w.consts + 1, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(w.valid + l.slot, w.consts, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+    w.events.push_back(l.done);
+    w.leaving.pop_front();
+    ++n;
+  }
+  return n;
 }
 
 /* Free the store slots of the experts that went to the GPU (SwapState::out) whose fill is done and whose epoch has
    passed, in order. An expert that left its GPU slot again meanwhile has another store slot by then: its entry of the
    store table stays. */
 void swap_free(SwapState &w) {
+  std::lock_guard<std::mutex> lock(w.mu);
   while (!w.out.empty()) {
     SwapState::Out &o = w.out.front();
     if (o.after < 0) {
@@ -1850,7 +1898,10 @@ void filler_main() {
         std::lock_guard<std::mutex> lock(f.mu);
         if (swaps.size() != f.swaps.size()) swaps = f.swaps;
       }
-      for (const auto &w : swaps) swap_free(*w);
+      for (const auto &w : swaps) {
+        swap_publish(*w, stream);
+        swap_free(*w);
+      }
       if (++idle > 2000) sleep_ns = sleep_ns < 1000000 ? 2 * sleep_ns : 1000000;
       struct timespec ts = {0, sleep_ns};
       nanosleep(&ts, nullptr);
@@ -1899,6 +1950,7 @@ void filler_main() {
         swap_request(*w, expert, slot, old, stream, scratch + 4 * (issued % f.max_inflight), one);
         cudaEventRecord(ev, stream);
         ++issued;
+        swap_publish(*w, stream);
         swap_free(*w);
       } else if (ok) {
         cudaEvent_t &ev = events[issued % f.max_inflight];
@@ -2134,13 +2186,25 @@ SEVENTY_API int seventy_expert_pool_merge(float *y, const float *cpu_out, const 
 
 /*
  * Wait until the fills that the filler has issued are done: their copies and valid flags on the filler's stream
- * (fills that it takes later are not waited for). Returns 0, also before the filler has made its stream; else the
- * CUDA error of the wait.
+ * (fills that it takes later are not waited for), and with one host copy the first phase of every eviction that it
+ * has issued published (swap_publish: the store slot, slot_of -1, valid 3). Returns 0, also before the filler has made
+ * its stream; else the CUDA error of the wait.
  */
 SEVENTY_API int seventy_expert_pool_sync() {
-  const cudaStream_t stream = seventy::g_filler.stream.load();
+  using namespace seventy;
+  const cudaStream_t stream = g_filler.stream.load();
   if (stream == nullptr) return SEVENTY_OK;
-  return static_cast<int>(cudaStreamSynchronize(stream));
+  cudaError_t err = cudaStreamSynchronize(stream);
+  if (err != cudaSuccess) return static_cast<int>(err);
+  std::vector<std::shared_ptr<SwapState>> swaps;
+  {
+    std::lock_guard<std::mutex> lock(g_filler.mu);
+    swaps = g_filler.swaps;
+  }
+  int published = 0;
+  for (const auto &w : swaps) published += swap_publish(*w, stream);
+  if (published) err = cudaStreamSynchronize(stream);
+  return static_cast<int>(err);
 }
 
 /*
@@ -2350,6 +2414,10 @@ SEVENTY_API int seventy_expert_pool_swap(int layer, int *store, const int32_t *f
   w->freed = freed;
   w->clock = clock;
   w->free.assign(free, free + n_free);
+  if (cudaHostAlloc(reinterpret_cast<void **>(&w->consts), 2 * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess)
+    return static_cast<int>(cudaGetLastError());
+  w->consts[0] = 3;
+  w->consts[1] = -1;
   hp.swap = w;
   g_filler.swaps.push_back(w);
   return 0;

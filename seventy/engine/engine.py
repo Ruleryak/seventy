@@ -281,7 +281,8 @@ def _say_cpu_layers(model) -> None:
         cpu = [m for m in layers if m.cpu is not None]
         cached = sum(moe.pool_of(m) is not None for m in cpu)
         print(f"seventy: --expert-compute cpu: the CPU computes the experts of {len(cpu)} of {len(layers)} MoE layers; "
-              f"{cached} of them keep a GPU expert cache (--expert-cache {memory.EXPERT_CACHE})", flush=True)
+              f"{cached} of them keep a GPU expert cache (--expert-cache {memory.EXPERT_CACHE}, --expert-cache-copy "
+              f"{memory.EXPERT_CACHE_COPY})", flush=True)
 
 
 def _gpu_label(index: int) -> str:
