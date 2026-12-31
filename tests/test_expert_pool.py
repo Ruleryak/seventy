@@ -272,6 +272,41 @@ def test_a_rarely_used_expert_does_not_push_out_a_more_used_one():
     assert steps([0, 4], 6) == [0, 4]
 
 
+def test_a_prompt_step_of_one_host_copy_waits_until_the_filler_took_every_request(monkeypatch):
+    """moe.stageless_sync of a pool with one host copy (before a prompt step reads its store and slots; an expert that
+    leaves its slot has no store slot until the filler queues its copy): a filler that takes the published requests
+    after more than 2 s is waited for, and one that takes none within expert_pool.DRAIN_LIMIT raises RuntimeError.
+    Before, the wait ended after 2 s with requests left."""
+    import threading
+    from types import SimpleNamespace
+
+    from seventy.model import moe
+    from seventy.ops import expert_pool
+
+    class Pool:
+        """The parts of an ExpertPool that stageless_sync reads."""
+
+    ring = expert_pool._Shared.__new__(expert_pool._Shared)
+    ring.pub = torch.tensor([3], dtype=torch.int64)
+    ring.tail = torch.tensor([1], dtype=torch.int64)
+    pool = Pool()
+    pool.device, pool.shared = torch.device("cpu"), ring
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: SimpleNamespace(synchronize=lambda: None))
+    monkeypatch.setattr(expert_pool, "wait_fills", lambda: None)
+    monkeypatch.setattr(moe, "PROMPT_PASS", {"active": False, "synced": False, "number": 0})
+    late = threading.Timer(2.5, lambda: ring.tail.fill_(3))
+    late.start()
+    try:
+        moe.stageless_sync(pool)
+        assert int(ring.tail[0]) == 3, "the prompt step went on before the filler took every request"
+    finally:
+        late.cancel()
+    ring.tail.fill_(1)
+    monkeypatch.setattr(expert_pool, "DRAIN_LIMIT", 0.2)
+    with pytest.raises(RuntimeError, match="took no fill request"):
+        moe.stageless_sync(pool)
+
+
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 @pytest.mark.parametrize("up_kind,down_kind,spares", [("IQ2_XXS", "IQ2_S", 2), ("Q4_K", "Q6_K", 2),
