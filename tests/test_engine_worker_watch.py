@@ -129,6 +129,7 @@ def test_a_worker_takes_the_row_invariant_mode_of_rank_0(monkeypatch):
             worker.worker_main(1, 2, 0, "gloo", "cpu", "/path/to/model", "float32", 1.0, Conn(), row_invariant=mode)
         assert seen[-1] is want and prompts[-1] is False
     monkeypatch.setattr(kernels, "PROMPT_DEFAULT", False)
+    monkeypatch.setattr(kernels, "EXACT_ATTENTION", False)
     with pytest.raises(SystemExit):
         worker.worker_main(1, 2, 0, "gloo", "cpu", "/path/to/model", "float32", 1.0, Conn(), row_invariant=True,
                            exact_attention=True, prompt_default=True)
