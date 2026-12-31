@@ -287,3 +287,14 @@ def test_info_has_the_memory_in_use_of_the_latest_check():
     assert client.info["memory"]["in_use"] == 12 * GIB + 1 and client.stats["steps"] == 5
     client.take_stats({"steps": 6})
     assert client.info["memory"]["in_use"] == 12 * GIB + 1 and client.stats == {"steps": 6}
+
+
+def test_info_has_the_allocator_retries_of_the_latest_check():
+    """/info's memory.alloc_retries and alloc_retries_ranks are those of the engine's latest memory check (every rank
+    since ready), not the zeros of the start."""
+    from seventy.api import core
+
+    client = object.__new__(core.EngineClient)
+    client.info = {"memory": {"alloc_retries": 0, "alloc_retries_ranks": [0, 0]}}
+    client.take_stats({"memory_alloc_retries": 3, "memory_alloc_retries_ranks": [1, 2]})
+    assert client.info["memory"]["alloc_retries"] == 3 and client.info["memory"]["alloc_retries_ranks"] == [1, 2]

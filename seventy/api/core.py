@@ -149,6 +149,8 @@ def engine_process_main(config: dict, req_addr: str, out_addr: str, ready) -> No
             "kv_blocks_total": s.blocks.total, "kv_blocks_free": len(s.blocks.free),
             "block_size": engine.cache.block_size, "step_ms": step_ms, "uptime_s": time.time() - started,
             "memory_in_use": engine.memory.get("in_use"),
+            "memory_alloc_retries": engine.memory.get("alloc_retries"),
+            "memory_alloc_retries_ranks": engine.memory.get("alloc_retries_ranks"),
         }
 
     alive = True
@@ -343,12 +345,15 @@ class EngineClient:
                 parent.close()
 
     def take_stats(self, stats: dict) -> None:
-        """Keep the engine's latest counters, and the memory in use of /info current (the engine checks it again
-        while it serves under a memory cap: Engine._recheck_cap)."""
+        """Keep the engine's latest counters, and the memory in use and the allocator retries since ready of /info
+        current (the engine checks them again while it serves: Engine._recheck_cap)."""
         self.stats = stats
         memory = self.info.get("memory")
-        if isinstance(memory, dict) and stats.get("memory_in_use") is not None:
-            memory["in_use"] = stats["memory_in_use"]
+        if not isinstance(memory, dict):
+            return
+        for key in ("in_use", "alloc_retries", "alloc_retries_ranks"):
+            if stats.get(f"memory_{key}") is not None:
+                memory[key] = stats[f"memory_{key}"]
 
     async def _read(self) -> None:
         while True:
