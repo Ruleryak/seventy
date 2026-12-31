@@ -154,6 +154,33 @@ def test_repeatable_problems_follow_the_engine_checks(tmp_path, monkeypatch):
     assert len(block) == 1 and "up to 40 tokens" in block[0] and "covers 32" in block[0]
 
 
+def test_exact_drafts_problems_and_mode_follow_the_engine(tmp_path, monkeypatch):
+    """Exact replies with a drafter set the row-invariant mode on a model that it covers (planner.invariant_mode, as
+    engine.exact_drafts_mode), so the plan takes the mode's memory and refuses a drafter whose verify rows per stream
+    pass the rows that the attention covers (a DFlash2 block of 40 rows here); not on a model with a gap, without a
+    drafter, or with Repeatable replies (their own check)."""
+    cfg = qwen_config()
+    wide = tmp_path / "dflash2"
+    wide.mkdir()
+    (wide / "config.json").write_text(json.dumps({"architectures": ["DFlash2DraftModel"],
+                                                  "dflash_config": {"block_size": 40}}))
+    assert not planner.invariant_mode(Settings(model="/m", gpus=[0]), cfg)
+    assert planner.invariant_mode(Settings(model="/m", gpus=[0], exact_drafts=True), cfg)
+    assert planner.exact_drafts_problems(Settings(model="/m", gpus=[0], exact_drafts=True, draft_model="mtp",
+                                                  mtp_tokens=7), cfg) == []
+    assert planner.exact_drafts_problems(Settings(model="/m", gpus=[0], exact_drafts=True), cfg) == []
+    block = planner.exact_drafts_problems(Settings(model="/m", gpus=[0], exact_drafts=True, draft_model=str(wide)),
+                                          cfg)
+    assert len(block) == 1 and "Exact replies" in block[0] and "covers 32" in block[0]
+    assert planner.exact_drafts_problems(Settings(model="/m", gpus=[0], exact_drafts=True, repeatable=True,
+                                                  draft_model=str(wide)), cfg) == []
+    fam = type(families.of(cfg))
+    monkeypatch.setattr(fam, "row_invariant_gap", lambda self, c, kv: "no row-invariant kernels")
+    assert not planner.invariant_mode(Settings(model="/m", gpus=[0], exact_drafts=True), cfg)
+    assert planner.exact_drafts_problems(Settings(model="/m", gpus=[0], exact_drafts=True, draft_model=str(wide)),
+                                         cfg) == []
+
+
 def test_weight_options_key_the_probes_and_their_environment(tmp_path, monkeypatch):
     """A probe runs with the variables of the weight options of its settings (SEVENTY_DENSE_Q8, SEVENTY_NANO_FP8,
     SEVENTY_MXFP8_ROWS) and is kept under a key of its own; the key of a probe without options, and with dense q8

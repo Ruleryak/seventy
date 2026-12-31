@@ -132,6 +132,32 @@ def repeatable_problems(s: Settings, cfg) -> list[str]:
             "turn it off or change them"]
 
 
+def invariant_mode(s: Settings, cfg) -> bool:
+    """Whether the engine runs the row-invariant mode with settings s: Repeatable replies (--repeatable), or Exact
+    replies with a drafter (--exact-drafts) on a model that the mode covers with the KV cache format
+    (engine.exact_drafts_mode): one prompt per prefill step, the prefix-cache grid, the ordered all-reduce."""
+    return s.repeatable or (s.exact_drafts
+                            and families.of(cfg).row_invariant_gap(cfg, s.kv_cache_dtype) is None)
+
+
+def exact_drafts_problems(s: Settings, cfg) -> list[str]:
+    """Why the engine refuses Exact replies with a drafter (--exact-drafts) with the settings s, as its start does: on
+    a model that the row-invariant mode covers, a drafter that verifies more rows of a stream than the mode's
+    attention covers (memory.row_invariant_scope); empty otherwise and with Repeatable replies (their own check)."""
+    if s.repeatable or not invariant_mode(s, cfg) or not s.draft_model:
+        return []
+    try:
+        block = memory.draft_tokens(cfg, s.draft_model, s.mtp_tokens) + 1
+    except memory.UnreadableFile as e:
+        return [str(e)]
+    streams = s.max_num_seqs if s.max_num_seqs is not None else memory.AUTO_STREAMS
+    why = memory.row_invariant_scope(streams, families.of(cfg).row_invariant_tokens(cfg), block)
+    if why is None:
+        return []
+    return [f"Exact replies with a drafter do not cover these settings: "
+            f"{why.replace('--max-num-seqs', 'Concurrent streams')}; turn it off or change them"]
+
+
 def with_kv(s: Settings, cfg=None) -> Settings:
     """s with its KV cache format: the model's default for a start with or without s's LoRA adapters
     (Family.start_kv_default) when s leaves it open (None), as the engine takes it. cfg: the model's ModelConfig (else
@@ -415,7 +441,7 @@ def estimated_reserve(s: Settings, cfg, tp: int, drafter, least: bool = False) -
                                       dflash2=captures(s, cfg, drafter), graphs=s.cuda_graphs, gguf=gguf,
                                       scaled=gguf and families.of(cfg).gguf_scaled_experts(s.model),
                                       vision_fp32=vision_fp32(s), drafter=drafter_kind(s, cfg, drafter),
-                                      repeatable=s.repeatable, streams=s.max_num_seqs, least=least)
+                                      repeatable=invariant_mode(s, cfg), streams=s.max_num_seqs, least=least)
 
 
 def vision_fp32(s: Settings) -> bool:
@@ -463,12 +489,13 @@ def kv_plan(s: Settings, cfg, tp: int, gpu_bytes: int, used: int, reserve: int, 
                                       s.host_cache_gib != 0)
     _, entries = memory.kv_blocks(room, streams, per_slot, per_block, max_len, 16, s.prefix_cache, s.cache_entries,
                                   s.host_cache_gib != 0)
+    exact = invariant_mode(s, cfg)
     checkpoints = memory.checkpoint_slots(room, streams, entries, per_slot, per_block, max_len, 16, s.prefill_budget,
-                                          s.repeatable)[1]
+                                          exact)[1]
     p = memory.plan(cfg, gpu_bytes, used, tp, streams + entries + checkpoints, 16, s.kv_cache_dtype,
                     s.gpu_memory_utilization, reserve, drafter, max_len, int(mtp), rings)
     if memory.kv_pinned(room, streams, per_slot, per_block, max_len, 16, s.prefix_cache, s.cache_entries,
-                        s.host_cache_gib != 0, s.prefill_budget, s.repeatable):
+                        s.host_cache_gib != 0, s.prefill_budget, exact):
         p = dataclasses.replace(p, blocks=min(p.blocks, -(-max_len // 16)))
     return p, entries, per_slot, per_block, streams, checkpoints
 
@@ -593,6 +620,8 @@ def _plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes:
                       "off")
     if s.repeatable:
         errors.extend(repeatable_problems(s, cfg))
+    if s.exact_drafts:
+        errors.extend(exact_drafts_problems(s, cfg))
     if s.lora_modules:
         problems = memory.lora_problems(s.model, s.lora_modules)
         errors.extend(problems)
