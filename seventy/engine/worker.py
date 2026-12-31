@@ -140,9 +140,9 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
     get without SEVENTY_ROW_INVARIANT); every rank takes it, so the ranks run the same kernels and collectives (a
     rank without it skipped the start's all-to-all of load_shard, and rank 0 waited for it forever). None: the
     worker's own setting (SEVENTY_ROW_INVARIANT). exact_attention: kernels.EXACT_ATTENTION of rank 0 (--exact-drafts).
-    lora_modules: the LoRA adapters of the engine (EngineConfig), which
-    every rank reads and places itself (seventy.lora_runtime.start) within lora_budget GPU bytes (its KV budget leaves
-    out the budget's spare, LoraRuntime.spare)."""
+    lora_modules: the LoRA adapters of the engine (EngineConfig), which every rank reads and places itself
+    (seventy.lora_runtime.start) within lora_budget GPU bytes (its KV budget leaves out the budget's spare,
+    LoraRuntime.spare)."""
     faulthandler.register(signal.SIGUSR1, all_threads=True)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     _watch_parent()

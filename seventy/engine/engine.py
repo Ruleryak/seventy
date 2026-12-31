@@ -86,9 +86,10 @@ class EngineConfig:
     """GPU memory for LoRA adapters (None: the start adapters' size); the others wait in pinned host memory, and a
     request waits while its adapters do not fit beside those of the running requests."""
     exact_drafts: bool = False
-    """--exact-drafts: decode and verify steps take the row-invariant attention (kernels.EXACT_ATTENTION in every
-    rank), so that a drafter keeps the tokens of decoding without it for one stream also on the models whose default
-    attention splits the keys by the step (Qwen3.5-family full attention, heads of 128, Inkling 2)."""
+    """--exact-drafts: decode and verify steps of one sequence take the row-invariant attention
+    (kernels.EXACT_ATTENTION in every rank), so that a drafter keeps the tokens of decoding without it for one stream
+    also on the models whose default attention splits the keys by the step (Qwen3.5-family full attention, heads of
+    128, Inkling 2)."""
 
 
 @dataclass
