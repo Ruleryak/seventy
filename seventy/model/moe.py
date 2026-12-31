@@ -997,12 +997,15 @@ class PrefillStage:
 
     def end(self) -> None:
         """At the end of a prompt step (prefill_pass), after its layers are queued: give the plan of each bank that
-        holds a pool layer's copy planned with this pass's slots to ExpertPool's filler (_give), which keeps it
-        current while the decode steps move that layer's experts. The patches wait for the copy stream and the current
-        stream as they are now (the bank copies and the products of this step)."""
+        the next pass reads before it copies into it (the first two layers of a pass) and that holds a pool layer's
+        copy planned with this pass's slots to ExpertPool's filler (_give), which keeps it current while the decode
+        steps move that layer's experts. The patches wait for the copy stream and the current stream as they are now
+        (the bank copies and the products of this step)."""
+        visits = self.order if self.order else range(len(self.layers))
         for b in range(2):
             i, plan = self.held[b], self.planned[b]
-            if i is not None and i in self.pooled and plan is not None and plan[0] == i and plan[1] == self.passes:
+            if (i is not None and i in self.pooled and i in visits[:2] and plan is not None and plan[0] == i
+                    and plan[1] == self.passes):
                 self._give(i, b, plan[2])
 
     def _give(self, i: int, b: int, pos: np.ndarray) -> None:

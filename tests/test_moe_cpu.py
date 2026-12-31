@@ -526,7 +526,8 @@ def _cache_layers(monkeypatch, nvfp4=False, count=4):
     return pairs, stage, x, [gpu(x) for gpu, _ in pairs]
 
 
-def test_a_prompt_step_after_decode_fills_finds_its_first_bank_current(monkeypatch):
+@pytest.mark.parametrize("count", [4, 2])
+def test_a_prompt_step_after_decode_fills_finds_its_first_bank_current(count, monkeypatch):
     """At the end of a prompt step the stage gives the plan of its first layer's early copy to the filler, which keeps
     it current while decode steps move that layer's experts: the expert that leaves its slot takes a free bank
     position (copied from the slot before the fill writes it), the expert that takes the slot gives its position
@@ -534,11 +535,14 @@ def test_a_prompt_step_after_decode_fills_finds_its_first_bank_current(monkeypat
     (PrefillStage.begin), its tables send the expert that left to the bank and the moved one to its slot, and every
     layer gives the GPU path's bits. Before, begin planned the copy again and copied the expert that left into the
     bank on the copy stream: about 0.5 ms of host time and 0.7 ms of copies at the start of a prompt step after decode
-    steps (Inkling 2 Mini official, one V100, --expert-offload 0.5)."""
-    pairs, stage, x, wants = _cache_layers(monkeypatch)
+    steps (Inkling 2 Mini official, one V100, --expert-offload 0.5). The filler keeps only the plans that the next
+    step reads before it copies into their bank: with 4 layers not that of bank 1 (layer 3); with 2 layers that of
+    bank 1 too, and the step then copies nothing at all."""
+    pairs, stage, x, wants = _cache_layers(monkeypatch, count=count)
     with moe.prefill_pass(x.shape[0]):
         for (_, cpu), want in zip(pairs, wants):
             assert torch.equal(cpu(x), want)
+    assert stage.given == ([0, None] if count == 4 else [0, 1])
     first = pairs[0][1]
     moved = first.cpu.held[0]
     s, out = _move(first.cpu_pool, moved)
@@ -557,6 +561,7 @@ def test_a_prompt_step_after_decode_fills_finds_its_first_bank_current(monkeypat
                 assert int(table[moved]) == slot[0] + s * slot[1], f"array {a}"
         for (_, cpu), want in zip(pairs, wants):
             assert torch.equal(cpu(x), want)
+    assert count == 4 or calls == []
 
 
 def test_the_snapshot_reads_the_slots_without_gpu_memory(monkeypatch):
