@@ -38,7 +38,7 @@ Object.assign(TIPS, {
   nanofp8: ["Nano's 16-bit weights in FP8", "Stores the 16-bit weights of Mistral 5 Nano in FP8, in about 1.3 GB less GPU memory."],
   mxfp8rows: ["MXFP8 weights with one scale per row", "Uses one scale for each row of the MXFP8 weights instead of one for each 32 values."],
   repeatable: ["Repeatable replies", "A seeded or greedy request gets the same reply whatever else runs, a little slower."],
-  exact: ["Exact replies with a drafter", "One stream gets the same reply with and without a drafter. Its attention is up to 4 % slower on Qwen3.8-27B and up to 2.1 times slower on MiniCPM5 and Inkling 2."],
+  exact: ["Exact replies with a drafter", "One stream gets the same reply with and without a drafter. Its attention is up to 3 % slower on Qwen3.8-27B and up to 2.1 times slower on MiniCPM5 and Inkling 2."],
   int8: ["GGUF products with 8-bit activations", "Rounds the inputs of the GGUF experts to 8 bits, which is faster for some models."],
   yarn: ["Longer context with YaRN", "Lets the model read contexts longer than its own limit."],
   reserve: ["Activation reserve", "The GPU memory that the engine keeps free for its largest step."],

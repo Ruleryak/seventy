@@ -121,8 +121,9 @@ Tested on four Tesla V100-PCIE-16GB GPUs (no NVLink):
   the bits of a plain step, so the drafter does not change a greedy or seeded reply (not with `--gguf-int8`).
 - One stream of Qwen3.8-27B, MiniCPM5, Llama and Inkling 2 with `--exact-drafts`: the same. Qwen3.8-27B and MiniCPM5
   then reply as without the drafter at the default settings, Inkling 2 as without the drafter with `--exact-drafts`.
-  The attention of their verify steps takes longer (one V100): Qwen3.8-27B up to 4 % (8-token steps, 15K to 82K
-  tokens), MiniCPM5 1.2 to 1.9 times, Inkling 2 1.1 to 2.1 times (and its plain steps up to 1.8 times).
+  The attention of their verify steps takes longer (one V100): Qwen3.8-27B up to 3 % at some contexts from 15K to
+  125K tokens (8-token steps; faster below 10K), MiniCPM5 1.2 to 2.1 times, Inkling 2 1.1 to 2.1 times (and its
+  plain steps up to 1.6 times).
 - Those four without `--exact-drafts`, and several streams of any model: a plain step and a verify step can give a
   row other bits, so a token can change where two candidates are almost equal. In a MoE model, the change can also
   come from two experts that are almost equal inside the model, so a later token can change where its two best
