@@ -3228,6 +3228,9 @@ def hc_combine(u: torch.Tensor, n: torch.Tensor, hc: int) -> torch.Tensor:
 HC_ROWS = 3
 """Most rows the model sends to hc_down and hc_up_combine (they take up to 8): above it cuBLAS is faster (measured
 with cold weights on the V100)."""
+HC_WIDE_ROWS = 16
+"""Most rows of one launch of the sliced hc_down (with work) and of hc_up_combine: 9 to 16 rows add in groups of 8
+rows as the launches of 1 to 8 rows do (the row-invariant mode's hyper-connections)."""
 
 
 _HC_WORK: dict = {}
@@ -3253,9 +3256,9 @@ def hc_down(h: torch.Tensor, norm: torch.Tensor, first: torch.Tensor, c_used: in
     """The norm, the first product and the act step of a hyper-connection in one launch (seventy_hc_down): of the
     streams h FP32 [rows, hc * hidden] (1 to HC_ROWS rows) with the norm weight FP32 [hc * hidden] (already 1 + w) and
     the first c_used rows of first (FP16 [>= c_used, hc * hidden], row-major), (s = silu(d / hc) FP32 [rows, rank],
-    2 sigmoid(d / hc) FP32 [rows, hc] or None, the stream scales rs FP32 [rows, hc]). work (hc_split_work, up to 8
-    rows): the weight rows in slices over more blocks (seventy_hc_down_split), the same values up to the order of
-    the FP32 sums."""
+    2 sigmoid(d / hc) FP32 [rows, hc] or None, the stream scales rs FP32 [rows, hc]). work (hc_split_work, up to
+    HC_WIDE_ROWS rows): the weight rows in slices over more blocks (seventy_hc_down_split), the same values up to the
+    order of the FP32 sums."""
     _expect(h, "h", torch.float32)
     _expect(first, "first", torch.float16)
     h = h.contiguous()
@@ -3280,7 +3283,7 @@ def hc_up_combine(s: torch.Tensor, up: torch.Tensor, h: torch.Tensor, norm: torc
                   hc: int) -> torch.Tensor:
     """The second product and the combine step of a hyper-connection in one launch (seventy_hc_up_combine): the mean
     over streams of sigmoid(up s) times the normalized streams (h rs norm, FP32), FP16 [rows, hidden], for s FP32
-    [rows, rank], up FP16 [hc * hidden, rank] (row-major) and rs from hc_down."""
+    [rows <= HC_WIDE_ROWS, rank], up FP16 [hc * hidden, rank] (row-major) and rs from hc_down."""
     _expect(s, "s", torch.float32)
     _expect(up, "up", torch.float16)
     rows, rank = s.shape

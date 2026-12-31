@@ -297,3 +297,34 @@ def test_q8_rows_kernels_match_fp64_with_every_launch_plan(hidden, rank):
             x = torch.full((rows, hidden), float("nan"), dtype=torch.float16, device="cuda")
             kernels.hc_up_q8_rows(s, hc.q8[1], n, HC, x, lanes)
             torch.testing.assert_close(x.double().cpu(), want_x, rtol=2e-3, atol=2e-3 * float(want_x.abs().max()))
+
+
+@pytest.mark.parametrize("hidden,rank", [(2048, 256), (HIDDEN, RANK)])
+def test_fp16_hyper_connection_rows_in_row_invariant_mode_have_the_default_one_row_bits(monkeypatch, hidden, rank):
+    """model.qwen4_exp.HyperConnection on FP16 weights with the split workspace: in the row-invariant mode a step of 2
+    to 64 rows (launches of kernels.HC_WIDE_ROWS rows on the fused kernels) gives every row the bits (block input and
+    injection weights) of the row in a 1-row step at the default settings; outputs and workspace NaN before."""
+    from types import SimpleNamespace
+
+    from seventy.model import qwen4_exp
+    from seventy.ops import kernels
+
+    g = torch.Generator().manual_seed(hidden + rank)
+    d = HC * hidden
+    hc = qwen4_exp.HyperConnection.__new__(qwen4_exp.HyperConnection)
+    hc.hc, hc.hidden, hc.eps, hc.rank, hc.q8 = HC, hidden, 1e-6, rank, None
+    hc.used = rank + HC
+    hc.norm = (torch.randn(d, generator=g) * 0.1 + 1.0).cuda()
+    hc.packed = ((torch.randn(hc.used, d, generator=g) * 0.01).half().cuda(),
+                 (torch.randn(d, rank, generator=g) * 0.01).half().cuda())
+    hc.inject = SimpleNamespace()
+    hc.work = kernels.hc_split_work(torch.device("cuda"), hc.used, d)
+    hc.work[0].fill_(float("nan"))
+    h = (torch.randn(64, d, generator=g) * 3).cuda()
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", False)
+    alone = [hc(h[j : j + 1]) for j in range(64)]
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
+    for rows in (2, 8, 9, 13, 16, 17, 31, 32, 33, 64):
+        x, w = hc(h[:rows])
+        for j in range(rows):
+            assert torch.equal(x[j : j + 1], alone[j][0]) and torch.equal(w[j : j + 1], alone[j][1]), (rows, j)

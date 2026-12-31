@@ -261,8 +261,10 @@ class HyperConnection:
                 s, inject, rs = kernels.hc_down_q8(part, self.norm, first, self.used, self.rank, self.hc, self.eps,
                                                    self.work)
                 parts.append((kernels.hc_up_combine_q8(s, up, part, self.norm, rs, self.hc), inject))
+            if len(parts) == 1:
+                return parts[0]
             inject = None if parts[0][1] is None else torch.cat([p[1] for p in parts])
-            return (parts[0][0] if len(parts) == 1 else torch.cat([p[0] for p in parts])), inject
+            return torch.cat([p[0] for p in parts]), inject
         n = kernels.hc_norm(h, self.norm, self.hc, self.eps)
         w1 = kernels.hc_q8_dequant(first, self.k, -(-self.used // 32) * 32)
         s, inject = kernels.hc_act(mm_rows(n, w1.T), self.rank, self.hc, self.used > self.rank)
@@ -270,28 +272,39 @@ class HyperConnection:
         u = mm_rows(s, kernels.hc_q8_dequant(up, self.rank, up.shape[0]).T)
         return kernels.hc_combine(u, n, self.hc), inject
 
+    def _fused(self, h: torch.Tensor):
+        """__call__ of rows on the fused kernels with FP32 activations (hc_down, hc_up_combine; with the split
+        workspace up to kernels.HC_WIDE_ROWS rows, else up to kernels.HC_ROWS): a row's sums do not depend on the
+        other rows of the launch."""
+        from ..ops import kernels
+
+        first, up = self.packed
+        s, inject, rs = kernels.hc_down(h, self.norm, first, self.used, self.rank, self.hc, self.eps, work=self.work)
+        return kernels.hc_up_combine(s, up, h, self.norm, rs, self.hc), inject
+
     def __call__(self, h: torch.Tensor):
         """(block input [T, hidden] (FP16 on the GPU, FP32 on the CPU), injection weights [T, hc] FP32 or None) of the
         streams h [T, hc x hidden] FP32. On the GPU (FP16 row-major weights, FP32 sums): for 1 to 8 rows (with the
-        split workspace; else kernels.HC_ROWS) all of it in two launches with FP32 activations (seventy_hc_down_split
-        or seventy_hc_down, seventy_hc_up_combine); else seventy_hc_norm, then cuBLAS tensor cores between
-        seventy_hc_act and seventy_hc_combine (mm_rows: in the row-invariant mode, launches of HC_LAUNCH_ROWS rows). The first
-        product's weight (the mix and injection rows) has zero rows up to a multiple of 8, so that cuBLAS takes its
-        aligned kernels. GGUF Q8_0 weights: _call_q8."""
+        split workspace; else kernels.HC_ROWS) all of it in two launches with FP32 activations (_fused:
+        seventy_hc_down_split or seventy_hc_down, seventy_hc_up_combine); in the row-invariant mode also 9 to 64 rows,
+        in launches of kernels.HC_WIDE_ROWS rows (with the split workspace); else seventy_hc_norm, then cuBLAS tensor
+        cores between seventy_hc_act and seventy_hc_combine (mm_rows: in the row-invariant mode, launches of
+        HC_LAUNCH_ROWS rows). The first product's weight (the mix and injection rows) has zero rows up to a multiple of
+        8, so that cuBLAS takes its aligned kernels. GGUF Q8_0 weights: _call_q8."""
         if self.q8 is not None:
             return self._call_q8(h)
         fused = 8 if self.work is not None else kernels_hc_rows()
         if self.packed is not None and fused < h.shape[0] <= 64 and _row_invariant():
-            parts = [self(h[r : r + fused]) for r in range(0, h.shape[0], fused)]
+            from ..ops import kernels
+
+            step = kernels.HC_WIDE_ROWS if self.work is not None else fused
+            parts = [self._fused(h[r : r + step]) for r in range(0, h.shape[0], step)]
+            if len(parts) == 1:
+                return parts[0]
             inject = None if parts[0][1] is None else torch.cat([p[1] for p in parts])
             return torch.cat([p[0] for p in parts]), inject
         if self.packed is not None and 0 < h.shape[0] <= fused:
-            from ..ops import kernels
-
-            first, up = self.packed
-            s, inject, rs = kernels.hc_down(h, self.norm, first, self.used, self.rank, self.hc, self.eps,
-                                            work=self.work)
-            return kernels.hc_up_combine(s, up, h, self.norm, rs, self.hc), inject
+            return self._fused(h)
         if self.packed is not None:
             from ..ops import kernels
 

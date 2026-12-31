@@ -115,6 +115,9 @@ __device__ __forceinline__ float warp_sum8(const float (&a)[8], int lane) {
 constexpr int kHcTileWide = 1280;
 constexpr int kHcTileNarrow = 1024;
 constexpr int kHcMaxRows = 8;
+/* Most rows of one launch of hc_down_split_kernel and hc_up_combine_kernel (9 to 16 rows: the row-invariant mode,
+   whose rows add in groups of 8 as the launches of 1 to 8 rows do). The split workspace holds 16 rows per cell. */
+constexpr int kHcWideRows = 16;
 constexpr int kHcMaxStreams = 8;
 constexpr int kHcMaxTiles = 16;
 
@@ -252,11 +255,12 @@ __global__ void __launch_bounds__(256) hc_down_kernel(float *rs_out, float *s, f
 }
 
 /*
- * hc_down_split_kernel (1 to 8 rows, R): hc_down with each weight row cut into slices of T values, for more
+ * hc_down_split_kernel (1 to 16 rows, R): hc_down with each weight row cut into slices of T values, for more
  * blocks than rows / 8 (41 blocks of 8 rows leave half of the SMs idle): block (g, z) takes rows 8 g .. 8 g + 7 over
  * slice z, stages h times the norm weight of the slice (FP32) and the sums of squares of the slice, and writes the
- * slice's dot products and sums of squares to the workspace (dot_part [groups][slices][8][8], ss_part
- * [groups][slices][8]). The last block of each row group (counters[g], back to 0 after) adds them up in slice order:
+ * slice's dot products and sums of squares to the workspace (dot_part [groups][slices][C][8], ss_part
+ * [groups][slices][C], C = 8 up to 8 rows, else kHcWideRows; 9 to 16 rows reduce in two groups of 8, each with the
+ * order of the launches of 1 to 8 rows, so a row has their bits). The last block of each row group (counters[g], back to 0 after) adds them up in slice order:
  * rs = rsqrt(sum of squares of the stream / hidden + eps), d = sum over streams of rs times the dots of its slices,
  * and writes s, inject and (group 0) rs as hc_down does.
  */
@@ -267,6 +271,7 @@ __global__ void __launch_bounds__(128) hc_down_split_kernel(float *rs_out, float
                                                             float *ss_part, int *counters) {
   constexpr int kRuns = T / 256;
   constexpr int kQ4 = T / 4;
+  constexpr int kCellRows = R <= 8 ? 8 : kHcWideRows;
   __shared__ float rs_s[R][kHcMaxStreams];
   __shared__ int last;
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -281,9 +286,10 @@ __global__ void __launch_bounds__(128) hc_down_split_kernel(float *rs_out, float
 #pragma unroll
     for (int q = 0; q < kRuns; ++q) wv[u][q] = on ? __ldg(w4 + lane + 32 * q) : make_uint4(0, 0, 0, 0);
   }
-  float acc[2][8], sq[8];
+  constexpr int kG = R <= 8 ? 1 : 2;
+  float acc[2][8 * kG], sq[8 * kG];
 #pragma unroll
-  for (int t = 0; t < 8; ++t) acc[0][t] = acc[1][t] = sq[t] = 0.0f;
+  for (int t = 0; t < 8 * kG; ++t) acc[0][t] = acc[1][t] = sq[t] = 0.0f;
   const float4 *hn = reinterpret_cast<const float4 *>(norm + k0);
 #pragma unroll
   for (int q = 0; q < kRuns; ++q) {
@@ -317,16 +323,17 @@ __global__ void __launch_bounds__(128) hc_down_split_kernel(float *rs_out, float
       }
     }
   }
-  const int tt = (lane >> 2) & 7;
   const int64_t cell = static_cast<int64_t>(grp) * slices + z;
 #pragma unroll
-  for (int u = 0; u < 2; ++u) {
-    const float dot = warp_sum8(acc[u], lane);
-    if ((lane & 3) == 0 && tt < R) dot_part[cell * 64 + tt * 8 + 2 * warp + u] = dot;
-  }
-  {
-    const float tot = warp_sum8(sq, lane);
-    if (warp == 0 && (lane & 3) == 0 && tt < R) ss_part[cell * 8 + tt] = tot;
+  for (int q = 0; q < kG; ++q) {
+    const int tt = 8 * q + ((lane >> 2) & 7);
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+      const float dot = warp_sum8(*reinterpret_cast<const float(*)[8]>(&acc[u][8 * q]), lane);
+      if ((lane & 3) == 0 && tt < R) dot_part[cell * 8 * kCellRows + tt * 8 + 2 * warp + u] = dot;
+    }
+    const float tot = warp_sum8(*reinterpret_cast<const float(*)[8]>(&sq[8 * q]), lane);
+    if (warp == 0 && (lane & 3) == 0 && tt < R) ss_part[cell * kCellRows + tt] = tot;
   }
   __threadfence();
   __syncthreads();
@@ -339,7 +346,7 @@ __global__ void __launch_bounds__(128) hc_down_split_kernel(float *rs_out, float
   if (tid < R * hc) {
     const int t = tid / hc, g = tid % hc;
     float ss = 0.0f;
-    for (int zz = g * per; zz < (g + 1) * per; ++zz) ss += __ldcg(ss_part + (base + zz) * 8 + t);
+    for (int zz = g * per; zz < (g + 1) * per; ++zz) ss += __ldcg(ss_part + (base + zz) * kCellRows + t);
     const float r = rsqrtf(ss / hidden + eps);
     rs_s[t][g] = r;
     if (grp == 0) rs_out[t * hc + g] = r;
@@ -351,7 +358,8 @@ __global__ void __launch_bounds__(128) hc_down_split_kernel(float *rs_out, float
       float d = 0.0f;
       for (int g = 0; g < hc; ++g) {
         float part = 0.0f;
-        for (int zz = g * per; zz < (g + 1) * per; ++zz) part += __ldcg(dot_part + (base + zz) * 64 + t * 8 + w);
+        for (int zz = g * per; zz < (g + 1) * per; ++zz)
+          part += __ldcg(dot_part + (base + zz) * 8 * kCellRows + t * 8 + w);
         d = fmaf(rs_s[t][g], part, d);
       }
       const float v = d / hc;
@@ -420,6 +428,74 @@ __global__ void __launch_bounds__(128) hc_up_combine_kernel(half *x, const float
     }
   }
   if (own) x[static_cast<int64_t>(tt) * hidden + j] = __float2half_rn(out / hc);
+}
+
+/*
+ * hc_up_combine_wide_kernel (9 to 16 rows, R): hc_up_combine_kernel for two groups of 8 rows in one launch: the up
+ * weights are read once, each group's products and sums are those of hc_up_combine_kernel, so a row has the bits of a
+ * launch of 1 to 8 rows.
+ */
+template <int R>
+__global__ void __launch_bounds__(128) hc_up_combine_wide_kernel(half *x, const float *s, const half *up,
+                                                                 const float *h, const float *norm, const float *rs,
+                                                                 int rank, int hc, int hidden) {
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int j = blockIdx.x * (blockDim.x >> 5) + warp;
+  if (j >= hidden) return;
+  constexpr int kPairs = 5;
+  constexpr int kG = 2;
+  constexpr int kR8 = 8;
+  __half2 wq[kUpStreams][kPairs];
+#pragma unroll
+  for (int g = 0; g < kUpStreams; ++g)
+#pragma unroll
+    for (int i = 0; i < kPairs; ++i) {
+      const int r = 2 * lane + 64 * i;
+      wq[g][i] = g < hc && r < rank
+                     ? __ldg(reinterpret_cast<const __half2 *>(up + static_cast<int64_t>(g * hidden + j) * rank + r))
+                     : __float2half2_rn(0.0f);
+    }
+#pragma unroll
+  for (int q = 0; q < kG; ++q) {
+    const int t0 = 8 * q;
+    float2 sv[kR8][kPairs];
+#pragma unroll
+    for (int t = 0; t < kR8; ++t)
+#pragma unroll
+      for (int i = 0; i < kPairs; ++i) {
+        const int r = 2 * lane + 64 * i;
+        sv[t][i] = r < rank && t0 + t < R
+                       ? *reinterpret_cast<const float2 *>(s + static_cast<int64_t>(t0 + t) * rank + r)
+                       : make_float2(0.0f, 0.0f);
+      }
+    const int tt = t0 + ((lane >> 2) & 7);
+    const bool own = (lane & 3) == 0 && tt < R;
+    float out = 0.0f;
+#pragma unroll
+    for (int g = 0; g < kUpStreams; ++g) {
+      if (g >= hc) break;
+      const int row = g * hidden + j;
+      float2 w[kPairs];
+#pragma unroll
+      for (int i = 0; i < kPairs; ++i) w[i] = __half22float2(wq[g][i]);
+      float acc[8];
+#pragma unroll
+      for (int t = 0; t < 8; ++t) {
+        acc[t] = 0.0f;
+        if (t < kR8 && t0 + t < R) {
+#pragma unroll
+          for (int i = 0; i < kPairs; ++i)
+            acc[t] = fmaf(w[i].x, sv[t < kR8 ? t : 0][i].x, fmaf(w[i].y, sv[t < kR8 ? t : 0][i].y, acc[t]));
+        }
+      }
+      const float uu = warp_sum8(acc, lane);
+      if (own) {
+        const float n = h[(static_cast<int64_t>(tt) * hc + g) * hidden + j] * rs[tt * hc + g] * norm[row];
+        out += n / (1.0f + expf(-uu));
+      }
+    }
+    if (own) x[static_cast<int64_t>(tt) * hidden + j] = __float2half_rn(out / hc);
+  }
 }
 
 /*
@@ -1353,6 +1429,22 @@ __global__ void hc_q8_dequant_kernel(half *out, const uint8_t *rows, int64_t row
 }
 
 
+/* hc_rows for the kernels that take up to kHcWideRows rows (hc_down_split_kernel, hc_up_combine_kernel). */
+template <class Fn>
+bool hc_rows_wide(int rows, Fn &&f) {
+  switch (rows) {
+    case 9: f(std::integral_constant<int, 9>{}); return true;
+    case 10: f(std::integral_constant<int, 10>{}); return true;
+    case 11: f(std::integral_constant<int, 11>{}); return true;
+    case 12: f(std::integral_constant<int, 12>{}); return true;
+    case 13: f(std::integral_constant<int, 13>{}); return true;
+    case 14: f(std::integral_constant<int, 14>{}); return true;
+    case 15: f(std::integral_constant<int, 15>{}); return true;
+    case 16: f(std::integral_constant<int, 16>{}); return true;
+    default: return false;
+  }
+}
+
 template <class Fn>
 bool hc_rows(int rows, Fn &&f) {
   switch (rows) {
@@ -1475,7 +1567,7 @@ SEVENTY_API int seventy_hc_down(float *rs, float *s, float *inject, const float 
 SEVENTY_API int64_t seventy_hc_split_workspace(int c_used, int k) {
   using namespace seventy;
   const int64_t cells = static_cast<int64_t>((c_used + 7) / 8) * (k / kHcTileNarrow);
-  return cells * (64 + 8) * static_cast<int64_t>(sizeof(float)) +
+  return cells * (8 + 1) * kHcWideRows * static_cast<int64_t>(sizeof(float)) +
          ((c_used + 7) / 8) * static_cast<int64_t>(sizeof(int));
 }
 
@@ -1485,22 +1577,23 @@ SEVENTY_API int seventy_hc_down_split(float *rs, float *s, float *inject, const 
                                       cudaStream_t stream) {
   using namespace seventy;
   if (rs == nullptr || s == nullptr || h == nullptr || norm == nullptr || first == nullptr || rows < 1 ||
-      rows > kHcMaxRows || hc_tile(hidden) == 0 || k != hc * hidden || hc < 1 || hc > kHcMaxStreams || rank < 1 ||
+      rows > kHcWideRows || hc_tile(hidden) == 0 || k != hc * hidden || hc < 1 || hc > kHcMaxStreams || rank < 1 ||
       c_used < rank || (c_used > rank && inject == nullptr) || !aligned(h, 16) || !aligned(first, 16) ||
       workspace == nullptr || counters == nullptr || !aligned(workspace, 16) ||
       workspace_bytes < seventy_hc_split_workspace(c_used, k) - ((c_used + 7) / 8) * static_cast<int64_t>(sizeof(int)))
     return SEVENTY_ERR_INVALID_ARGUMENT;
   const int groups = (c_used + 7) / 8, slices = k / hc_tile(hidden);
   float *dot_part = static_cast<float *>(workspace);
-  float *ss_part = dot_part + static_cast<int64_t>(groups) * slices * 64;
+  float *ss_part = dot_part + static_cast<int64_t>(groups) * slices * 8 * kHcWideRows;
   hc_tiles(hc_tile(hidden), [&](auto tile) {
     constexpr int T = decltype(tile)::value;
-    hc_rows(rows, [&](auto r) {
+    auto launch = [&](auto r) {
       constexpr int R = decltype(r)::value;
       hc_down_split_kernel<R, T><<<dim3(groups, slices), 128, 0, stream>>>(
           rs, s, inject, h, norm, static_cast<const half *>(first), k, hidden, c_used, rank, hc, eps, dot_part,
           ss_part, counters);
-    });
+    };
+    if (!hc_rows(rows, launch)) hc_rows_wide(rows, launch);
   });
   return launch_status();
 }
@@ -1509,13 +1602,20 @@ SEVENTY_API int seventy_hc_up_combine(void *x, const float *s, const void *up, c
                                       const float *rs, int rows, int rank, int hc, int hidden, cudaStream_t stream) {
   using namespace seventy;
   if (x == nullptr || s == nullptr || up == nullptr || h == nullptr || norm == nullptr || rs == nullptr || rows < 1 ||
-      rows > kHcMaxRows || rank % 64 || rank > 320 || hc < 1 || hc > kUpStreams || hidden < 1 || (hc * hidden) % 32)
+      rows > kHcWideRows || rank % 64 || rank > 320 || hc < 1 || hc > kUpStreams || hidden < 1 || (hc * hidden) % 32)
     return SEVENTY_ERR_INVALID_ARGUMENT;
-  hc_rows(rows, [&](auto r) {
+  if (hc_rows(rows, [&](auto r) {
+        constexpr int R = decltype(r)::value;
+        hc_up_combine_kernel<R><<<(hidden + 3) / 4, 128, 0, stream>>>(static_cast<half *>(x), s,
+                                                                      static_cast<const half *>(up), h, norm, rs,
+                                                                      rank, hc, hidden);
+      }))
+    return launch_status();
+  hc_rows_wide(rows, [&](auto r) {
     constexpr int R = decltype(r)::value;
-    hc_up_combine_kernel<R><<<(hidden + 3) / 4, 128, 0, stream>>>(static_cast<half *>(x), s,
-                                                                  static_cast<const half *>(up), h, norm, rs, rank,
-                                                                  hc, hidden);
+    hc_up_combine_wide_kernel<R><<<(hidden + 3) / 4, 128, 0, stream>>>(static_cast<half *>(x), s,
+                                                                       static_cast<const half *>(up), h, norm, rs,
+                                                                       rank, hc, hidden);
   });
   return launch_status();
 }
