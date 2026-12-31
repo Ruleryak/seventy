@@ -501,13 +501,14 @@ The planner and the engine use one memory model. Per GPU:
   FP32 reference of the terms.
 - MiniCPM5 and the Llama family (MiniCPM5-2B, MiniCPM5-1B) keep the KV cache in FP16 while adapters are loaded
   (`Family.lora_kv`): the engine's default, the planner's `with_kv` and the start checks (`Family.start_kv_problem`)
-  take it, and the Start page gets it in the model details (`lora_kv`). Their kernels match the FP32 reference of
-  each term, but with the INT8 KV cache (one scale per token and KV head) the log-probabilities move from the
-  reference by 0.080 on MiniCPM5-15B (limit 0.05), and by 0.045 on MiniCPM5-1B, whose adapter moves them by only
-  0.152 (the check asks for 10 times that). Differences of one unit in the last place change the INT8 rounding of
-  keys and values: with an FP16 KV cache the same runs move by 0.007 and 0.0008. One scale per 32 values (`int8g32`,
-  emulated on MiniCPM5-15B) gives 0.055, still above the limit. MiniCPM5-2B passes with INT8 (0.027; adapter 0.725)
-  at half the margin; the rule covers both families, which share one text model and one cache.
+  take it, and the Start page gets it in the model details (`lora_kv`). Guided plans every choice with the picked
+  adapters (the profile's `lora`), so its numbers hold the adapters and this format. Their kernels match the FP32
+  reference of each term, but with the INT8 KV cache (one scale per token and KV head) the log-probabilities move
+  from the reference by 0.080 on MiniCPM5-15B (limit 0.05), and by 0.045 on MiniCPM5-1B, whose adapter moves them by
+  only 0.152 (the check asks for 10 times that). Differences of one unit in the last place change the INT8 rounding
+  of keys and values: with an FP16 KV cache the same runs move by 0.007 and 0.0008. One scale per 32 values
+  (`int8g32`, emulated on MiniCPM5-15B) gives 0.055, still above the limit. MiniCPM5-2B passes with INT8 (0.027;
+  adapter 0.725) at half the margin; the rule covers both families, which share one text model and one cache.
 - MiniCPM5's query projection is `self_attn.q_gate_proj` in transformers (the name in PEFT adapters made there) and
   `self_attn.q_proj` in the checkpoints. The reader maps both PEFT names to `q_proj`, and `GatedAttention` names its
   query rows `q_proj` for the adapters (`layers.Source.name`) whatever the checkpoint calls them.
