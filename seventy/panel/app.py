@@ -974,8 +974,9 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         if body.get("lora"):
             endpoint, hf_token = hub_access(body)
             try:
+                file = {"lora_file": str(body["file"])} if body.get("file") else {}
                 return downloads.start(str(body.get("repo", "")), body.get("revision") or None, endpoint, hf_token,
-                                       lora=True).to_dict()
+                                       lora=True, **file).to_dict()
             except ValueError as e:
                 raise HTTPException(422, str(e))
         if body.get("adapter"):

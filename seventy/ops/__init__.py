@@ -43,13 +43,31 @@ __all__ = [
 ]
 
 
+NORM_HOOK = None
+"""The LoRA runtime of the step that runs now when one of its adapters holds whole copies of norms
+(seventy.lora_runtime.LoraRuntime.norm; set by its run context), else None."""
+
+
 def rms_norm(
     x: torch.Tensor, weight: torch.Tensor, eps: float, residual: torch.Tensor | None = None
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """RMS norm of the last dimension. With a residual, the norm is of x + residual, which is also returned."""
+    """RMS norm of the last dimension. With a residual, the norm is of x + residual, which is also returned. In a
+    LoRA step whose adapters hold a whole copy of this norm (NORM_HOOK), the rows of their requests take the copy
+    (norm_copies)."""
     if x.is_cuda:
-        return kernels.rms_norm(x, weight, eps, residual)
+        out = kernels.rms_norm(x, weight, eps, residual)
+        if NORM_HOOK is not None:
+            norm_copies(weight, out[0], x if residual is None else out[1], eps)
+        return out
     return reference.rms_norm(x, weight, eps, residual)
+
+
+def norm_copies(weight: torch.Tensor, out: torch.Tensor, s: torch.Tensor, eps: float) -> None:
+    """In a LoRA step whose adapters hold whole copies of the RMS norm of weight (NORM_HOOK), the rows of their
+    requests in out (the norm of s, FP16 [rows, dim]) become the norm of s with the copy (LoraRuntime.norm). Nothing
+    otherwise."""
+    if NORM_HOOK is not None:
+        NORM_HOOK.norm(weight, out, lambda rows, w: kernels.rms_norm(s.index_select(0, rows), w, eps)[0])
 
 
 def nvfp4_dequantize(w: Nvfp4Weight) -> torch.Tensor:

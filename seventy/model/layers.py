@@ -122,11 +122,29 @@ class LoraSite:
     no term. side: the product can run on a side stream beside other hooked products (the runtime then keeps side
     workspaces, LoraRuntime.side)."""
 
+    kind = "linear"
+    """The kind of LoRA term that the site takes (lora.Term.kind): "linear" (a decoder projection), "router" (FP32
+    router or gate logits of a MoE layer, before its top k), "embedding" (the token rows of the step:
+    LoraRuntime.embed_terms) or "head" (this rank's span of the logits: LoraRuntime.head_terms)."""
+    vocab = None
+    """An embedding site: the tokens of the table (the columns of an adapter's A)."""
+
     def __init__(self, ckpt: Checkpoint | None = None, sources: list[Source] | None = None,
                  cols: tuple[int, int] | None = None, side: bool = False):
         self.cols = cols
         self.side = side
         self.row_map, self.module_rows = source_rows(ckpt, sources) if sources else ([], {})
+
+    @classmethod
+    def term(cls, name: str, rows: tuple[int, int], whole: int, kind: str, vocab: int | None = None) -> "LoraSite":
+        """The site of the rows rows[0] .. rows[1] - 1 of a module outside the decoder Linears: name is the module's
+        name in the adapters' terms (lora.Term.module; with the text prefix for modules below it), whole the rows of
+        its whole weight (the rows that an adapter's B must have), kind as LoraSite.kind, vocab the tokens of an
+        embedding table."""
+        site = cls()
+        site.row_map, site.module_rows = [(name, rows[0], rows[1], 0)], {name: whole}
+        site.kind, site.vocab = kind, vocab
+        return site
 
     def takes_terms(self) -> bool:
         """Whether the step that runs now has adapter rows (LORA_HOOK) and a loaded adapter has terms on this site."""

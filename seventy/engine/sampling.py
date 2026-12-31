@@ -77,6 +77,9 @@ class SamplingParams:
     cache_salt: str = ""
     lora: tuple[tuple[str, float], ...] = ()
     lora_key: str = ""
+    lora_starts: tuple[int, ...] = ()
+    """Per entry of lora, the first token of the request that the adapter takes (lora.invocation_start: 0, a later
+    token for an activated LoRA, -1: none); the engine sets it. Empty: every adapter from the first token."""
     constraint: Constraint | None = None
     tier: int = 0
     priority: int = 0

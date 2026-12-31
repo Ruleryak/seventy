@@ -57,12 +57,15 @@ class Parallel:
         """(rms_norm(residual + all_reduce(x)) * weight, new residual): x holds this rank's partial sums. The new
         residual is complete on every rank with the custom all-reduce; other all-reduce paths may keep it correct only
         for this rank's shard of rows unless full_residual is set. The normed output is always complete. Callers pass
-        the residual on to the next reduce_norm and set full_residual where they read it."""
+        the residual on to the next reduce_norm and set full_residual where they read it. Whole copies of the norm
+        in a LoRA step apply to the rows of their adapters (ops.norm_copies)."""
         from . import ops
 
         if (self.size > 1 and self.custom is not None and residual is not None and x.dtype == torch.float16
                 and self.custom.fits(x)):
-            return self.custom.norm(x, residual, weight, eps, full_residual)
+            out = self.custom.norm(x, residual, weight, eps, full_residual)
+            ops.norm_copies(weight, out[0], out[1], eps)
+            return out
         return ops.rms_norm(self.all_reduce(x), weight, eps, residual)
 
 

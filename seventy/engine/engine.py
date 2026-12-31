@@ -23,6 +23,7 @@ import torch
 import torch.multiprocessing as mp
 
 from .. import fallbacks, families, memory, upload
+from ..lora_runtime import mix_at as lora_mix_at
 from ..memory import ROW_INVARIANT_ROWS, row_invariant_scope
 from ..config import load_config, mtp_tokens_default
 from ..ops import cpu_experts, kernels
@@ -1022,6 +1023,7 @@ class Engine:
         if params.lora:
             params.lora = self._lora_mix(params.lora)
             params.lora_key = self.lora.key(params.lora) if params.lora else ""
+            params.lora_starts = tuple(self.lora.start_of(n, prompt) for n, _ in params.lora)
             if params.lora and not self.lora.fits([params.lora]):
                 raise ValueError("the adapters of this request do not fit the LoRA GPU memory together")
         grammar = self._grammar(params.constraint) if params.constraint is not None else None
@@ -1108,7 +1110,7 @@ class Engine:
             for _, i, _, _ in r.image_rows(w.start, w.count):
                 key = f"{r.id}/{i}"
                 if key not in self.runner.images:
-                    self.runner.encode(key, r.images.images[i].pixels)
+                    self.runner.encode(key, r.images.images[i].pixels, r.params.lora)
                     self.stats["images"] += 1
 
     def _release_images(self, r: Request, everything: bool = False) -> None:
@@ -1407,7 +1409,9 @@ class Engine:
             ban = [*self.eos, *p.stop_token_ids] if early else []
             reason = ("drafts" if len(r.draft) < k else not_eligible(p)
                       or ("min_tokens" if len(ban) > BAN_SLOTS else None)
-                      or ("stop_tokens" if len(stop) > STOP_SLOTS else None))
+                      or ("stop_tokens" if len(stop) > STOP_SLOTS else None)
+                      or ("lora_copies" if p.lora and getattr(self, "lora", None) is not None
+                          and self.lora.copies_in([p.lora]) else None))
             if reason is not None:
                 self._host_step(reason)
                 return None
@@ -1416,7 +1420,7 @@ class Engine:
                    "temp": p.temperature, "top_k": p.top_k if p.temperature > 0 else 1, "top_p": p.top_p,
                    "min_p": p.min_p, "q": r.draft_q, "cand": r.draft_cand, "stop": stop, "limit": limit,
                    "logprobs": p.logprobs is not None, "bias": p.logit_bias, "ban": ban, "ban_rows": early,
-                   "lora": p.lora}
+                   "lora": lora_mix_at(p, w.start)}
             if penalties.has_penalty(p):
                 row.update(zip(penalties.PEN_FIELDS, penalties.values(p)))
                 if r.pen_slot != r.slot or r.pen_len != len(r.output):
@@ -1466,7 +1470,8 @@ class Engine:
         """Count a speculative decode step that runs outside the CUDA graphs (the whole batch takes the host verify
         path), by the reason of the first sequence that needs it: "no_graph" (no graphs, or more sequences than the
         largest bucket), "drafts" (too few drafts), "logprobs", "logit_bias", "host_only" (sampling.host_only),
-        "sampling", "min_tokens" or "stop_tokens" (/metrics: spec_host_steps_total)."""
+        "sampling", "min_tokens", "stop_tokens" or "lora_copies" (an adapter with whole module copies,
+        LoraRuntime.copies_in) (/metrics: spec_host_steps_total)."""
         steps = self.stats.setdefault("host_steps", {})
         steps[reason] = steps.get(reason, 0) + 1
 

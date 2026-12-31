@@ -288,6 +288,7 @@ class GDPMixer:
         self.a_log = ckpt.tensor(f"{p}.decay.A_log")[h0:h1].float().to(device)
         self.dt_bias = ckpt.tensor(f"{p}.decay.dt_bias")[h0:h1].float().to(device)
         self.norm = ckpt.tensor(f"{p}.o_norm.weight")[h0 * dv : h1 * dv].float().to(device)
+        self.norm_span = (h0 * dv, h1 * dv)
         self.conv_dim = self.heads * (dk + steps * (dk + dv))
 
     def split(self, y: torch.Tensor):
@@ -307,11 +308,19 @@ class GDPMixer:
         kernel = self.kernel_ops(y)
         if kernel is not None:
             groups = cache.state_groups
-            o = kernel.gdp_mixer(y, self.layout, self.conv_weight, groups["gdp_conv"].views()[layer],
-                                 groups["gdp"].views()[layer], self.a_log, self.dt_bias, self.norm, step.query_start,
-                                 step.context_lens, step.state_slots, step.query_start_t, step.context_lens_t,
-                                 step.state_slots_t, step.max_query_len, self.eps, commit=stash is None,
-                                 decay_min=self.lower)
+
+            def mixer(norm, commit):
+                return kernel.gdp_mixer(y, self.layout, self.conv_weight, groups["gdp_conv"].views()[layer],
+                                        groups["gdp"].views()[layer], self.a_log, self.dt_bias, norm,
+                                        step.query_start, step.context_lens, step.state_slots, step.query_start_t,
+                                        step.context_lens_t, step.state_slots_t, step.max_query_len, self.eps,
+                                        commit=commit, decay_min=self.lower)
+
+            copies = [(rows, mixer(w, False).index_select(0, rows)) for rows, (w,) in
+                      (ops.NORM_HOOK.norm_groups((self.norm,)) if ops.NORM_HOOK is not None else ())]
+            o = mixer(self.norm, stash is None)
+            for rows, part in copies:
+                o[rows] = part
             return self.out_proj(o)
         return self.out_proj(self.core(y, step, cache, layer, commit_lens=None, write=stash is None))
 
@@ -446,6 +455,8 @@ class DSAMixer:
         the same bits) for up to 32 rows on the GPU, then the LoRA terms of the step's adapters on each (LORA_HOOK, as
         Projection.__call__ adds them); else two Projection calls."""
         normed = layer_norm(x, *self.q_norm, self.index_eps)
+        for rows, (w, bias) in (ops.NORM_HOOK.norm_groups(self.q_norm) if ops.NORM_HOOK is not None else ()):
+            normed[rows] = layer_norm(x.index_select(0, rows), w, bias, self.index_eps)
         a, b = self.qkv.block, self.index_q.block
         if x.is_cuda and a is not None and b is not None:
             from ..ops.latent_moe import Fp8BlockWeight, fp8_block_gemm_group, fp8_block_group_warps
@@ -479,6 +490,12 @@ class DSAMixer:
             slots = step.kv_slots_t.int()
             q8, w = kernel.index_prep(index_q, kw[:, : self.index_dim], kw[:, self.index_dim :], *self.k_norm, slots,
                                       index_cache, index_scales, self.index_eps)
+            for rows, (kn, kb) in (ops.NORM_HOOK.norm_groups(self.k_norm) if ops.NORM_HOOK is not None else ()):
+                q8[rows], w[rows] = kernel.index_prep(index_q.index_select(0, rows),
+                                                      kw.index_select(0, rows)[:, : self.index_dim],
+                                                      kw.index_select(0, rows)[:, self.index_dim :], kn, kb,
+                                                      slots.index_select(0, rows), index_cache, index_scales,
+                                                      self.index_eps)
             hd = self.heads * d
             q = kernel.kv_prep(qkv[:, :hd], qkv[:, hd : hd + d], qkv[:, hd + d :], slots, k_cache, v_cache, k_scale,
                                v_scale)
@@ -491,6 +508,8 @@ class DSAMixer:
         v = qkv[:, (self.heads + 1) * d :].reshape(t, 1, d)
         index_q = index_q.view(t, self.index_heads, self.index_dim)
         index_k = layer_norm(kw[:, : self.index_dim], *self.k_norm, self.index_eps)
+        for rows, (kn, kb) in (ops.NORM_HOOK.norm_groups(self.k_norm) if ops.NORM_HOOK is not None else ()):
+            index_k[rows] = layer_norm(kw.index_select(0, rows)[:, : self.index_dim], kn, kb, self.index_eps)
         weights = kw[:, self.index_dim :].float() * self.weight_scale
         slots = step.kv_slots_t.long()
         ops.write_kv(k_cache, v_cache, k, v, slots, k_scale, v_scale)
@@ -704,6 +723,7 @@ class NemoChonkTextModel(Qwen35TextModel):
         v0, v1 = par.span(t.vocab_size, VOCAB_ALIGN)
         self.vocab_span = (v0, v1)
         self.vocab_parts = [Parallel(r, par.size).span(t.vocab_size, VOCAB_ALIGN) for r in range(par.size)]
+        self.lora_sites(t.hidden_size, t.vocab_size)
         self.embed, self.embed_gguf = load_embedding(ckpt, "tok_embeddings", v0, v1, dtype, device)
         count = t.num_layers if layers is None else layers
         self.layers = [NanoLayer(t, nano, ckpt, i, par, dtype, device, keep_dense) for i in range(count)]
@@ -759,10 +779,26 @@ class NemoChonkTextModel(Qwen35TextModel):
                 outs = custom.nano_streams(update, streams, conn.retention, conn.write_scale, reads,
                                            self.cfg.rms_norm_eps)
                 if outs is not None:
-                    return outs
+                    return self._read_copies(streams, reads, outs)
             update = self.par.all_reduce(update)
-        return nano_streams(streams, update, conn.retention if conn else None, conn.write_scale if conn else None,
+        outs = nano_streams(streams, update, conn.retention if conn else None, conn.write_scale if conn else None,
                             reads, self.cfg.rms_norm_eps, self.dtype)
+        return self._read_copies(streams, reads, outs)
+
+    def _read_copies(self, streams: torch.Tensor, reads: list, outs: list) -> list:
+        """In a LoRA step whose adapters hold copies of a read's norm (ops.NORM_HOOK.norm_groups): the rows of each
+        such mix of that read again from the updated streams with the mix's norm weight (nano_streams without a
+        write). Returns outs."""
+        from ..ops.nano_streams import nano_streams
+
+        hook = ops.NORM_HOOK
+        if hook is None:
+            return outs
+        for out, (factors, norm) in zip(outs, reads):
+            for rows, (w,) in hook.norm_groups((norm,)):
+                out[rows] = nano_streams(streams.index_select(0, rows).contiguous(), None, None, None,
+                                         [(factors, w)], self.cfg.rms_norm_eps, self.dtype)[0]
+        return outs
 
     def block(self, i: int, streams: torch.Tensor, pending: tuple | None, step: StepInput, cache: ModelCache,
               stash: dict | None) -> tuple:
@@ -803,12 +839,34 @@ class NemoChonkTextModel(Qwen35TextModel):
         its write into the streams and the FFN read, and the all-reduce and norm of the experts' FP32 latent sums
         (CustomAllReduce.nano_streams_latent): (f, z), or None when it does not fit."""
         custom = self.par.custom
-        if custom is None or self.dtype != torch.float16 or not m.is_cuda:
+        if custom is None or self.dtype != torch.float16 or not m.is_cuda or ops.NORM_HOOK is not None:
             return None
         conn, mlp = layer.attention_conn, layer.mlp
         return custom.nano_streams_latent(m, streams, conn.retention, conn.write_scale,
                                           (layer.ffn_conn.read, layer.ffn_norm), self.cfg.rms_norm_eps, sums, mlp.norm,
                                           mlp.spec.eps)
+
+    def lora_norms(self) -> dict[str, tuple]:
+        """The norms whose whole copies LoRA adapters can hold (Qwen35TextModel.lora_norms): the norms of the
+        streams' reads (attention, FFN, shortcut and final; _read_copies), the GDP mixers' o_norm (this rank's span),
+        the DSA indexer's layer norms with their biases, and the latent MoE's routed_expert_norm."""
+        out = {"norm": (self.final_norm, 0.0)}
+        for layer in self.layers:
+            p = f"layers.{layer.block.mixer_sublayer}"
+            out[f"{p}.attention_norm"] = (layer.attention_norm, 0.0)
+            if layer.ffn_norm is not None:
+                out[f"layers.{layer.block.ffn_sublayer}.ffn_norm"] = (layer.ffn_norm, 0.0)
+            if layer.shortcut_norm is not None:
+                out[f"{p}.shortcut_moe_pre_norm"] = (layer.shortcut_norm, 0.0)
+            m = layer.mixer
+            if isinstance(m, GDPMixer):
+                out[f"{p}.attention.o_norm"] = (m.norm, 0.0, m.norm_span)
+            elif isinstance(m, DSAMixer):
+                out[f"{p}.attention.indexer.q_input_norm"] = (m.q_norm[0], 0.0, None, m.q_norm[1])
+                out[f"{p}.attention.indexer.k_norm"] = (m.k_norm[0], 0.0, None, m.k_norm[1])
+            if getattr(layer.mlp, "norm", None) is not None and hasattr(layer.mlp, "normalize"):
+                out[f"{p}.routed_expert_norm"] = (layer.mlp.norm, 0.0)
+        return out
 
     def final_hidden(self, streams: torch.Tensor, pending: tuple | None = None) -> torch.Tensor:
         """The LM head's input: the pending write, then the readout of the streams with the final norm."""
@@ -820,7 +878,7 @@ class NemoChonkTextModel(Qwen35TextModel):
         """Run one step: the logits of step.logit_rows (or head_top of them), and the captured hidden states (block
         i: its output streams [T, 3, H]; FINAL: the final hidden states, the MTP's input). With stash (speculative
         verify) the GDP states stay as they are; commit() writes them for the accepted rows."""
-        h = self.embed_tokens(step.token_ids)
+        h = self.lora_embedding(step.token_ids, self.embed_tokens(step.token_ids))
         for start, rows in step.embeds.items():
             h[start : start + rows.shape[0]] = rows.to(h.dtype)
         streams = h.float()[:, None, :].repeat(1, self.nano.streams, 1).contiguous()
@@ -842,8 +900,10 @@ class NemoChonkTextModel(Qwen35TextModel):
         if FINAL in capture:
             captured[FINAL] = x
         if top:
-            return self.head_top(x[step.logit_rows], top), captured
-        return self.logits(x[step.logit_rows], host=step.all_logits), captured
+            with self.head_rows():
+                return self.head_top(x[step.logit_rows], top), captured
+        with self.head_rows():
+            return self.logits(x[step.logit_rows], host=step.all_logits), captured
 
     @torch.inference_mode()
     def commit(self, step: StepInput, cache: ModelCache, stash: dict, commit_lens: torch.Tensor) -> None:

@@ -15,6 +15,7 @@ import numpy as np
 import torch
 
 from ..engine.cache import ModelCache
+from ..lora_runtime import mix_at
 from ..ops import kernels
 from ..parallel import prompt_step
 from . import penalties
@@ -37,6 +38,23 @@ def _positions(rope, ctx: int, n: int):
     if isinstance(rope, int):
         return None if rope == 0 else [list(range(ctx + rope, ctx + n + rope))] * 3
     return rope
+
+
+def _head_slots(payload, rows: list[int] | None) -> list[int] | None:
+    """The LoRA slot of each logit row of an eager step of payload whose row t uses slot rows[t]: every row of an
+    item that asks for the logits of all its rows, the last row of an item that asks for its last one, in order
+    (the rows of StepInput.build's logit_rows)."""
+    if rows is None:
+        return None
+    out, at = [], 0
+    for item in payload:
+        n, mode = len(item[0]), item[4]
+        if mode == "all":
+            out += rows[at:at + n]
+        elif mode == "last" and n:
+            out.append(rows[at + n - 1])
+        at += n
+    return out
 
 
 def build_step(payload, block_size: int, device, images: dict | None = None) -> StepInput:
@@ -109,24 +127,31 @@ class ModelRunner:
             out.append((w.ids(), w.start, r.blocks, r.slot, w.logits, r.rope(w.start, w.count), rows))
         return out
 
-    def encode(self, key: str, pixels) -> None:
+    def encode(self, key: str, pixels, lora: tuple = ()) -> None:
         """Run the vision tower on a resized image (a numpy array: uint8 [H, W, 3], a video frame pair, or a Pixtral
         tower's float32 input) on every rank; keep the embeddings as key. With tensor-parallel workers, the message
         carries only the shape and type: rank 0 copies the pixels to its GPU and broadcasts them over the process
-        group (a pipe would carry the whole array to each worker, about 0.1 s for a large Pixtral image)."""
+        group (a pipe would carry the whole array to each worker, about 0.1 s for a large Pixtral image). lora: the
+        request's adapter stack, whose terms on the vision tower apply (_vision)."""
         if not self.peers:
-            self.encode_local(key, pixels)
+            self.encode_local(key, pixels, lora)
             return
-        self._send(("encode_bcast", key, tuple(pixels.shape), str(pixels.dtype)))
-        self.images[key] = self.model.vision.encode(broadcast_pixels(torch.from_numpy(pixels), self.device))
+        self._send(("encode_bcast", key, tuple(pixels.shape), str(pixels.dtype), tuple(lora)))
+        self.images[key] = self._vision(broadcast_pixels(torch.from_numpy(pixels), self.device), lora)
 
-    def encode_local(self, key: str, pixels) -> None:
-        self.images[key] = self.model.vision.encode(torch.from_numpy(pixels))
+    def encode_local(self, key: str, pixels, lora: tuple = ()) -> None:
+        self.images[key] = self._vision(torch.from_numpy(pixels), lora)
 
-    def encode_broadcast(self, key: str, shape: tuple, dtype: str) -> None:
+    def encode_broadcast(self, key: str, shape: tuple, dtype: str, lora: tuple = ()) -> None:
         """A worker's side of encode(): receive the pixels from rank 0, then run the vision tower."""
         empty = torch.empty(shape, dtype=getattr(torch, dtype), device=self.device)
-        self.images[key] = self.model.vision.encode(broadcast_pixels(empty, self.device))
+        self.images[key] = self._vision(broadcast_pixels(empty, self.device), lora)
+
+    def _vision(self, image: torch.Tensor, lora: tuple) -> torch.Tensor:
+        """The vision tower's embeddings of image, with the terms of the adapter stack lora on its projections
+        (LoraRuntime.vision_terms) when it has any."""
+        terms = self.lora.vision_terms(lora) if self.lora is not None and lora else None
+        return self.model.vision.encode(image, lora=terms) if terms else self.model.vision.encode(image)
 
     def release(self, keys: list[str]) -> None:
         if keys:
@@ -156,10 +181,12 @@ class ModelRunner:
         self.cache.apply(copies)
 
     def run_decode(self, work: list[Work]) -> torch.Tensor:
-        """Decode work (one new token per sequence) through the CUDA graphs when a bucket fits. self.penalized tells,
-        for each row, whether its logits already have its sampling penalties (the graphs apply them; rows that ask
-        for logprobs keep the host path)."""
-        if self.graphs is None or self.graphs.bucket(len(work)) is None:
+        """Decode work (one new token per sequence) through the CUDA graphs when a bucket fits and no request uses an
+        adapter with whole module copies (they apply outside the graphs: LoraRuntime.copies_in). self.penalized
+        tells, for each row, whether its logits already have its sampling penalties (the graphs apply them; rows that
+        ask for logprobs keep the host path)."""
+        if self.graphs is None or self.graphs.bucket(len(work)) is None or (
+                getattr(self, "lora", None) is not None and self.lora.copies_in([w.request.params.lora for w in work])):
             self.penalized = [False] * len(work)
             return self.run(work)
         payload, rebuilds, self.penalized = [], [], []
@@ -185,10 +212,11 @@ class ModelRunner:
         return self.graphs.run(payload, updates, rebuilds, lora_slots)
 
     def lora_slots(self, work: list[Work]) -> list[int] | None:
-        """The LoRA mix slot of each work item's request (-1: no adapter), or None when no request has adapters."""
+        """The LoRA mix slot of each work item's request at its first token (-1: no adapter; lora_runtime.mix_at:
+        an activated LoRA only from the start of its invocation sequence), or None when no request has adapters."""
         if self.lora is None or not any(w.request.params.lora for w in work):
             return None
-        return self._slots([w.request.params.lora for w in work])
+        return self._slots([mix_at(w.request.params, w.start) for w in work])
 
     def _slots(self, mixes: list[tuple]) -> list[int]:
         """The slots of mixes; every rank applies the slot operations (evictions, slot writes) now, on the stream
@@ -203,21 +231,22 @@ class ModelRunner:
         """A worker's side of _slots: apply rank 0's slot operations."""
         self.lora.apply_ops(ops)
 
-    def _lora_rows(self, payload, slots: list[int] | None) -> list[int] | None:
-        """The LoRA slot of every row of an eager step (each item's slot for each of its tokens), or None."""
-        if slots is None:
+    def _lora_rows(self, work: list[Work]) -> list[int] | None:
+        """The LoRA slot of every row of an eager step (each token's mix, lora_runtime.mix_at: an activated LoRA from
+        the start of its invocation sequence on), or None when no request has adapters."""
+        if self.lora is None or not any(w.request.params.lora for w in work):
             return None
-        return [s for item, s in zip(payload, slots) for _ in item[0]]
+        return self._slots([mix_at(w.request.params, w.start + i) for w in work for i in range(w.count)])
 
     def run(self, work: list[Work], capture: bool = False) -> torch.Tensor:
         """FP32 logits for the rows each work item asked for ("last": its last token, "all": every token), in order.
         With capture (speculative decoding), the drafter's context features of every row are kept."""
         payload = self.payload(work)
-        rows = self._lora_rows(payload, self.lora_slots(work))
+        rows = self._lora_rows(work)
         self._send(("step", payload, capture, rows))
         self._release_features()
         step = build_step(payload, self.cache.block_size, self.device, self.images)
-        with prompt_step(step), self._lora_step(rows):
+        with prompt_step(step), self._lora_step(rows, payload):
             logits, cap = self.model.forward(step, self.cache, capture=self.layers if capture else ())
         self._feats = torch.cat([cap[i] for i in self.layers], dim=-1) if capture else None
         self._run_step = step if capture else None
@@ -233,16 +262,17 @@ class ModelRunner:
         self._run_step = None
         self._mtp_out = None
 
-    def _lora_step(self, rows: list[int] | None):
-        """The LoRA context of an eager step whose row t uses slot rows[t] (seventy.lora_runtime; None: none)."""
+    def _lora_step(self, rows: list[int] | None, payload):
+        """The LoRA context of an eager step of payload whose row t uses slot rows[t] (seventy.lora_runtime; None:
+        none), with the slots of its logit rows (_head_slots)."""
         if self.lora is None:
             return contextlib.nullcontext()
-        return self.lora.run(self.lora.eager_step(rows) if rows is not None else None)
+        return self.lora.run(self.lora.eager_step(rows, _head_slots(payload, rows)) if rows is not None else None)
 
     def run_payload(self, payload, capture: bool, rows: list[int] | None = None) -> None:
         self._release_features()
         step = build_step(payload, self.cache.block_size, self.device, self.images)
-        with prompt_step(step), self._lora_step(rows):
+        with prompt_step(step), self._lora_step(rows, payload):
             _, cap = self.model.forward(step, self.cache, capture=self.layers if capture else ())
         self._feats = torch.cat([cap[i] for i in self.layers], dim=-1) if capture else None
         self._run_step = step if capture else None
@@ -251,19 +281,19 @@ class ModelRunner:
         self._release_features()
         self._step = build_step(payload, self.cache.block_size, self.device)
         self._stash = {}
-        with self._lora_step(rows):
+        with self._lora_step(rows, payload):
             _, cap = self.model.forward(self._step, self.cache, capture=self.layers, stash=self._stash)
         self._feats = torch.cat([cap[i] for i in self.layers], dim=-1)
 
     def verify(self, work: list[Work]) -> torch.Tensor:
         """Speculative verify step: logits of every row; state commits wait for accept()."""
         payload = self.payload(work)
-        rows = self._lora_rows(payload, self.lora_slots(work))
+        rows = self._lora_rows(work)
         self._send(("verify", payload, rows))
         self._release_features()
         self._step = build_step(payload, self.cache.block_size, self.device)
         self._stash = {}
-        with self._lora_step(rows):
+        with self._lora_step(rows, payload):
             logits, cap = self.model.forward(self._step, self.cache, capture=self.layers, stash=self._stash)
         self._feats = torch.cat([cap[i] for i in self.layers], dim=-1)
         return logits

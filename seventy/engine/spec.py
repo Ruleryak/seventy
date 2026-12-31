@@ -20,6 +20,7 @@ nucleus over the whole vocabulary (nucleus_floor), which then acts as a larger m
 
 from __future__ import annotations
 
+import contextlib
 import os
 from dataclasses import dataclass
 
@@ -462,7 +463,8 @@ def graph_logprobs(model, hidden: torch.Tensor, tokens: torch.Tensor) -> dict[st
     """The raw log probabilities (before penalties, temperature and filters, as sampling.logprobs_of) of a speculative
     step's rows, in a CUDA graph: hidden [rows, H] the LM head's input of the step (FullVocab.hidden), tokens int64
     [rows] the token of each row. Computes this rank's logits again from hidden (model.local_logits, the product of
-    the step), and the log-softmax terms: each value less the row's largest logit, less the log of the sum of the
+    the step, with the LoRA terms of the step's adapters on the output head: model.head_rows), and the log-softmax
+    terms: each value less the row's largest logit, less the log of the sum of the
     exponentials (sampling.exp_sums: a row gets the same bits in a step of any number of rows). On tensor parallel
     ranks, two all-gathers: the largest logit, the sum, the token's logit and the top LP_TOP of each rank's shard (the
     sums of the shards added in rank order), then the counts of larger values.
@@ -472,7 +474,9 @@ def graph_logprobs(model, hidden: torch.Tensor, tokens: torch.Tensor) -> dict[st
     by id ascending), "lp_ids": int64 [rows, LP_TOP] their token ids}."""
     from ..ops import kernels_available
 
-    raw = model.local_logits(hidden)
+    head = model.head_rows() if hasattr(model, "head_rows") else contextlib.nullcontext()
+    with head:
+        raw = model.local_logits(hidden)
     lo, width = model.vocab_span[0], raw.shape[1]
     par = model.par
     size = par.size if par is not None else 1

@@ -28,7 +28,7 @@ from ..engine.step import StepInput
 from ..ops import attention_hd, kernels
 from ..parallel import Parallel
 from ..upload import to_device
-from .layers import Linear, Source
+from .layers import Linear, LoraSite, Source
 from .moe import SMALL_TOKENS, MoE
 from .qwen3_5 import MLP, Qwen35TextModel, _norm_weight
 
@@ -124,6 +124,8 @@ class SigmoidMoE(MoE):
         self.router = to_device(ckpt.tensor(f"{p}.gate.weight").float(), device)
         self.bias = to_device(ckpt.tensor(f"{p}.gate.e_score_correction_bias").float(), device)
         self.shared_gate = None
+        n = self.router.shape[0]
+        self.lora_router = LoraSite.term(f"{p}.gate", (0, n), n, "router")
         self.sub = self.cfg.family_config
         self.plan_counter = torch.zeros(1, dtype=torch.int32, device=device)
 

@@ -54,7 +54,7 @@ from ..config import VisionConfig
 from ..ops import dense_attention, vit_fused
 from ..parallel import SINGLE, Parallel, all_reduce_sum
 from ..upload import to_device
-from .vision import CHUNK, _f16, _f32, block_major
+from .vision import CHUNK, LoraShard, _f16, _f32, block_major, lora_terms
 
 MEAN = (0.48145466, 0.4578275, 0.40821073)
 STD = (0.26862954, 0.26130258, 0.27577711)
@@ -92,6 +92,16 @@ class PixtralBlock:
             return (w[:, order] if reorder else w).reshape(-1, d)
 
         self.heads, self.head_dim, self.dim, self.columns = h1 - h0, hd, d, i1 - i0
+        q_rows = torch.cat([h * hd + order for h in range(h0, h1)])
+        nq = (h1 - h0) * hd
+        self.lora_shards = {"attention.wq": (q_rows, None, "qkv", 0), "attention.wk": (q_rows, None, "qkv", nq),
+                            "attention.wv": (torch.arange(h0 * hd, h1 * hd), None, "qkv", 2 * nq),
+                            "attention.wo": (None, (h0 * hd, h1 * hd), "wo", 0),
+                            "feed_forward.w1": (torch.arange(i0, i1), None, "w13", 0),
+                            "feed_forward.w3": (torch.arange(i0, i1), None, "w13", i1 - i0),
+                            "feed_forward.w2": (None, (i0, i1), "w2", 0)}
+        """This rank's part of each projection for LoRA terms (PixtralTower.lora_modules): (output rows of the whole
+        weight in the order of the fused product, input columns, product, first column there)."""
         conv = _stored if fp32 else _f16
         self.qkv_w = conv(torch.cat([heads_of("wq", True), heads_of("wk", True), heads_of("wv", False)]), device)
         self.wo = conv(ckpt.tensor(f"{p}.attention.wo.weight")[:, h0 * hd : h1 * hd], device)
@@ -134,6 +144,18 @@ class PixtralTower:
         self.mean = torch.tensor(MEAN, dtype=torch.float32, device=dev)
         self.std = torch.tensor(STD, dtype=torch.float32, device=dev)
 
+    def lora_modules(self) -> dict[str, LoraShard]:
+        """The projections that LoRA adapters' vision terms take ({Mistral-format name: LoraShard}): q, k, v (one
+        product, the query and key rows in the loader's order), o, w1 and w3 (one product), w2 of each block, the
+        patch merger (its input columns in the order of merge_w) and the adapter's w_in and w_out."""
+        out = {f"vision_encoder.transformer.layers.{i}.{name}": LoraShard(rows, cols, f"{product}{i}", at)
+               for i, blk in enumerate(self.blocks) for name, (rows, cols, product, at) in blk.lora_shards.items()}
+        m, d = self.cfg.spatial_merge_size, self.cfg.hidden_size
+        order = torch.arange(d * m * m).view(d, m * m).T.reshape(-1)
+        return out | {"patch_merger.merging_layer": LoraShard(None, order, "merge"),
+                      "vision_language_adapter.w_in": LoraShard(None, None, "w_in"),
+                      "vision_language_adapter.w_out": LoraShard(None, None, "w_out")}
+
     def span_tokens(self, rows: int, cols: int) -> int:
         """Tokens of the span of an image of rows x cols blocks (with the [IMG_BREAK] rows when the tower has one)."""
         return rows * cols + (rows - 1 if self.break_row is not None else 0)
@@ -160,18 +182,23 @@ class PixtralTower:
         rot = torch.cat([-xf[..., half:], xf[..., :half]], dim=-1)
         return (xf * cos[:, None] + rot * sin[:, None]).half()
 
-    def _down(self, blk: PixtralBlock, gate_up: torch.Tensor) -> torch.Tensor:
+    def _down(self, blk: PixtralBlock, gate_up: torch.Tensor, lora: dict | None = None, name: str = "") -> torch.Tensor:
         """The down projection (FP32 [rows, dim], this rank's partial sum) of the SwiGLU of gate_up [rows, 2 * columns]
         (FP16): the product in FP32, each row with values above SWIGLU_LIMIT divided by a power of two before the FP16
-        GEMM, and the output multiplied back."""
+        GEMM, and the output multiplied back; plus the LoRA terms of lora on the product name (of the FP32 SwiGLU)."""
         c = blk.columns
         product = F.silu(gate_up[:, :c].float(), inplace=True).mul_(gate_up[:, c:])
+        terms = (lora_terms(lora, name, product, torch.zeros(product.shape[0], blk.dim, device=product.device))
+                 if lora and name in lora else None)
         low, high = torch.aminmax(product, dim=1, keepdim=True)
         scale = torch.exp2(torch.ceil(torch.log2((torch.maximum(-low, high) / SWIGLU_LIMIT).clamp_min(1.0))))
-        return torch.mm(product.div_(scale).half(), blk.w2.T, out_dtype=torch.float32) * scale
+        out = torch.mm(product.div_(scale).half(), blk.w2.T, out_dtype=torch.float32) * scale
+        return out if terms is None else out + terms
 
-    def _block32(self, blk: PixtralBlock, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-        """One encoder block on x (FP32 [n, dim], updated in place), all in FP32."""
+    def _block32(self, blk: PixtralBlock, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
+                 lora: dict | None = None, i: int = 0) -> torch.Tensor:
+        """One encoder block (block i) on x (FP32 [n, dim], updated in place), all in FP32, with the LoRA terms of
+        lora (lora_terms)."""
         n, hd, d = x.shape[0], blk.head_dim, x.shape[1]
         q, k, v = (torch.empty(1, blk.heads, n, hd, dtype=torch.float32, device=x.device) for _ in range(3))
         half = hd // 2
@@ -183,7 +210,8 @@ class PixtralTower:
         w = blk.qkv_w.float()
         for a in range(0, n, CHUNK):
             b = min(n, a + CHUNK)
-            qkv = (F.rms_norm(x[a:b], (d,), blk.attention_norm, self.eps) @ w.T).view(b - a, 3, blk.heads, hd)
+            hn = F.rms_norm(x[a:b], (d,), blk.attention_norm, self.eps)
+            qkv = lora_terms(lora, f"qkv{i}", hn, hn @ w.T).view(b - a, 3, blk.heads, hd)
             q[0, :, a:b] = rotate(qkv[:, 0], a, b).transpose(0, 1)
             k[0, :, a:b] = rotate(qkv[:, 1], a, b).transpose(0, 1)
             v[0, :, a:b] = qkv[:, 2].transpose(0, 1)
@@ -197,21 +225,27 @@ class PixtralTower:
         for a in range(0, n, CHUNK):
             b = min(n, a + CHUNK)
             xa = x[a:b]
-            xa += self._reduce(o[0, :, a:b].transpose(0, 1).reshape(b - a, blk.heads * hd) @ wo.T)
-            gate_up = F.rms_norm(xa, (d,), blk.ffn_norm, self.eps) @ w13.T
-            xa += self._reduce((F.silu(gate_up[:, :c]) * gate_up[:, c:]) @ w2.T)
+            oa = o[0, :, a:b].transpose(0, 1).reshape(b - a, blk.heads * hd)
+            xa += self._reduce(lora_terms(lora, f"wo{i}", oa, oa @ wo.T))
+            hn = F.rms_norm(xa, (d,), blk.ffn_norm, self.eps)
+            gate_up = lora_terms(lora, f"w13{i}", hn, hn @ w13.T)
+            prod = F.silu(gate_up[:, :c]) * gate_up[:, c:]
+            xa += self._reduce(lora_terms(lora, f"w2{i}", prod, prod @ w2.T))
         return x
 
-    def _block(self, blk: PixtralBlock, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-        """One encoder block on x (FP32 [n, dim], updated in place)."""
+    def _block(self, blk: PixtralBlock, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, lora: dict | None = None,
+               i: int = 0) -> torch.Tensor:
+        """One encoder block (block i) on x (FP32 [n, dim], updated in place), with the LoRA terms of lora
+        (lora_terms)."""
         if self.fp32:
-            return self._block32(blk, x, cos, sin)
+            return self._block32(blk, x, cos, sin, lora, i)
         n, hd = x.shape[0], blk.head_dim
         q, k, v = (torch.empty(1, blk.heads, n, hd, dtype=torch.float16, device=x.device) for _ in range(3))
         fused = vit_fused.enabled(x)
         for a in range(0, n, CHUNK):
             b = min(n, a + CHUNK)
-            qkv = F.linear(rms_norm(x[a:b], blk.attention_norm, self.eps), blk.qkv_w).view(b - a, 3, blk.heads, hd)
+            hn = rms_norm(x[a:b], blk.attention_norm, self.eps)
+            qkv = lora_terms(lora, f"qkv{i}", hn, F.linear(hn, blk.qkv_w)).view(b - a, 3, blk.heads, hd)
             if fused:
                 vit_fused.rope_qkv(qkv, cos[a:b], sin[a:b], q, k, v, a)
                 continue
@@ -229,9 +263,10 @@ class PixtralTower:
             b = min(n, a + CHUNK)
             xa = x[a:b]
             oa = o[0, :, a:b].transpose(0, 1).reshape(b - a, blk.heads * hd)
-            xa += self._reduce(torch.mm(oa, blk.wo.T, out_dtype=torch.float32))
-            gate_up = F.linear(rms_norm(xa, blk.ffn_norm, self.eps), blk.w13)
-            xa += self._reduce(self._down(blk, gate_up))
+            xa += self._reduce(lora_terms(lora, f"wo{i}", oa, torch.mm(oa, blk.wo.T, out_dtype=torch.float32)))
+            hn = rms_norm(xa, blk.ffn_norm, self.eps)
+            gate_up = lora_terms(lora, f"w13{i}", hn, F.linear(hn, blk.w13))
+            xa += self._reduce(self._down(blk, gate_up, lora, f"w2{i}"))
         return x
 
     def _patches(self, image: torch.Tensor, dtype: torch.dtype = torch.float16) -> torch.Tensor:
@@ -244,9 +279,10 @@ class PixtralTower:
         return x.reshape(hh * ww, 3 * p * p).to(dtype)
 
     @torch.inference_mode()
-    def encode(self, image: torch.Tensor) -> torch.Tensor:
+    def encode(self, image: torch.Tensor, lora: dict | None = None) -> torch.Tensor:
         """An image [H, W, 3] (uint8, or float32 from 0 to 255; sides multiples of 28, already resized) to FP16
-        embeddings [span_tokens(rows, cols), out_hidden_size] in prompt order."""
+        embeddings [span_tokens(rows, cols), out_hidden_size] in prompt order. lora: the LoRA terms of the request's
+        adapters (seventy.model.vision.lora_terms), or None."""
         c = self.cfg
         p, m = c.patch_size, c.spatial_merge_size
         if image.dim() != 3 or image.shape[-1] != 3 or image.dtype not in (torch.uint8, torch.float32):
@@ -267,8 +303,8 @@ class PixtralTower:
             xa.copy_(F.rms_norm(xa, (c.hidden_size,), self.ln_pre, self.eps))
         del image
         cos, sin = self._rotary(h, w)
-        for blk in self.blocks:
-            x = self._block(blk, x, cos, sin)
+        for i, blk in enumerate(self.blocks):
+            x = self._block(blk, x, cos, sin, lora, i)
         del cos, sin
         rows, cols = h // m, w // m
         width = cols + 1 if self.break_row is not None else cols
@@ -281,10 +317,13 @@ class PixtralTower:
             b = min(rows * cols, a + step)
             if self.fp32:
                 y = F.rms_norm(x[a * m * m : b * m * m], (c.hidden_size,), self.projector_norm, self.eps)
-                y = F.linear(F.gelu(F.linear(F.linear(y.view(b - a, -1), self.merge_w.float()), self.w_in.float()),
-                                    approximate="tanh"), self.w_out.float())
+                y = y.view(b - a, -1)
+                weights = (self.merge_w.float(), self.w_in.float(), self.w_out.float())
             else:
                 y = rms_norm(x[a * m * m : b * m * m], self.projector_norm, self.eps).view(b - a, -1)
-                y = F.linear(F.gelu(F.linear(F.linear(y, self.merge_w), self.w_in), approximate="tanh"), self.w_out)
+                weights = (self.merge_w, self.w_in, self.w_out)
+            y = lora_terms(lora, "merge", y, F.linear(y, weights[0]))
+            y = F.gelu(lora_terms(lora, "w_in", y, F.linear(y, weights[1])), approximate="tanh")
+            y = lora_terms(lora, "w_out", y, F.linear(y, weights[2]))
             grid[a // cols : b // cols, :cols] = y.view(-1, cols, c.out_hidden_size)
         return out[: self.span_tokens(rows, cols)]

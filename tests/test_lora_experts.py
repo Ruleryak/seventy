@@ -1,5 +1,6 @@
-"""Adapter terms on the routed experts of every GPU expert path (seventy.lora_runtime.LoraRuntime.moe_terms in the MoE
-layers of seventy.model.moe and seventy.model.latent_moe), in decode steps and prompt steps, against an FP32 reference
+"""Adapter terms and whole copies (modules_to_save of the experts) on the routed experts of every GPU expert path
+(seventy.lora_runtime.LoraRuntime.moe_terms in the MoE layers of seventy.model.moe and seventy.model.latent_moe), in
+decode steps and prompt steps, against an FP32 reference
 of the adapted weights: the Qwen MoE layer (FP16 stacks of a BF16 checkpoint, GGUF blocks on the exact kernels with
 gate and up on the fused SwiGLU launch or apart, and llama.cpp's int8 products), Inkling 2 (NVFP4 experts with
 alternating gate and up rows, whose decode launch applies SiTU-GLU in its epilogue; GGUF experts with .scale factors)
@@ -48,6 +49,26 @@ def _adapter(layer, prefix: str, experts: int, seed: int, weight) -> tuple[lora.
             terms.append(lora.Term(module, "experts", part, a, b, 0.5))
             deltas[part] = terms[-1].delta()
     return lora.Adapter("t", Path("t"), "peft", "test", terms, f"sha{seed}"), deltas
+
+
+def _copy_adapter(layer, prefix: str, experts: int, deltas: dict, weight) -> tuple[lora.Adapter, dict]:
+    """An adapter with whole copies of the layer's routed experts (modules_to_save of fused experts: gate_up [experts,
+    2 x inter, hidden] with the gate rows, then the up rows; down) that are the layer's weights plus deltas on the
+    even experts and the layer's weights on the odd ones, and those deltas {part: [experts, out, in]}."""
+    geometry = layer.lora_experts()
+    module = geometry["module"][len(prefix):]
+    gate_up = [p for p, *_ in geometry["gate_up"]]
+    down = geometry["down"][0][0]
+    kept = {p: torch.stack([d[e] * (e % 2 == 0) for e in range(experts)]) for p, d in deltas.items()}
+
+    def w(e, p):
+        return weight(e, p).float().cpu() + kept[p][e]
+
+    copies = [lora.SavedWeight(module, "experts", torch.stack([torch.cat([w(e, p) for p in gate_up])
+                                                               for e in range(experts)]), None, "gu", part="gate_up"),
+              lora.SavedWeight(module, "experts", torch.stack([w(e, down) for e in range(experts)]), None, "dn",
+                               part="down")]
+    return lora.Adapter("c", Path("c"), "peft", "test", [], "copies", copies), kept
 
 
 def _with_terms(layer, prefix: str, hidden: int, adapter: lora.Adapter, rows: list[bool], *args) -> torch.Tensor:
@@ -192,9 +213,11 @@ def _qwen_reference(layer, x: torch.Tensor, weight, deltas: dict | None) -> torc
     return out
 
 
-def _qwen_case(layer, ckpt_weight, seed: int, tokens: int):
+def _qwen_case(layer, ckpt_weight, seed: int, tokens: int, copies: bool = False):
     hidden = layer.cfg.hidden_size
     adapter, deltas = _adapter(layer, "", layer.cfg.num_experts, seed, ckpt_weight)
+    if copies:
+        adapter, deltas = _copy_adapter(layer, "", layer.cfg.num_experts, deltas, ckpt_weight)
     x = (torch.randn(tokens, hidden, generator=torch.Generator().manual_seed(seed)) * 0.05).half().cuda()
     rows = [i % 3 != 1 for i in range(tokens)]
     plain = layer(x)
@@ -203,8 +226,9 @@ def _qwen_case(layer, ckpt_weight, seed: int, tokens: int):
            rows)
 
 
+@pytest.mark.parametrize("copies", [False, True])
 @pytest.mark.parametrize("tokens", [5, 90])
-def test_qwen_fp16_experts_take_expert_terms(tokens, monkeypatch):
+def test_qwen_fp16_experts_take_expert_terms(tokens, copies, monkeypatch):
     """FP16 expert stacks of a BF16 checkpoint: decode steps on moe_gemm (MoE._small), prompt steps one expert at a
     time on cuBLAS (MoE._loop with loop_terms)."""
     from test_moe_offload_float import CFG, _Checkpoint
@@ -221,7 +245,7 @@ def test_qwen_fp16_experts_take_expert_terms(tokens, monkeypatch):
         full = layer._expert_weight(0, e, torch.float32)
         return full[:w] if p == "gate" else full[w:]
 
-    _qwen_case(layer, weight, 31, tokens)
+    _qwen_case(layer, weight, 31, tokens, copies)
 
 
 @pytest.mark.parametrize("kinds, int8, hidden", [(("Q4_K", "Q4_K", "Q6_K"), False, 512),
@@ -230,7 +254,8 @@ def test_qwen_fp16_experts_take_expert_terms(tokens, monkeypatch):
                                                  (("IQ2_XXS", "IQ3_S", "Q4_K"), False, 512),
                                                  (("Q4_0", "Q4_0", "Q4_0"), True, 512)])
 @pytest.mark.parametrize("tokens", [3, 150])
-def test_qwen_gguf_experts_take_expert_terms(kinds, int8, hidden, tokens, monkeypatch):
+@pytest.mark.parametrize("copies", [False, True])
+def test_qwen_gguf_experts_take_expert_terms(kinds, int8, hidden, tokens, copies, monkeypatch):
     """GGUF experts: gate and up of one type on the fused SwiGLU launch in decode steps, which adds the terms in its
     epilogue (seventy_gguf_gemv_swiglu_lora on the 32-row tiles, the planar rows and the i-quant kernel of k 2048), of
     two types apart, llama.cpp's int8 products (gate, up and SwiGLU in one launch, seventy_gguf_gate_up_lora, which
@@ -256,7 +281,7 @@ def test_qwen_gguf_experts_take_expert_terms(kinds, int8, hidden, tokens, monkey
         raw = np.asarray(t.data).reshape(cfg.num_experts, n, -1)[e]
         return torch.from_numpy(gguf.dequantize(raw, t.type).reshape(n, k))
 
-    _qwen_case(layer, weight, 41, tokens)
+    _qwen_case(layer, weight, 41, tokens, copies)
 
 
 # ---- Inkling 2 ----
@@ -292,10 +317,12 @@ def _inkling_weight(layer):
     return weight
 
 
-def _inkling_case(layer, seed: int, tokens: int, hidden: int):
+def _inkling_case(layer, seed: int, tokens: int, hidden: int, copies: bool = False):
     from test_expert_disk_families_gpu import INK_EXPERTS
 
     adapter, deltas = _adapter(layer, "model.llm.", INK_EXPERTS, seed, _inkling_weight(layer))
+    if copies:
+        adapter, deltas = _copy_adapter(layer, "model.llm.", INK_EXPERTS, deltas, _inkling_weight(layer))
     x = (torch.randn(tokens, hidden, generator=torch.Generator().manual_seed(seed)) * 0.05).half().cuda()
     rows = [i % 3 != 1 for i in range(tokens)]
     plain = layer(x)
@@ -303,8 +330,9 @@ def _inkling_case(layer, seed: int, tokens: int, hidden: int):
     _check(got, plain, _inkling_reference(layer, x, deltas), _inkling_reference(layer, x, None), rows)
 
 
+@pytest.mark.parametrize("copies", [False, True])
 @pytest.mark.parametrize("tokens", [2, 90])
-def test_inkling_nvfp4_experts_take_expert_terms(tokens, tmp_path, monkeypatch):
+def test_inkling_nvfp4_experts_take_expert_terms(tokens, copies, tmp_path, monkeypatch):
     """NVFP4 experts of the checkpoint with gate and up rows alternating: decode steps add the terms in the epilogue
     of moe_mma_situ (seventy_moe_mma_situ_lora), prompt steps before the activation of the tiled products
     (Inkling2MoE._large, rows in plan order)."""
@@ -317,7 +345,7 @@ def test_inkling_nvfp4_experts_take_expert_terms(tokens, tmp_path, monkeypatch):
     layer = moe.Inkling2MoE(cfg, _inkling_safetensors("nvfp4", 61, tmp_path / "ckpt"), INK_PREFIX, torch.float16,
                             "cuda", False)
     assert layer.interleaved and layer.gate_up.gemm is not None
-    _inkling_case(layer, 71, tokens, INK_NV_HIDDEN)
+    _inkling_case(layer, 71, tokens, INK_NV_HIDDEN, copies)
 
 
 def _scaled_inkling_checkpoint(kind: str, seed: int, folder):
@@ -363,8 +391,10 @@ def test_inkling_gguf_experts_with_factors_take_expert_terms(tokens, tmp_path, m
 
 # ---- Mistral 5 Nano ----
 
-def _nano_case(layer, spec, t: dict, weight, seed: int, tokens: int):
+def _nano_case(layer, spec, t: dict, weight, seed: int, tokens: int, copies: bool = False):
     adapter, deltas = _adapter(layer, "", spec.experts, seed, weight)
+    if copies:
+        adapter, deltas = _copy_adapter(layer, "", spec.experts, deltas, weight)
     g = torch.Generator().manual_seed(seed)
     r, f = (torch.randn(tokens, spec.hidden, generator=g).half() for _ in range(2))
     rows = [i % 3 != 1 for i in range(tokens)]
@@ -378,8 +408,9 @@ def _nano_case(layer, spec, t: dict, weight, seed: int, tokens: int):
     _check(got, plain, ref(deltas), ref(None), rows)
 
 
+@pytest.mark.parametrize("copies", [False, True])
 @pytest.mark.parametrize("tokens", [3, 100])
-def test_nano_mxfp4_experts_take_expert_terms(tokens):
+def test_nano_mxfp4_experts_take_expert_terms(tokens, copies):
     """Mistral's MXFP4 experts on the NVFP4 GEMM tiles: moe_mma_act applies the clamped squared ReLU in its launch,
     and steps with terms add them there (act 3; decode slots of 8, prompt slots of 64 in plan order)."""
     from seventy import mxfp4
@@ -393,7 +424,7 @@ def test_nano_mxfp4_experts_take_expert_terms(tokens):
         return mxfp4.dequantize(mxfp4.Mxfp4Weight(t[f"layers.0.experts.{e}.{p}.weight"],
                                                   t[f"layers.0.experts.{e}.{p}.weight_scale"]))
 
-    _nano_case(layer, SPEC, t, weight, 17, tokens)
+    _nano_case(layer, SPEC, t, weight, 17, tokens, copies)
 
 
 @pytest.mark.parametrize("kind", ["Q4_K", "IQ2_XXS", "F16"])

@@ -7,6 +7,7 @@ filled with NaN before each launch, so a value that a launch does not write show
 from __future__ import annotations
 
 import math
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -166,6 +167,37 @@ def test_expand_stacks_and_fused_columns(dtype):
     alone = [-1] * rows
     alone[9] = row_index[9]
     assert torch.equal(run(2, alone)[9], y[9])
+
+
+def test_expand_fp32_odd_columns_and_views():
+    """FP32 y takes each column on its own: a part of 257 columns (a router of 257 logits), a part of 1 column at an
+    odd column (the shared expert's gate) into a one-column view of a matrix with an odd row stride, and the columns
+    and rows that no part holds keep their bits (NaN and -0.0 included)."""
+    rows, width = 12, 259
+    u = torch.randn(rows, U_LD, generator=gen(40), device=DEV)
+    b_router, b_gate = half(16, 257, seed=41, scale=0.1), half(8, 1, seed=42, scale=0.1)
+    rb_router, rb_gate = kernels.lora_b_rows(b_router.T), kernels.lora_b_rows(b_gate.T)
+    base = torch.randn(rows, width, generator=gen(43), device=DEV)
+    base[:, 258] = math.nan
+    base[:, 257] = -0.0
+    row_index = [2 if t % 3 else -1 for t in range(rows)]
+    e, r, n = step(row_index)
+    router = tables({2: [(None, rb_router, 0.75, 16, 0, 0, 257)]})
+    gate = tables({2: [(None, rb_gate, 1.25, 8, 16, 0, 1)]})
+    y = base.clone()
+    kernels.lora_expand(router[0], 0, 8, router[1], 0, 1, e, n, r, u, y)
+    view = y[:, 257:258]
+    assert view.stride(0) == width and width % 2
+    kernels.lora_expand(gate[0], 0, 8, gate[1], 0, 1, e, n, r, u, view)
+    torch.cuda.synchronize()
+    on = torch.tensor([t for t in range(rows) if row_index[t] >= 0], device=DEV)
+    off = torch.tensor([t for t in range(rows) if row_index[t] < 0], device=DEV)
+    ref = base.double().clone()
+    ref[on, :257] += 0.75 * (u[on, :16].double() @ b_router.double())
+    ref[on, 257:258] += 1.25 * (u[on, 16:24].double() @ b_gate.double())
+    assert torch.allclose(y[on, :258].double(), ref[on, :258], rtol=1e-5, atol=1e-5 * ref[:, :258].abs().max().item())
+    assert torch.equal(y[off].view(torch.int32), base[off].view(torch.int32))
+    assert torch.equal(y[:, 258].isnan(), torch.ones(rows, dtype=torch.bool, device=DEV))
 
 
 def test_gather_takes_the_token_columns():
@@ -472,3 +504,619 @@ def test_moe_terms_match_fp64_and_are_row_invariant(tokens):
     bound = (k + 64) * 2 ** -24 * w.double()[:, None] * size + 2 ** -23 * want.abs()
     assert bool(((got - want).abs() <= bound).all())
     assert torch.equal(y[order][size == 0], y0[order][size == 0])
+
+
+def _term_model(hidden: int, vocab: int, span: tuple[int, int], experts: int):
+    """A model object with the three sites of terms outside the decoder Linears (layers.LoraSite.term): a router
+    with a shared-expert gate under the text prefix, the token embedding and this rank's span of the output head."""
+    from seventy.model.layers import LoraSite
+
+    node = type("Node", (), {"__module__": "seventy.model.test"})
+    model, mlp = node(), node()
+    mlp.lora_router = LoraSite.term("model.layers.0.mlp.gate", (0, experts), experts, "router")
+    mlp.lora_shared_gate = LoraSite.term("model.layers.0.mlp.shared_expert_gate", (0, 1), 1, "router")
+    model.layers = [mlp]
+    model.lora_embed = LoraSite.term("embed_tokens", (0, hidden), hidden, "embedding", vocab=vocab)
+    model.lora_head = LoraSite.term("lm_head", span, vocab, "head")
+    return model, mlp
+
+
+def test_router_embedding_and_head_terms_of_the_runtime():
+    """The runtime places an adapter's router, shared-expert gate, embedding and head terms (the head's B rows of the
+    rank's vocabulary span, A and the embedding's A whole) and adds them as the FP64 reference does: router logits
+    FP32 before the top k, the gate's one column, the embedding rows (A's column of each token), and the logits of
+    an eager step's logit rows, also from a row offset (host logits in parts). Rows without an adapter keep their
+    bits; an embedding of another vocabulary size is refused."""
+    from seventy import lora_runtime
+
+    hidden, vocab, experts, span = 64, 96, 10, (32, 96)
+    model, mlp = _term_model(hidden, vocab, span, experts)
+    g = torch.Generator().manual_seed(5)
+
+    def rn(*shape, scale=0.2):
+        return torch.randn(*shape, generator=g) * scale
+
+    def h16(t):
+        return t.half().double()
+
+    terms = [lora.Term("layers.0.mlp.gate", "router", "", rn(8, hidden), rn(experts, 8), 1.5),
+             lora.Term("layers.0.mlp.shared_expert_gate", "router", "", rn(4, hidden), rn(1, 4), 0.5),
+             lora.Term("embed_tokens", "embedding", "", rn(16, vocab), rn(hidden, 16), 2.0),
+             lora.Term("lm_head", "head", "", rn(8, hidden), rn(vocab, 8), 0.75)]
+    rt = lora_runtime.LoraRuntime(model, "model.", hidden, DEV)
+    assert {s.linear.kind for s in rt.layout.sites} == {"router", "embedding", "head"}
+    rt.add(lora.Adapter("t", Path("t"), "peft", "", terms, "0"))
+    rt.write(0, (("t", 1.0),))
+    rows, slots = 6, [0, -1, 0, 0, -1, 0]
+    logit_rows = [1, 2, 5]
+    st = rt.eager_step(slots, [slots[r] for r in logit_rows])
+    x = half(rows, hidden, seed=50)
+    ids = torch.tensor([3, 7, 95, 0, 40, 64], device=DEV)
+    on = [t for t in range(rows) if slots[t] >= 0]
+    with rt.run(st):
+        logits = torch.randn(rows, experts + 1, generator=gen(51), device=DEV)
+        base = logits.clone()
+        mlp.lora_router.add_terms(x, logits)
+        mlp.lora_shared_gate.add_terms(x, logits[:, experts:experts + 1])
+        emb = half(rows, hidden, seed=52)
+        emb0 = emb.clone()
+        rt.embed_terms(model.lora_embed, ids, emb)
+        h = x[logit_rows]
+        out = torch.randn(len(logit_rows), span[1] - span[0], generator=gen(53), device=DEV)
+        out0 = out.clone()
+        rt.head_terms(model.lora_head, h, out, 0)
+        part = out0[1:].clone()
+        rt.head_terms(model.lora_head, h[1:], part, 1)
+    torch.cuda.synchronize()
+    xd = x.double().cpu()
+    ref = base.double().cpu()
+    for t in on:
+        ref[t, :experts] += 1.5 * (xd[t] @ h16(terms[0].a).T) @ h16(terms[0].b).T
+        ref[t, experts] += 0.5 * float((xd[t] @ h16(terms[1].a).T) @ h16(terms[1].b).T)
+    assert torch.allclose(logits.double().cpu(), ref, rtol=1e-5, atol=1e-5)
+    off = [t for t in range(rows) if slots[t] < 0]
+    assert torch.equal(logits[off], base[off]) and torch.equal(emb[off], emb0[off])
+    eref = emb0.double().cpu()
+    for t in on:
+        eref[t] += 2.0 * h16(terms[2].a)[:, int(ids[t])] @ h16(terms[2].b).T
+    assert torch.allclose(emb.double().cpu(), eref, rtol=2e-3, atol=2e-3)
+    href = out0.double().cpu()
+    for i, t in enumerate(logit_rows):
+        if slots[t] >= 0:
+            href[i] += 0.75 * (xd[t] @ h16(terms[3].a).T) @ h16(terms[3].b)[span[0]:span[1]].T
+    assert torch.allclose(out.double().cpu(), href, rtol=1e-5, atol=1e-5)
+    assert torch.equal(out[0], out0[0]) and torch.equal(part, out[1:])
+    wide = lora.Term("embed_tokens", "embedding", "", rn(16, vocab + 4), rn(hidden, 16), 2.0)
+    with pytest.raises(lora.AdapterRefused, match="vocabulary"):
+        rt.add(lora.Adapter("w", Path("w"), "peft", "", [wide], "1"))
+
+
+def test_whole_module_copies_of_the_runtime():
+    """An adapter's whole module copies (modules_to_save, lora.SavedWeight) in an eager step: in the rows of its
+    requests at weight 1 a product site gives the copy's product (a router in FP32, a decoder projection of this
+    rank's input columns, this rank's span of the head) and the embedding the copy's rows, only where the copy
+    differs from the base weights; weight 0.5 gives half of each; LoRA terms of another adapter in the same mix add
+    on top; rows without these adapters keep their bits. A move to host memory and back keeps the copies; graph
+    steps have no copies (the engine runs such rows outside the graphs); a copy of a module that the model does not
+    have and an embedding copy of another vocabulary are refused."""
+    from seventy import lora_runtime
+    from seventy.model.layers import LoraSite
+
+    hidden, vocab, experts, span = 64, 96, 10, (32, 96)
+    model, mlp = _term_model(hidden, vocab, span, experts)
+    q = LoraSite()
+    q.row_map = [("model.layers.0.self_attn.q_proj", 0, 24, 0), ("model.layers.0.self_attn.k_proj", 0, 8, 24)]
+    q.module_rows, q.cols = {"model.layers.0.self_attn.q_proj": 24, "model.layers.0.self_attn.k_proj": 8}, (16, 48)
+    mlp.q = q
+    g = torch.Generator().manual_seed(9)
+
+    def rn(*shape, scale=0.2):
+        return torch.randn(*shape, generator=g) * scale
+
+    base_q, base_emb = rn(24, 64), rn(vocab, hidden)
+    copy_q, copy_emb = base_q.clone(), base_emb.clone()
+    copy_q[[3, 17]] += 0.5
+    copy_emb[[7, 64]] = rn(2, hidden)
+    bases = {"model.layers.0.self_attn.q_proj": base_q, "model.embed_tokens": base_emb}
+    saved = [lora.SavedWeight("layers.0.mlp.gate", "router", rn(experts, hidden), None, "g"),
+             lora.SavedWeight("layers.0.self_attn.q_proj", "linear", copy_q, None, "q"),
+             lora.SavedWeight("embed_tokens", "embedding", copy_emb, None, "e"),
+             lora.SavedWeight("lm_head", "head", rn(vocab, hidden), rn(vocab), "h")]
+    terms = [lora.Term("lm_head", "head", "", rn(8, hidden), rn(vocab, 8), 0.75)]
+    rt = lora_runtime.LoraRuntime(model, "model.", hidden, DEV)
+    rt.base_weight = lambda m, a, b: bases[m if m in bases else f"model.{m}"][a:b] if (
+        m in bases or f"model.{m}" in bases) else None
+    rt.add(lora.Adapter("c", Path("c"), "peft", "", [], "0", saved))
+    rt.add(lora.Adapter("t", Path("t"), "peft", "", terms, "1"))
+    qsite = rt.layout.by_id[id(q)].index
+    assert rt.adapters["c"].copies[qsite].cols.tolist() == [3, 17]
+    emb_site = rt.layout.by_id[id(model.lora_embed)].index
+    assert torch.nonzero(rt.adapters["c"].copies[emb_site].cols >= 0).flatten().tolist() == [7, 64]
+    rt._to_host("c")
+    rt._to_gpu("c")
+    mixes = [(("c", 1.0),), (("c", 0.5),), (("c", 1.0), ("t", 1.0)), (("t", 1.0),)]
+    for s, m in enumerate(mixes):
+        rt.write(s, m)
+    assert rt.copies_in([mixes[0]]) and not rt.copies_in([mixes[3], ()])
+    slots = [0, -1, 1, 2, 3, 0]
+    rows = len(slots)
+    st = rt.eager_step(slots)
+    x = half(rows, hidden, seed=60)
+    xq = x[:, 16:48].contiguous()
+    ids = torch.tensor([7, 7, 64, 3, 64, 40], device=DEV)
+    with rt.run(st):
+        logits = torch.randn(rows, experts + 1, generator=gen(61), device=DEV)
+        lg0 = logits.clone()
+        mlp.lora_router.add_terms(x, logits)
+        yq = half(rows, 32, seed=62)
+        yq0 = yq.clone()
+        mlp.q.add_terms(xq, yq)
+        emb = half(rows, hidden, seed=63)
+        emb0 = emb.clone()
+        rt.embed_terms(model.lora_embed, ids, emb)
+        out = torch.randn(rows, span[1] - span[0], generator=gen(64), device=DEV)
+        out0 = out.clone()
+        rt.head_terms(model.lora_head, x, out, 0)
+    torch.cuda.synchronize()
+    w = [1.0, 0.0, 0.5, 1.0, 0.0, 1.0]
+    xd = x.double().cpu()
+    gate = saved[0].weight.double()
+    qv = saved[1].weight[:, 16:48].half().double()
+    hv, hb = saved[3].weight[span[0]:span[1]].half().double(), saved[3].bias[span[0]:span[1]].double()
+    for t in range(rows):
+        c = w[t]
+        ref = (1 - c) * lg0[t, :experts].double().cpu() + c * (xd[t] @ gate.T)
+        assert torch.allclose(logits[t, :experts].double().cpu(), ref, rtol=1e-5, atol=1e-5)
+        assert torch.equal(logits[t, experts], lg0[t, experts])
+        refq = yq0[t].double().cpu()
+        for j in (3, 17):
+            refq[j] = (1 - c) * refq[j] + c * float(xq[t].double().cpu() @ qv[j])
+        assert torch.allclose(yq[t].double().cpu(), refq, rtol=2e-3, atol=2e-3)
+        keep = [j for j in range(32) if j not in (3, 17)]
+        assert torch.equal(yq[t, keep], yq0[t, keep])
+        tok = int(ids[t])
+        erow = (1 - c) * emb0[t].double().cpu() + c * copy_emb[tok].half().double() if tok in (7, 64) else \
+            emb0[t].double().cpu()
+        assert torch.allclose(emb[t].double().cpu(), erow, rtol=2e-3, atol=2e-3)
+        href = (1 - c) * out0[t].double().cpu() + c * (xd[t] @ hv.T + hb)
+        if slots[t] in (2, 3):
+            href += 0.75 * (xd[t] @ terms[0].a.half().double().T) @ terms[0].b.half().double()[span[0]:span[1]].T
+        assert torch.allclose(out[t].double().cpu(), href, rtol=1e-4, atol=1e-4)
+    assert torch.equal(emb[0], copy_emb[7].half().to(DEV)) and torch.equal(emb[5], emb0[5])
+    for t in (1, 4):
+        for got, before in ((logits, lg0), (yq, yq0), (emb, emb0)):
+            assert torch.equal(got[t], before[t])
+    assert torch.equal(out[1], out0[1])
+    graph = rt.graph_step(st.entries, st.rows, rows)
+    assert graph.copy is None
+    with pytest.raises(lora.AdapterRefused, match="the model has no module layers.0.mlp.experts"):
+        rt.add(lora.Adapter("x", Path("x"), "peft", "", [], "2",
+                            [lora.SavedWeight("layers.0.mlp.experts", "linear", rn(4, hidden), None, "x")]))
+    with pytest.raises(lora.AdapterRefused, match="has 100 tokens, but the model's vocabulary has 96"):
+        rt.add(lora.Adapter("v", Path("v"), "peft", "", [], "3",
+                            [lora.SavedWeight("embed_tokens", "embedding", rn(100, hidden), None, "v")]))
+
+
+def test_terms_of_ranks_above_one_part():
+    """A term of rank 300 (above lora_mix.PART_RANK) on a projection of two sources becomes two parts per source (256
+    and 44 ranks), the slot layout grows to hold LORA_STACK x those parts, and the step adds the term's product as
+    the FP64 reference does; a stack with a plain adapter of rank 8 on the same projection adds both."""
+    from seventy import lora_runtime
+    from seventy.model.layers import LoraSite
+
+    hidden = 64
+    model, _ = _term_model(hidden, 96, (0, 96), 4)
+    q = LoraSite()
+    q.row_map = [("model.layers.0.self_attn.q_proj", 0, 24, 0), ("model.layers.0.self_attn.k_proj", 0, 8, 24)]
+    q.module_rows, q.cols = {"model.layers.0.self_attn.q_proj": 24, "model.layers.0.self_attn.k_proj": 8}, None
+    model.q = q
+    g = torch.Generator().manual_seed(13)
+
+    def rn(*shape, scale=0.05):
+        return torch.randn(*shape, generator=g) * scale
+
+    big = [lora.Term("layers.0.self_attn.q_proj", "linear", "", rn(300, hidden), rn(24, 300), 0.5),
+           lora.Term("layers.0.self_attn.k_proj", "linear", "", rn(300, hidden), rn(8, 300), 0.25)]
+    small = [lora.Term("layers.0.self_attn.q_proj", "linear", "", rn(8, hidden, scale=0.2), rn(24, 8), 2.0)]
+    rt = lora_runtime.LoraRuntime(model, "model.", hidden, DEV)
+    site = rt.layout.by_id[id(q)]
+    assert site.capacity == lora_mix.LORA_STACK * 2
+    rt.add(lora.Adapter("big", Path("big"), "peft", "", big, "0"))
+    rt.add(lora.Adapter("small", Path("small"), "peft", "", small, "1"))
+    assert [p.rank for p in rt.adapters["big"].parts[site.index]] == [256, 44, 256, 44]
+    assert site.capacity == lora_mix.LORA_STACK * 4 and rt.parts.numel() == (
+        lora_runtime.SLOTS * rt.layout.stride * kernels.LORA_PART_DTYPE.itemsize)
+    rt.write(0, (("big", 1.0),))
+    rt.write(1, (("big", 0.5), ("small", 1.0)))
+    slots = [0, -1, 1, 0, 1]
+    x = half(len(slots), hidden, seed=70)
+    y = half(len(slots), 32, seed=71)
+    y0 = y.clone()
+    with rt.run(rt.eager_step(slots)):
+        q.add_terms(x, y)
+    torch.cuda.synchronize()
+
+    def h(t):
+        return t.half().double()
+
+    xd = x.double().cpu()
+    ref = y0.double().cpu()
+    for t, s in enumerate(slots):
+        if s < 0:
+            continue
+        w = 1.0 if s == 0 else 0.5
+        ref[t, :24] += w * 0.5 * (xd[t] @ h(big[0].a).T) @ h(big[0].b).T
+        ref[t, 24:] += w * 0.25 * (xd[t] @ h(big[1].a).T) @ h(big[1].b).T
+        if s == 1:
+            ref[t, :24] += 2.0 * (xd[t] @ h(small[0].a).T) @ h(small[0].b).T
+    assert torch.allclose(y.double().cpu(), ref, rtol=2e-3, atol=2e-3)
+    assert torch.equal(y[1], y0[1])
+
+
+def test_trainable_tokens_replace_their_rows():
+    """Trainable tokens (lora.SavedWeight with rows): in the rows of the adapter's requests the embedding of a trained
+    token is its new row and the head's logit of a trained token in this rank's span is the new row's product; other
+    tokens and other rows keep their bits."""
+    from seventy import lora_runtime
+
+    hidden, vocab, span = 64, 96, (32, 96)
+    model, _ = _term_model(hidden, vocab, span, 4)
+    g = torch.Generator().manual_seed(17)
+    new = torch.randn(3, hidden, generator=g) * 0.3
+    tokens = torch.tensor([5, 40, 90])
+    saved = [lora.SavedWeight("embed_tokens", "embedding", new, None, "k", tokens),
+             lora.SavedWeight("lm_head", "head", new, None, "k", tokens)]
+    rt = lora_runtime.LoraRuntime(model, "model.", hidden, DEV)
+    rt.add(lora.Adapter("tok", Path("tok"), "peft", "", [], "0", saved))
+    head = rt.layout.by_id[id(model.lora_head)].index
+    assert rt.adapters["tok"].copies[head].cols.tolist() == [8, 58]
+    rt.write(0, (("tok", 1.0),))
+    slots = [0, -1, 0, 0]
+    ids = torch.tensor([5, 5, 7, 90], device=DEV)
+    x = half(4, hidden, seed=80)
+    with rt.run(rt.eager_step(slots)):
+        emb = half(4, hidden, seed=81)
+        emb0 = emb.clone()
+        rt.embed_terms(model.lora_embed, ids, emb)
+        out = torch.randn(4, span[1] - span[0], generator=gen(82), device=DEV)
+        out0 = out.clone()
+        rt.head_terms(model.lora_head, x, out, 0)
+    torch.cuda.synchronize()
+    assert torch.equal(emb[0], new[0].half().to(DEV)) and torch.equal(emb[3], new[2].half().to(DEV))
+    assert torch.equal(emb[1], emb0[1]) and torch.equal(emb[2], emb0[2])
+    for t in (0, 2, 3):
+        want = x[t].double().cpu() @ new[[1, 2]].half().double().T
+        assert torch.allclose(out[t, [8, 58]].double().cpu(), want, rtol=1e-4, atol=1e-4)
+        keep = [c for c in range(64) if c not in (8, 58)]
+        assert torch.equal(out[t, keep], out0[t, keep])
+    assert torch.equal(out[1], out0[1])
+
+
+def test_biases_and_two_copies_on_one_projection():
+    """On a projection of two sources: the scaled bias of lora_B (Term.bias) and a trained bias (a SavedWeight
+    without a weight, less the base bias) add to the rows of their adapters' requests with the mix weight, after
+    LoRA terms of the same adapter; whole copies of both sources of one adapter replace both column ranges; rows
+    without these adapters keep their bits."""
+    from seventy import lora_runtime
+    from seventy.model.layers import LoraSite
+
+    hidden = 64
+    model, _ = _term_model(hidden, 96, (0, 96), 4)
+    q = LoraSite()
+    q.row_map = [("model.layers.0.self_attn.q_proj", 0, 24, 0), ("model.layers.0.self_attn.k_proj", 0, 8, 24)]
+    q.module_rows, q.cols = {"model.layers.0.self_attn.q_proj": 24, "model.layers.0.self_attn.k_proj": 8}, None
+    model.q = q
+    g = torch.Generator().manual_seed(21)
+
+    def rn(*shape, scale=0.2):
+        return torch.randn(*shape, generator=g) * scale
+
+    term = lora.Term("layers.0.self_attn.q_proj", "linear", "", rn(4, hidden), rn(24, 4), 2.0, bias=rn(24))
+    trained, base_k = rn(8), rn(8)
+    rt = lora_runtime.LoraRuntime(model, "model.", hidden, DEV)
+    rt.base_weight = lambda m, a, b, what="weight": base_k[a:b] if (m.removeprefix("model."), what) == (
+        "layers.0.self_attn.k_proj", "bias") else None
+    rt.add(lora.Adapter("b", Path("b"), "peft", "", [term], "0",
+                        [lora.SavedWeight("layers.0.self_attn.k_proj", "linear", None, trained, "kb")]))
+    copies = [lora.SavedWeight("layers.0.self_attn.q_proj", "linear", rn(24, hidden), None, "q"),
+              lora.SavedWeight("layers.0.self_attn.k_proj", "linear", rn(8, hidden), None, "k")]
+    rt.add(lora.Adapter("c", Path("c"), "peft", "", [], "1", copies))
+    site = rt.layout.by_id[id(q)].index
+    assert rt.adapters["c"].copies[site].cols.tolist() == list(range(32))
+    rt.write(0, (("b", 0.5),))
+    rt.write(1, (("c", 1.0),))
+    slots = [0, -1, 1, 0]
+    x = half(4, hidden, seed=90)
+    y = half(4, 32, seed=91)
+    y0 = y.clone()
+    with rt.run(rt.eager_step(slots)):
+        q.add_terms(x, y)
+    torch.cuda.synchronize()
+    xd = x.double().cpu()
+    for t in (0, 3):
+        ref = y0[t].double().cpu()
+        ref[:24] += 0.5 * 2.0 * ((xd[t] @ term.a.half().double().T) @ term.b.half().double().T + term.bias.double())
+        ref[24:] += 0.5 * (trained - base_k).double()
+        assert torch.allclose(y[t].double().cpu(), ref, rtol=2e-3, atol=2e-3)
+    want = xd[2] @ torch.cat([copies[0].weight, copies[1].weight]).half().double().T
+    assert torch.allclose(y[2].double().cpu(), want, rtol=2e-3, atol=2e-3)
+    assert torch.equal(y[1], y0[1])
+
+
+def test_looped_models_list_their_decoder_norms():
+    """A looped model (a loop adapter) lists the input, post-attention and final norms for copies too: its loop's
+    mixers take the copies after their fused norm (Qwen35TextModel._looped, ops.norm_copies)."""
+    from seventy.model.qwen3_5 import Qwen35TextModel
+
+    m = object.__new__(Qwen35TextModel)
+    m.layers = [SimpleNamespace(input_norm=torch.ones(4), post_norm=torch.ones(4)) for _ in range(2)]
+    m.final_norm, m.loop = torch.ones(4), object()
+    assert sorted(m.lora_norms()) == ["layers.0.input_layernorm", "layers.0.post_attention_layernorm",
+                                      "layers.1.input_layernorm", "layers.1.post_attention_layernorm", "norm"]
+
+
+def test_norm_copies_take_the_rows_of_their_adapters():
+    """Whole copies of RMS norms (lora.SavedWeight of kind norm) on a model's norms (lora_norms: weight and offset):
+    in an eager step whose adapters hold them, ops.rms_norm (with and without a residual) and ops.norm_copies (the
+    norm of a fused launch: MoE.__call__, Parallel.reduce_norm) give the rows of those requests the norm with the copy
+    (plus the model's offset; weight 0.5: half of each), other rows keep their bits; a copy equal to the model's
+    weight takes no place; a norm that the model does not list is refused; outside the step nothing changes."""
+    from seventy import lora_runtime, ops
+    from seventy.model.layers import LoraSite
+
+    hidden = 64
+    model, _ = _term_model(hidden, 96, (0, 96), 4)
+    g = torch.Generator().manual_seed(31)
+    w_in, w_fin = (torch.rand(hidden, generator=g) + 0.5).cuda(), (torch.rand(hidden, generator=g) + 0.5).cuda()
+    model.lora_norms = lambda: {"layers.0.input_layernorm": (w_in, 1.0), "norm": (w_fin, 1.0)}
+    copy_in = torch.randn(hidden, generator=g) * 0.1
+    rt = lora_runtime.LoraRuntime(model, "model.", hidden, DEV)
+    rt.add(lora.Adapter("n", Path("n"), "peft", "", [], "0", [
+        lora.SavedWeight("layers.0.input_layernorm", "norm", copy_in, None, "a"),
+        lora.SavedWeight("norm", "norm", (w_fin - 1.0).cpu(), None, "b")]))
+    assert list(rt.adapters["n"].norms) == [id(w_in)] and rt.copies_in([(("n", 1.0),)])
+    with pytest.raises(lora.AdapterRefused, match="which this model does not have"):
+        rt.add(lora.Adapter("q", Path("q"), "peft", "", [], "1",
+                            [lora.SavedWeight("layers.0.self_attn.q_norm", "norm", copy_in, None, "c")]))
+    rt.write(0, (("n", 1.0),))
+    rt.write(1, (("n", 0.5),))
+    slots = [0, -1, 1, 0]
+    x, res = half(4, hidden, seed=100), half(4, hidden, seed=101)
+    plain, plain_r = ops.rms_norm(x, w_in, 1e-6), ops.rms_norm(x, w_in, 1e-6, res)
+    with rt.run(rt.eager_step(slots)):
+        out = ops.rms_norm(x, w_in, 1e-6)
+        out_r = ops.rms_norm(x, w_in, 1e-6, res)
+        fused = plain_r[0].clone()
+        ops.norm_copies(w_in, fused, plain_r[1], 1e-6)
+        other = ops.rms_norm(x, w_fin, 1e-6)
+    torch.cuda.synchronize()
+    assert ops.NORM_HOOK is None
+    w_copy = (copy_in + 1.0).cuda()
+    alone, alone_r = ops.rms_norm(x, w_copy, 1e-6)[0], ops.rms_norm(plain_r[1], w_copy, 1e-6)[0]
+    for t, c in ((0, 1.0), (2, 0.5), (3, 1.0)):
+        want = (1 - c) * plain[0][t].float() + c * alone[t].float()
+        want_r = (1 - c) * plain_r[0][t].float() + c * alone_r[t].float()
+        assert torch.equal(out[0][t], want.half()) and torch.equal(out_r[0][t], want_r.half())
+        assert torch.equal(fused[t], want_r.half())
+    assert torch.equal(out[0][1], plain[0][1]) and torch.equal(out_r[0][1], plain_r[0][1])
+    assert torch.equal(out_r[1], plain_r[1]) and torch.equal(fused[1], plain_r[0][1])
+    assert torch.equal(other[0], ops.rms_norm(x, w_fin, 1e-6)[0])
+
+
+def _norm_runtime(norms: dict, copies: dict):
+    """A LoRA runtime of a model with the norms {name: (weight, offset)} and one adapter "n" with copies {name: the
+    copy's checkpoint weight}; slot 0 holds it at weight 1, slot 1 at weight 0.5."""
+    from seventy import lora_runtime
+
+    model, _ = _term_model(64, 96, (0, 96), 4)
+    model.lora_norms = lambda: norms
+    rt = lora_runtime.LoraRuntime(model, "model.", 64, DEV)
+    rt.add(lora.Adapter("n", Path("n"), "peft", "", [], "0",
+                        [lora.SavedWeight(k, "norm", v, None, k) for k, v in copies.items()]))
+    rt.write(0, (("n", 1.0),))
+    rt.write(1, (("n", 0.5),))
+    return rt
+
+
+def test_q_and_k_norm_copies_rerun_the_fused_prep_on_their_rows():
+    """Copies of q_norm and k_norm in an eager step (AttentionLayer._norm_copies after attn_prep): the rows of each
+    mix take attn_prep with the mix's weights ((1 - w) W + w copy), queries and the keys and values in the cache;
+    the plain row keeps the bits of the step's launch in both."""
+    from seventy.model.qwen3_5 import AttentionLayer
+
+    g = torch.Generator().manual_seed(41)
+    hq, hkv, d, t, nblk, bs = 2, 1, 256, 4, 4, 8
+    qkv = (torch.randn(t, (2 * hq + 2 * hkv) * d, generator=g)).half().to(DEV)
+    pos = torch.arange(50, 50 + t, dtype=torch.int64, device=DEV).expand(3, t).contiguous()
+    inv = (1.0 / (1e7 ** (torch.arange(0, 64, 2).float() / 64))).to(DEV)
+    qn, kn = (torch.rand(d, generator=g) + 0.5).to(DEV), (torch.rand(d, generator=g) + 0.5).to(DEV)
+    cq, ck = torch.randn(d, generator=g) * 0.3, torch.randn(d, generator=g) * 0.3
+    slots = torch.tensor([3, 9, 17, 30], dtype=torch.int32, device=DEV)
+    layer = object.__new__(AttentionLayer)
+    layer.q_norm, layer.k_norm, layer.inv_freq, layer.section = qn, kn, inv, (11, 11, 10)
+    layer.heads, layer.kv_heads, layer.eps, layer.rope_scale = hq, hkv, 1e-6, 1.0
+    rt = _norm_runtime({"layers.0.self_attn.q_norm": (qn, 1.0), "layers.0.self_attn.k_norm": (kn, 1.0)},
+                       {"layers.0.self_attn.q_norm": cq, "layers.0.self_attn.k_norm": ck})
+    step = SimpleNamespace(positions=pos, kv_slots_t=slots)
+
+    def prep(wq, wk, cache):
+        return kernels.attn_prep(qkv, wq, wk, pos, inv, (11, 11, 10), slots, cache.k[0], cache.v[0], hq, hkv, 1e-6)
+
+    def fresh():
+        return SimpleNamespace(k={0: torch.zeros(nblk, bs, hkv, d, dtype=torch.float16, device=DEV)},
+                               v={0: torch.zeros(nblk, bs, hkv, d, dtype=torch.float16, device=DEV)})
+
+    base_c, got_c, one_c, half_c = fresh(), fresh(), fresh(), fresh()
+    base = prep(qn, kn, base_c)
+    from seventy import ops
+
+    with rt.run(rt.eager_step([0, -1, 1, 0])):
+        got = prep(qn, kn, got_c)
+        layer._norm_copies(got, qkv, step, got_c, 0, None, None)
+    assert ops.NORM_HOOK is None
+    one = prep((cq + 1).to(DEV), (ck + 1).to(DEV), one_c)
+    half_w = (0.5 * qn + 0.5 * (cq + 1).to(DEV), 0.5 * kn + 0.5 * (ck + 1).to(DEV))
+    half_out = prep(*half_w, half_c)
+    flat = [c.k[0].view(-1, hkv, d) for c in (got_c, base_c, one_c, half_c)]
+    for t_, want, wc in ((0, one, 2), (3, one, 2), (2, half_out, 3), (1, base, 1)):
+        assert torch.equal(got[t_], want[t_]), t_
+        assert torch.equal(flat[0][slots[t_]], flat[wc][slots[t_]]), t_
+
+
+@pytest.mark.parametrize("tokens", [1, 40])
+def test_gated_deltanet_norm_copies_take_the_rows_of_their_adapters(tokens):
+    """Copies of the Gated DeltaNet norm (linear_attn.norm): on the recurrent path (decode, a launch per mix without
+    a commit, then the step's launch) and on the prompt path (gated_rms_norm again on the mix's rows) the rows of each
+    mix give the layer's output with the mix's weight, the plain sequence keeps its bits, and the states equal one
+    plain step's."""
+    from seventy.model.qwen3_5 import GatedDeltaNetLayer
+
+    g = torch.Generator().manual_seed(43 + tokens)
+    hk, hv, d = 2, 4, 128
+    conv_dim = 2 * hk * d + hv * d
+    width = conv_dim + hv * d + 2 * hv
+    seqs = 3
+    t = seqs * tokens
+    y = (torch.randn(t, width, generator=g) * 0.5).half().to(DEV)
+    norm = (1.0 + torch.randn(d, generator=g) * 0.1).to(DEV)
+    copy = torch.randn(d, generator=g) * 0.2
+
+    def layer(w):
+        m = object.__new__(GatedDeltaNetLayer)
+        m.hk, m.hv, m.dk, m.dv, m.own, m.tiled_out, m.gdn_index = hk, hv, d, d, None, 0, 0
+        m.conv_weight = (torch.randn(conv_dim, 4, generator=torch.Generator().manual_seed(1)) * 0.3).to(DEV)
+        m.a_log = (torch.randn(hv, generator=torch.Generator().manual_seed(2)) * 0.5).to(DEV)
+        m.dt_bias = (torch.randn(hv, generator=torch.Generator().manual_seed(3)) * 0.5).to(DEV)
+        m.norm, m.eps, m.sigmoid_gate = w, 1e-6, False
+        m.in_proj = lambda x, out=None: y
+        m.out_proj = lambda o: o
+        return m
+
+    def cache():
+        return SimpleNamespace(conv={0: (torch.randn(4, conv_dim, 3, generator=torch.Generator().manual_seed(4)) * 0.5)
+                                         .half().to(DEV)},
+                               state={0: (torch.randn(4, hv, d, d, generator=torch.Generator().manual_seed(5)) * 0.05)
+                                          .to(DEV)})
+
+    def i32(xs):
+        return torch.tensor(xs, dtype=torch.int32, device=DEV)
+
+    step = SimpleNamespace(max_query_len=tokens, query_start_t=i32([s * tokens for s in range(seqs + 1)]),
+                           context_lens_t=i32([5, 0, 7]), state_slots_t=i32([2, 0, 3]),
+                           query_start=[s * tokens for s in range(seqs + 1)], context_lens=[5, 0, 7],
+                           state_slots=[2, 0, 3])
+    rt = _norm_runtime({"layers.0.linear_attn.norm": (norm, 0.0)}, {"layers.0.linear_attn.norm": copy})
+    x = torch.zeros(t, 8, device=DEV)
+    runs = {}
+    for name, w in (("base", norm), ("one", copy.to(DEV)), ("half", 0.5 * norm + 0.5 * copy.to(DEV))):
+        c = cache()
+        runs[name] = (layer(w)(x, step, c, 0, None, None), c)
+    c = cache()
+    slots = [0] * tokens + [-1] * tokens + [1] * tokens
+    with rt.run(rt.eager_step(slots)):
+        got = layer(norm)(x, step, c, 0, None, None)
+    torch.cuda.synchronize()
+    for rows, want in ((range(0, tokens), "one"), (range(tokens, 2 * tokens), "base"),
+                       (range(2 * tokens, 3 * tokens), "half")):
+        rows = list(rows)
+        assert torch.equal(got[rows], runs[want][0][rows]), want
+    assert torch.equal(c.state[0], runs["base"][1].state[0]) and torch.equal(c.conv[0], runs["base"][1].conv[0])
+
+
+@pytest.mark.parametrize("rows", [3, 40])
+def test_hyper_connection_norm_copies(tmp_path, rows):
+    """Copies of a Qwen4 hyper-connection norm (hc_call): the rows of each mix give the hyper-connection's output and
+    injection weights with the mix's norm weight (fused kernels up to 8 rows, cuBLAS above), the plain rows keep
+    their bits."""
+    from safetensors.torch import save_file
+
+    from seventy.checkpoint import Checkpoint
+    from seventy.model import qwen4_exp
+
+    hc, hidden, rank = 4, 1024, 64
+    g = torch.Generator().manual_seed(51)
+    save_file({"m.hc_norm.weight": (torch.randn(hc * hidden, generator=g) * 0.1).bfloat16(),
+               "m.input_mix_weight_down.weight": (torch.randn(rank, hc * hidden, generator=g) * 0.01).bfloat16(),
+               "m.input_mix_weight_up.weight": (torch.randn(hc * hidden, rank, generator=g) * 0.2).bfloat16(),
+               "m.block_inject_weight.weight": (torch.randn(hc, hc * hidden, generator=g) * 0.01).bfloat16()},
+              str(tmp_path / "model.safetensors"))
+    cfg = SimpleNamespace(exp=SimpleNamespace(hc_count=hc), hidden_size=hidden, rms_norm_eps=1e-6)
+    m = qwen4_exp.HyperConnection(cfg, Checkpoint(tmp_path), "m", torch.float16, DEV)
+    copy = torch.randn(hc * hidden, generator=g) * 0.2
+    rt = _norm_runtime({"layers.0.attn_hyper_connection.hc_norm": (m.norm, 1.0)},
+                       {"layers.0.attn_hyper_connection.hc_norm": copy})
+    h = torch.randn(rows, hc * hidden, generator=g).to(DEV)
+    slots = [(0, -1, 1)[r % 3] for r in range(rows)]
+    base = m(h)
+    with rt.run(rt.eager_step(slots)):
+        got = qwen4_exp.hc_call(m, h)
+    for c, mix in ((1.0, 0), (0.5, 1)):
+        rows_c = torch.tensor([r for r in range(rows) if slots[r] == mix], device=DEV)
+        saved, m.norm = m.norm, (1 - c) * m.norm + c * (copy + 1.0).to(DEV)
+        want = m(h.index_select(0, rows_c))
+        m.norm = saved
+        assert torch.equal(got[0][rows_c], want[0]) and torch.equal(got[1][rows_c], want[1])
+    plain = torch.tensor([r for r in range(rows) if slots[r] < 0], device=DEV)
+    assert torch.equal(got[0][plain], base[0][plain]) and torch.equal(got[1][plain], base[1][plain])
+
+
+def test_sequence_parts_of_norm_copies():
+    """seq_parts splits a step's sequences by the mixes of their rows (the k_layernorm copies of the indexer's pooled
+    keys): each mix's sequences with their token rows, then the sequences without copies."""
+    from seventy.model.qwen4_exp import seq_parts
+
+    step = SimpleNamespace(query_start=[0, 2, 3, 6, 7])
+    groups = [(None, [0, 1, 6], ("w1",)), (None, [2], ("w2",))]
+    assert seq_parts(step, groups) == [([0, 3], [0, 1, 6], ("w1",)), ([1], [2], ("w2",)), ([2], [3, 4, 5], None)]
+
+
+def test_nano_and_inkling_norm_copies():
+    """Copies of Mistral 5 Nano's read norms (_read_copies: the read again from the updated streams with the mix's
+    weight), of its latent MoE norm (LatentMoE._norm_copies) and of Inkling 2's embedding norm (_embed_norm): the
+    rows of each mix give the norm with the mix's weight, the plain rows keep their bits."""
+    from seventy.model.inkling2 import Inkling2TextModel
+    from seventy.model.latent_moe import LatentMoE
+    from seventy.model.nemochonk import NemoChonkTextModel
+    from seventy.ops import inkling_model as ik
+    from seventy.ops import latent_moe as lm
+    from seventy.ops.nano_streams import nano_streams
+
+    g = torch.Generator().manual_seed(61)
+    hidden, t = 256, 5
+    read_w, latent_w, embed_w = ((1 + torch.randn(hidden, generator=g) * 0.1).to(DEV) for _ in range(3))
+    names = ("layers.0.attention_norm", "layers.0.routed_expert_norm", "embed_norm")
+    copies = {n: torch.randn(hidden, generator=g) * 0.2 for n in names}
+    rt = _norm_runtime({"layers.0.attention_norm": (read_w, 0.0), "layers.0.routed_expert_norm": (latent_w, 0.0),
+                        "embed_norm": (embed_w, 0.0)}, copies)
+    nano = object.__new__(NemoChonkTextModel)
+    nano.cfg, nano.dtype, nano.par = SimpleNamespace(rms_norm_eps=1e-5), torch.float16, SimpleNamespace(size=1)
+    moe = object.__new__(LatentMoE)
+    moe.norm, moe.top_k, moe.spec = latent_w, 2, SimpleNamespace(eps=1e-5)
+    ink = object.__new__(Inkling2TextModel)
+    ink.fast, ink.ic, ink.embed_norm = True, SimpleNamespace(rms_norm_eps=1e-5), embed_w
+    streams = torch.randn(t, 3, hidden, generator=g).to(DEV)
+    factors = torch.tensor([0.5, 0.3, 0.2], device=DEV)
+    sums = torch.randn(t, hidden, generator=g).to(DEV)
+    raw = torch.randn(t, hidden, generator=g).to(DEV)
+    slots = [0, -1, 1, 0, -1]
+    with rt.run(rt.eager_step(slots)):
+        read = nano.streams_op(streams.clone(), None, [(factors, read_w)])[0]
+        latent = moe.normalize(sums)
+        embed = ink._embed_norm(raw)
+
+    def eff(name, w, c):
+        return (1 - c) * w + c * copies[name].to(DEV)
+
+    for r, c in ((0, 1.0), (2, 0.5), (3, 1.0)):
+        w = eff("layers.0.attention_norm", read_w, c)
+        want = nano_streams(streams[r:r + 1].clone(), None, None, None, [(factors, w)], 1e-5)[0][0]
+        assert torch.equal(read[r], want)
+        w = eff("layers.0.routed_expert_norm", latent_w, c)
+        assert torch.equal(latent[r], lm.moe_latent_norm(None, None, 2, 0, 0, w, 1e-5, sums=sums[r:r + 1])[0])
+        w = eff("embed_norm", embed_w, c)
+        assert torch.equal(embed[r], ik.rms(raw[r:r + 1], f32=(1e-5, w))[0][0])
+    for r in (1, 4):
+        assert torch.equal(read[r], nano_streams(streams[r:r + 1].clone(), None, None, None, [(factors, read_w)],
+                                                 1e-5)[0][0])
+        assert torch.equal(latent[r], lm.moe_latent_norm(None, None, 2, 0, 0, latent_w, 1e-5, sums=sums[r:r + 1])[0])
+        assert torch.equal(embed[r], ik.rms(raw[r:r + 1], f32=(1e-5, embed_w))[0][0])

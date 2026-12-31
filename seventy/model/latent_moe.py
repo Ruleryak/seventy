@@ -40,7 +40,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from .. import fallbacks, memory, mxfp4
+from .. import fallbacks, memory, mxfp4, ops
 from ..ops import cpu_experts, expert_pool, kernels, latent_moe
 from ..parallel import MLP_ALIGN, Parallel, all_reduce_sum
 from ..split import balanced
@@ -366,6 +366,7 @@ class LatentMoE(moe.MoE):
         self.c0, self.c1 = par.span(spec.latent, MLP_ALIGN)
         router = ckpt.tensor(f"{p}.gate.weight").float()
         self._set_router(to_device(router, device))
+        self.lora_router = LoraSite.term(f"{p}.gate", (0, router.shape[0]), router.shape[0], "router")
         bias = ckpt.tensor(f"{p}.router_biases").float() if spec.router_bias else None
         self.bias = to_device(bias, device) if bias is not None else None
         self.route_counter = torch.zeros(1, dtype=torch.int32, device=device)
@@ -712,7 +713,8 @@ class LatentMoE(moe.MoE):
         """routed_normed of a decode step with the GPU expert pool on one GPU (_pool_rows): moe_latent_norm adds the
         rows of the picks in pick order (as the GPU path) and applies the norm."""
         y, flat = self._pool_rows(r)
-        return latent_moe.moe_latent_norm(y, flat, self.top_k, self.e0, self.e1, self.norm, self.spec.eps)
+        return self._norm_copies(lambda w: latent_moe.moe_latent_norm(y, flat, self.top_k, self.e0, self.e1, w,
+                                                                      self.spec.eps))
 
     def _pool_rows(self, r: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """(y FP32 [T * k, latent]: the weighted output of each pick of this rank's experts, ids int32 [T * k]) of a
@@ -824,13 +826,17 @@ class LatentMoE(moe.MoE):
         return sums + y_cpu
 
     def logits(self, r: torch.Tensor) -> torch.Tensor:
-        """Router logits FP32 [T, E] of the routed input r FP16 [T, H]."""
+        """Router logits FP32 [T, E] of the routed input r FP16 [T, H], with the LoRA terms of the step's adapters on
+        the router (lora_router)."""
         if self.gates is not None and 0 < r.shape[0] <= SMALL_TOKENS:
-            return kernels.dense_gemm(r.contiguous(), self.gates, row_scale=self.gate_rows[: r.shape[0]])
-        if self.router.dtype == torch.float16:
-            return torch.mm(r, self.router.T, out_dtype=torch.float32) * self.gate_scale
-        logits = kernels.router_rows(r, self.router)
-        return logits if logits is not None else r.float() @ self.router.float().T
+            lg = kernels.dense_gemm(r.contiguous(), self.gates, row_scale=self.gate_rows[: r.shape[0]])
+        elif self.router.dtype == torch.float16:
+            lg = torch.mm(r, self.router.T, out_dtype=torch.float32) * self.gate_scale
+        else:
+            lg = kernels.router_rows(r, self.router)
+            if lg is None:
+                lg = r.float() @ self.router.float().T
+        return self.lora_router.add_terms(r, lg)
 
     def route(self, r: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """(ids int32 [T, k], weights FP32 [T, k]) of the routed input r (moe_route_sigmoid; reference on the CPU)."""
@@ -861,7 +867,7 @@ class LatentMoE(moe.MoE):
                 and kernels.dense_wk_splits(t, packed) is not None):
             logits, lat = kernels.dense_gemm_group([(r, self.gates, True, self.gate_rows[:t]),
                                                     (r, packed, False, None)])
-            return logits, self.lora_down.add_terms(r, lat)
+            return self.lora_router.add_terms(r, logits), self.lora_down.add_terms(r, lat)
         return self.logits(r), self.latent(r)
 
     def _expert_pairs(self, r: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
@@ -930,6 +936,14 @@ class LatentMoE(moe.MoE):
         latent_moe.moe_mma_act(lat, self.top_k, self.gate_up, plan, a, per, self.spec.clamp, compact=compact,
                                ptrs=ptrs, addend=lora.expert_addend(self, lat, ids, rows=m, prow=prow))
         return a
+
+    def lora_dense(self, proj: str, e: int) -> torch.Tensor:
+        """Local expert e's weight FP32 [n, k] of w1 (proj "gate_up") or w2 ("down"), as the layer computes with it
+        (moe.MoE.lora_dense)."""
+        name = "w1" if proj == "gate_up" else "w2"
+        if name in (getattr(self, "gguf", None) or {}):
+            return self._expert_fp16(name, e).float()
+        return (self.gate_up if proj == "gate_up" else self.down).dense(e, torch.float32)
 
     def lora_experts(self) -> dict | None:
         """The routed experts as LoRA sites (moe.MoE.lora_experts): w1 (no gate) on the latent input before the
@@ -1157,7 +1171,17 @@ class LatentMoE(moe.MoE):
 
     def normalize(self, sums: torch.Tensor) -> torch.Tensor:
         """rms_norm(y) * routed_expert_norm FP16 [T, latent] of the all-reduced sums."""
-        return latent_moe.moe_latent_norm(None, None, self.top_k, 0, 0, self.norm, self.spec.eps, sums=sums)
+        return self._norm_copies(lambda w: latent_moe.moe_latent_norm(None, None, self.top_k, 0, 0, w, self.spec.eps,
+                                                                      sums=sums))
+
+    def _norm_copies(self, norm_with) -> torch.Tensor:
+        """norm_with(self.norm) (the normed latent of the step's rows from a norm weight), and in a LoRA step whose
+        adapters hold copies of routed_expert_norm (ops.NORM_HOOK.norm_groups) the rows of each such mix from
+        norm_with(the mix's weight)."""
+        z = norm_with(self.norm)
+        for rows, (w,) in (ops.NORM_HOOK.norm_groups((self.norm,)) if ops.NORM_HOOK is not None else ()):
+            z[rows] = norm_with(w).index_select(0, rows)
+        return z
 
     def routed_normed(self, r: torch.Tensor) -> torch.Tensor:
         """rms_norm(y) * routed_expert_norm FP16 [T, latent] on one GPU (sum and norm in one launch); on several
@@ -1169,7 +1193,8 @@ class LatentMoE(moe.MoE):
         if self.cpu is not None and r.is_cuda and r.shape[0] <= SMALL_TOKENS:
             return self.normalize(self._cpu_sums(r))
         y, ids, rows = self._expert_pairs(r)
-        return latent_moe.moe_latent_norm(y, ids, self.top_k, self.e0, self.e1, self.norm, self.spec.eps, rows=rows)
+        return self._norm_copies(lambda w: latent_moe.moe_latent_norm(y, ids, self.top_k, self.e0, self.e1, w,
+                                                                      self.spec.eps, rows=rows))
 
     def begin(self, r: torch.Tensor) -> torch.Tensor:
         """Start the routed part on side stream 4 of the device, so that it runs beside the mixer (it reads only the

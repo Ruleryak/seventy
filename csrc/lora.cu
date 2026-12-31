@@ -21,7 +21,8 @@
  * from a workspace (few rows), or one block per unit that adds the chunk sums as it goes (many rows).
  * expand: y[dst[t], y_col_p + c] += rw[dst[t]] * sum_p scale_p sum_j u[dst[t], u_col_p + j] b_p[c, j] for the parts p
  * of each mix in their order on tensor cores (u split into two FP16 halves per row), FP32 sums, one rounding into
- * FP16 y or one add into FP32 y (the routed experts' down products, rw the pair weights).
+ * FP16 y (column pairs: y_col and n even) or one add into each column of FP32 y that a part holds (any y_col, n and
+ * row stride: the routers' FP32 logits, the 1-column shared-expert gate, this rank's span of the output head's logits).
  * gather: u[dst[t], u_col + j] = a[j, tokens[src[t]]] (the embedding's first product, then expand).
  */
 namespace seventy {
@@ -60,13 +61,6 @@ __global__ void lora_gather_kernel(const SeventyLoraPart *parts, int64_t parts_s
       u[static_cast<int64_t>(dst[pos]) * u_ld + pt.u_col + j] = v;
     }
   }
-}
-
-__device__ __forceinline__ void add_out(float2 *y, float a, float b, float w) {
-  float2 old = *y;
-  old.x += w * a;
-  old.y += w * b;
-  *y = old;
 }
 
 /*
@@ -221,13 +215,16 @@ __global__ void __launch_bounds__(kExpandWarps * 32)
 #pragma unroll
       for (int j = 0; j < 8; j += 2) {
         const int r = 8 * t + acc_row(idx, j);
-        if (r >= count || !(covered & (1u << (t * 8 + j)))) continue;
+        const bool lo = (covered >> (t * 8 + j)) & 1u, hi = (covered >> (t * 8 + j + 1)) & 1u;
+        if (r >= count || !(lo || (y_fp32 && hi))) continue;
         const int row = rows_s[r];
         const int col = col0 + acc_col(idx, j);
         const float wt = row_weight == nullptr ? 1.0f : row_weight[row];
         const int64_t at = static_cast<int64_t>(row) * (y_ld / 2) + col / 2;
         if (y_fp32) {
-          add_out(static_cast<float2 *>(y) + at, total_v[t][j], total_v[t][j + 1], wt);
+          float *yr = static_cast<float *>(y) + static_cast<int64_t>(row) * y_ld + col;
+          if (lo) yr[0] += wt * total_v[t][j];
+          if (hi) yr[1] += wt * total_v[t][j + 1];
         } else {
           const float2 old = __half22float2(*reinterpret_cast<const half2 *>(&yold[t][j / 2]));
           static_cast<half2 *>(y)[at] = __floats2half2_rn(old.x + wt * total_v[t][j], old.y + wt * total_v[t][j + 1]);
@@ -458,7 +455,7 @@ SEVENTY_API int seventy_lora_expand(const void *parts, int64_t parts_stride, con
                                     int unit_rows, int blocks, cudaStream_t stream) {
   using namespace seventy;
   if (parts == nullptr || heads == nullptr || steps == nullptr || dst == nullptr || u == nullptr || y == nullptr ||
-      n_steps < 0 || n_steps > kMaxSteps || u_ld < 1 || y_ld < 2 || (y_ld & 1) || cols < 0 || blocks < 0 ||
+      n_steps < 0 || n_steps > kMaxSteps || u_ld < 1 || y_ld < 1 || (!y_fp32 && (y_ld & 1)) || cols < 0 || blocks < 0 ||
       blocks > 65535 || (unit_rows != 8 && unit_rows != kExpandRows))
     return SEVENTY_ERR_INVALID_ARGUMENT;
   if (n_steps == 0 || cols == 0) return SEVENTY_OK;

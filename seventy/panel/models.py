@@ -244,8 +244,8 @@ def entry_folder(path: str | Path) -> Path:
 
 def lora_misfit(cfg, model: str, adapter: str) -> str | None:
     """Why the LoRA adapter folder adapter does not fit the model folder model (cfg: its ModelConfig), else None: the
-    start's header check (seventy.lora.plan), every pair has the model's hidden size on one side, and its layers
-    are layers of the model. The start checks the shapes of every projection too."""
+    start's header check (seventy.lora.plan), every pair outside the vision tower has the model's hidden size on one
+    side, and its layers are layers of the model. The start checks the shapes of every projection too."""
     from .. import lora
 
     if lora.runtime_problem(families.of(cfg)):
@@ -256,6 +256,8 @@ def lora_misfit(cfg, model: str, adapter: str) -> str | None:
         return str(e)
     hidden, layers = cfg.text.hidden_size, cfg.text.num_layers
     for item in plan.items:
+        if all(p.kind == "vision" for p in item.places):
+            continue
         if hidden not in (*item.pair.a_shape, *item.pair.b_shape):
             return f"the adapter is for a model of another size ({item.pair.a}: {list(item.pair.a_shape)})"
         for place in item.places:
@@ -716,6 +718,74 @@ def check_lora_remote(repo: str, info, files: dict, revision: str | None, endpoi
     return ModelInfo(repo, repo, "lora", True, size, details=details)
 
 
+def is_gguf_lora_files(files) -> bool:
+    """Whether a repository's file list is that of GGUF LoRA adapters: GGUF files without config.json, LoRA files
+    (hub.lora_gguf_files) and no model variant (gguf_variants)."""
+    from ..hub import lora_gguf_files
+
+    files = list(files)
+    return is_gguf_files(files) and bool(lora_gguf_files(files)) and not gguf_variants(files)
+
+
+def gguf_lora_header_reasons(meta: dict, tensors: list) -> list[str]:
+    """Why a GGUF LoRA file whose header has metadata meta and tensors [(name, GGUF dims, type)] does not run,
+    before the download: not an adapter, an adapter of another type, an architecture of no family
+    that applies adapters, tensors that are not LoRA pairs, types that seventy does not read, ranks above
+    lora.MAX_RANK. The start also checks each pair against the model."""
+    from .. import lora
+
+    if meta.get("general.type") != "adapter":
+        return [f"the file is not an adapter (general.type is {meta.get('general.type')!r})"]
+    if meta.get("adapter.type") != "lora":
+        return [f"the adapter is of type {meta.get('adapter.type')!r}, and only LoRA adapters run"]
+    arch = meta.get("general.architecture")
+    runs = sorted(a for f in families.families() if not lora.runtime_problem(f) for a in f.gguf_architectures)
+    if arch not in runs:
+        return [f"the adapter is for the GGUF architecture {arch!r}, and LoRA adapters run with {', '.join(runs)}"]
+    try:
+        for pair in lora.gguf_pairs({name: (dims[::-1], kind or "unknown") for name, dims, kind in tensors}):
+            lora._check_pair(pair, lora.GGUF_TYPES, lora.pair_rank(pair), transposed=pair.embedding)
+    except lora.AdapterRefused as e:
+        return [str(e)]
+    return []
+
+
+def check_gguf_lora_remote(repo: str, info, files: dict, revision: str | None, endpoint: str | None,
+                           token: str | None, tell) -> ModelInfo:
+    """The check of a repository of GGUF LoRA adapter files (kind "lora", is_gguf_lora_files), from the header of each
+    file (gguf_lora_header_reasons): details format "gguf", name, base (the base model of the first file's header),
+    rank (the highest rank of the first good file), revision and files [{"file", "size", "rank", "base", "reasons"}];
+    size and file: the first good file, the one that a Download without a file fetches. Which installed models a file
+    fits shows after the download (scan)."""
+    from huggingface_hub import HfFileSystem
+
+    from .. import lora
+    from ..hub import lora_gguf_files
+
+    fs = HfFileSystem(endpoint=endpoint or None, token=token or None)
+    at = f"@{revision}" if revision else ""
+    names = lora_gguf_files(files)
+    headers = _remote_headers(fs, [f"{repo}{at}/{f}" for f in names], tell)
+    out = []
+    for f in names:
+        h = headers[f"{repo}{at}/{f}"]
+        if isinstance(h, Exception):
+            out.append({"file": f, "size": files[f], "rank": None, "base": None, "reasons": [header_problem(h)]})
+            continue
+        meta, tensors = h
+        reasons = gguf_lora_header_reasons(meta, tensors)
+        ranks = [] if reasons else [lora.pair_rank(p) for p in
+                                    lora.gguf_pairs({n: (d[::-1], k or "unknown") for n, d, k in tensors})]
+        base = meta.get("general.base_model.0.repo_url") or meta.get("general.base_model.0.name")
+        out.append({"file": f, "size": files[f], "rank": max(ranks, default=None), "base": base, "reasons": reasons})
+    good = [x for x in out if not x["reasons"]]
+    first = (good or out)[0]
+    details = {"name": repo.split("/")[-1], "format": "gguf", "base": first["base"], "rank": first["rank"],
+               "file": first["file"], "files": out, "revision": getattr(info, "sha", None)}
+    reasons = [] if good else [f"{x['file']}: {x['reasons'][0]}" for x in out]
+    return ModelInfo(repo, repo, "lora", bool(good), first["size"], reasons, details)
+
+
 def check_remote(repo: str, revision: str | None = None, endpoint: str | None = None,
                  token: str | None = None, gpu_bytes: int = 0, gpu_count: int = 0, progress=None,
                  only: str | None = None, drafters=(), inv=None, use_catalog: bool = True) -> ModelInfo:
@@ -747,6 +817,8 @@ def check_remote(repo: str, revision: str | None = None, endpoint: str | None = 
     files = {s.rfilename: s.size or 0 for s in info.siblings or []}
     if is_lora_files(files):
         return check_lora_remote(repo, info, files, revision, endpoint, token, tell)
+    if is_gguf_lora_files(files):
+        return check_gguf_lora_remote(repo, info, files, revision, endpoint, token, tell)
     size = sum(v for k, v in files.items() if k.endswith(".safetensors"))
     mixed = is_mixed_files(files)
     if is_gguf_files(files) or (mixed and only is not None):
@@ -2465,6 +2537,8 @@ class Download:
     """The id of the download of the same repository that this one waits for while it is queued, or None."""
     progress_error: str | None = None
     """Why the progress (done) cannot be read from the Hugging Face cache, or None."""
+    file: str | None = None
+    """The file of a GGUF LoRA adapter download (Downloads.start lora_file), or None."""
     update: dict | None = None
     """For the update of an installed model (Downloads.start_update): {"path": the model folder before the update,
     "files", "bytes": the files to fetch, then "fetched", "removed": old files that left the cache, "kept": why the
@@ -2560,10 +2634,11 @@ class Downloads:
 
     def start(self, repo: str, revision: str | None = None, endpoint: str | None = None,
               token: str | None = None, gguf: dict | None = None, adapter: bool = False,
-              lora: bool = False) -> Download:
-        """Start (or queue) a download. The same download (repository and GGUF variant) while it is queued or runs
-        is the one returned; adapter: a loop adapter repository; only its adapter file and the JSON file beside it
-        (config.loop_adapter_choice); lora: a LoRA adapter repository; only its PEFT pair (hub.LORA_FILES)."""
+              lora: bool = False, lora_file: str | None = None) -> Download:
+        """Start (or queue) a download. The same download (repository and GGUF variant or adapter file) while it is
+        queued or runs is the one returned; adapter: a loop adapter repository; only its adapter file and the JSON
+        file beside it (config.loop_adapter_choice); lora: a LoRA adapter repository; only its PEFT pair
+        (hub.LORA_FILES), or with lora_file only that GGUF LoRA file."""
         repo = repo.strip()
         if repo.count("/") != 1 or any(c.isspace() for c in repo):
             raise ValueError("a repository id looks like owner/name")
@@ -2572,10 +2647,10 @@ class Downloads:
             busy = [d for d in sorted(self.items.values(), key=lambda x: x.started)
                     if d.repo == repo and d.state in ("queued", "running")]
             for d in busy:
-                if (d.gguf or {}).get("variant") == variant:
+                if (d.gguf or {}).get("variant") == variant and d.file == lora_file:
                     return d
             d = Download(uuid.uuid4().hex[:10], repo, revision, endpoint, gguf=gguf,
-                         after=busy[-1].id if busy else None)
+                         after=busy[-1].id if busy else None, file=lora_file)
             self.items[d.id] = d
             self.ended[d.id] = threading.Event()
         target = self._run_gguf if gguf else self._run
@@ -2676,11 +2751,12 @@ class Downloads:
     def _run(self, d: Download, token: str | None, adapter: bool = False, lora: bool = False) -> None:
         """A repository download into the Hugging Face cache: every file, except the GGUF files of a mixed
         repository (is_mixed_files: its safetensors model); adapter: the loop adapter file and its JSON file; lora:
-        the PEFT pair of a LoRA adapter (an adapter repository can also hold large merged models)."""
+        the PEFT pair of a LoRA adapter (an adapter repository can also hold large merged models), or d.file, a
+        GGUF LoRA file of the repository (hub.lora_gguf_files)."""
         from huggingface_hub import HfApi, snapshot_download
 
         from ..config import loop_adapter_choice
-        from ..hub import LORA_FILES
+        from ..hub import LORA_FILES, lora_gguf_files
 
         d.state = "running"
         try:
@@ -2693,7 +2769,11 @@ class Downloads:
                 if files is None:
                     raise ValueError(f"{d.repo} has no loop adapter file with its JSON file")
                 files = list(files)
-            if lora:
+            if lora and d.file:
+                if d.file not in lora_gguf_files(names):
+                    raise ValueError(f"{d.repo} has no GGUF LoRA file {d.file}")
+                files = [d.file]
+            elif lora:
                 if not is_lora_files(names):
                     raise ValueError(f"{d.repo} has no LoRA adapter ({' and '.join(LORA_FILES)} without config.json)")
                 files = list(LORA_FILES)

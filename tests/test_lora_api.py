@@ -348,3 +348,65 @@ def test_the_start_counts_the_adapter_copies_in_host_memory(minicpm5_q4km, monke
     with pytest.raises(RuntimeError, match="--lora-memory keeps a copy of every LoRA adapter in host memory, 1.5 GiB"):
         engine._check_weights_fit(start, [0], cfg)
     engine._check_weights_fit(SimpleNamespace(**{**vars(start), "lora_memory_gib": None}), [0], cfg)
+
+
+def test_models_page_checks_and_downloads_gguf_lora_files(tmp_path, monkeypatch):
+    """A Hub check of a repository of GGUF LoRA files (llama.cpp's -LoRA.gguf names, no config.json, no model variant)
+    is the check of each file from its header (kind "lora", format "gguf"): rank and base of a good file, the
+    reasons of a file that is not a LoRA adapter; Download fetches the one file that the request names, and the
+    command line takes the repository's one GGUF LoRA file, or OWNER/NAME:FILE."""
+    from types import SimpleNamespace
+
+    import huggingface_hub
+    from fastapi.testclient import TestClient
+
+    from seventy import gguf, hub
+    from seventy.panel import app as panel
+    from seventy.panel import hardware, models
+    from test_lora import write_gguf
+    from test_panel import LOCAL, fake_inventory
+
+    meta = {"general.architecture": "qwen4exp", "general.type": "adapter", "adapter.type": "lora",
+            "adapter.lora.alpha": 8.0, "general.base_model.0.repo_url": "https://huggingface.co/org/base"}
+    tensors = {"blk.3.attn_q.weight.lora_a": rnd(4, 16).numpy(), "blk.3.attn_q.weight.lora_b": rnd(24, 4).numpy()}
+    heads = {}
+    for name, m in (("tone-F16-LoRA.gguf", meta), ("tone-ia3-LoRA.gguf", {**meta, "adapter.type": "ia3"})):
+        write_gguf(tmp_path / name, m, tensors)
+        heads[name] = gguf.read_header((tmp_path / name).read_bytes(), strings=False)
+    files = {"tone-F16-LoRA.gguf": 900, "tone-ia3-LoRA.gguf": 800, "README.md": 10}
+    siblings = [SimpleNamespace(rfilename=n, size=s) for n, s in files.items()]
+    monkeypatch.setattr(huggingface_hub.HfApi, "model_info",
+                        lambda self, *a, **k: SimpleNamespace(siblings=siblings, sha="abc", card_data=None))
+    monkeypatch.setattr(models, "_remote_header", lambda fs, path: heads[path.split("/")[-1]])
+    assert models.is_gguf_lora_files(files) and not models.is_gguf_lora_files({**files, "tone-Q4_K_M.gguf": 9})
+    c = models.check_remote("org/tone-GGUF")
+    d = c.details
+    assert (c.kind, c.ok, c.size, d["format"], d["file"], d["rank"], d["base"]) == (
+        "lora", True, 900, "gguf", "tone-F16-LoRA.gguf", 4, "https://huggingface.co/org/base")
+    bad = next(f for f in d["files"] if f["file"] == "tone-ia3-LoRA.gguf")
+    assert bad["reasons"] == ["the adapter is of type 'ia3', and only LoRA adapters run"]
+    got = {}
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda repo, **k: got.update(k) or str(tmp_path))
+    dl = models.Download("i", "org/tone-GGUF", None, None, file="tone-F16-LoRA.gguf")
+    models.Downloads()._run(dl, None, lora=True)
+    assert (dl.state, dl.total, got["allow_patterns"]) == ("done", 900, ["tone-F16-LoRA.gguf"])
+    monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+    started = []
+    monkeypatch.setattr(models.Downloads, "start", lambda self, *a, **k: started.append((a, k)) or
+                        models.Download("i", a[0], None, None))
+    with TestClient(panel.create_app("127.0.0.1", tmp_path / "home"), base_url=LOCAL) as client:
+        assert client.post("/api/downloads", json={"repo": "org/tone-GGUF", "lora": True,
+                                                   "file": "tone-F16-LoRA.gguf"}).status_code == 200
+    assert started[0][1] == {"lora": True, "lora_file": "tone-F16-LoRA.gguf"}
+    fetched = []
+    monkeypatch.setattr(huggingface_hub, "try_to_load_from_cache", lambda repo, f, **k: None)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download",
+                        lambda repo, f, **k: fetched.append((repo, f)) or str(tmp_path / f))
+    monkeypatch.setattr(huggingface_hub.HfApi, "list_repo_files", lambda self, repo, **k: ["tone-F16-LoRA.gguf"])
+    assert hub.resolve_lora("org/tone-GGUF") == str(tmp_path / "tone-F16-LoRA.gguf")
+    assert hub.resolve_lora("org/tone-GGUF:tone-ia3-LoRA.gguf") == str(tmp_path / "tone-ia3-LoRA.gguf")
+    assert fetched == [("org/tone-GGUF", "tone-F16-LoRA.gguf"), ("org/tone-GGUF", "tone-ia3-LoRA.gguf")]
+    monkeypatch.setattr(huggingface_hub.HfApi, "list_repo_files", lambda self, repo, **k: list(files))
+    with pytest.raises(hub.ModelNotFound, match="holds 2 GGUF LoRA files"):
+        hub.resolve_lora("org/tone-GGUF")

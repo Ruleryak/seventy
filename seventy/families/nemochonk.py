@@ -869,7 +869,7 @@ class NemoChonkFamily(Family):
         block; in_proj_qkv holds the rows of wq, wk and wv one after the other), and the GGUF names of gguf_nemochonk
         (blk.B; the converter's update-major rows of wk, wv and w_beta of the "M" mixers put back)."""
         from .. import gguf_nemochonk as gn
-        from ..lora import NameMap, head_order, table_places
+        from ..lora import NANO_VISION, NameMap, head_order, nano_vision_name, table_places, with_vision
 
         params = raw.get("params") or raw
         blocks = parse_blocks(params["hybrid_layer_pattern"], None, [])
@@ -909,8 +909,10 @@ class NemoChonkFamily(Family):
         by_port = table_places({r: (t, "linear") for r, t in port.items()} | {"mlp.gate": ("gate", "router")},
                                splits=port_splits, index=sublayer)
 
-        def peft(name, pair):
+        def text(name, pair):
             return by_native(name, pair) or by_port(name, pair)
+
+        peft = with_vision(text, NANO_VISION, nano_vision_name)
 
         tables = {k[:-7]: native[v[:-7]] for k, v in (gn.MIXER | gn.FFN).items()
                   if k.endswith(".weight") and v.endswith(".weight") and v[:-7] in native}
