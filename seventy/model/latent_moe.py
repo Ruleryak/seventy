@@ -910,6 +910,12 @@ class LatentMoE(moe.MoE):
         ptrs = self.stage_ptrs[bank] if bank is not None else (None, None)
         if bank is None and self.pool is not None:
             ptrs = self._pool_tables()
+        spans = lora.prompt_spans(t, k * self.gate_up.n * 4) if lora is not None else [(0, t)]
+        if len(spans) > 1:
+            y, rows = self._prompt_ranges(lora, lat, ids, weights, ptrs, spans)
+            if bank is not None:
+                self.stage.release(self, bank)
+            return y, ids, rows
         if lora is not None:
             a = self._act_terms(lora, lat, plan, 64, ids, prow=rows, compact=2, ptrs=ptrs[0], m=m)
         else:
@@ -925,8 +931,33 @@ class LatentMoE(moe.MoE):
         return y, ids, rows
 
     lora_prompt_addend = True
-    """Prompt steps take the adapter terms on the experts whole in the fused launch (_act_terms on all pairs), so
-    LoraRuntime.fixed_bytes counts that addend at a prompt step's rows."""
+    """Prompt steps take the adapter terms on the experts whole in the fused launch (_act_terms on all pairs):
+    LoraRuntime.fixed_bytes counts that addend at a graph step's rows, and eager steps run it in token ranges
+    (_prompt_ranges)."""
+
+    def _prompt_ranges(self, lora, lat: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, ptrs: tuple,
+                       spans: list) -> tuple[torch.Tensor, torch.Tensor]:
+        """The prompt launches of _expert_pairs in the token ranges spans (LoraRuntime.prompt_spans: the FP32 addend
+        of a range's picks fits half of the room of adapters loaded while the engine runs): each range plans its
+        picks (64-row slots) and runs both launches with its terms (LoraRuntime.rows: the step tables of its rows).
+        Returns (y FP32 [pairs, latent]: the ranges' rows one after the other, rows int32 [pairs]: each pick's row
+        of y, -1 for picks of other ranks). A pick's products do not depend on the other picks of its slot."""
+        k, s = self.top_k, self.spec
+        y = torch.empty(ids.numel(), s.latent, dtype=torch.float32, device=lat.device)
+        rows = torch.empty(ids.numel(), dtype=torch.int32, device=lat.device)
+        w = weights.reshape(-1)
+        for t0, t1 in spans:
+            p0, p1 = t0 * k, t1 * k
+            part = ids[p0:p1]
+            plan, at, _ = kernels.moe_plan_large(part, self.e0, self.e1, 64)
+            out = y[p0:p1]
+            with lora.rows(t0, t1, (p1 - p0) * self.gate_up.n * 4):
+                a = self._act_terms(lora, lat[t0:t1], plan, 64, part, prow=at, compact=2, ptrs=ptrs[0], m=p1 - p0)
+                latent_moe.moe_mma_act(a, 1, self.down, plan, out, 64, 0.0, pair_weight=w[p0:p1], compact=3,
+                                       ptrs=ptrs[1], act=0)
+                lora.moe_terms(self, "down", a, out, part, prow=at, pair_weight=w[p0:p1].float())
+            rows[p0:p1] = torch.where(at >= 0, at + p0, at)
+        return y, rows
 
     def _act_terms(self, lora, lat: torch.Tensor, plan: tuple, per: int, ids: torch.Tensor,
                    prow: torch.Tensor | None = None, compact: int = 0, ptrs=None, m: int | None = None

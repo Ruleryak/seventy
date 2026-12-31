@@ -683,8 +683,12 @@ The planner and the engine use one memory model. Per GPU:
   with that room (`lora_room` message, `LoraRuntime.plan_room`) after each load and unload: the CUDA graph captures
   get half of it (their memory pool keeps what a capture takes), eager steps the rest, each less the work that cannot
   run in parts (`fixed_bytes`: the FP32 addend that a fused expert launch takes whole, at the rows of its launch:
-  decode-size steps, or all rows for the latent MoE's prompt launch, `lora_prompt_addend`; the pool's FP32 products
-  of expert copies; the FP32 form of one expert copy). Each launch group then runs in row ranges that fit its room
+  decode-size steps, or all rows of a graph step for the latent MoE's prompt launch, `lora_prompt_addend`; the
+  pool's FP32 products of expert copies; the FP32 form of one expert copy). In eager steps the latent MoE runs its
+  prompt launches in token ranges whose addend takes at most half of the eager room (`prompt_spans`,
+  `LatentMoE._prompt_ranges`): each range plans its picks and takes the step tables and copy rows of its tokens
+  (`LoraRuntime.rows`, with the eager room less the range's addend for the work inside it); a pick's products do not
+  depend on the other picks of its slot. Each launch group then runs in row ranges that fit its room
   (`LoraRuntime.spans`, `graph_room` in graph steps, `eager_room` in eager steps): the whole copies and added values
   of a site (`CopyStep.part`; `_copy_row_bytes` counts the temporaries from their operations: 42 bytes per column of
   an FP16 product against 32 to 34 measured), embedding and norm copies, the groups and lanes of `norm_groups`

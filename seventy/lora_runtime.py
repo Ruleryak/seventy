@@ -459,16 +459,17 @@ class LoraRuntime:
             return
         graph = room // 2 if graph_rows else 0
         self.eager_room = max(0, room - graph - max(self.fixed_bytes(n, rows) for n in later))
-        self.graph_room = max(0, graph - max(self.fixed_bytes(n, graph_rows) for n in later)) if graph_rows \
+        self.graph_room = max(0, graph - max(self.fixed_bytes(n, graph_rows, True) for n in later)) if graph_rows \
             else self.eager_room
 
-    def fixed_bytes(self, name: str, rows: int) -> int:
+    def fixed_bytes(self, name: str, rows: int, graph: bool = False) -> int:
         """GPU bytes of the LoRA work of the loaded adapter name that does not run in row ranges, in a step of rows
         rows (the largest of them; they never run at once): the FP32 terms of a gate/up product of routed experts
         that a fused expert launch takes whole (expert_addend; the GPU expert pool's W1 terms), the FP32 products of
         the expert copies on the pool's down picks (top-k picks per row; these launches take steps of up to
-        moe.SMALL_TOKENS rows, the prompt launch of a layer with lora_prompt_addend all rows), and the FP32 form of
-        one routed-expert copy that the per-expert product of an eager step reads (_expert_copies)."""
+        moe.SMALL_TOKENS rows; the prompt launch of a layer with lora_prompt_addend all rows of a graph step, while
+        in eager steps it runs in token ranges, prompt_spans), and the FP32 form of one routed-expert copy that the
+        per-expert product of an eager step reads (_expert_copies)."""
         from .model.moe import SMALL_TOKENS
 
         res = self.adapters[name]
@@ -476,7 +477,7 @@ class LoraRuntime:
         for site in self.expert_sites.values():
             lin = site.linear
             if (lin.proj == "gate_up" and site.index in res.parts) or site.index in res.experts:
-                r = rows if getattr(lin.moe, "lora_prompt_addend", False) else min(rows, SMALL_TOKENS)
+                r = rows if graph and getattr(lin.moe, "lora_prompt_addend", False) else min(rows, SMALL_TOKENS)
                 out = max(out, r * lin.moe.top_k * sum(n for *_, n in lin.geometry) * 4)
         for store in res.experts.values():
             out = max([out] + [d.numel() * 4 for d in store.values()])
@@ -1274,6 +1275,34 @@ class LoraRuntime:
         if key not in st.parts:
             st.parts[key] = self._tables(st.slots[first:end], pinned=True, part=True)
         return st.parts[key]
+
+    def prompt_spans(self, rows: int, pair_bytes: int) -> list[tuple[int, int]]:
+        """The token ranges in which a layer runs launches that take the LoRA work of all their pairs whole (the
+        latent MoE's prompt launches: pair_bytes per token, the FP32 addend of its picks): [(0, rows)] outside an
+        eager step or without eager_room, else ranges whose whole work takes at most half of eager_room (rows):
+        the work of the range's terms and copies then runs in the other half."""
+        st = self.step
+        if st is None or st.slots is None or self.eager_room is None:
+            return [(0, rows)]
+        return self.spans(rows, 2 * pair_bytes)
+
+    @contextlib.contextmanager
+    def rows(self, first: int, end: int, held: int):
+        """A context in which the eager step that runs now is its rows first .. end - 1 (a range of prompt_spans):
+        their step tables and CopyStep (made once per step and range; no step when none of them has an adapter),
+        with eager_room less held (the range's whole work, alive while its terms run)."""
+        st, room = self.step, self.eager_room
+        key = (first, end, "rows")
+        if key not in st.parts:
+            part = self._tables(st.slots[first:end], pinned=True, part=True)
+            if part is not None:
+                part.copy = self._copy_step(st.slots[first:end], True)
+            st.parts[key] = part
+        self.step, self.eager_room = st.parts[key], max(0, room - held)
+        try:
+            yield
+        finally:
+            self.step, self.eager_room = st, room
 
     def _ranged_terms(self, site, x: torch.Tensor | None, y: torch.Tensor, st: StepTables,
                       tokens: torch.Tensor | None = None, vocab: int = 0) -> None:

@@ -258,8 +258,8 @@ def test_ranges_follow_the_room():
 def test_rooms_leave_out_the_work_that_runs_whole():
     """LoraRuntime.plan_room: no adapter loaded later, no rooms; else the graphs half of the room (all of it to eager
     steps without graphs), each less fixed_bytes at its rows: the fused expert addend at the rows of a decode-size
-    launch (moe.SMALL_TOKENS), at all rows on a layer whose prompt launch takes it (lora_prompt_addend), and one
-    expert copy in FP32."""
+    launch (moe.SMALL_TOKENS), at all rows of a graph step on a layer whose prompt launch takes it
+    (lora_prompt_addend; eager steps run it in ranges), and one expert copy in FP32."""
     from seventy.lora_runtime import LoraRuntime
 
     rt = object.__new__(LoraRuntime)
@@ -274,16 +274,18 @@ def test_rooms_leave_out_the_work_that_runs_whole():
                    "p": SimpleNamespace(parts={2: []}, experts={}),
                    "c": SimpleNamespace(parts={}, experts={1: {3: torch.zeros(32, 300)}})}
     assert rt.fixed_bytes("t", 1000) == 64 * 4 * 32 * 4 and rt.fixed_bytes("t", 10) == 10 * 4 * 32 * 4
-    assert rt.fixed_bytes("p", 1000) == 1000 * 4 * 32 * 4
+    assert rt.fixed_bytes("p", 1000) == 64 * 4 * 32 * 4 and rt.fixed_bytes("p", 1000, True) == 1000 * 4 * 32 * 4
     assert rt.fixed_bytes("c", 1000) == 32 * 300 * 4
     rt.plan_room((), 10**6, 1000, 64)
     assert rt.eager_room is None and rt.graph_room is None
     rt.plan_room(("t", "c", "gone"), 10**6, 1000, 64)
     assert rt.graph_room == 500_000 - 38_400 and rt.eager_room == 500_000 - 38_400
     rt.plan_room(("t", "p"), 10**6, 1000, 0)
-    assert rt.eager_room == rt.graph_room == 10**6 - 512_000
-    rt.plan_room(("p",), 10**5, 1000, 64)
-    assert rt.eager_room == 0 and rt.graph_room == 50_000 - 32_768
+    assert rt.eager_room == rt.graph_room == 10**6 - 32_768
+    rt.plan_room(("p",), 10**5, 1000, 128)
+    assert rt.eager_room == 50_000 - 32_768 and rt.graph_room == 0
+    rt.plan_room(("p",), 2 * 10**5, 1000, 128)
+    assert rt.graph_room == 100_000 - 128 * 4 * 32 * 4
 
 
 def test_vision_terms_of_adapters_loaded_later_run_in_row_ranges():
@@ -314,3 +316,54 @@ def test_vision_terms_of_adapters_loaded_later_run_in_row_ranges():
     assert torch.equal(ranged, want)
     torch.testing.assert_close(ranged, whole, rtol=1e-3, atol=1e-3)
     assert not torch.equal(whole, y0)
+
+
+@pytest.mark.parametrize("copies", [False, True])
+def test_latent_moe_prompt_of_adapters_loaded_later_runs_in_token_ranges(copies, monkeypatch):
+    """Mistral's latent MoE (MXFP4 experts on the NVFP4 GEMM tiles) in a prompt step of 300 tokens: with an adapter
+    on the routed experts loaded while the engine runs and a room below the FP32 addend of all picks, the prompt
+    launches run in token ranges (LoraRuntime.prompt_spans: each range plans its picks and takes its terms) and every
+    row has the bits of the same adapter without a room (whole copies of experts: in the row-invariant mode, whose
+    per-pick products a range of 64 rows takes too); rows without the adapter the bits of the plain step."""
+    from seventy import lora_runtime, mxfp4
+    from seventy.model import latent_moe as lm
+    from seventy.parallel import Parallel
+    from test_latent_moe_layer import SPEC, DictCheckpoint, random_layer
+    from test_lora_experts import _adapter, _copy_adapter
+
+    if copies:
+        monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
+    t = random_layer(SPEC, 7)
+    layer = lm.LatentMoE(SPEC, DictCheckpoint(t), "layers.0", Parallel(), "cuda")
+
+    def weight(e, p):
+        return mxfp4.dequantize(mxfp4.Mxfp4Weight(t[f"layers.0.experts.{e}.{p}.weight"],
+                                                  t[f"layers.0.experts.{e}.{p}.weight_scale"]))
+
+    adapter, deltas = _adapter(layer, "", SPEC.experts, 17, weight)
+    if copies:
+        adapter, _ = _copy_adapter(layer, "", SPEC.experts, deltas, weight)
+    g = torch.Generator().manual_seed(17)
+    r, f = (torch.randn(300, SPEC.hidden, generator=g).half().cuda() for _ in range(2))
+    marks = [i % 3 != 1 for i in range(300)]
+    pair = SPEC.top_k * layer.gate_up.n * 4
+    outs, spans = [], []
+    for ranged in (False, True):
+        rt = lora_runtime.LoraRuntime(layer, "", SPEC.hidden, "cuda")
+        rt.add(adapter)
+        if ranged:
+            rt.plan_room((adapter.name,), rt.fixed_bytes(adapter.name, 300) + 2 * 64 * pair, 300, 0)
+        mix = ((adapter.name, 1.0),)
+        slots, ops_ = rt.slots_for([mix if m else () for m in marks])
+        rt.apply_ops(ops_)
+        _poison(rt)
+        step = rt.eager_step(slots)
+        with rt.run(step):
+            spans.append(rt.prompt_spans(300, pair))
+            outs.append(layer(r, f))
+        torch.cuda.synchronize()
+    plain = layer(r, f)
+    assert spans[0] == [(0, 300)] and spans[1] == [(a, min(a + 64, 300)) for a in range(0, 300, 64)]
+    assert torch.equal(outs[1], outs[0])
+    mask = torch.tensor(marks, device="cuda")
+    assert torch.equal(outs[1][~mask], plain[~mask]) and not torch.equal(outs[1][mask], plain[mask])
