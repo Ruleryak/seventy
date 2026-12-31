@@ -153,8 +153,8 @@ Limits: the builds with MXFP4 or UD-Q3_K_XL experts do not fit. GPUs of other co
 
 ## MiniCPM5
 
-- Tested contexts: up to ~128K tokens (GGUF Q4_K_M, 1 GPU) and ~500K (BF16, 4 GPUs). At ~500K the model does not
-  find a fact at 10 % depth.
+- Tested contexts: up to ~128K tokens (GGUF Q4_K_M, 1 GPU) and ~500K (BF16, 4 GPUs). In the ~500K prompt the
+  reply gave the fact at 90 % depth, not the one at 10 %.
 - One GPU with DSpark and 8 streams: BF16 holds ~35K KV tokens, GGUF Q4_K_M ~1.4M.
 - The DSpark drafter also serves the GGUF files. OpenBMB's DSpark GGUF files work as a `--draft-model` folder.
 
