@@ -25,7 +25,7 @@
  * key scales on the scores and softmax statistics.
  *
  * Row-invariant mode (canon > 0, seventy_decode_attention_hd_canon): the key ranges of csrc/verify_int8.cu's mode (a
- * row's keys in aligned ranges of verify_canon_tiles(its own 64-key tiles, canon) tiles; class 0 blocks take the
+ * row's keys in aligned ranges of verify_canon_level(its own 64-key tiles, canon) tiles; class 0 blocks take the
  * ranges of the block's last row, class 1 those of its first row when they differ). A block writes the rows of its
  * class at canon entries per row. Each warp's rows do not depend on the other warps, and tiles past a row's keys leave
  * its state unchanged, so plain steps and verify steps give a row the same bits. Steps with at most 16 rows per
@@ -133,21 +133,23 @@ __global__ void __launch_bounds__(kVfThreads, 1) verify_i8_hd_kernel(
   };
   auto row_tiles = [&](int r) { return (ctx + token_of(r) + 1 + kVfKeys - 1) / kVfKeys; };
   int tile_begin, tile_end, slot = split, stride = max_splits, cls = 0, level0 = 0;
-  int nb = 0, level = 0, last_tiles = 0;
+  int nb = 0, level = 0, last_tiles = 0, first0 = 0;
   if (canon > 0) {
     stride = canon;
     nb = gridDim.x / 2;
     cls = split >= nb ? 1 : 0;
     slot = split - cls * nb;
-    level0 = verify_canon_tiles(row_tiles(rows - 1), canon);
-    const int level1 = verify_canon_tiles(row_tiles(0), canon);
+    level0 = verify_canon_level(row_tiles(rows - 1), canon);
+    const int level1 = verify_canon_level(row_tiles(0), canon);
     if (cls == 1 && level1 == level0) return;
     last_tiles = row_tiles(rows - 1);
-    if (cls == 1)
-      for (int r = 0; r < rows; r += group) {
-        const int tr = row_tiles(r);
-        if (verify_canon_tiles(tr, canon) == level1) last_tiles = tr;
+    for (int tok = token_of(0); tok <= token_of(rows - 1); ++tok) {
+      const int tr = (ctx + tok + 1 + kVfKeys - 1) / kVfKeys;
+      if (verify_canon_level(tr, canon) != level0) {
+        first0 = min(rows, (tok + 1) * group - r0);
+        if (cls == 1) last_tiles = tr;
       }
+    }
     level = cls ? level1 : level0;
     if (slot * level >= last_tiles) return;
     tile_begin = slot * level;
@@ -398,7 +400,7 @@ __global__ void __launch_bounds__(kVfThreads, 1) verify_i8_hd_kernel(
       l += __shfl_xor_sync(0xffffffffu, l, 8);
       const int row = 16 * warp + (idx & 1) + 2 * h + 4 * (idx >> 2) + 8 * t;
       if (row >= rows) continue;
-      if (canon > 0 && (verify_canon_tiles(row_tiles(row), canon) == level0 ? 0 : 1) != cls) continue;
+      if (canon > 0 && (row >= first0 ? 0 : 1) != cls) continue;
       const int64_t i = static_cast<int64_t>(q_row(row)) * stride + slot;
       float *po = partial_o + i * kVfD;
 #pragma unroll
@@ -479,15 +481,17 @@ __global__ void __launch_bounds__(kVfThreads, 1) canon_plain_i8_hd_kernel(
   const int nb = gridDim.x / 2;
   const int cls = split >= nb ? 1 : 0;
   int slot = split - cls * nb;
-  const int level0 = verify_canon_tiles(row_tiles(rows - 1), canon);
-  const int level1 = verify_canon_tiles(row_tiles(0), canon);
+  const int level0 = verify_canon_level(row_tiles(rows - 1), canon);
+  const int level1 = verify_canon_level(row_tiles(0), canon);
   if (cls == 1 && level1 == level0) return;
-  int last_tiles = row_tiles(rows - 1);
-  if (cls == 1)
-    for (int r = 0; r < rows; r += group) {
-      const int tr = row_tiles(r);
-      if (verify_canon_tiles(tr, canon) == level1) last_tiles = tr;
+  int last_tiles = row_tiles(rows - 1), first0 = 0;
+  for (int tok = 0; tok <= token_of(rows - 1); ++tok) {
+    const int tr = (ctx + tok + 1 + kVfKeys - 1) / kVfKeys;
+    if (verify_canon_level(tr, canon) != level0) {
+      first0 = min(rows, (tok + 1) * group);
+      if (cls == 1) last_tiles = tr;
     }
+  }
   const int level = cls ? level1 : level0;
   if (slot * level >= last_tiles) return;
   int tile_begin = slot * level;
@@ -706,7 +710,7 @@ __global__ void __launch_bounds__(kVfThreads, 1) canon_plain_i8_hd_kernel(
     l += __shfl_xor_sync(0xffffffffu, l, 8);
     const int row = row_of(pt, h);
     if (row >= rows) continue;
-    if ((verify_canon_tiles(row_tiles(row), canon) == level0 ? 0 : 1) != cls) continue;
+    if ((row >= first0 ? 0 : 1) != cls) continue;
     const int64_t i = static_cast<int64_t>(q_row(row)) * canon + slot;
     float *po = partial_o + i * kVfD;
 #pragma unroll

@@ -905,8 +905,8 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
     the allocator; and SERVE_KEEP stays free outside PyTorch's pool. A start with the vision tower runs the tower's
     profile before its prompt step (the family's layer peak then has no cuBLAS workspace: Family.layer_peak_bytes'
     tower). least: the reserve of the high end of a plan's range, with only the parts of the family's counts that
-    every start has (Family.graph_bytes, Family.layer_peak_bytes: without the rest that the estimate takes at the
-    most that starts measured)."""
+    every start has (Family.graph_bytes, Family.layer_peak_bytes, Family.activation_bytes: without the rest that the
+    estimate takes at the most that starts measured)."""
     t = cfg.text
     from .model.qwen3_5 import LOGIT_ROWS
 
@@ -917,7 +917,7 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
         prompt += prefill_budget * t.hidden_size * 5 * 2
     from . import families
 
-    base = prompt + families.of(cfg).activation_bytes(cfg, prefill_budget, tp, gguf)
+    base = prompt + families.of(cfg).activation_bytes(cfg, prefill_budget, tp, gguf, least=least)
     tower = vision and cfg.vision is not None
     prompt = max(base, families.of(cfg).layer_peak_bytes(cfg, prefill_budget, tp, dflash2, gguf, scaled, tower=tower,
                                                          least=least))
@@ -1275,11 +1275,27 @@ def lora_adapter_bytes(model: str | Path, adapters: list[str], budget: int | Non
     return LORA_TABLE_BYTES + (total if budget is None else min(budget, total))
 
 
-def lora_host_bytes(model: str | Path, adapters: list[str], budget: int | None, tp: int = 1) -> int:
-    """Pinned host bytes of the LoRA adapters at the paths adapters: with a budget (--lora-memory) every adapter keeps
-    a pinned copy on each GPU's process (lora_runtime.LoraRuntime: the start places them from there, and moves take
-    them again), counted whole for each of the tp GPUs as lora_adapter_bytes counts; 0 without a budget."""
-    return sum(lora_sizes(model, adapters)) * tp if adapters and budget is not None else 0
+def lora_host_bytes(model: str | Path, adapters: list[str], budget: int | None, tp: int = 1,
+                    cpu_layers: frozenset[int] = frozenset()) -> int:
+    """Host bytes of the LoRA adapters at the paths adapters: with a budget (--lora-memory) every adapter keeps a
+    pinned copy on each GPU's process (lora_runtime.LoraRuntime: the start places them from there, and moves take
+    them again), counted whole for each of the tp GPUs as lora_adapter_bytes counts; 0 without a budget. Plus, for
+    the MoE layers whose CPU computes the experts (cpu_layers, --expert-compute cpu), the copies of their routed-expert
+    terms (lora.cpu_expert_bytes: each rank holds those of its own experts)."""
+    pinned = sum(lora_sizes(model, adapters)) * tp if adapters and budget is not None else 0
+    if not adapters or not cpu_layers:
+        return pinned
+    from . import families, lora
+
+    raw = families.folder_config(Path(model)) or {}
+    family = families.for_raw(raw)
+    total = pinned
+    for path in adapters:
+        try:
+            total += lora.cpu_expert_bytes(path, family, raw, cpu_layers)
+        except (lora.AdapterRefused, OSError, ValueError, KeyError):
+            continue
+    return total
 
 
 def loop_adapter_bytes(cfg: ModelConfig) -> int:
@@ -1444,7 +1460,8 @@ class HostMemory(NamedTuple):
     logits: int
     """Rank 0's buffer of the logits of every row (host_logits_bytes)."""
     lora: int = 0
-    """The pinned copies of the LoRA adapters with --lora-memory (lora_host_bytes)."""
+    """The pinned copies of the LoRA adapters with --lora-memory and the copies of their routed-expert terms in the
+    layers that the CPU computes (lora_host_bytes)."""
 
     @property
     def buffers(self) -> int:

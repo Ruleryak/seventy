@@ -785,7 +785,7 @@ __global__ void __launch_bounds__(W * 32) moe_mma_kernel(void *out, const half *
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
       const int row = t * 8 + (idx & 1) + 2 * h + 4 * (idx >> 2);
-      pw[t][h] = pair_weight != nullptr && row < m ? __ldg(pair_weight + pair_of[row]) : 1.0f;
+      pw[t][h] = ACT != 3 && pair_weight != nullptr && row < m ? __ldg(pair_weight + pair_of[row]) : 1.0f;
     }
 #pragma unroll
   for (int t = 0; t < MT; ++t)
@@ -793,7 +793,7 @@ __global__ void __launch_bounds__(W * 32) moe_mma_kernel(void *out, const half *
     for (int j = 0; j < 8; ++j) {
       float v = acc[0][t][j] * al[(j & 1) + 2 * (j >> 2)];
       if constexpr (ACT == 1) v = relu2_tanh_clamp(v, clamp, inv_clamp);
-      acc[0][t][j] = v * pw[t][(j >> 1) & 1];
+      acc[0][t][j] = ACT == 3 ? v : v * pw[t][(j >> 1) & 1];
     }
 #pragma unroll
   for (int t = 0; t < MT; ++t) {
@@ -803,7 +803,11 @@ __global__ void __launch_bounds__(W * 32) moe_mma_kernel(void *out, const half *
       const int col = tile * 32 + quad * 8 + (j & 1) + 2 * ((idx >> 1) & 1) + 4 * (j >> 2);
       if (row >= m || col >= n) continue;
       const int64_t orow = (compact & 2) ? start + row : pair_of[row];
-      if (pair_weight != nullptr)
+      if constexpr (ACT == 3) {
+        const float d = pair_weight[orow * n + col];
+        const float v = d != 0.0f ? acc[0][t][j] + d : acc[0][t][j];
+        static_cast<half *>(out)[orow * n + col] = __float2half_rn(relu2_tanh_clamp(v, clamp, inv_clamp));
+      } else if (pair_weight != nullptr)
         static_cast<float *>(out)[orow * n + col] = acc[0][t][j];
       else
         static_cast<half *>(out)[orow * n + col] = __float2half_rn(acc[0][t][j]);
@@ -915,7 +919,7 @@ __global__ void __launch_bounds__(kW * 32) moe_mma_wk_kernel(void *out, const ha
   }
   __syncthreads();
   if (warp > 0) return;
-  if constexpr (ACT == 2) {
+  if constexpr (ACT == 2 || ACT == 4) {
 #pragma unroll
     for (int t = 0; t < MT; ++t)
 #pragma unroll
@@ -932,6 +936,11 @@ __global__ void __launch_bounds__(kW * 32) moe_mma_wk_kernel(void *out, const ha
         const int64_t orow = (compact & 2) ? start + row : pair_of[row];
         g *= alpha[col];
         u *= alpha[col + 1];
+        if constexpr (ACT == 4) {
+          const float dg = pair_weight[orow * n + col / 2], du = pair_weight[orow * n + n / 2 + col / 2];
+          if (dg != 0.0f) g += dg;
+          if (du != 0.0f) u += du;
+        }
         const float y = clamp * tanhf(g / clamp) / (1.0f + __expf(-g)) * clamp2 * tanhf(u / clamp2);
         static_cast<half *>(out)[orow * (n / 2) + col / 2] = __float2half_rn(y);
       }
@@ -950,6 +959,12 @@ __global__ void __launch_bounds__(kW * 32) moe_mma_wk_kernel(void *out, const ha
       const int p = pair_of[row];
       const int64_t orow = (compact & 2) ? start + row : p;
       float y = v * alpha[col];
+      if constexpr (ACT == 3) {
+        const float d = pair_weight[orow * n + col];
+        static_cast<half *>(out)[orow * n + col] =
+            __float2half_rn(relu2_tanh_clamp(d != 0.0f ? y + d : y, clamp, inv_clamp));
+        continue;
+      }
       if constexpr (ACT == 1) y = relu2_tanh_clamp(y, clamp, inv_clamp);
       if (pair_weight != nullptr)
         static_cast<float *>(out)[orow * n + col] = y * pair_weight[p];
@@ -1068,7 +1083,7 @@ void moe_mma_launch(void *out, const half *xh, int row_div, const uint4 *wp, con
       SEVENTY_MOE_WK(2);
     return;
   }
-  if constexpr (ACT == 2) return;
+  if constexpr (ACT == 2 || ACT == 4) return;
   switch (rows / 8) {
     case 1: SEVENTY_MOE_MMA_W(1); break;
     case 2: SEVENTY_MOE_MMA_W(2); break;
@@ -1145,7 +1160,8 @@ SEVENTY_API int seventy_moe_mma_act(void *out, const void *x, int row_div, const
                                     int warps, const float *pair_weight, int compact, int act, float clamp,
                                     int wk_steps, int scale_group, cudaStream_t stream) {
   using namespace seventy;
-  if (act < 0 || act > 1 || wk_steps < 0 || (scale_group != 16 && scale_group != 32))
+  if (act < 0 || act == 2 || act > 3 || wk_steps < 0 || (scale_group != 16 && scale_group != 32) ||
+      (act == 3 && pair_weight == nullptr))
     return SEVENTY_ERR_INVALID_ARGUMENT;
   if (out == nullptr || x == nullptr || alpha == nullptr || order == nullptr ||
       ((wpk == nullptr || wsc == nullptr) && (wpk_ptrs == nullptr || wsc_ptrs == nullptr)) ||
@@ -1169,7 +1185,11 @@ SEVENTY_API int seventy_moe_mma_act(void *out, const void *x, int row_div, const
            slot_start, slot_count, num_slots, max_slots, rows, warps, pair_weight, compact, clamp, wk_steps, stream,
            0.0f);
   };
-  if (act == 1 && scale_group == 32)
+  if (act == 3 && scale_group == 32)
+    go(moe_mma_launch<3, 32>);
+  else if (act == 3)
+    go(moe_mma_launch<3, 16>);
+  else if (act == 1 && scale_group == 32)
     go(moe_mma_launch<1, 32>);
   else if (act == 1)
     go(moe_mma_launch<1, 16>);
@@ -1190,6 +1210,19 @@ SEVENTY_API int seventy_moe_mma_situ(void *out, const void *x, int row_div, cons
                                      const int32_t *slot_count, const int32_t *num_slots, int max_slots, int rows,
                                      int compact, float gate_cap, float up_cap, int wk_steps, int scale_group,
                                      cudaStream_t stream) {
+  return seventy_moe_mma_situ_lora(out, x, row_div, wpk, wsc, alpha, wpk_ptrs, wsc_ptrs, w_stride, s_stride, n,
+                                   n_padded, k, order, slot_expert, slot_start, slot_count, num_slots, max_slots, rows,
+                                   compact, gate_cap, up_cap, wk_steps, scale_group, nullptr, stream);
+}
+
+SEVENTY_API int seventy_moe_mma_situ_lora(void *out, const void *x, int row_div, const void *wpk, const void *wsc,
+                                          const float *alpha, const void *wpk_ptrs, const void *wsc_ptrs,
+                                          int64_t w_stride, int64_t s_stride, int n, int n_padded, int k,
+                                          const int32_t *order, const int32_t *slot_expert,
+                                          const int32_t *slot_start, const int32_t *slot_count,
+                                          const int32_t *num_slots, int max_slots, int rows, int compact,
+                                          float gate_cap, float up_cap, int wk_steps, int scale_group,
+                                          const float *add, cudaStream_t stream) {
   using namespace seventy;
   if (out == nullptr || x == nullptr || alpha == nullptr || order == nullptr ||
       ((wpk == nullptr || wsc == nullptr) && (wpk_ptrs == nullptr || wsc_ptrs == nullptr)) || n <= 0 || n % 2 ||
@@ -1206,10 +1239,13 @@ SEVENTY_API int seventy_moe_mma_situ(void *out, const void *x, int row_div, cons
   const auto *sptrs = static_cast<const uint32_t *const *>(wsc_ptrs);
   auto go = [&](auto launch) {
     launch(out, xh, row_div, wp, sp, alpha, wptrs, sptrs, w_stride, s_stride, n, n_tiles, k, order, slot_expert,
-           slot_start, slot_count, num_slots, max_slots, rows, 8, nullptr, compact, gate_cap, wk_steps, stream,
-           up_cap);
+           slot_start, slot_count, num_slots, max_slots, rows, 8, add, compact, gate_cap, wk_steps, stream, up_cap);
   };
-  if (scale_group == 32)
+  if (add != nullptr && scale_group == 32)
+    go(moe_mma_launch<4, 32>);
+  else if (add != nullptr)
+    go(moe_mma_launch<4, 16>);
+  else if (scale_group == 32)
     go(moe_mma_launch<2, 32>);
   else
     go(moe_mma_launch<2, 16>);

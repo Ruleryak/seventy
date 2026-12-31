@@ -178,8 +178,14 @@ def profile_prompts(budget: int, max_model_len: int, max_num_seqs: int, logprobs
     """The prompt lengths of the engine's profile run: together the largest prompt step that the scheduler makes
     (the prefill budget, or fewer tokens when max_num_seqs prompts of the longest length, max_model_len - 1, take
     less), each at most that long. The first prompt has prompt_logprobs and takes at most logprobs_chunk tokens.
-    single (prefill steps of one request, the row-invariant mode): the prompt_logprobs prompt, then one prompt of the
-    whole budget (each its own step, the largest step of one request)."""
+    The scheduler runs at most max_num_seqs prompts in a step, the first max_num_seqs in the first step: when the
+    prompts are more, the first max_num_seqs of them stay, and prompts of the largest step follow (at most
+    max_num_seqs of them, so they run in one step). With one stream the steps were the chunk and the budget less the
+    chunk, and the step of one request of the whole budget was not measured: Qwen3.8 27B QUASAR NVFP4 on one GPU
+    measured prompt steps of 1,451,873,792 bytes with one stream and 1,549,125,632 bytes with eight (seventy 2.1.0,
+    2026-12-25). single (prefill steps of one request, the row-invariant
+    mode): the prompt_logprobs prompt, then one prompt of the whole budget (each its own step, the largest step of
+    one request)."""
     longest = max(1, max_model_len - 1)
     if single:
         return [min(logprobs_chunk, budget, longest), min(budget, longest)]
@@ -189,6 +195,12 @@ def profile_prompts(budget: int, max_model_len: int, max_num_seqs: int, logprobs
     while rest > 0:
         sizes.append(min(rest, longest))
         rest -= sizes[-1]
+    if len(sizes) > max_num_seqs:
+        sizes = sizes[:max_num_seqs]
+        rest = total
+        while rest > 0:
+            sizes.append(min(rest, longest))
+            rest -= sizes[-1]
     return sizes
 
 
@@ -319,8 +331,9 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> str | N
     (memory.expert_host_share; in the layers that the CPU computes, memory.cpu_expert_layers, those of their GPU
     expert pool, which keeps a second copy of the row factors of NVFP4 experts on the GPU: memory.pool_factor_bytes),
     and each GPU keeps two banks of its host experts for prefill (moe.PrefillStage). The host-memory
-    check counts these experts, a GGUF embedding table, the logits buffer and the copies of the LoRA adapters with
-    --lora-memory in page-locked memory (memory.host_memory, the rule of the panel's figure), and the n-gram tables
+    check counts these experts, a GGUF embedding table, the logits buffer, the copies of the LoRA adapters with
+    --lora-memory in page-locked memory and those of their routed-expert terms in the layers that the CPU computes
+    (memory.host_memory, the rule of the panel's figure), and the n-gram tables
     when they are preloaded. When the copies of the GPU expert
     pool's experts make the host memory short (the available memory less memory.CPU_POOL_SPARE) and the start fits
     without them, the pool turns off (memory.cpu_pool_off) with a note, and the weights are those without the pool. An
@@ -353,7 +366,8 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> str | N
     hand = int(gib * 2**30) if gib and getattr(config, "prefix_cache", True) else 0
     lora_gib = getattr(config, "lora_memory_gib", None)
     lora = memory.lora_host_bytes(config.model, [p for _, p in getattr(config, "lora_modules", None) or ()],
-                                  None if lora_gib is None else int(lora_gib * 2**30), len(devices))
+                                  None if lora_gib is None else int(lora_gib * 2**30), len(devices),
+                                  layers.cpu if layers is not None and offload > 0 else frozenset())
 
     def table_mode(pinned: memory.HostMemory, free: int | None) -> tuple[str | None, int]:
         """The n-gram table mode with the page-locked memory pinned, and the table bytes that it keeps in host
@@ -1232,6 +1246,7 @@ class Engine:
         if self._keep and time.monotonic() - self._cap_checked >= CAP_CHECK_SECONDS and hasattr(self, "memory"):
             self._recheck_cap()
         self.stats["steps"] += 1
+        self._after_prefill = bool(plan.prefill)
         self.stats["cache_hits"] = self.scheduler.cache.hits
         self.stats["cache_hit_tokens"] = self.scheduler.cache.hit_tokens
         host = self.scheduler.cache.host
@@ -1515,8 +1530,11 @@ class Engine:
 
     def _spec_finish(self, launched: tuple, outputs: dict[str, RequestOutput], ready: float = 0.0) -> float:
         """The tokens and drafts of a speculative graph step of _spec_start into their requests and outputs. ready:
-        when the part before it was done (0: none). Returns when this step was done."""
-        from .spec_graphs import PLAIN
+        when the part before it was done (0: none). Returns when this step was done. SpecGraphs.observe gets the
+        step's time (none for the first decode step after a prefill step) and the tokens of the sequences whose new
+        tokens no token limit (the most tokens a request may still emit, below the step's rows) and no stop token
+        cut in the step."""
+        from .spec_graphs import PLAIN, step_rows
 
         work, verify, jobs, out, copied, started = launched
         g = self.runner.spec_graphs
@@ -1527,7 +1545,7 @@ class Engine:
         if problem:
             raise RuntimeError(f"constrained decoding: {problem}; the step's tokens are not returned")
         ns, news = out["n"].tolist(), out["new"].tolist()
-        g.observe(len(work), verify, done - max(started, ready), sum(ns) + len(ns))
+        seconds = None if getattr(self, "_after_prefill", False) else done - max(started, ready)
         plain = verify == PLAIN
         if plain:
             drafts, probs, cands, conf = [[]] * len(work), [None] * len(work), [None] * len(work), \
@@ -1539,6 +1557,8 @@ class Engine:
         if verify > 1:
             self.stats["verify_steps"] += len(work)
         lps = _graph_logprobs(out, news, [w.request.params.logprobs for w in work])
+        rows, max_len = step_rows(verify), self.config.max_model_len
+        counted = counted_tokens = 0
         for i, w in enumerate(work):
             r, n = w.request, ns[i]
             if verify > 1:
@@ -1547,6 +1567,7 @@ class Engine:
             r.draft, r.draft_q, r.draft_cand, r.draft_conf = drafts[i], probs[i], cands[i], conf[i]
             o = outputs.setdefault(r.id, RequestOutput(r.id, [], False, None))
             reason, before = None, len(r.output)
+            room = min(r.params.max_tokens - before, max_len - r.length)
             for j, t in enumerate(news[i][: n + 1]):
                 r.output.append(t)
                 o.new_tokens.append(t)
@@ -1562,7 +1583,10 @@ class Engine:
                 r.grammar.advance(r.output[before:])
             if reason:
                 self.scheduler.finish(r, reason)
+            if room >= rows and reason != "stop":
+                counted, counted_tokens = counted + 1, counted_tokens + n + 1
             r.pen_slot, r.pen_len = (r.slot, len(r.output)) if penalties.has_penalty(r.params) else (None, -1)
+        g.observe(len(work), verify, seconds, counted_tokens, counted)
         if verify > 1:
             self.stats["drafted_tokens"] += sum(min(len(d), verify - 1) for d in drafts)
             self.stats["verify_rows"] = self.stats.get("verify_rows", 0) + verify * len(work)

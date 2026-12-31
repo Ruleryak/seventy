@@ -222,7 +222,8 @@ CANON_CASES = [
     (24, 4, [1, 81911], 1),
 ]
 """Steps of the row-invariant attention tests: 27B and 35B-A3B head shapes (48 and 64 rows per KV head at 8 tokens),
-rows that cross a step of the range ladder (5,120 and 10,240 keys at 40 ranges), plain steps."""
+rows that cross a step of the range ladder (on an 80-SM GPU, kernels.canon_ranges: 5,120 keys at 20 ranges for 4 KV
+heads, 10,240 keys at 40 ranges for 2), plain steps."""
 
 
 @pytest.mark.parametrize("hq, hkv, ctxs, tokens", CANON_CASES)
@@ -235,7 +236,8 @@ def test_canon_attention_matches_decode_attention(hq, hkv, ctxs, tokens):
     cl = torch.tensor(ctxs, dtype=torch.int32, device="cuda")
     scale = 1 / math.sqrt(256)
     ref = kernels.decode_attention(q, qkv, k, v, bt, qs, cl, tokens, 0, scale, ks, vs)
-    poison = torch.full((tokens * seqs * hq * kernels.VERIFY_CANON * 258,), float("nan"), device="cuda")
+    poison = torch.full((tokens * seqs * hq * kernels.canon_ranges(hkv, q.device) * 258,), float("nan"),
+                        device="cuda")
     del poison
     got = kernels.canon_attention(q, qkv, k, v, bt, qs, cl, tokens, scale, ks, vs)
     torch.testing.assert_close(got.float(), ref.float(), rtol=2e-3, atol=2e-3)

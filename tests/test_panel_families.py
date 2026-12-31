@@ -1870,6 +1870,53 @@ def test_a_first_plan_shows_a_range_that_holds_the_engine(model, drafter, gpus, 
     assert first["kv_tokens"] < first["kv_tokens_high"] or first["overhead"] == first["overhead_least"]
 
 
+RANGE_STARTS = [
+    ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), None, 1, {}, 557_701_120, 3_170_047_488),
+    ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), "mtp", 1, {}, 785_170_432, 3_461_420_544),
+    ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), "mtp", 1, {"mtp_tokens": 7}, 814_530_560, 3_492_877_824),
+    ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), None, 2, {}, 699_317_760, 2_973_948_928),
+    ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), (INKLING_DFLASH2, "SEVENTY_TEST_INKLING_DFLASH2"), 2, {},
+     1_253_516_288, 3_239_644_672),
+    ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), None, 4, {}, 866_600_960, 2_973_948_928),
+    ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), (INKLING_DFLASH2, "SEVENTY_TEST_INKLING_DFLASH2"), 4, {},
+     1_446_604_288, 3_208_469_504),
+    ((QWEN27, "SEVENTY_TEST_QWEN27_NVFP4"), (QWEN27_DFLASH2, "SEVENTY_TEST_QWEN27_DFLASH2"), 4, {},
+     1_413_040_640, 2_140_984_832),
+    ((QWEN27, "SEVENTY_TEST_QWEN27_NVFP4"), "mtp", 4, {}, 1_248_689_152, 1_680_573_952),
+    ((None, "SEVENTY_TEST_QWEN4_NVFP4"), (None, "SEVENTY_TEST_QWEN4_DFLASH2"), 3, {}, 1_452_071_936, 2_186_566_144),
+    ((None, "SEVENTY_TEST_QWEN4_GGUF"), None, 1, {"expert_offload": 0.5, "expert_compute": "cpu"}, 719_985_152,
+     2_324_032_000),
+    ((None, "SEVENTY_TEST_FLASH_NEXT"), None, 4, {}, 1_019_510_272, 2_456_365_056),
+]
+"""Engine starts of seventy 2.1.0 (wheel B, 2026-12-25) with the default settings on V100-SXM2 32 GB and the options
+of each row: (model, drafter, GPUs, settings, the start's memory outside the weights, the drafter, the KV cache and
+the activation reserve less the family's workspace (start_overheads.json counts it), the measured activation reserve).
+Inkling 2 Mini official without a drafter, with its own drafter (--mtp-tokens 7 in one row) and with incoai's DFlash2
+drafter; Qwen3.8 27B QUASAR NVFP4 with incoai's DFlash2 drafter and the MTP layer; RadixArk's Qwen4-35B-A3B NVFP4 with
+its DFlash2 drafter; unsloth's Qwen4-35B-A3B UD-Q4_K_XL with half of the experts in host memory, computed by the CPU;
+Qwen3.8 Flash-Next FP4-Local without a drafter."""
+
+
+@pytest.mark.parametrize("model, drafter, gpus, extra, overhead, reserve", RANGE_STARTS)
+def test_the_range_of_a_first_plan_holds_the_memory_of_measured_starts(model, drafter, gpus, extra, overhead, reserve):
+    """The first plan's KV cache range comes from the memory outside the weights: the high end from the least start
+    overhead of the family with the least reserve estimate (graphs and buffers that every start has), the low end
+    from the most start overhead with the reserve estimate. For each start, the high end's count is at most the
+    start's overhead and reserve, and the low end's count is at least that, so the start's KV cache lies in the range
+    when the weights are right (test_a_first_plan_shows_a_range_that_holds_the_engine). The graph rules of the
+    families take the most that starts measured, so the high end was below 11 of these starts by 9 to 188 MiB (the
+    CUDA graphs of the 27B with the MTP layer on 4 GPUs: 49.1 MB measured, 80 MiB counted)."""
+    target = folder(model[1], model[0])
+    draft = drafter if drafter in (None, "mtp") else str(folder(drafter[1], drafter[0]))
+    s = Settings(model=str(target), gpus=list(range(gpus)), draft_model=draft, **extra)
+    cfg = load_config(target)
+    shape = memory.DrafterShape.from_checkpoint(draft) if draft not in (None, "mtp") else None
+    guess = memory.start_overhead(families.of(cfg).name, gpus, memory.drafter_class(draft))
+    start = overhead + reserve
+    assert guess.least + planner.estimated_reserve(s, cfg, gpus, shape, least=True) <= start, guess.basis
+    assert guess.most + planner.estimated_reserve(s, cfg, gpus, shape) >= start, guess.basis
+
+
 CPU_EXPERT_STARTS = [
     ("cpu", 313_584, 2_144_353_280, 28_383_912_448, 505_249_877),
     ("gpu", 382_736, 2_123_365_376, 28_112_562_688, 505_249_877),
@@ -2315,8 +2362,8 @@ def test_the_start_page_leaves_the_stream_count_to_the_engine(cache):
     when no count does, the most that leave a cache; when none does, 1 and the plan fails (the engine refuses the
     start). The plan of that count set by hand is the same. The sizes hold counts between 1 and 8 and counts that
     leave a cache of fewer than 32,768 tokens. On 32 GiB the count is 8. A count set by hand goes to the engine and to
-    the plan as it is. The slider of "Set by hand" shows the plan's count, and the Start page's limits are those of
-    the engine."""
+    the plan as it is. The slider of "Set by hand" shows the plan's count, and the Start page's most streams of an
+    automatic count is the engine's."""
     import re
 
     assert Settings(model="m", gpus=[0]).max_num_seqs is None
@@ -2353,8 +2400,7 @@ def test_the_start_page_leaves_the_stream_count_to_the_engine(cache):
     assert "max_model_len: null, max_num_seqs: null," in js
     assert 'pillsEl([["auto", "Automatic"], ["hand", "Set by hand"]], hand ? "hand" : "auto"' in js
     assert "value: now, disabled: !hand" in js and "planned || AUTO_STREAMS" in js
-    limits = re.search(r"const AUTO_STREAMS = (\d+), AUTO_KV_TOKENS = (\d+);", js).groups()
-    assert tuple(map(int, limits)) == (memory.AUTO_STREAMS, memory.SMALL_KV_TOKENS)
+    assert int(re.search(r"const AUTO_STREAMS = (\d+);", js).group(1)) == memory.AUTO_STREAMS
 
 
 def test_plans_name_the_files_they_cannot_read(cache, monkeypatch):

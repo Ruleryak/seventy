@@ -641,7 +641,7 @@ class NemoChonkFamily(Family):
                 "mtp_layers": nano.mtp_layers, "efforts": efforts, "thinking": "effort" if efforts else "always",
                 "preserve": False}
 
-    def activation_bytes(self, cfg, rows: int, tp: int = 1, gguf: bool = False) -> int:
+    def activation_bytes(self, cfg, rows: int, tp: int = 1, gguf: bool = False, least: bool = False) -> int:
         """42 bytes per hidden value of each prompt row (the GDP, sparse-attention and MoE buffers of a prompt step)
         and cuBLAS's workspace (CUBLAS_WORKSPACE, which a start without the vision tower makes in its first prompt
         step): the prompt steps of 8192 rows of the official checkpoint measured 1.349 GiB on 1 to 4 GPUs with and
@@ -655,7 +655,8 @@ class NemoChonkFamily(Family):
         1.46 GiB (two FP32 temporaries of 384 MiB). The official checkpoint has no such temporaries: with the 16-bit
         masters (the default) and with --nano-fp8, the GEMM gives an FP32 product to latent_moe.scale_act_f16 (one
         launch, one rounding to FP16); one GPU, --expert-offload 0.8, MTP: 1.35 GiB measured with each. Without the
-        vision tower, UD-IQ2_XXS on one GPU measured 1,577,626,112 bytes (this count: 1,585,577,984)."""
+        vision tower, UD-IQ2_XXS on one GPU measured 1,577,626,112 bytes (this count: 1,585,577,984). least: the same
+        count."""
         fc = cfg.text.family_config
         dense = rows * (-(-fc.dense_hidden // tp)) * 10 if gguf else 0
         pairs = rows * fc.experts_per_token * (2 * fc.expert_hidden + 4 * fc.latent_dim)
@@ -666,7 +667,9 @@ class NemoChonkFamily(Family):
         """Family.graph_bytes: the most that the CUDA graphs of starts took with 8 streams (graphs_measured, less the
         sparse-attention selection workspace that their warm-up makes: workspace_bytes, which the plan counts in the
         overhead and the engine's reserve leaves out since it stays allocated): GRAPHS_MTP with the MTP layer
-        (drafter "MTP"), else GRAPHS_PLAIN, by one GPU and more."""
+        (drafter "MTP"), else GRAPHS_PLAIN, by one GPU and more. least: Family.graph_bytes' least."""
+        if least:
+            return super().graph_bytes(cfg, tp, captures, drafter, streams=streams, least=True)
         table = GRAPHS_MTP if drafter == "MTP" or captures else GRAPHS_PLAIN
         return table[0 if tp == 1 else 1]
 

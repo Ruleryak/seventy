@@ -420,7 +420,9 @@ class Inkling2Family(Family):
         official build and 21 GGUF builds: without a drafter 28 to 52 MiB on 1 to 4 GPUs (GRAPHS_PLAIN); with DFlash2
         (its blocks of verify rows and their logits, which split over the GPUs) GRAPHS_DRAFT plus GRAPHS_DRAFT_SPLIT
         over the GPU count; with the own DSpark drafter (drafter "DSpark") GRAPHS_DSPARK_ONE on one GPU and
-        GRAPHS_DSPARK on more."""
+        GRAPHS_DSPARK on more. least: Family.graph_bytes' least."""
+        if least:
+            return super().graph_bytes(cfg, tp, captures, drafter, streams=streams, least=True)
         if not captures:
             return GRAPHS_PLAIN
         if drafter == "DSpark":

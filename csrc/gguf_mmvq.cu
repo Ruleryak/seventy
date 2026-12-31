@@ -304,13 +304,17 @@ __global__ void __launch_bounds__(kRowWarps * 32) gguf_rows_kernel(
  * (blockIdx.x, slot) takes the 32 SwiGLU outputs r0 .. r0 + 31 (r0 = 32 * blockIdx.x) of the slot's expert: its gate
  * rows and up rows r0 .. r0 + 31, 64 weight rows, 8 per warp, for all pairs of the slot, whose Q8_1 rows are staged
  * in shared memory. Then warp c takes pair c: silu(gate) * up of its 32 rows is one Q8_1 block of hq [pairs,
- * inter / 32] (row = the pair), quantized as seventy_gguf_q8_1 does.
+ * inter / 32] (row = the pair), quantized as seventy_gguf_q8_1 does. kLora (seventy_gguf_gate_up_lora; the plain
+ * launch is the kernel without it): add, the LoRA terms of each pair (FP32 [pairs, 2 inter], gate then up; a term
+ * that is not zero goes into the FP16 product with one rounding before SwiGLU) and act, the FP16 SwiGLU rows [pairs,
+ * inter] before the Q8_1 rounding (either may be null).
  */
-template <class M>
+template <class M, bool kLora>
 __global__ void __launch_bounds__(kRowWarps * 32) gguf_gate_up_kernel(
     block_q8_1 *hq, const block_q8_1 *xq, int row_div, int k, int inter, const uint8_t *const *gptrs,
     const uint8_t *gbase, const uint8_t *const *uptrs, const uint8_t *ubase, int64_t w_stride, const int32_t *order,
-    const int32_t *slot_expert, const int32_t *slot_start, const int32_t *slot_count, const int32_t *num_slots) {
+    const int32_t *slot_expert, const int32_t *slot_start, const int32_t *slot_count, const int32_t *num_slots,
+    const float *add, half *act) {
   extern __shared__ int4 staged_raw[];
   __shared__ float res[kMmvqCols][64];
   __shared__ int pair_of[kMmvqCols];
@@ -366,9 +370,19 @@ __global__ void __launch_bounds__(kRowWarps * 32) gguf_gate_up_kernel(
   }
   __syncthreads();
   if (warp < m) {
-    const float gv = __half2float(__float2half_rn(res[warp][lane]));
-    const float uv = __half2float(__float2half_rn(res[warp][32 + lane]));
+    float gv = __half2float(__float2half_rn(res[warp][lane]));
+    float uv = __half2float(__float2half_rn(res[warp][32 + lane]));
+    if constexpr (kLora) {
+      if (add != nullptr) {
+        const float *terms = add + static_cast<int64_t>(pair_of[warp]) * 2 * inter + r0 + lane;
+        if (terms[0] != 0.0f) gv = __half2float(__float2half_rn(gv + terms[0]));
+        if (terms[inter] != 0.0f) uv = __half2float(__float2half_rn(uv + terms[inter]));
+      }
+    }
     const float v = __half2float(__float2half_rn(gv / (1.0f + __expf(-gv)) * uv));
+    if constexpr (kLora) {
+      if (act != nullptr) act[static_cast<int64_t>(pair_of[warp]) * inter + r0 + lane] = __float2half_rn(v);
+    }
     float amax = fabsf(v);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
@@ -464,6 +478,17 @@ SEVENTY_API int seventy_gguf_gate_up(void *hq, const void *xq, int row_div, int 
                                      int64_t w_stride, const int32_t *order, const int32_t *slot_expert,
                                      const int32_t *slot_start, const int32_t *slot_count, const int32_t *num_slots,
                                      int max_slots, cudaStream_t stream) {
+  return seventy_gguf_gate_up_lora(hq, xq, row_div, k, inter, type, gptrs, gbase, uptrs, ubase, w_stride, order,
+                                   slot_expert, slot_start, slot_count, num_slots, max_slots, nullptr, nullptr,
+                                   stream);
+}
+
+SEVENTY_API int seventy_gguf_gate_up_lora(void *hq, const void *xq, int row_div, int k, int inter, int type,
+                                          const void *gptrs, const void *gbase, const void *uptrs, const void *ubase,
+                                          int64_t w_stride, const int32_t *order, const int32_t *slot_expert,
+                                          const int32_t *slot_start, const int32_t *slot_count,
+                                          const int32_t *num_slots, int max_slots, const float *add, void *act,
+                                          cudaStream_t stream) {
   using namespace seventy;
   if (hq == nullptr || xq == nullptr || order == nullptr || k <= 0 || k % QK8_1 || inter <= 0 || inter % 32 ||
       row_div < 1 || max_slots < 1 || ((gptrs == nullptr) != (uptrs == nullptr)) ||
@@ -478,11 +503,12 @@ SEVENTY_API int seventy_gguf_gate_up(void *hq, const void *xq, int row_div, int 
       bad = 1;
       return;
     }
-    gguf_gate_up_kernel<M><<<dim3(inter / 32, max_slots), kRowWarps * 32, bytes, stream>>>(
+    auto kernel = add != nullptr || act != nullptr ? gguf_gate_up_kernel<M, true> : gguf_gate_up_kernel<M, false>;
+    kernel<<<dim3(inter / 32, max_slots), kRowWarps * 32, bytes, stream>>>(
         static_cast<block_q8_1 *>(hq), static_cast<const block_q8_1 *>(xq), row_div, k, inter,
         static_cast<const uint8_t *const *>(gptrs), static_cast<const uint8_t *>(gbase),
         static_cast<const uint8_t *const *>(uptrs), static_cast<const uint8_t *>(ubase), w_stride, order, slot_expert,
-        slot_start, slot_count, num_slots);
+        slot_start, slot_count, num_slots, add, static_cast<half *>(act));
   });
   if (code != SEVENTY_OK || bad) return SEVENTY_ERR_INVALID_ARGUMENT;
   return launch_status();

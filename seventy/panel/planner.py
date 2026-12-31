@@ -722,7 +722,7 @@ def _plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes:
                                                                        host=host_experts)
     pinned = memory.host_memory(s.model, cfg, host_experts, s.max_num_seqs,
                                 memory.draft_tokens(cfg, s.draft_model, s.mtp_tokens),
-                                lora=memory.lora_host_bytes(s.model, s.lora_modules, lora_budget(s), tp))
+                                lora=memory.lora_host_bytes(s.model, s.lora_modules, lora_budget(s), tp, on_cpu))
     hand = int(s.host_cache_gib * 2**30) if s.prefix_cache and s.host_cache_gib else 0
     mode = (memory.ngram_mode(s.ngram_table, whole, inv.ram_available or None, pinned.total + hand)
             if whole else None)

@@ -14,6 +14,11 @@ each rounded to FP16 where the GPU kernels round.
 A decode step posts the MoE input rows, the picks and their weights to pinned host buffers, runs the experts in a
 CUDA host function (cudaLaunchHostFunc, captured in the CUDA graphs) and copies the FP32 results back: the sums per
 token (latent MoE), or one row per pick (the GPU adds them with its own picks, in the order of the GPU path).
+
+LoRA adapters on the routed experts: each layer holds the parts of the mix slots (set_lora_slot, from
+seventy.lora_host), and a step with adapter rows passes the step table of its rows (LoraStepBuffers, copied to pinned
+memory once per step). The library adds the terms in FP32 in one order that the GPU expert pool repeats
+(csrc/cpu/cpu_experts.cpp).
 """
 
 from __future__ import annotations
@@ -64,6 +69,21 @@ ACT_RELU2, ACT_SWIGLU, ACT_SITU = 0, 1, 2
 
 _lib: ctypes.CDLL | None = None
 _cudart: ctypes.CDLL | None = None
+
+
+class LoraPart(ctypes.Structure):
+    """A LoRA part of a mix slot of a layer (csrc/cpu/cpu_experts.cpp LoraPart): A FP16 [experts, rank, k] and B
+    transposed FP16 [experts, rank, n] (host addresses), the factor, the target (0 W1, 1 down), the first output
+    (W1: gate rows 0 .., up rows width .., or the up rows of the squared ReLU; down: output rows), the outputs, the
+    rank and the first column of u among the parts of the target."""
+
+    _fields_ = [("a", ctypes.c_void_p), ("bt", ctypes.c_void_p), ("scale", ctypes.c_float), ("down", ctypes.c_int),
+                ("col", ctypes.c_int), ("n", ctypes.c_int), ("rank", ctypes.c_int), ("u_col", ctypes.c_int)]
+
+
+class _LoraStep(ctypes.Structure):
+    _fields_ = [("entries", ctypes.c_void_p), ("rows", ctypes.c_void_p), ("weights", ctypes.c_void_p),
+                ("n", ctypes.c_int)]
 
 
 def enabled() -> bool:
@@ -140,6 +160,9 @@ def _library() -> ctypes.CDLL:
     handle.seventy_cpu_dot32.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
                                          ctypes.c_size_t, ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
     handle.seventy_cpu_experts_run2.argtypes = [ctypes.c_int] * 3 + [ctypes.c_void_p] * 5
+    handle.seventy_cpu_experts_run3.argtypes = [ctypes.c_int] * 3 + [ctypes.c_void_p] * 6
+    handle.seventy_cpu_experts_lora_slot.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                                     ctypes.POINTER(LoraPart)]
     handle.seventy_cpu_unpack.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
     handle.seventy_cpu_experts_shutdown.argtypes = []
     handle.seventy_cpu_experts_shutdown.restype = None
@@ -329,6 +352,50 @@ _BUFFERS: dict[tuple, tuple] = {}
 layers share them (one layer's step at a time on side stream 5, consumed before the next layer's step starts)."""
 
 
+class LoraStepBuffers:
+    """The LoRA inputs of the CPU expert layers in one step on one device: the step table of the step's rows
+    (seventy.lora_runtime.StepTables: entries int32 [n, 4], rows int32) in pinned host memory, copied once per step
+    on the stream of the first layer call that needs it (post; the later layer calls of the step run after that one
+    on the streams, so they read the same copy). Addresses never change, so CUDA graphs capture the copy and the
+    calls."""
+
+    def __init__(self):
+        from .kernels import LORA_STEPS
+
+        self.entries = pinned.empty((LORA_STEPS * 4,), torch.int32)
+        self.rows = pinned.empty((MAX_TOKENS,), torch.int32)
+        self.src: tuple | None = None
+        self.posted = False
+        self._structs: dict[tuple, _LoraStep] = {}
+
+    def begin(self, entries: torch.Tensor, rows: torch.Tensor, n: int, total: int) -> None:
+        """A new step: its table (device tensors: entries [>= n, 4], rows [>= total]) with n entries and total rows;
+        the copy waits for the first post."""
+        self.src = (entries, rows, n, total)
+        self.posted = False
+
+    def end(self) -> None:
+        """The step is over: no table until the next begin."""
+        self.src = None
+
+    def struct(self, weights: torch.Tensor | None) -> int:
+        """Copy the step table to pinned memory on the current stream unless this step did; returns the address of
+        the C structure of the call (LoraStep) with the down-term weights of the call (pinned FP32 [tokens * k], or
+        None: the pick weights). ValueError when the step holds more rows than a CPU layer call takes."""
+        entries, rows, n, total = self.src
+        if total > self.rows.numel():
+            raise ValueError(f"a LoRA step of {total} rows does not fit the {self.rows.numel()} rows of a CPU layer "
+                             "call")
+        if not self.posted:
+            self.entries[: 4 * n].view(n, 4).copy_(entries[:n], non_blocking=True)
+            self.rows[:total].copy_(rows[:total], non_blocking=True)
+            self.posted = True
+        key = (n, 0 if weights is None else weights.data_ptr())
+        if key not in self._structs:
+            self._structs[key] = _LoraStep(self.entries.data_ptr(), self.rows.data_ptr(), key[1] or None, n)
+        return ctypes.addressof(self._structs[key])
+
+
 def _step_buffers(device: torch.device, dim: int, top_k: int, per_token: int) -> tuple:
     """(x FP16, ids int32, weights FP32, scales FP32, y FP32 pinned host buffers, y FP32 on device) for up to MAX_TOKENS
     tokens of top_k picks with per_token output rows each."""
@@ -377,6 +444,8 @@ class CpuExpertLayer:
         _LAYERS.append(self)
         self.held: list[int] = []
         self._jobs: dict = {}
+        self._lora_jobs: dict = {}
+        self._lora_weights: torch.Tensor | None = None
         self._buffers = None
         if device is not None and torch.device(device).type == "cuda":
             self._buffers = _step_buffers(torch.device(device), latent, top_k, top_k if pairs else 1)
@@ -469,26 +538,45 @@ class CpuExpertLayer:
                 self._pinned.append(ptr)
                 self._own_pins.append(ptr)
 
+    def set_lora_slot(self, slot: int, parts: list[LoraPart]) -> None:
+        """The LoRA parts of mix slot `slot` (in table order; [] clears it). The caller keeps their A and B alive and
+        calls this only while no step of the layer runs or is queued."""
+        arr = (LoraPart * max(1, len(parts)))(*parts)
+        if self.lib.seventy_cpu_experts_lora_slot(self.id, slot, len(parts), arr) != 0:
+            raise ValueError(f"LoRA parts of slot {slot} do not fit this layer of {self.latent} inputs and "
+                             f"{self.hidden} hidden values")
+
     def run(self, latent: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor,
-            scales: torch.Tensor | None = None) -> torch.Tensor:
+            scales: torch.Tensor | None = None, lora: tuple | None = None) -> torch.Tensor:
         """y FP32 of the held experts among the picks (CPU tensors: latent FP16 [tokens, latent], ids int32, weights
         and scales FP32 [tokens, k]): [tokens, latent], or with pairs [tokens * k, latent] (zero rows for the other
-        picks). Synchronous."""
+        picks). lora: (entries int32 [n, 4], rows int32, down-term weights FP32 [tokens, k] or None) of the rows
+        with adapter terms (the mix slots of set_lora_slot), or None. Synchronous."""
         t, k = ids.shape
         latent = latent.contiguous().half()
         ids = ids.contiguous().int()
         weights = weights.contiguous().float()
         scales = scales.contiguous().float() if scales is not None else None
         y = torch.zeros(t * k if self.pairs else t, self.latent, dtype=torch.float32)
-        self.lib.seventy_cpu_experts_run2(self.id, t, k, latent.data_ptr(), ids.data_ptr(), weights.data_ptr(),
-                                          scales.data_ptr() if scales is not None else None, y.data_ptr())
+        step = None
+        if lora is not None:
+            entries, rows, lw = (lora[0].contiguous().int(), lora[1].contiguous().int(),
+                                 None if lora[2] is None else lora[2].contiguous().float())
+            step = _LoraStep(entries.data_ptr(), rows.data_ptr(), None if lw is None else lw.data_ptr(),
+                             entries.shape[0])
+        self.lib.seventy_cpu_experts_run3(self.id, t, k, latent.data_ptr(), ids.data_ptr(), weights.data_ptr(),
+                                          scales.data_ptr() if scales is not None else None, y.data_ptr(),
+                                          ctypes.addressof(step) if step is not None else None)
         return y
 
     def step(self, latent: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor,
-             scales: torch.Tensor | None = None) -> torch.Tensor:
+             scales: torch.Tensor | None = None, lora: LoraStepBuffers | None = None,
+             lora_weights: torch.Tensor | None = None) -> torch.Tensor:
         """y FP32 on the GPU of latent's device, in stream order ([tokens, latent], or with pairs [tokens * k, latent]
         with the rows of the host picks only): copies to pinned buffers, the CPU experts as a CUDA host function, the
-        copy back. scales: with scaled, FP32 [tokens, k]. Works in CUDA graph capture: the buffers (shared by the
+        copy back. scales: with scaled, FP32 [tokens, k]. lora: the step's LoRA buffers when the step has adapter
+        terms on this layer (with lora_weights: the routing weights of the down terms, FP32 [tokens, k], when the
+        pick weights hold more than them), else None. Works in CUDA graph capture: the buffers (shared by the
         layers, up to MAX_TOKENS tokens) serve all token counts, and the steps of the layers never overlap."""
         t, k = ids.shape
         lat_h, ids_h, w_h, s_h, y_h, y_d, args = self._job(t, k)
@@ -497,7 +585,7 @@ class CpuExpertLayer:
         w_h.copy_(weights, non_blocking=True)
         if self.scaled:
             s_h.copy_(scales, non_blocking=True)
-        self._launch(latent.device, args)
+        self._launch(latent.device, self._lora_args(t, k, lora, lora_weights) if lora is not None else args)
         y_d.copy_(y_h, non_blocking=True)
         return y_d
 
@@ -508,20 +596,41 @@ class CpuExpertLayer:
             raise ValueError("step_picks needs a layer with one row per pick (pairs)")
         return self._job(t, k)[1].view(-1)
 
-    def step_picks(self, latent: torch.Tensor, weights: torch.Tensor,
-                   scales: torch.Tensor | None = None) -> torch.Tensor:
+    def step_picks(self, latent: torch.Tensor, weights: torch.Tensor, scales: torch.Tensor | None = None,
+                   lora: LoraStepBuffers | None = None, lora_weights: torch.Tensor | None = None) -> torch.Tensor:
         """step with the picks that the caller wrote to pick_ids(t, k) (weights FP32 [t, k]; scales FP32 [t, k] with
         scaled): the weighted output of each pick, FP32 [t * k, latent] in pinned host memory (the rows of the picks
         that the CPU computes; the others are not written), in stream order, without the copy back (the GPU reads the
-        rows from host memory: expert_pool.ExpertPool.merge). Works in CUDA graph capture, as step."""
+        rows from host memory: expert_pool.ExpertPool.merge). lora, lora_weights: as step. Works in CUDA graph
+        capture, as step."""
         t, k = weights.shape
         lat_h, _, w_h, s_h, y_h, _, args = self._job(t, k)
         lat_h.copy_(latent, non_blocking=True)
         w_h.copy_(weights, non_blocking=True)
         if self.scaled:
             s_h.copy_(scales, non_blocking=True)
-        self._launch(latent.device, args)
+        self._launch(latent.device, self._lora_args(t, k, lora, lora_weights) if lora is not None else args)
         return y_h
+
+    def _lora_args(self, t: int, k: int, lora: LoraStepBuffers, lora_weights: torch.Tensor | None) -> "_HostJob":
+        """The host-function arguments of a step of t tokens with k picks each with the LoRA inputs of the step
+        (lora.struct: the step table, posted once per step on the current stream), and the down-term weights
+        lora_weights copied to a pinned buffer of the layer, or None. Made once per shape and step-table size."""
+        lw_h = None
+        if lora_weights is not None:
+            if self._lora_weights is None or self._lora_weights.numel() < MAX_TOKENS * self.top_k:
+                self._lora_weights = pinned.empty((MAX_TOKENS * self.top_k,), torch.float32)
+            lw_h = self._lora_weights[: t * k].view(t, k)
+            lw_h.copy_(lora_weights, non_blocking=True)
+        step = lora.struct(lw_h)
+        key = (t, k, step)
+        job = self._lora_jobs.get(key)
+        if job is None:
+            base = self._job(t, k)[6]
+            job = _HostJob(base.layer, base.tokens, base.k, base.latent, base.ids, base.weights, base.y, base.scales,
+                           step)
+            self._lora_jobs[key] = job
+        return job
 
     def _launch(self, device: torch.device, args) -> None:
         """The CPU experts of a job (args) as a CUDA host function on the current stream of device."""
@@ -554,7 +663,7 @@ class CpuExpertLayer:
 class _HostJob(ctypes.Structure):
     _fields_ = [("layer", ctypes.c_int), ("tokens", ctypes.c_int), ("k", ctypes.c_int),
                 ("latent", ctypes.c_void_p), ("ids", ctypes.c_void_p), ("weights", ctypes.c_void_p),
-                ("y", ctypes.c_void_p), ("scales", ctypes.c_void_p)]
+                ("y", ctypes.c_void_p), ("scales", ctypes.c_void_p), ("lora", ctypes.c_void_p)]
 
 
 def _runtime() -> ctypes.CDLL:

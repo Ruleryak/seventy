@@ -152,6 +152,15 @@ SEVENTY_ACT float relu2_clamp(float v, float clamp, float inv_clamp) {
     return mul(r, r);
 }
 
+/* The sum of the 16 lane sums v of a LoRA shrink (u_j = x A_j: lane l adds x_i a_ji for i = l mod 16 in the order of
+   i with fused multiply-adds), in the order of the host (csrc/cpu/cpu_experts.cpp) and of the GPU expert pool
+   (csrc/lora_pool.cu): v[l] + v[l + s] for s = 8, 4, 2, 1. Changes v. */
+SEVENTY_ACT float lane_sum16(float *v) {
+    for (int s = 8; s > 0; s >>= 1)
+        for (int l = 0; l < s; l++) v[l] = add(v[l], v[l + s]);
+    return v[0];
+}
+
 /* v, with any NaN as the quiet NaN 0x7FC00000. */
 SEVENTY_ACT float canonical_nan(float v) { return v != v ? from_bits(0x7fc00000u) : v; }
 

@@ -116,10 +116,12 @@ Tested on four Tesla V100-PCIE-16GB GPUs (no NVLink):
 - The engine takes plain decode steps when they are faster than verify steps (`SEVENTY_SPEC_PLAIN=0`: never).
 - MiniCPM5's DSpark drafters verify 2 to 8 rows by their confidences (`SEVENTY_SPEC_ADAPTIVE=0`: always 8).
 - Both choose by measured step times: to compare drafter counters of two runs, set both to `0`.
-- A plain step and a verify step can give a row other bits, so a token can change where two candidates are almost
-  equal. In a MoE model, the change can also come from two experts that are almost equal inside the model, so a
-  later token can change where its two best candidates are not close. `--repeatable` gives the same tokens from any
-  steps.
+- One stream of Qwen4-35B-A3B (NVFP4 or GGUF), Qwen3.8 Flash-Next or Mistral 5 Nano: a verify step gives each row
+  the bits of a plain step, so the drafter does not change a greedy or seeded reply (not with `--gguf-int8`).
+- Other models, and several streams of any model: a plain step and a verify step can give a row other bits, so a
+  token can change where two candidates are almost equal. In a MoE model, the change can also come from two experts
+  that are almost equal inside the model, so a later token can change where its two best candidates are not close.
+  `--repeatable` gives the same tokens from any steps.
 - Requests with more than 32 `logit_bias` entries, more than 32 stop tokens, `min_tokens` with more than 32 end
   and stop tokens, or host-sampled fields step outside the CUDA graphs, which is slower
   (`seventy:spec_host_steps_total`).
@@ -243,11 +245,13 @@ Limits:
 
 - Tested with Qwen3.8-27B, Qwen4-35B-A3B NVFP4, Inkling 2 Mini NVFP4, the Mistral 5 Nano checkpoint,
   MiniCPM5-15B-A2.5B Q4_K_M, MiniCPM5-2B Q8_0 and MiniCPM5-1B Q8_0.
-- Adapters on routed experts need NVFP4 experts on the GPU of a Qwen MoE model.
 - HTTP 400: an unknown adapter id or name, an adapter in both `model` and `lora`, more than 8 adapters, and
   `POST /lora-adapters` (seventy has no global scales). Adapters load only at start.
 - With `--lora-memory`, every adapter keeps a copy in host memory, and the size must hold the largest adapter. A
   move between host and GPU memory delays the steps of that moment.
+- With `--expert-compute cpu`, the CPU also computes the adapter terms of the routed experts that it computes. An
+  adapter with terms on the routed experts then takes host memory for them too (FP16, about its GPU size of those
+  layers). The start check and the panel's host memory count it.
 - The start refuses, with the reason: DoRA and other PEFT types than LoRA, `modules_to_save`, pickle files
   (`adapter_model.bin`), ranks above 256, terms on the router, the embedding or the output head, and an adapter for
   another model.

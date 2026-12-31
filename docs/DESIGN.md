@@ -28,8 +28,14 @@ is the reference for the code layout, the model families, the numerics and the m
 - A speculative step has a CUDA graph per batch size up to 64 rows. Each sequence verifies the whole drafter block
   until the step has 32 rows; beyond, each verifies fewer drafts (at least 4 rows). Each bucket also has a plain step
   (one row per sequence) and a one-row step that drafts again. `SpecGraphs.choose()` takes the option with the most
-  measured tokens per second, with a margin before it changes. Larger batches replay plain decode graphs. Requests
-  that the graphs do not take verify on the host (`seventy:spec_host_steps_total` counts them by reason).
+  measured tokens per second, with a margin before it changes. The tokens per sequence leave out sequences that a
+  token limit or a stop token cuts in the step, and the step after a prefill step gives no time (it runs slower
+  whatever its option). Every 32 steps a recheck measures another option again: in speculative steps the plain step
+  only while it can change the choice (`PLAIN_LEAD`, `PLAIN_DRIFT`). When a bucket goes into plain steps, the average
+  of tokens per sequence starts a plain mean again in which the old average counts as one step, so the k-th recheck
+  weighs at least 1 / (k + 1); the mean goes on after the switch back until it holds 100 sequences. Larger batches
+  replay plain decode graphs. Requests that the graphs do not take verify on the host
+  (`seventy:spec_host_steps_total` counts them by reason).
 - PyTorch gives tensors, the caching allocator, cuBLAS, NCCL and CUDA graphs.
 
 ## Code layout
@@ -251,10 +257,22 @@ shape, and rows that other steps computed (the prefix cache).
   and Suresh, 2024). Seeded rows without top_k, top_p or min_p get their tokens from one launch for all rows
   (`csrc/vocab_sample.cu`: one block per row and chunk of 4,096 tokens; a 64-bit atomicMax of the value order and
   the token keeps the largest value and the smallest token of equal values).
+- Default mode, one stream: a verify step (at most 8 rows) gives each row the bits of a plain step where every
+  kernel of the step keeps a row's sums for 1 to 8 rows: 16-bit row-major weights (`kernels.dense_rows`: k in
+  chunks of 256 per warp in turn, lanes in k order, a fixed lane and warp reduction; 0.39 to 0.95 of the cuBLAS time
+  at 1 to 8 rows on Qwen4 and 27B shapes), packed 16-bit weights (`dense_gemm`, one launch shape up to 16
+  rows), NVFP4 (one configuration up to 8 rows), FP8 (up to 16 rows) and FP8 block weights (up to 8 rows), the
+  exact GGUF kernels, QSA attention (fixed parts of 64 entries up to 8 rows), DSA attention (up to 64 rows), the
+  peer-to-peer all-reduce (one block per row). The decode attention of heads of 256 (Qwen3.5-family full attention),
+  of heads of 128 and of Inkling 2 splits the keys by the step, so on those models a verify row can differ from its
+  plain row; their row-invariant kernels below are slower at some contexts (`SEVENTY_EXACT_ATTENTION=1` takes them
+  in the default mode). FP32 MoE routers take `kernels.router_rows` (the kernel of `dense_rows` on FP32 weights).
 - Row-invariant mode (`--repeatable`, `kernels.ROW_INVARIANT`) gives a row the same bits in
   any step of 1 to 64 rows, as a graph or a host step:
   - Attention splits a row's keys into aligned ranges sized by the row's own key count and merges them in order
-    (`csrc/inkling.cu`, `csrc/verify_int8.cu`, `csrc/attention_hd_verify.cu`).
+    (`csrc/inkling.cu`, `csrc/verify_int8.cu`, `csrc/attention_hd_verify.cu`). Heads of 256 and 128 take the SMs
+    per KV head as the most ranges (`kernels.canon_ranges`) and the fewest whole 64-key tiles per range that give at
+    most that many (`verify_canon_level`), so one sequence fills the GPU.
   - Heads of 128 run each new token of a verify step as a decode step of one token by default
     (`attention_hd.decode_tokens`; `SEVENTY_HD_ROW_INVARIANT=ranges` selects the key ranges): MiniCPM5 with its
     DSpark drafter on one V100 decodes 0 to 8 % faster at 1.5K to 24K tokens of context and 32 % faster at 100K.
@@ -487,6 +505,21 @@ The planner and the engine use one memory model. Per GPU:
   c u B to y. In NVFP4 GEMM launches the shrink runs in front blocks of the same launch (the same bits as its own
   launch); decode-size steps expand with `seventy_lora_expand_rows`. Routed experts: `seventy_lora_moe_shrink` and
   `seventy_lora_moe_expand` on the plan's pairs (gate_up before the activation, down with the pair weights).
+- Routed experts of every format (NVFP4, MXFP4, FP8, FP16/BF16, GGUF; resident, offloaded or staged on the GPU) take
+  the same parts: each MoE class gives its experts' geometry (`lora_experts`: the parts of the gate/up product in
+  [gate | up] order, or `w1` alone for Nano, and of the down product), and every GPU path calls
+  `LoraRuntime.moe_terms` after its gate/up product and after its down product. A path takes terms only when a loaded
+  adapter has terms on that layer (`LoraRuntime.expert_terms`); the plain graphs run the plain kernels.
+- Launches that apply the activation in their epilogue take the gate/up terms there (`LoraRuntime.expert_addend`:
+  FP32, zero where a row has no term): `seventy_moe_mma_situ_lora` (Inkling 2, SiTU-GLU) and act 3 of
+  `seventy_moe_mma_act` (Nano, clamped squared ReLU) add them to the FP32 products; the GGUF SwiGLU launches
+  (`seventy_gguf_gemv_swiglu_lora`, and `seventy_gguf_gate_up_lora` for `--gguf-int8`) to the FP16 products with
+  one rounding. Each is a template variant of its kernel, so the plain kernels keep their code, and a row without
+  terms keeps the bits of the plain launch.
+- GGUF experts with a `.scale` factor per expert (Inkling 2) take the gate/up terms after the factor and the down
+  terms with the routing weight alone: the adapter changes the true weights.
+- The cuBLAS paths of prompt steps (one expert at a time) gather the gate/up rows of all local pairs in plan order
+  for the terms (`moe.loop_terms`) and add each expert's rows in expert order, as the plain loop does.
 - A row's terms do not depend on the other rows of the step, so a request gets the same bits beside other adapters.
 - Memory: the planner counts each adapter as the start places it (`lora.gpu_bytes`: the header gives most terms;
   joined and split parts take the tensor values, read with numpy) and `memory.LORA_TABLE_BYTES` (22 MiB of tables).
@@ -512,6 +545,29 @@ The planner and the engine use one memory model. Per GPU:
 - MiniCPM5's query projection is `self_attn.q_gate_proj` in transformers (the name in PEFT adapters made there) and
   `self_attn.q_proj` in the checkpoints. The reader maps both PEFT names to `q_proj`, and `GatedAttention` names its
   query rows `q_proj` for the adapters (`layers.Source.name`) whatever the checkpoint calls them.
+- Experts in host memory that the GPU reads (`--expert-offload`, `--expert-disk`, the prefill banks, the GPU expert
+  pool's prefill tables) take the GPU terms: the adapter parts of every local expert stay in GPU memory.
+- Experts that the CPU computes (`--expert-compute cpu`, `seventy/lora_host.py`): the CPU expert kernels
+  (`csrc/cpu/cpu_experts.cpp`) compute the terms of their picks from FP16 host copies of the adapter parts. A call
+  with adapter rows gets the step table (pinned memory, copied once per step) and has two more phases: u = x A of
+  the W1 parts before the up items, u = h A of the down parts after them. The sums are FP32 in one order: 16 lanes,
+  lane l adds x_i a_i for i = l mod 16 with fused multiply-adds, then v[l] + v[l + s] for s = 8, 4, 2, 1; each output
+  adds dot = fma(u_j, b_j, dot) over j in order and the parts in table order, d = fma(scale, dot, d). The W1 terms
+  join the products before the activation (FP16 products: the product plus d, rounded to FP16 again; FP32 products:
+  the sum), the down terms join each pick's weighted product with its routing weight: fma(w, d, product). The GPU
+  expert pool computes the terms of its picks in the same order (`csrc/lora_pool.cu`; the pool's activation kernels
+  take the W1 terms), so a step gives the same bits whatever the pool holds. The layer's GPU picks and prefill steps
+  take the GPU terms. The slot tables of the CPU layers are written while the device is idle (a new mix is rare).
+  The host-memory rule counts the copies (`lora.cpu_expert_bytes`).
+- Families: the engine applies adapters to the Qwen, Inkling 2 and Mistral 5 Nano families
+  (`lora.RUNTIME_FAMILIES`), where end-to-end runs match an FP32 reference of the terms. The other families have name
+  maps only, and the start refuses their adapters.
+- MiniCPM5 and the Llama family (MiniCPM5-2B, MiniCPM5-1B) stay out. Their kernels match the FP32 reference of each
+  term, but with the INT8 KV cache the log-probabilities move from the reference by 0.080 on MiniCPM5-15B (limit
+  0.05), and by 0.045 on MiniCPM5-1B, whose adapter moves them by only 0.152 (the check asks for 10 times that).
+  Differences of one unit in the last place change the INT8 rounding of keys and values: with an FP16 KV cache the
+  same runs move by 0.007 and 0.0008. MiniCPM5-2B passes (0.027; adapter 0.725), but its family is the one of
+  MiniCPM5-1B.
 - Inkling 2: steps of up to 64 rows compute q, k and v in one launch over the fused weight
   (`kernels.dense_gemm_seg`), so `Inkling2Attention.project` adds the terms of each side after that launch through
   `LORA_HOOK`, as `Linear.__call__` does for one product.
@@ -522,8 +578,8 @@ The planner and the engine use one memory model. Per GPU:
   (latent down projection, shared expert) take the side workspaces (`LoraSite.side`, `LoraRuntime.side`: the shrink
   and the expand of one product share one u, so a second stream needs its own). CUDA graph steps and eager steps of
   up to 64 rows keep the side streams with terms there; larger eager steps run them on the current stream. Terms on
-  the shared expert's second projection end its addend form (the bits of the one-stream sum). Routed experts take no
-  terms.
+  the shared expert's second projection end its addend form (the bits of the one-stream sum). Routed experts take
+  terms on `w1` (before the clamped squared ReLU) and on `w2`.
 
 ## Correctness
 

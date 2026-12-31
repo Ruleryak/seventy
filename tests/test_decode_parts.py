@@ -131,6 +131,83 @@ class SpecStand:
         return {k: v[: len(rows)] for k, v in self.out.items()}
 
 
+class VerifyStand(SpecStand):
+    """Speculative graphs stand-in of verify steps of 4 rows: sequence i takes the new tokens of NEW[i], cut as the
+    graph cuts them (after its first stop token, then at its limit); observed: the arguments of each observe call."""
+
+    NEW = ([10, 20, 30, 40], [11, 0, 31, 41], [12, 22, 32, 42])
+
+    def __init__(self, requests: list[Request]):
+        super().__init__(requests)
+        self.observed: list[tuple] = []
+
+    def choose(self, n, confs, drafts):
+        return 4
+
+    def observe(self, *args):
+        self.observed.append(args)
+
+    def spec_step(self, rows, verify, step):
+        ns, news = [], []
+        for i, row in enumerate(rows):
+            new = self.NEW[i]
+            n = next((j for j, t in enumerate(new) if t in row["stop"]), 3)
+            ns.append(min(n, row["limit"] - 1))
+            news.append(new)
+        b = len(rows)
+        return {"n": torch.tensor(ns), "new": torch.tensor(news), "drafts": torch.ones(b, 3, dtype=torch.long),
+                "probs": torch.ones(b, 3, 1), "cand": torch.ones(b, 3, 1, dtype=torch.long)}
+
+
+def _verify_engine(requests: list[Request]) -> tuple[Engine, VerifyStand]:
+    """A stand-in engine with a drafter whose speculative steps are those of VerifyStand."""
+    eng, _ = engine(0, shared=True)
+    stand = VerifyStand(requests)
+    eng.drafter = object()
+    eng.stats["accepted_at"] = [0] * 4
+    eng.runner = SimpleNamespace(spec_graphs=stand, spec_step=stand.spec_step)
+    return eng, stand
+
+
+def test_a_verify_step_counts_the_tokens_of_sequences_that_no_limit_or_stop_token_cuts():
+    """SpecGraphs.observe gets the tokens per sequence that the drafts give: in a verify step of 4 rows, a request that
+    may emit 1 more token (the last token of a prompt sent with max_tokens 1) and one whose new tokens end at its stop
+    token count for the step's time only; the step's tokens are the 4 of the third sequence (1 counted sequence)."""
+    reqs = []
+    for i, max_tokens in enumerate((1, 100, 100)):
+        r = Request(f"r{i}", [5, 6, 7], SamplingParams(temperature=0.0, max_tokens=max_tokens),
+                    generator=torch.Generator().manual_seed(i))
+        r.status, r.slot, r.computed, r.draft = Status.RUNNING, i, 2, [1, 2, 3, 4]
+        reqs.append(r)
+    eng, stand = _verify_engine(reqs)
+    eng._decode_parts([[Work(r, r.computed, 4, "all", tokens=[r.last_token] + r.draft) for r in reqs]], {})
+    assert [r.output for r in reqs] == [[10], [11, 0], [12, 22, 32, 42]]
+    assert len(stand.observed) == 1 and stand.observed[0][:2] == (3, 4) and stand.observed[0][3:] == (4, 1)
+
+
+def test_a_sequence_whose_limit_is_the_step_rows_counts_when_it_takes_the_whole_block():
+    """A request that may emit exactly the step's rows (4) is not cut by its limit: when the step accepts every
+    draft it ends at max_tokens and still counts (its 4 tokens are what the drafts give)."""
+    r = Request("r0", [5, 6, 7], SamplingParams(temperature=0.0, max_tokens=4), generator=torch.Generator())
+    r.status, r.slot, r.computed, r.draft = Status.RUNNING, 0, 2, [1, 2, 3, 4]
+    eng, stand = _verify_engine([r])
+    eng._decode_parts([[Work(r, r.computed, 4, "all", tokens=[r.last_token] + r.draft)]], {})
+    assert r.output == [10, 20, 30, 40] and stand.observed[0][3:] == (4, 1)
+
+
+def test_the_first_decode_step_after_a_prefill_step_gives_no_time():
+    """The first decode step after an engine step with prefill work runs slower whatever its option (and is nearly
+    always a verify step), so SpecGraphs.observe gets no time for it (None); the step after it gives its time."""
+    r = Request("r0", [5, 6, 7], SamplingParams(temperature=0.0, max_tokens=100), generator=torch.Generator())
+    r.status, r.slot, r.computed = Status.RUNNING, 0, 2
+    eng, stand = _verify_engine([r])
+    for after in (True, False):
+        eng._after_prefill = after
+        r.draft = [1, 2, 3, 4]
+        eng._decode_parts([[Work(r, r.computed, 4, "all", tokens=[r.last_token] + r.draft)]], {})
+    assert [o[2] is None for o in stand.observed] == [True, False] and r.output == [10, 20, 30, 40] * 2
+
+
 def test_speculative_plain_parts_are_queued_before_the_first_part_is_read():
     """With a drafter, 192 streams give three plain parts of 64 rows: all three steps are queued before the host reads
     the first part's outputs, and each request gets the token of its own row (each part's outputs go to host tensors

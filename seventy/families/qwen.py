@@ -522,15 +522,18 @@ class QwenFamily(Family):
             return gguf_gpu_bytes(fc, False, self.gguf_fp16_names, fp16_keep=self.gguf_fp16_keep)[0] if fc else default
         return counted_bytes(path, lambda n: n in ("mtp.fc_embedding.weight", "mtp.fc_hidden.weight")) or default
 
-    def activation_bytes(self, cfg, rows: int, tp: int = 1, gguf: bool = False) -> int:
+    def activation_bytes(self, cfg, rows: int, tp: int = 1, gguf: bool = False, least: bool = False) -> int:
         """The buffers of the tiled GGUF expert kernel of a mixture-of-experts model with GGUF experts
         (memory.moe_gguf_pair_bytes); 0 otherwise. Qwen4-35B-A3B UD-Q4_K_XL with its MTP file on one GPU measured a
         prompt step of 1.73 GiB at 8192 rows, in the MTP layer's experts. A Qwen4-Exp model on more than one GPU: 0,
         its prompt step is layer_peak_bytes and mtp_pass_bytes (with these terms the estimate of UD-Q4_K_XL with MTP
-        was 165 MB above its measured steps on 2 to 4 GPUs)."""
+        was 165 MB above its measured steps on 2 to 4 GPUs). least: 0 (Family.activation_bytes): starts without the
+        MTP layer do not keep these buffers, and with it mtp_pass_bytes counts them. Qwen4-35B-A3B GGUF builds on one
+        GPU without a drafter (bartowski's Q4_K_M; unsloth's UD-Q4_K_XL with --expert-offload 0.5 and
+        --expert-compute cpu) measured prompt steps of 1,551,363,072 bytes, 2.5 MiB below layer_peak_bytes."""
         from ..memory import moe_gguf_pair_bytes
 
-        if cfg.text.exp is not None and tp > 1:
+        if least or cfg.text.exp is not None and tp > 1:
             return 0
         return moe_gguf_pair_bytes(cfg, rows, tp) if gguf else 0
 
@@ -551,14 +554,19 @@ class QwenFamily(Family):
         without it). Qwen3.8 27B QUASAR NVFP4 with 8 streams measured 42,807,296 and 42,844,160 bytes on 1 and 4
         GPUs; the rule above gave 128 and 80 MiB (it holds the speculative graphs of the MTP layer, 4 rows a stream).
         Other weight formats keep the rule above: the decode graphs of the BF16 builds of Qwen3.8 2B and 4B measured
-        27,529,216 and 41,485,312 bytes more than their logits and tables on one GPU."""
+        27,529,216 and 41,485,312 bytes more than their logits and tables on one GPU.
+        least: Family.graph_bytes' least with every drafter and weight format. The rules above take the most that
+        starts measured: Qwen3.8 27B NVFP4 with the MTP layer on 4 GPUs measured 49,131,520 bytes for the rule's 80
+        MiB, Qwen3.8 Flash-Next FP4-Local without a drafter on 4 GPUs 67,764,224 bytes for its 83 MiB."""
         from ..memory import decode_graph_bytes
 
         t = cfg.text
+        if least:
+            return super().graph_bytes(cfg, tp, captures, drafter, streams=streams, least=True)
         if captures:
             return self.graph_reserve // 4 + 3 * self.graph_reserve // (4 * tp)
         if drafter is None and cfg.quant.method == "nvfp4" and t.exp is None and t.loop is None:
-            return decode_graph_bytes(t.vocab_size, streams, t.max_context) + (0 if least else DECODE_GRAPH_REST)
+            return decode_graph_bytes(t.vocab_size, streams, t.max_context) + DECODE_GRAPH_REST
         one = self.graph_reserve // 2
         if cfg.text.exp is not None:
             return EXP_GRAPHS_BASE + one // (2 * tp)
