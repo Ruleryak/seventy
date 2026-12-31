@@ -532,14 +532,33 @@ The planner and the engine use one memory model. Per GPU:
   (`SlotLayout.fit`). The limit is 2048 u columns of one mix on one projection.
 - Whole copies (`modules_to_save`, `save_embedding_layers`, trainable tokens) and added values (lora_B's bias, trained
   biases) are `SiteCopy` entries of an adapter per site, with only the rows that differ from the base checkpoint
-  (`base_reader`: FP16, BF16 or FP32 weights; a quantized base counts every row). They apply in eager steps only
-  (`StepTables.copy`: the rows of such adapters and each adapter's weight per row); the engine runs decode and
-  speculative steps with such rows outside the CUDA graphs (`LoraRuntime.copies_in`, host-step reason
-  `lora_copies`). `finish` applies them before the LoRA expand: the copy's columns become (1 - w) base + w (x copy^T)
+  (`base_reader`: FP16, BF16 or FP32 weights; a quantized base counts every row). A step with rows of such adapters
+  has a `CopyStep` (`StepTables.copy`: the rows of such adapters and each adapter's weight per row). `finish` applies
+  them before the LoRA expand: the copy's columns become (1 - w) base + w (x copy^T)
   in FP32 (FP16 products with FP32 sums, FP32 for a router; one row per product in the row-invariant mode), so a row
   of one adapter at weight 1 gets the copy's product as it is; the embedding takes the copy's token rows; added
   values add w times their values. A copy of the embedding or the head with another vocabulary size is refused: a
   start has one vocabulary for the tokenizer, the sampler, the grammar tables and the drafters.
+- Copy graphs: when a loaded adapter holds copies (`LoraRuntime.has_copies`), the decode and speculative graph sets
+  capture a third set of every graph (`copy_graphs`) beside the plain and the LoRA sets, with the mix slot of each
+  row as a packed input (`PackedInputs.slot_view`, the spec field `lora_slot`). Its run context makes the step's
+  `CopyStep` in device operations (`LoraRuntime.graph_copy`): every row, each copy adapter's weight per row from the
+  per-slot table `slot_coef` (written with the slot), the mask of rows whose mixes hold copies and whether each
+  adapter has a row. The copy paths then change only the positions that an eager step changes (`CopyStep.keep`:
+  those rows, and the columns of the adapters that have a row), and `torch.unique` of the copy columns is kept per
+  site and adapters (`_union`), so the capture holds no wait for the device. A step whose rows' slots hold such
+  adapters replays the copy set (`LoraRuntime.copy_slots`); the plain and the LoRA sets do not change. The copy
+  graphs take the adapters loaded at their capture (`mark_copy_graphs`). Norms whose copies apply per mix (the
+  launches of `norm_groups` and `norm_rows`: attn_prep again, the no-commit Gated DeltaNet launches, the
+  hyper-connections, the indexer, Nano's reads, Inkling 2's norms) are recorded by the capture (`eager_norms`), and
+  `LoraRuntime.copies_in` sends the steps of adapters with copies of them, and of adapters that the copy graphs do
+  not take, to eager steps (host-step reason `lora_copies`). In the row-invariant mode a row gets the bits of an
+  eager step; otherwise the copy products of the bucket's rows take the cuBLAS kernels of that row count.
+- Copies of routed experts in steps of up to 64 rows (`COPY_PAIR_ROWS`) and in every graph step are per pick
+  (`_expert_copy_pairs`): `seventy_lora_pool_dense` with the per-slot tables of the copies (`expert_tables`: per
+  slot the address of each adapter's table of D addresses and its weight), so a row gets the same bits in a graph
+  and in an eager step, and does not depend on the other rows. Larger eager steps run one product per copied
+  expert.
 - Copies of norms: each text model lists the norms that take them (`lora_norms`: weight, offset, the rank's span, a
   layer norm's bias). In such a step `ops.NORM_HOOK` is the runtime, and the fused launches keep their bits for the
   other rows: the adapter rows get the norm with the mix's weights, (1 - w) W + w copy (every norm here is linear in

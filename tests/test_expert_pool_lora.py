@@ -27,7 +27,7 @@ def runtime_for(cpu, experts: int, k: int, dim: int, width: int, gated: bool, se
     expert 4. Returns (runtime, the layer)."""
     from seventy.lora_host import HostExperts
     from seventy.lora_mix import LinearPart, SlotLayout
-    from seventy.lora_runtime import ExpertSite
+    from seventy.lora_runtime import ExpertSite, LoraRuntime
     from seventy.ops import kernels
 
     dev = torch.device("cuda")
@@ -65,6 +65,11 @@ def runtime_for(cpu, experts: int, k: int, dim: int, width: int, gated: bool, se
                                            device=dev),
                          heads=torch.zeros(64 * len(layout.sites) * 2, dtype=torch.int32, device=dev))
     rt.host = HostExperts(rt)
+    rt.copy_names, rt.expert_keep = [], {}
+    rt.slot_coef = torch.zeros(64, 0, dtype=torch.float32, device=dev)
+    rt.slot_any = torch.zeros(64, dtype=torch.bool, device=dev)
+    rt.expert_tables = {i: (torch.zeros(64, 8, dtype=torch.int64, device=dev),
+                            torch.zeros(64, 8, dtype=torch.float32, device=dev)) for i in range(len(layout.sites))}
     for res in adapters.values():
         rt.host.add(res)
     for slot, stack in STACKS.items():
@@ -75,6 +80,7 @@ def runtime_for(cpu, experts: int, k: int, dim: int, width: int, gated: bool, se
         n_sites = len(layout.sites)
         rt.heads[slot * n_sites * 2:(slot + 1) * n_sites * 2].copy_(torch.from_numpy(heads.reshape(-1)))
         rt.host.write(slot, mix)
+        LoraRuntime._write_copy_slot(rt, slot, mix)
     return rt, moe
 
 
@@ -90,7 +96,8 @@ def run_step(rt, moe, cpu, pool, x, ids, weights, scales, row_slots, relu2_rows=
     want = cpu.run(x, ids, weights, scales, lora=(torch.from_numpy(entries), torch.from_numpy(rows), None))
     slot_rows = torch.tensor(row_slots, dtype=torch.int32, device=dev)
     rt.step = SimpleNamespace(entries=torch.from_numpy(entries).to(dev), rows=torch.from_numpy(rows).to(dev),
-                              n=entries.shape[0], total=t, slots=list(row_slots), slot_rows=lambda: slot_rows)
+                              n=entries.shape[0], total=t, slots=list(row_slots), slot_rows=lambda: slot_rows,
+                              row_slot=None)
     rt.host.begin(rt.step)
     cpu_ids = cpu.pick_ids(t, k)
     gids, pool_ids, plan = pool.classify(ids.reshape(-1).to(dev).contiguous(), cpu_ids, max_fills=0)

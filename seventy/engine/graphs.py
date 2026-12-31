@@ -66,13 +66,14 @@ class PackedInputs:
     in one device buffer, which the graph's step reads through typed views, filled from one of two pinned host
     buffers by one asynchronous copy. An event per host buffer keeps it from changing while its last copy can still
     run. With lora, the buffer also holds the step table of the LoRA kernels (b entries of int32 (slot, first, end, 0),
-    16-byte aligned: the kernels read an entry as one int4) and its row list (b int32; seventy.lora_mix.step_entries).
+    16-byte aligned: the kernels read an entry as one int4) and its row list (b int32; seventy.lora_mix.step_entries);
+    with copies also the mix slot of each row (b int32: the copy graphs' LoraRuntime.graph_copy).
     """
 
-    def __init__(self, b: int, device: torch.device, lora: bool = False):
+    def __init__(self, b: int, device: torch.device, lora: bool = False, copies: bool = False):
         self.b = b
         self.lora_at = -(-40 * b // 16) * 16
-        size = self.lora_at + 20 * b if lora else 40 * b
+        size = self.lora_at + (24 if copies else 20) * b if lora else 40 * b
         self.device_buffer = torch.zeros(size, dtype=torch.uint8, device=device)
         self.host = [torch.zeros(size, dtype=torch.uint8).pin_memory() for _ in range(2)]
         self.events = [torch.cuda.Event() for _ in range(2)]
@@ -103,6 +104,13 @@ class PackedInputs:
         """The LoRA views of the host buffer of the current turn (after next_host)."""
         return self.lora_views(self.host[self.turn])
 
+    def slot_view(self, buffer: torch.Tensor):
+        """The mix slot of each row (int32 [b]) of a buffer of a bucket with copies (device tensor or host array)."""
+        b, at = self.b, self.lora_at + 20 * self.b
+        if buffer.is_cuda:
+            return buffer[at : at + 4 * b].view(torch.int32)
+        return buffer.numpy()[at : at + 4 * b].view(np.int32)
+
     def next_host(self) -> tuple:
         """The numpy views of the next host buffer, once its last copy has run."""
         self.turn ^= 1
@@ -118,13 +126,17 @@ class PackedInputs:
 class DecodeGraphs:
     """The decode graphs of every bucket. With lora (seventy.lora_runtime.LoraRuntime), a second set of the same
     buckets holds the LoRA launches of every hooked Linear; a step with adapter rows replays it, a step without them
-    replays the plain set, which holds no LoRA launch."""
+    replays the plain set, which holds no LoRA launch. When a loaded adapter holds whole copies (LoraRuntime.has_copies),
+    a third set (copy_graphs) holds the LoRA launches and the copies too; a step with rows of such adapters replays it
+    (LoraRuntime.copy_slots)."""
 
     def __init__(self, model, cache: ModelCache, device: torch.device, max_blocks_per_seq: int,
                  buckets: tuple[int, ...] = BUCKETS, lora=None):
         self.model = model
         self.lora = lora
         self.lora_graphs: dict[int, tuple[torch.cuda.CUDAGraph, torch.Tensor]] = {}
+        self.copy_graphs: dict[int, tuple[torch.cuda.CUDAGraph, torch.Tensor]] = {}
+        self.copies = lora is not None and lora.has_copies()
         self.cache = cache
         self.device = device
         self.width = max_blocks_per_seq
@@ -143,7 +155,7 @@ class DecodeGraphs:
     def _static_step(self, b: int) -> StepInput:
         dev = self.device
         scratch = self.cache.scratch_block
-        packed = self.packed[b] = PackedInputs(b, dev, lora=self.lora is not None)
+        packed = self.packed[b] = PackedInputs(b, dev, lora=self.lora is not None, copies=self.copies)
         token_ids, positions, context_lens, kv_slots = packed.views(packed.device_buffer)
         context_lens.zero_()
         kv_slots.fill_(scratch * self.cache.block_size)
@@ -198,8 +210,23 @@ class DecodeGraphs:
                 with torch.cuda.graph(graph, pool=pool), self.lora.run(tables):
                     logits = self._body(static, pen, ones, leaving, force)
                 self.lora_graphs[b] = (graph, logits)
+            if self.copies:
+                entries, rows = self.packed[b].lora_views(self.packed[b].device_buffer)
+                row_slot = self.packed[b].slot_view(self.packed[b].device_buffer)
+                row_slot.fill_(-1)
+                tables = self.lora.graph_step(entries, rows, b, row_slot=row_slot)
+                side.wait_stream(torch.cuda.current_stream(self.device))
+                with torch.cuda.stream(side), self.lora.run(tables):
+                    self._body(static, pen, ones, leaving, force)
+                torch.cuda.current_stream(self.device).wait_stream(side)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, pool=pool), self.lora.run(tables):
+                    logits = self._body(static, pen, ones, leaving, force)
+                self.copy_graphs[b] = (graph, logits)
         torch.cuda.synchronize(self.device)
         torch.cuda.empty_cache()
+        if self.copies:
+            self.lora.mark_copy_graphs("decode")
 
     def _body(self, static: StepInput, pen: tuple[torch.Tensor, ...], ones: torch.Tensor, leaving: torch.Tensor,
               force: tuple[torch.Tensor, ...]) -> torch.Tensor:
@@ -312,10 +339,13 @@ class DecodeGraphs:
         if n < b:
             ids[n:], pos[:, n:], ctx[n:], kv[n:] = 0, 0, 0, scratch * bs
         use_lora = lora_slots is not None and any(s >= 0 for s in lora_slots)
+        use_copies = use_lora and self.copies and not self.lora.copy_slots().isdisjoint(lora_slots)
         if use_lora:
             entries, rows = packed.lora_host()
             e, r = step_entries(list(lora_slots) + [-1] * (b - n), b)
             entries[...], rows[...] = e, r[:b]
+        if use_copies:
+            packed.slot_view(packed.host[packed.turn])[...] = list(lora_slots) + [-1] * (b - n)
         packed.send()
         slot_ids = tuple(p[2] for p in payload)
         width = max(self.slot_len[s] for s in slot_ids)
@@ -325,7 +355,9 @@ class DecodeGraphs:
             self.sent_keys[b] = keys
             changed = [None if sent is None else old != new for old, new in zip(sent or keys, keys)]
             self._send_config(b, st, payload, width, *changed)
-        if use_lora:
+        if use_copies:
+            graph, logits = self.copy_graphs[b]
+        elif use_lora:
             graph, logits = self.lora_graphs[b]
         graph.replay()
         return logits[:n]

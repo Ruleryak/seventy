@@ -11,7 +11,7 @@ not depend on what the pool holds.
 Whole copies of routed experts (modules_to_save) on those layers: each adapter's D of every local expert (the copy less
 the layer's weight, lora_runtime.Resident.experts) gets a host copy too, and goes into the slot tables as a part of rank
 0 after the LoRA parts (csrc/cpu/cpu_experts.cpp); the pool's picks read the GPU D with the CPU's order
-(kernels.lora_pool_dense, per-slot tables of the copies).
+(kernels.lora_pool_dense, the runtime's per-slot tables of the copies, LoraRuntime.expert_tables).
 
 seventy.lora_runtime.LoraRuntime calls add, write, drop and begin; the layers' CPU steps call step_buffers.
 """
@@ -52,11 +52,6 @@ class HostExperts:
         self.dense: dict[str, dict[int, tuple]] = {}
         """Adapter name -> {site index: (table of the host D addresses per local expert (uint64, 0: no copy), the
         host D tensors (FP16 [outputs, inputs]) by local expert, outputs)} of its whole copies of routed experts."""
-        self.slot_tables: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
-        """Site index -> (tabs int64, scales FP32 [slots, LORA_STACK]) on the device: the copies of each mix slot for
-        the pool (kernels.lora_pool_dense)."""
-        self.slot_keep: dict[int, list[torch.Tensor]] = {}
-        """Slot -> the device tables of D addresses that its pool entries point to."""
         self.buffers: cpu_experts.LoraStepBuffers | None = (cpu_experts.LoraStepBuffers()
                                                             if self.sites and runtime.device.type == "cuda" else None)
 
@@ -87,12 +82,6 @@ class HostExperts:
             for e, d in host.items():
                 table[e] = d.data_ptr()
             dense[index] = (table, host, next(iter(host.values())).shape[0])
-            if index not in self.slot_tables and self.runtime.device.type == "cuda":
-                from .lora_runtime import SLOTS
-
-                self.slot_tables[index] = (
-                    torch.zeros(SLOTS, LORA_STACK, dtype=torch.int64, device=self.runtime.device),
-                    torch.zeros(SLOTS, LORA_STACK, dtype=torch.float32, device=self.runtime.device))
         if dense:
             self.dense[res.name] = dense
 
@@ -104,7 +93,6 @@ class HostExperts:
         if not self.sites:
             return
         self._idle()
-        keep = []
         for indices in self.by_moe.values():
             cpu = self.sites[indices[0]][0]
             parts, cols = [], [0, 0]
@@ -118,29 +106,12 @@ class HostExperts:
                         cols[target] += p.rank
             for index in indices:
                 target = self.sites[index][1]
-                tables = self.slot_tables.get(index)
-                if tables is not None:
-                    tables[0][slot].zero_()
-                    tables[1][slot].zero_()
-                at = 0
-                for name, weight in mix:
+                for name, weight in mix[:LORA_STACK]:
                     dense = self.dense.get(name, {}).get(index)
-                    if dense is None:
-                        continue
-                    parts.append(cpu_experts.LoraPart(dense[0].ctypes.data, None, float(weight), target, 0, dense[2],
-                                                      0, 0))
-                    if tables is not None:
-                        store = self.runtime.adapters[name].experts[index]
-                        addr = torch.zeros(len(dense[0]), dtype=torch.int64)
-                        for e, d in store.items():
-                            addr[e] = d.data_ptr()
-                        addr = addr.to(self.runtime.device)
-                        keep.append(addr)
-                        tables[0][slot, at] = addr.data_ptr()
-                        tables[1][slot, at] = float(weight)
-                    at += 1
+                    if dense is not None:
+                        parts.append(cpu_experts.LoraPart(dense[0].ctypes.data, None, float(weight), target, 0,
+                                                          dense[2], 0, 0))
             cpu.set_lora_slot(slot, parts)
-        self.slot_keep[slot] = keep
 
     def drop(self, slot: int) -> None:
         """Clear slot in every CPU layer (after the device is done with it)."""
@@ -149,10 +120,6 @@ class HostExperts:
         self._idle()
         for indices in self.by_moe.values():
             self.sites[indices[0]][0].set_lora_slot(slot, [])
-        for tabs, scales in self.slot_tables.values():
-            tabs[slot].zero_()
-            scales[slot].zero_()
-        self.slot_keep.pop(slot, None)
 
     def _idle(self) -> None:
         """Wait until the runtime's device has done all its work (the steps that read the slot tables)."""
@@ -199,7 +166,7 @@ class HostExperts:
         if site is None or st is None:
             return y
         terms = bool(rt.site_groups.get(site.index))
-        dense = self._dense_sites((site.index,)) and st.slots is not None
+        dense = self._dense_sites((site.index,)) and (st.slots is not None or st.row_slot is not None)
         if not terms and not dense:
             return y
         pairs = ids.numel()
@@ -216,7 +183,7 @@ class HostExperts:
             kernels.lora_pool_expand(*args, u, d, weight if target == 1 and not dense else None,
                                      max(1, min(-(-picks * -(-cols // 32) // 4), 65535)))
         if dense:
-            tabs, scales = self.slot_tables[site.index]
+            tabs, scales = rt.expert_tables[site.index]
             kernels.lora_pool_dense(ids, moe.top_k, moe.e0, moe.e1, st.slot_rows(), tabs, scales, x, target == 1, d,
                                     y if target == 1 else None, weight if target == 1 else None)
         return d if target == 0 else y

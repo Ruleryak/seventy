@@ -641,6 +641,7 @@ def _runtime_bytes(adapter: lora.Adapter) -> int:
              for i, t in enumerate(adapter.terms)]
     rt.layout = SimpleNamespace(sites=sites, fit=lambda parts: False)
     rt.prefix, rt.device, rt.adapters, rt.site_groups = "", torch.device("cpu"), {}, {}
+    rt.copy_names, rt.expert_tables, rt._unions = [], {}, {}
     rt.host = lora_host.HostExperts(rt)
     return rt.add(adapter).nbytes
 
