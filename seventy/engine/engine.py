@@ -1432,7 +1432,6 @@ class Engine:
         if self._keep and time.monotonic() - self._cap_checked >= CAP_CHECK_SECONDS and hasattr(self, "memory"):
             self._recheck_cap()
         self.stats["steps"] += 1
-        self._after_prefill = bool(plan.prefill)
         self.stats["cache_hits"] = self.scheduler.cache.hits
         self.stats["cache_hit_tokens"] = self.scheduler.cache.hit_tokens
         host = self.scheduler.cache.host
@@ -1719,11 +1718,8 @@ class Engine:
 
     def _spec_finish(self, launched: tuple, outputs: dict[str, RequestOutput], ready: float = 0.0) -> float:
         """The tokens and drafts of a speculative graph step of _spec_start into their requests and outputs. ready:
-        when the part before it was done (0: none). Returns when this step was done. SpecGraphs.observe gets the
-        step's time (none for the first decode step after a prefill step) and the tokens of the sequences whose new
-        tokens no token limit (the most tokens a request may still emit, below the step's rows) and no stop token
-        cut in the step."""
-        from .spec_graphs import PLAIN, step_rows
+        when the part before it was done (0: none). Returns when this step was done."""
+        from .spec_graphs import PLAIN
 
         work, verify, jobs, out, copied, started = launched
         g = self.runner.spec_graphs
@@ -1734,7 +1730,7 @@ class Engine:
         if problem:
             raise RuntimeError(f"constrained decoding: {problem}; the step's tokens are not returned")
         ns, news = out["n"].tolist(), out["new"].tolist()
-        seconds = None if getattr(self, "_after_prefill", False) else done - max(started, ready)
+        g.observe(len(work), verify, done - max(started, ready), sum(ns) + len(ns))
         plain = verify == PLAIN
         if plain:
             drafts, probs, cands, conf = [[]] * len(work), [None] * len(work), [None] * len(work), \
@@ -1746,8 +1742,6 @@ class Engine:
         if verify > 1:
             self.stats["verify_steps"] += len(work)
         lps = _graph_logprobs(out, news, [w.request.params.logprobs for w in work])
-        rows, max_len = step_rows(verify), self.config.max_model_len
-        counted = counted_tokens = 0
         for i, w in enumerate(work):
             r, n = w.request, ns[i]
             if verify > 1:
@@ -1756,7 +1750,6 @@ class Engine:
             r.draft, r.draft_q, r.draft_cand, r.draft_conf = drafts[i], probs[i], cands[i], conf[i]
             o = outputs.setdefault(r.id, RequestOutput(r.id, [], False, None))
             reason, before = None, len(r.output)
-            room = min(r.params.max_tokens - before, max_len - r.length)
             for j, t in enumerate(news[i][: n + 1]):
                 r.output.append(t)
                 o.new_tokens.append(t)
@@ -1772,10 +1765,7 @@ class Engine:
                 r.grammar.advance(r.output[before:])
             if reason:
                 self.scheduler.finish(r, reason)
-            if room >= rows and reason != "stop":
-                counted, counted_tokens = counted + 1, counted_tokens + n + 1
             r.pen_slot, r.pen_len = (r.slot, len(r.output)) if penalties.has_penalty(r.params) else (None, -1)
-        g.observe(len(work), verify, seconds, counted_tokens, counted)
         if verify > 1:
             self.stats["drafted_tokens"] += sum(min(len(d), verify - 1) for d in drafts)
             self.stats["verify_rows"] = self.stats.get("verify_rows", 0) + verify * len(work)

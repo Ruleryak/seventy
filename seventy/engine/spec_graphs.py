@@ -138,21 +138,6 @@ STALE_WEIGHT = 0.5
 from text of long ago, the step stands for the text now."""
 PLAUSIBLE = 0.7
 """An option is plausible when its expected tokens per second are at least this share of the best option's."""
-PLAIN_DRIFT = 0.05
-"""Change of the cost of a bucket's best speculative option since the bucket's last measured plain step above which
-that plain cost is old: the contexts of the bucket's sequences changed (PLAIN_LEAD). It is above the
-change of the moving average from one step to the next in a steady stream (below 1 %), and one stream moves it about
-once in each 15,000 tokens of context (27B Ternary Bonsai Q2_0 with its MTP layer, one V100: 1-stream verify step
-26.0 ms at 2K tokens, 28.65 ms at 32K)."""
-PLAIN_LEAD = (1 + SWITCH_MARGIN) / (1 - 2 * PLAIN_DRIFT)
-"""In speculative steps, the recheck of a bucket leaves out the plain step when the best speculative option measured
-in the bucket gives this factor times the tokens per second of plain steps and the plain cost is not old (PLAIN_DRIFT).
-A plain step's cost follows the contexts of the sequences as the verify step's cost does, by up to twice as much (27B
-Ternary Bonsai Q2_0 with its MTP layer, one V100, 2K to 32K tokens: plain / verify steps +11 / +10 % at 1 stream,
-+29 / +20 % at 4 streams, +56 / +28 % at 8 streams). So while the verify cost stays within PLAIN_DRIFT, plain steps
-give at most 1 / (1 - 2 x PLAIN_DRIFT) times their measured tokens per second, and they need SWITCH_MARGIN more to
-be chosen: above this lead, the plain step of a recheck cannot change the choice. Each such recheck runs a plain step
-and then a one-row step for the next drafts, two steps of one token per sequence in each RECHECK_EVERY steps."""
 COST_WEIGHT = 0.5
 """Weight of a new step time in the moving average of its graph's cost."""
 
@@ -274,8 +259,6 @@ class SpecGraphs:
         self.yields: dict[int, float] = {}
         self.samples: dict[int, int] = {}
         self.stale: set[int] = set()
-        self.episode: dict[tuple[int, int], int] = {}
-        self.plain_ref: dict[int, dict[int, float]] = {}
         self.pending: dict[int, int] = {}
         self.mode: dict[int, int] = {}
         self.steps: dict[int, int] = {}
@@ -627,11 +610,8 @@ class SpecGraphs:
         buckets, never the confidences, so both modes use one measure; its cost in this bucket from real steps, not
         only the random-token replays) by SWITCH_MARGIN, and back to speculation by the same margin. Every
         RECHECK_EVERY steps of the bucket: the plausible option (PLAUSIBLE; in plain steps every STALE_RECHECK_EVERY
-        steps every speculative option too) whose cost was measured longest ago. In speculative steps the recheck
-        leaves out the plain step while it cannot change the choice (_plain_settled). When the bucket goes into
-        plain steps, the average of tokens per sequence of each of its speculative options starts a plain mean again
-        (episode, observe). drafts: the fewest drafts that a sequence has; when the chosen option needs more, the
-        step verifies 1 row and drafts (and a recheck runs at the next step)."""
+        steps every speculative option too) whose cost was measured longest ago. drafts: the fewest drafts that a sequence has; when the chosen option
+        needs more, the step verifies 1 row and drafts (and a recheck runs at the next step)."""
         b = self.bucket(n)
         opts = tuple(v for v in self.options[b] if v != 1 or not self.plain)
         if len(opts) == 1 or any((b, v) not in self.costs for v in opts):
@@ -651,27 +631,21 @@ class SpecGraphs:
         if not speculative:
             return self._runnable(b, self.rows[b], drafts)
         best = max(speculative, key=value.get)
-        measured = {v: n * self.yields[v] / self.costs[(b, v)] for v in speculative
-                    if self.samples.get(v, 0) >= MIN_YIELD_SAMPLES and (b, v) in self.seen}
+        measured = [n * self.yields[v] / self.costs[(b, v)] for v in speculative
+                    if self.samples.get(v, 0) >= MIN_YIELD_SAMPLES and (b, v) in self.seen]
         if PLAIN in value and measured:
             if self.mode.get(b, best) == PLAIN:
-                plain = max(measured.values()) <= (1 + SWITCH_MARGIN) * value[PLAIN]
+                plain = max(measured) <= (1 + SWITCH_MARGIN) * value[PLAIN]
             else:
-                plain = value[PLAIN] > (1 + SWITCH_MARGIN) * max(measured.values())
+                plain = value[PLAIN] > (1 + SWITCH_MARGIN) * max(measured)
             if plain:
                 best = PLAIN
-        if best == PLAIN and self.mode.get(b) != PLAIN:
-            for v in speculative:
-                self.episode[(b, v)] = n
         self.mode[b] = best
         self.steps[b] = self.steps.get(b, 0) + 1
         if self.steps[b] % RECHECK_EVERY == 0:
-            from_plain = best == PLAIN
-            stale = from_plain and self.steps[b] % STALE_RECHECK_EVERY == 0
+            stale = best == PLAIN and self.steps[b] % STALE_RECHECK_EVERY == 0
             top = value[best]
             plausible = [v for v in value if value[v] >= PLAUSIBLE * top or stale]
-            if not from_plain and PLAIN in plausible and self._plain_settled(b, measured, value[PLAIN]):
-                plausible.remove(PLAIN)
             best = min(plausible, key=lambda v: self.seen.get((b, v), -1))
             if value[best] < PLAUSIBLE * top:
                 self.stale.add(best)
@@ -681,74 +655,30 @@ class SpecGraphs:
             return choice
         return self._runnable(b, best, drafts)
 
-    def _plain_settled(self, b: int, measured: dict[int, float], plain: float) -> bool:
-        """Whether the recheck of bucket b in speculative steps can leave out the plain step: the best measured
-        speculative option (measured: its tokens per second by option) gives at least PLAIN_LEAD times plain's tokens
-        per second (plain), and its cost moved by at most PLAIN_DRIFT since the bucket's last plain step (plain_ref,
-        observe). Not before a plain step of the bucket was measured."""
-        if not measured:
-            return False
-        v = max(measured, key=measured.get)
-        ref = self.plain_ref.get(b, {}).get(v)
-        if not ref or abs(self.costs[(b, v)] / ref - 1) > PLAIN_DRIFT:
-            return False
-        return measured[v] >= PLAIN_LEAD * plain
-
     def _runnable(self, b: int, option: int, drafts: int | None) -> int:
         """option, or 1 (one verify row and the next drafts) when the sequences have too few drafts for it."""
         if option != PLAIN and drafts is not None and drafts < option - 1 and 1 in self.options[b]:
             return 1
         return option
 
-    def observe(self, n: int, rows: int, seconds: float | None, tokens: int | None = None,
-                counted: int | None = None) -> None:
+    def observe(self, n: int, rows: int, seconds: float, tokens: int | None = None) -> None:
         """Add the measured time of a step of n sequences with rows verify rows (or PLAIN) to the moving average of
-        its graph (None: no time), and for a speculative step the new tokens of its counted sequences (default all
-        n) to the moving average of the option's tokens per sequence (YIELD_WEIGHT; at least STALE_WEIGHT for the
-        step of a stale recheck). A step without counted sequences leaves the average as it was. A plain step's time
-        also keeps the costs of the bucket's speculative options at that time (plain_ref, _plain_settled).
-
-        Plain episodes: from the step where its bucket goes into plain steps (choose), an option's average is a
-        plain mean of its new steps' sequences again, in which the average from before counts as one step of the
-        bucket (n sequences), until that mean holds 1 / YIELD_WEIGHT sequences (episode). In plain steps, only the
-        rechecks measure the option (one step in RECHECK_EVERY): with the weight of their sequences alone (7.7 % at
-        8 sequences) a bucket stayed in plain steps for 4 to 14 rechecks (127 to 475 steps) while its rechecks gave
-        more tokens per second than plain steps (27B Ternary Bonsai Q2_0 with its MTP layer, 8 streams of 2K and
-        32K tokens, one V100). The mean goes on after the bucket speculates again, so that a recheck that gave many
-        tokens by chance is corrected by the next steps, not by a hundred of them.
-
-        The engine does not count a sequence whose tokens a token limit or a stop token can cut in the step: they
-        show where its request ends, not what the drafts give. It gives no time for the first decode step after a
-        prefill step, which runs slower whatever its option and is nearly always a verify step (the prefill
-        drafts). Measured on 27B Ternary Bonsai Q2_0 with its MTP layer, one V100: each request of max_tokens 1 ran
-        its prompt's last token as a verify step of 1 token after the prefill, 49.5 ms of GPU time against 40.9 for
-        the same graph later; 8 such requests took the tokens per sequence from 2.6 to 2.0 and the verify cost to
-        49.9 ms, and the next stream of 512 tokens ran 76 plain steps, 61.8 tokens per second against 67 for its
-        verify steps alone."""
+        its graph, and for a speculative step its new tokens (all sequences) to the moving average of the option's
+        tokens per sequence (YIELD_WEIGHT; at least STALE_WEIGHT for the step of a stale recheck)."""
         b = self.bucket(n)
         key = (b, rows)
-        if key in self.costs and seconds is not None:
+        if key in self.costs:
             self.costs[key] = (1 - COST_WEIGHT) * self.costs[key] + COST_WEIGHT * seconds
             self.seen[key] = self.steps.get(b, 0)
-            if rows == PLAIN:
-                self.plain_ref[b] = {v: self.costs[(b, v)] for v in self.options[b] if v > 1 and (b, v) in self.costs}
-        c = n if counted is None else counted
-        if tokens is not None and rows > 1 and c > 0:
-            y = tokens / c
+        if tokens is not None and rows > 1:
+            y = tokens / n
             seen = self.samples.get(rows, 0)
-            w = max(1 - (1 - YIELD_WEIGHT) ** c, c / (seen + c))
-            run = self.episode.get(key)
-            if run is not None:
-                w = max(w, c / (run + c))
-                if run + c < 1 / YIELD_WEIGHT:
-                    self.episode[key] = run + c
-                else:
-                    del self.episode[key]
+            w = max(1 - (1 - YIELD_WEIGHT) ** n, n / (seen + n))
             if rows in self.stale:
                 self.stale.discard(rows)
                 w = max(w, STALE_WEIGHT)
             self.yields[rows] = (1 - w) * self.yields.get(rows, 0.0) + w * y
-            self.samples[rows] = seen + c
+            self.samples[rows] = seen + n
 
     def pack(self, rows: list[dict], verify: int | None = None, mask_step: int = 0) -> tuple:
         """rows: per sequence {tokens [block], start, delta (rotary position minus token index), slot, table, temp,
