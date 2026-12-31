@@ -98,19 +98,26 @@ def nvfp4_gemm_config(w: GemmWeight, m: int, device: torch.device) -> tuple[int,
 
 
 NVFP4_ROWS_SHARE = 2
-"""Column tiles per block of the row-invariant NVFP4 GEMM (nvfp4_gemm_rows) from 9 rows on for weights of at least 200
-column tiles (1, 2 or 4; the same bits for each)."""
+"""Column tiles per block of the row-invariant NVFP4 GEMM (nvfp4_gemm_rows) where nvfp4_rows_share takes more than one
+(1, 2 or 4; the same bits for each)."""
+
+
+def nvfp4_rows_share(m: int, tiles: int) -> int:
+    """Column tiles per block of nvfp4_gemm_rows for m rows and a weight of tiles 32-column tiles: NVFP4_ROWS_SHARE for
+    17 to 32 rows, and above 32 rows for weights of at least 200 tiles, else 1. One V100, every share against the
+    others at 9 to 64 rows on Qwen3.8-27B (4, 2 and 1 GPUs) and Qwen4-35B-A3B shapes: 1 is 0 to 10 % faster up to 16
+    rows, 2 is 0 to 19 % faster at 24 and 32 rows, above 32 rows the shares are within 0.4 %."""
+    return NVFP4_ROWS_SHARE if 16 < m <= 32 or (m > 32 and tiles >= 200) else 1
 
 
 def nvfp4_gemm_rows(x: torch.Tensor, w: GemmWeight, out: torch.Tensor | None = None, share: int | None = None
                     ) -> torch.Tensor:
     """nvfp4_gemm in the row-invariant mode (seventy_nvfp4_gemm_rows): FP16 x [m <= 64, k] times the weight, each row
-    with the bits it gets alone. share: column tiles per block (default NVFP4_ROWS_SHARE from 9 rows on for weights of
-    at least 200 column tiles, else 1)."""
+    with the bits it gets alone. share: column tiles per block (default nvfp4_rows_share)."""
     _expect(x, "x", torch.float16)
     m, k = x.shape
     if share is None:
-        share = NVFP4_ROWS_SHARE if m > 8 and w.n_padded // 32 >= 200 else 1
+        share = nvfp4_rows_share(m, w.n_padded // 32)
     out = torch.empty(m, w.n, dtype=torch.float16, device=x.device) if out is None else out
     check("nvfp4_gemm_rows", lib().seventy_nvfp4_gemm_rows(
         out.data_ptr(), x.data_ptr(), w.wpk.data_ptr(), w.wsc.data_ptr(), w.alpha.data_ptr(), m, w.n, w.n_padded, k,
@@ -136,7 +143,7 @@ def nvfp4_gemm_lora(x: torch.Tensor, w: GemmWeight, lora: "LoraGemm", out: torch
         raise ValueError(f"x has k = {k}, the weight has k = {w.k}")
     if not nvfp4_lora_fits(w, m):
         raise ValueError(f"nvfp4_gemm_lora: {m} rows and k = {k} take the GEMM and the LoRA kernels apart")
-    share = (NVFP4_ROWS_SHARE if m > 8 and w.n_padded // 32 >= 200 else 1) if ROW_INVARIANT else 0
+    share = nvfp4_rows_share(m, w.n_padded // 32) if ROW_INVARIANT else 0
     out = torch.empty(m, w.n, dtype=torch.float16, device=x.device) if out is None else out
     check("nvfp4_gemm_lora", lib().seventy_nvfp4_gemm_lora(
         out.data_ptr(), x.data_ptr(), w.wpk.data_ptr(), w.wsc.data_ptr(), w.alpha.data_ptr(), m, w.n, w.n_padded, k,

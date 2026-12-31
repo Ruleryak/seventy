@@ -401,3 +401,13 @@ def test_plain_steps_of_one_sequence_take_the_row_invariant_attention(monkeypatc
     assert not canon_step(step(8, 1), 8, 12, True)
     monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
     assert canon_step(step(1, 4), 1, 6, True) and canon_step(step(8, 2), 8, 6, True)
+
+
+def test_nvfp4_rows_share_follows_the_row_count():
+    """kernels.nvfp4_rows_share: one column tile per block up to 16 rows, NVFP4_ROWS_SHARE from 17 to 32 rows, and
+    above 32 rows for weights of at least 200 column tiles (every share gives the same bits)."""
+    from seventy.ops import kernels
+
+    share = kernels.NVFP4_ROWS_SHARE
+    assert [kernels.nvfp4_rows_share(m, 386) for m in (1, 8, 9, 16, 17, 32, 33, 64)] == [1] * 4 + [share] * 4
+    assert [kernels.nvfp4_rows_share(m, 160) for m in (1, 16, 17, 24, 32, 33, 64)] == [1, 1] + [share] * 3 + [1, 1]
