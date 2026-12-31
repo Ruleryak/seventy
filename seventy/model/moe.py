@@ -800,19 +800,25 @@ class PrefillStage:
 
     def _snapshot(self) -> None:
         """The valid slot of each expert of every pool layer (slots), read once per forward pass (a wait for the
-        GPU, and for the fills that the decode steps before asked for: ExpertPool's filler; a slot that is filling
-        holds neither expert, so both would need the bank): slots change only in decode steps, so the copies of the
-        pass can plan with it. No decode step asked for a fill since the last snapshot (pub of the fill rings as
-        then): the slots are the same, and the snapshot stays (the plans of the copies made with it too)."""
+        current stream, whose decode steps ask for fills and take slots, and for the fills of ExpertPool's filler
+        on its own stream; a slot that is filling holds neither expert, so both would need the bank): slots change
+        only in decode steps, so the copies of the pass can plan with it. No decode step asked for a fill since the
+        last snapshot (pub of the fill rings as then): the slots are the same, and the snapshot stays (the plans of
+        the copies made with it too). The copy stream is not waited for: its bank copies do not change the slots,
+        and the early copy of the first layer (started by the pass before) goes on while this pass plans (a wait for
+        the whole GPU here also waited for that copy, and the GPU then waited for the host after it)."""
+        from ..ops import expert_pool
+
         dev = self.layers[0].device
-        torch.cuda.synchronize(dev)
+        torch.cuda.current_stream(dev).synchronize()
+        expert_pool.wait_fills()
         shared = {id(pool.shared): pool.shared for pool, *_ in self.pooled.values()}
         marks = tuple(int(s.pub[0]) for s in shared.values())
         if self.raw is not None and marks == self.marks and all(int(s.tail[0]) >= m for s, m in
                                                                 zip(shared.values(), marks)):
             return
         if [s for s in shared.values() if s.drain()]:
-            torch.cuda.synchronize(dev)
+            expert_pool.wait_fills()
         self.marks = marks
         self.passes += 1
         pools = list(self.pooled.items())

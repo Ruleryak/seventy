@@ -368,6 +368,37 @@ def test_prefill_reads_the_pool_slots_and_stages_the_other_host_experts(nvfp4, m
     assert torch.equal(cpu(x), want)
 
 
+def test_a_prompt_step_reads_the_slots_without_waiting_for_the_bank_copies(monkeypatch):
+    """The first layer of a prompt step reads the slots of the pool layers (moe.PrefillStage._snapshot). It waits for
+    the current stream (the decode steps that take slots) and the filler's fills, not for the copy stream: with a
+    bank copy of about 100 ms queued there (a sleep kernel), the snapshot returns before that copy ends, also when a
+    decode step published a fill since (the slots are read again). The prompt step then gives the GPU path's bits.
+    Before, the snapshot waited for the whole GPU, and the GPU then waited for the host after the copy."""
+    from seventy import memory
+
+    monkeypatch.setattr(memory, "EXPERT_CACHE", "on")
+    monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "4")
+    gpu, cpu = _pair(("Q4_K", "Q4_K", "Q6_K"), 0.5, monkeypatch)
+    stage = moe.link_prefill_stage([cpu])
+    x = _inputs(150, 3)
+    want = gpu(x)
+    assert torch.equal(cpu(x), want)
+    for publish in (False, True):
+        if publish:
+            _published(cpu.cpu_pool)
+        passes = stage.passes
+        torch.cuda.synchronize()
+        with torch.cuda.stream(stage.stream):
+            torch.cuda._sleep(150_000_000)
+            busy = torch.cuda.Event()
+            busy.record(stage.stream)
+        stage._snapshot()
+        assert not busy.query(), "the snapshot waited for the copy stream"
+        assert stage.passes == passes + publish
+        torch.cuda.synchronize()
+        assert torch.equal(cpu(x), want)
+
+
 @pytest.mark.parametrize("nvfp4", [False, True])
 def test_the_next_prefill_plans_the_early_copy_again_with_the_new_slots(nvfp4, monkeypatch):
     """Four pool layers share the prefill stage. The copy of the first layer for the next prompt step starts while
