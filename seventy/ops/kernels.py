@@ -110,15 +110,45 @@ def nvfp4_rows_share(m: int, tiles: int) -> int:
     return NVFP4_ROWS_SHARE if 16 < m <= 32 or (m > 32 and tiles >= 200) else 1
 
 
+NVFP4_ROWS_SPLIT = 40
+"""Above this many rows (where the launch of nvfp4_gemm_rows takes 6 or more row tiles) nvfp4_gemm_rows runs as two
+launches at once on side streams (side_streams): halves up to 48 rows, else 32 rows and the rest. Each row keeps its
+bits. One V100, Qwen3.8-27B shapes (4, 2 and 1 GPUs) and Qwen4-35B-A3B shapes, 41 to 64 rows: 0.82 to 0.998 of the
+time of one launch."""
+_SIDES: dict = {}
+
+
+def side_streams(device: torch.device, count: int) -> list:
+    """count side streams of the kernels of this module on device (made on first use)."""
+    key = torch.device(device).index if torch.device(device).index is not None else torch.cuda.current_device()
+    have = _SIDES.setdefault(key, [])
+    while len(have) < count:
+        have.append(torch.cuda.Stream(device=device))
+    return have[:count]
+
+
 def nvfp4_gemm_rows(x: torch.Tensor, w: GemmWeight, out: torch.Tensor | None = None, share: int | None = None
                     ) -> torch.Tensor:
     """nvfp4_gemm in the row-invariant mode (seventy_nvfp4_gemm_rows): FP16 x [m <= 64, k] times the weight, each row
-    with the bits it gets alone. share: column tiles per block (default nvfp4_rows_share)."""
+    with the bits it gets alone. share: column tiles per block (default nvfp4_rows_share; with the default, more than
+    NVFP4_ROWS_SPLIT rows run as two launches at once). out: a contiguous FP16 [m, n] tensor to write into."""
     _expect(x, "x", torch.float16)
     m, k = x.shape
+    out = torch.empty(m, w.n, dtype=torch.float16, device=x.device) if out is None else out
+    if share is None and m > NVFP4_ROWS_SPLIT and x.is_cuda:
+        first = -(-m // 2) if m <= 48 else 32
+        cur = torch.cuda.current_stream(x.device)
+        sides = side_streams(x.device, 2)
+        x = x.contiguous()
+        for side, (a, b) in zip(sides, ((0, first), (first, m))):
+            side.wait_stream(cur)
+            with torch.cuda.stream(side):
+                nvfp4_gemm_rows(x[a:b], w, out=out[a:b], share=nvfp4_rows_share(b - a, w.n_padded // 32))
+        for side in sides:
+            cur.wait_stream(side)
+        return out
     if share is None:
         share = nvfp4_rows_share(m, w.n_padded // 32)
-    out = torch.empty(m, w.n, dtype=torch.float16, device=x.device) if out is None else out
     check("nvfp4_gemm_rows", lib().seventy_nvfp4_gemm_rows(
         out.data_ptr(), x.data_ptr(), w.wpk.data_ptr(), w.wsc.data_ptr(), w.alpha.data_ptr(), m, w.n, w.n_padded, k,
         share, _stream(x)))

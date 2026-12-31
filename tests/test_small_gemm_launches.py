@@ -250,12 +250,13 @@ def test_fp8_block_gemm_rows_do_not_depend_on_the_step_in_row_invariant_mode(m, 
     assert (full.double() - ref).abs().max().item() <= 1e-5 * ref.abs().max().item()
 
 
-@pytest.mark.parametrize("m", [2, 17, 24, 40, 64])
+@pytest.mark.parametrize("m", [2, 17, 24, 40, 44, 52, 64])
 @pytest.mark.parametrize("n,k", [(12288, 5120), (5120, 17408), (34816, 5120)])
 def test_nvfp4_gemm_rows_do_not_depend_on_the_step_in_row_invariant_mode(m, n, k, monkeypatch):
     """With kernels.ROW_INVARIANT, each row of nvfp4_gemm gets the same bits alone and in a call of up to 64 rows (the
-    shapes of the Qwen3.8-27B projections), with 1, 2 or 4 column tiles per block, and the product of the dequantized
-    weight; without it, 9 or more rows take other warps, k-groups or kernels."""
+    shapes of the Qwen3.8-27B projections; above kernels.NVFP4_ROWS_SPLIT rows two launches at once), with 1, 2 or 4
+    column tiles per block, and the product of the dequantized weight; without it, 9 or more rows take other warps,
+    k-groups or kernels."""
     from seventy import nvfp4
     from seventy.ops import kernels
 

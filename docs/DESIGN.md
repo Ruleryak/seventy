@@ -293,11 +293,13 @@ shape, and rows that other steps computed (the prefix cache).
     (`attention_hd.decode_tokens`; `SEVENTY_HD_ROW_INVARIANT=ranges` selects the key ranges): MiniCPM5 with its
     DSpark drafter on one V100 decodes 0 to 8 % faster at 1.5K to 24K tokens of context and 32 % faster at 100K.
   - GEMMs take one launch form for every step. Both modes: NVFP4 with k of at least 512 the 8 k ranges of the launch of
-    1 to 8 rows for any rows (`nvfp4_gemm_rows`), packed 16-bit weights the launch shape of 16 rows, Qwen4's FP16
-    hyper-connections the fused kernels in launches of 16 rows (9 to 16 rows reduce in two groups of 8; up to 4
-    launches at once on their own side streams and split workspaces, `HyperConnection._parts`: 0.69 to 0.92 of the
-    time of the launches one after another at 17 to 64 rows; one V100: 0.95 to 1.2 times the default path at 9 to 16
-    rows, 2.5 times at 64), the FP8 block GEMM the configuration of 8 rows.
+    1 to 8 rows for any rows (`nvfp4_gemm_rows`; above 40 rows two launches at once on side streams, 0.82 to 0.998 of
+    the time of one launch; one V100: up to 1.5 times the default at 9 to 64 rows), packed 16-bit weights the launch
+    shape of 16 rows, Qwen4's FP16 hyper-connections the fused kernels in launches of 16 rows (9 to 16 rows reduce in
+    two groups of 8; up to 4 launches at once on their own side streams and split workspaces,
+    `HyperConnection._parts`: 0.69 to 0.92 of the time of the launches one after another at 17 to 64 rows; one V100:
+    0.95 to 1.2 times the default path at 9 to 16 rows, 2.5 times at 64), the FP8 block GEMM the configuration of 8
+    rows.
     `--exact-drafts`: row-major 16-bit weights and FP32 routers `dense_rows` in launches of 16 rows
     (`kernels.dense_rows_parts`; one V100: up to 1.5 times the cuBLAS time at 9 to 16 rows, up to 3.8 times at 64
     rows), NVFP4 with k below 512 launches of 8 rows, the Q8_0 hyper-connections the fused kernels in launches of 16
