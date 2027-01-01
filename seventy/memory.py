@@ -901,9 +901,8 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
     wait meanwhile, or the prompt step with the embeddings that it can hold (pending_image_bytes), when that is
     more (repeatable: the engine's mode, which sets the tower's all-reduce temporaries; None: the mode of this
     process); the CUDA graphs take the family's Family.graph_bytes (drafter: the method of the drafter,
-    drafter_method; streams: --max-num-seqs, None for the automatic count); the memory that the allocator maps beyond
-    the allocations (fragmentation_estimate: measured starts of the family, GPU count and drafter; least: the least
-    of them, else the most); and SERVE_KEEP stays free outside PyTorch's pool. A start with the vision tower runs the
+    drafter_method; streams: --max-num-seqs, None for the automatic count); the allocator's margin
+    (fragmentation_term); and SERVE_KEEP stays free outside PyTorch's pool. A start with the vision tower runs the
     tower's profile before its prompt step (the family's layer peak then has no cuBLAS workspace:
     Family.layer_peak_bytes' tower). least: the reserve of the high end of a plan's range, with only the parts of the family's counts that
     every start has (Family.graph_bytes, Family.layer_peak_bytes, Family.activation_bytes: without the rest that the
@@ -935,9 +934,7 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
         image = max(image, prompt + held)
     activations = max(prompt, image)
     graph = families.of(cfg).graph_bytes(cfg, tp, dflash2, drafter, streams=streams, least=least) if graphs else 0
-    pieces = fragmentation_estimate(families.of(cfg).name, tp, drafter or ("DFlash2" if dflash2 else None))
-    frag = fragmentation_term(pieces.least if least else pieces.most, activations)
-    return activations + graph + frag + SERVE_KEEP
+    return activations + graph + fragmentation_term(activations) + SERVE_KEEP
 
 
 def pending_image_bytes(row_bytes: int, image_rows: int, prefill_budget: int) -> tuple[int, int]:
@@ -3059,25 +3056,24 @@ FRAGMENTATION_FLOOR = 512 << 20
 (fragmentation_term)."""
 
 
-def fragmentation_term(measured: int, activations: int) -> int:
-    """The memory that an activation reserve keeps for what the allocator maps beyond its allocations: what the
-    start's profile run measured (measured), at least FRAGMENTATION_FLOOR or a tenth of the activations (the margin of
-    seventy 2.1.1). Serving maps in patterns that the profile run does not have: a long mixed load of Qwen4-35B-A3B
-    NVFP4 on 4 GPUs, whose profile run mapped nothing beyond its allocations, retried 4 allocations with the measure
-    alone."""
-    return max(measured, FRAGMENTATION_FLOOR, activations // 10)
+def fragmentation_term(activations: int) -> int:
+    """The memory that an activation reserve keeps for what the allocator maps beyond its allocations: the margin of
+    seventy 2.1.1, FRAGMENTATION_FLOOR or a tenth of the activations. What the start's profile run mapped beyond its
+    allocations is reported (/info memory fragmentation_measured), not reserved: on one GPU, Mistral 5
+    Nano with MTP measured 1.33 GiB, and keeping it would take 58 % of its KV cache to spare allocator retries that
+    cost about 1 % of a long mixed load's time (9 there; 254 with 2.1.1); on 4 GPUs, Qwen4-35B-A3B NVFP4 measured 0
+    and retried 4 times until the margin came back."""
+    return max(FRAGMENTATION_FLOOR, activations // 10)
 
 
 
 def start_minimum(reserve: int | None = None) -> int:
     """GPU memory that every start needs besides the weights and the drafter: the least memory outside the weights
     of all measured starts (START_OVERHEADS; MiniCPM5-1B on one V100 without a drafter: 438 MiB) and the least
-    activation reserve (the least memory mapped beyond the allocations of all measured starts, START_FRAGMENTATION,
-    and SERVE_KEEP, or reserve: a reserve set by hand). A GPU that cannot hold the weights with this much more cannot
-    start the model."""
+    activation reserve (FRAGMENTATION_FLOOR and SERVE_KEEP, or reserve: a reserve set by hand). A GPU that cannot
+    hold the weights with this much more cannot start the model."""
     least = min(e["least"] for e in _start_overheads().values())
-    pieces = min(e["least"] for e in _start_fragmentation().values())
-    return least + (max(pieces, FRAGMENTATION_FLOOR) + SERVE_KEEP if reserve is None else reserve)
+    return least + (FRAGMENTATION_FLOOR + SERVE_KEEP if reserve is None else reserve)
 
 
 def weights_shortage(per_gpu: int, total: int, gpus: int, drafter: bool, offload: bool,

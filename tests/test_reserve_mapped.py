@@ -80,21 +80,21 @@ def _profile_engine(monkeypatch, steps: list[tuple[int, int]]):
     return e, gpu
 
 
-def test_the_reserve_holds_what_the_profile_maps_beyond_its_allocations(monkeypatch, capsys):
-    """The profile's prompt steps allocate 2 GiB at their peak and map 0.5 GiB more (the second step takes the first
-    one's cached blocks): the reserve is the prompt step, the CUDA graphs, those 0.5 GiB and memory.SERVE_KEEP, and
-    the start's facts name the term (fragmentation) and the memory mapped. The cached blocks that the allocator held
-    before the profile (300 MiB) go back first and do not count. Before, the reserve held the allocated peak and a
-    margin of 512 MiB whatever the steps mapped, and Inkling 2 Mini's steps on one GPU mapped up to 0.54 GiB more than
-    they allocated."""
-    e, gpu = _profile_engine(monkeypatch, [(2 * GIB, GIB // 2), (2 * GIB, GIB // 2)])
+def test_the_reserve_reports_what_the_profile_maps_beyond_its_allocations(monkeypatch, capsys):
+    """The profile's prompt steps allocate 2 GiB at their peak and map 0.8 GiB more (the second step takes the first
+    one's cached blocks): the start's facts give that measure (fragmentation_measured, with the memory mapped), and
+    the reserve keeps the prompt step, the CUDA graphs, the allocator margin of 2.1.1 (memory.fragmentation_term:
+    512 MiB here) and memory.SERVE_KEEP, not the measure (KV capacity before allocator retries). The cached blocks
+    that the allocator held before the profile (300 MiB) go back first and do not count."""
+    e, gpu = _profile_engine(monkeypatch, [(2 * GIB, 800 * MIB), (2 * GIB, 800 * MIB)])
     reserve, measured = e._measure_reserve()
     tables = memory.table_bytes(8, 32768, 16)
     assert measured["activations_prompt"] == 2 * GIB + tables
-    assert measured["fragmentation"] == GIB // 2 and measured["profile_mapped"] == 2 * GIB + GIB // 2
+    assert measured["fragmentation_measured"] == 800 * MIB and measured["profile_mapped"] == 2 * GIB + 800 * MIB
+    assert measured["fragmentation"] == memory.FRAGMENTATION_FLOOR
     assert measured["profile_alloc_retries"] == 0 and measured["lora_later"] == 0
-    assert reserve == 2 * GIB + tables + 64 * MIB + GIB // 2 + memory.SERVE_KEEP
-    assert "mapped beyond the allocations 0.50 GiB" in capsys.readouterr().out
+    assert reserve == 2 * GIB + tables + 64 * MIB + memory.FRAGMENTATION_FLOOR + memory.SERVE_KEEP
+    assert "mapped beyond the allocations 0.50 GiB (measured 0.78)" in capsys.readouterr().out
 
 
 def test_steps_that_map_what_they_allocate_keep_the_least_allocator_term(monkeypatch):
@@ -107,7 +107,7 @@ def test_steps_that_map_what_they_allocate_keep_the_least_allocator_term(monkeyp
     assert measured["fragmentation_measured"] == 0 and measured["fragmentation"] == memory.FRAGMENTATION_FLOOR
     assert reserve == GIB + memory.table_bytes(8, 32768, 16) + 64 * MIB + memory.FRAGMENTATION_FLOOR + \
         memory.SERVE_KEEP
-    assert memory.fragmentation_term(0, 10 * GIB) == GIB and memory.fragmentation_term(600 * MIB, GIB) == 600 * MIB
+    assert memory.fragmentation_term(10 * GIB) == GIB and memory.fragmentation_term(GIB) == memory.FRAGMENTATION_FLOOR
 
 
 def test_a_retry_in_the_profile_run_is_reported(monkeypatch, capsys):
@@ -139,7 +139,7 @@ def test_the_profile_takes_the_most_that_a_rank_maps_beyond_its_allocations(monk
     while theirs.poll():
         sent.append(pickle.loads(theirs.recv_bytes())[0])
     assert sent[0] == "profile_start" and "profile" in sent
-    assert measured["fragmentation"] == 3 * GIB - (2 * GIB + GIB // 4) and measured["profile_alloc_retries"] == 1
+    assert measured["fragmentation_measured"] == 3 * GIB - (2 * GIB + GIB // 4) and measured["profile_alloc_retries"] == 1
 
 
 def test_lora_engines_keep_room_for_the_adapters_that_load_later(monkeypatch):

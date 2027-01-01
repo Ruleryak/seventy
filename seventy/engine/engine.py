@@ -1025,7 +1025,7 @@ class Engine:
         activations = max(vision + waiting, held + prompt)
         keep = memory.SERVE_KEEP
         measured = fragmentation
-        fragmentation = memory.fragmentation_term(measured, activations)
+        fragmentation = memory.fragmentation_term(activations)
         reserve = activations + graphs + fragmentation + later + keep
         gib = lambda b: f"{b / 2**30:.2f}"
         adapters = f", LoRA adapters loaded later {gib(later)} GiB" if later else ""
