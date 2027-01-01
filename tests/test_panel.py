@@ -1772,38 +1772,23 @@ def test_a_damaged_file_is_kept_aside_reported_and_stops_the_automatic_start(tmp
     assert profiles.get(Settings(model="/m", gpus=[0]), 1) == {"weights": 7}
 
 
-def test_allocator_retries_of_the_engine_show_in_the_panels_problems_in_bursts(tmp_path, monkeypatch):
-    """An engine whose allocators retried allocations (seventy:gpu_alloc_retries_total: a step needed more memory than
-    the activation reserve holds) puts an entry in the panel's problems when RETRY_BURST retries or more fell in the
-    last RETRY_WINDOW_S seconds (each retry stops the GPU for a moment); a few retries over a long run show only in
-    the readings, and the entry clears when the window has no burst any more (also for a new engine run)."""
+def test_allocator_retries_of_the_engine_show_in_the_readings_not_in_the_problems(tmp_path, monkeypatch):
+    """The engine's allocator retries (seventy:gpu_alloc_retries_total: a step needed more memory than the activation
+    reserve holds) show as a count in the readings; they are no problem entry: each costs a moment of GPU time (a long
+    mixed load of Inkling 2 Mini with DFlash2 on one GPU retried 78 times in 27 minutes, about 0.25 % of the time)."""
     import io
 
     from seventy.panel import store
 
     problems = store.Problems()
     tele = telemetry.Telemetry(tmp_path, lambda: "http://127.0.0.1:9", problems=problems)
-    count, up = [3], [5]
 
     def urlopen(url, timeout=None):
-        return io.BytesIO(f"seventy:gpu_alloc_retries_total {count[0]}\nseventy:uptime_seconds {up[0]}\n".encode())
-
-    def entries():
-        return [p for p in problems.items() if p["key"] == "alloc_retries"]
+        return io.BytesIO(b"seventy:gpu_alloc_retries_total 78\nseventy:uptime_seconds 5\n")
 
     monkeypatch.setattr(telemetry.urllib.request, "urlopen", urlopen)
-    assert tele._engine(1.0)["alloc_retries"] == 3
-    assert entries() == []
-    count[0], up[0] = 3 + telemetry.RETRY_BURST, 65
-    tele._engine(61.0)
-    [entry] = entries()
-    assert f"retried {telemetry.RETRY_BURST} allocations in the last 10 minutes" in entry["text"]
-    up[0] = 5 + telemetry.RETRY_WINDOW_S + 70
-    tele._engine(1.0 + telemetry.RETRY_WINDOW_S + 70)
-    assert entries() == []
-    count[0], up[0] = 0, 5
-    tele._engine(2000.0)
-    assert entries() == []
+    assert tele._engine(1.0)["alloc_retries"] == 78
+    assert [p for p in problems.items() if p["key"] == "alloc_retries"] == []
 
 
 def test_failed_readings_show_as_not_read_never_as_zero_or_no_engine(tmp_path, monkeypatch):
