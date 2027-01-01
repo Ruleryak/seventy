@@ -1818,7 +1818,7 @@ FIRST_PLAN_STARTS = [
      2_495_488, 2_306_861_056, 13_549_000_704, 0, 1_577_518_173),
     ((None, "SEVENTY_TEST_QWEN4_NVFP4"), (None, "SEVENTY_TEST_QWEN4_DFLASH2"), 4, 0.0,
      6_504_704, 2_113_824_768, 7_457_156_608, 0, 993_076_785),
-    ((None, "SEVENTY_TEST_QWEN4_GGUF"), "mtp", 1, 0.0, 297_008, 2_587_421_184, 25_385_405_440, 0, 1_122_268_005),
+    ((None, "SEVENTY_TEST_QWEN4_GGUF"), "mtp", 1, 0.0, 331_696, 2_418_141_696, 25_385_405_440, 0, 1_122_268_005),
     ((None, "SEVENTY_TEST_QWEN4_GGUF"), "mtp", 2, 0.0, 2_406_512, 2_252_515_328, 13_001_596_928, 0, 1_394_417_010),
     ((None, "SEVENTY_TEST_QWEN4_GGUF"), "mtp", 4, 0.0, 6_157_408, 2_099_324_928, 6_863_921_152, 0, 755_672_625),
     ((QWEN27, "SEVENTY_TEST_QWEN27_NVFP4"), (QWEN27_DFLASH2, "SEVENTY_TEST_QWEN27_DFLASH2"), 1, 0.0,
@@ -1843,7 +1843,9 @@ Qwen4-35B-A3B NVFP4 with its DFlash2 drafter and unsloth's UD-Q4_K_XL with the M
 the count of its Gated DeltaNet and MLP layers, qwen.hybrid_layer_peak_bytes, the first plan gave 120,240 KV tokens on
 one GPU for the engine's 103,344: its reserve estimate was 0.82 GiB below the measured reserve). The rows whose engine
 keeps state slots for the checkpoints of long prompts (memory.checkpoint_slots: a KV cache past one request at the full
-context) are starts of 2026-12-28 with those slots and the same settings; the other rows keep no such slot.
+context) are starts of 2026-12-28 with those slots and the same settings; the other rows keep no such slot. The row
+of UD-Q4_K_XL on one GPU is a start of 2026-12-31 (the code whose MoE layers keep the pair stages in one buffer,
+moe.prompt_rows, with the allocator margin of memory.fragmentation_term) with the same settings.
 """
 FIRST_PLAN_MASTERS_STARTS = [
     ((NANO, "SEVENTY_TEST_NANO_MODEL"), "mtp", 1, 0.8, 672_864, 2_257_574_400, 25_582_918_144, 0, 713_293_944),
