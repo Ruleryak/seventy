@@ -7,6 +7,11 @@
  *
  *   1. q, k (key head h / (Hv / Hk)) and v rows go to shared memory; per row the L2 inverse norms (q also
  *      scaled by 1 / sqrt(Dk)), G = cumsum(g) over the chunk, and beta. Padded rows (past the sequence) are zero.
+ *      G of a row is a sum of the gates of that row and the rows before it only (lane l scans the pair of rows
+ *      2 l, 2 l + 1; row 2 l adds its gate to the scan of the lanes before), so a row gets the same bits in a
+ *      chunk of any length. Before, row 2 l took the pair's sum less the gate of row 2 l + 1, which changed its
+ *      bits when row 2 l + 1 was padding: a prefill step of an odd number of rows gave its last row other bits
+ *      than a longer step.
  *   2. Gamma Q = exp(G) Q, (K Lambda)^T = (K exp(G_last - G))^T and exp(G_last) are written.
  *   3. q_t . k_j and k_t . k_j on the tensor cores (mma.m8n8k4, FP16 inputs, FP32 sums; the products of FP16
  *      values are exact in FP32): warp w takes rows t = 8 w .. 8 w + 7 of both 64 x 64 products.
@@ -93,7 +98,8 @@ __global__ void __launch_bounds__(kThreads, 1) gdn_prepare_kernel(
       const float o = __shfl_up_sync(0xffffffffu, s, off);
       if (lane >= off) s += o;
     }
-    G[r0] = s - g1;
+    const float before = __shfl_up_sync(0xffffffffu, s, 1);
+    G[r0] = (lane == 0 ? 0.0f : before) + g0;
     G[r1] = s;
   } else if (warp == 1) {
 #pragma unroll

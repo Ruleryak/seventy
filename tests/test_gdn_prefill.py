@@ -106,3 +106,33 @@ def test_fused_chunked_prefill_matches_reference(lengths, ctx):
     assert err.max().item() < 2e-3 * scale + 1e-5
     serr = (st.cpu()[slots] - ref_state[slots]).abs().max().item()
     assert serr < 2e-3 * ref_state[slots].abs().max().item() + 1e-5, serr
+
+
+@pytest.mark.parametrize("rows", [55, 119, 183])
+def test_a_row_gets_the_same_bits_in_a_longer_step(rows):
+    """A prefill step of rows tokens gives each of its rows the output bits that a step of rows + 1 tokens gives it
+    (the fused prepare: G of a row sums the gates of that row and the rows before it only). An odd number of rows
+    ends a chunk on an even row, which took the sum of its pair less the gate of the next row: without that row
+    (padding, gate 0) the last row got other bits. Qwen4-35B-A3B NVFP4 on 2 GPUs: a prompt step of 2,999 rows gave
+    row 2,998 of the first Gated DeltaNet layer other bits than a step of 3,000 rows, and the MoE layers and the
+    recurrence after it took the difference to every later row of the prompt."""
+    torch.manual_seed(rows)
+    hk, hv, d = 2, 16, 128
+    t = rows + 1
+    buf, _, _, _ = _packed(t, hk, hv, d)
+    g = -torch.rand(t, hv) * 0.3
+    beta = torch.rand(t, hv)
+    dev = "cuda"
+    buf, g, beta = buf.to(dev), g.to(dev), beta.to(dev)
+    i32 = lambda xs: torch.tensor(xs, dtype=torch.int32, device=dev)
+    outs = []
+    for n in (rows, rows + 1):
+        part = buf[:n]
+        q = part[:, : hk * d].view(n, hk, d)
+        k = part[:, hk * d : 2 * hk * d].view(n, hk, d)
+        v = part[:, 2 * hk * d : 2 * hk * d + hv * d].view(n, hv, d)
+        gn, bn = g[:n].contiguous(), beta[:n].contiguous()
+        assert gdn_prefill._fused_layout(q, k, v, gn, bn)
+        state = torch.zeros(1, hv, d, d, device=dev)
+        outs.append(gdn_prefill.gated_delta_rule(q, k, v, gn, bn, state, [0, n], i32([0, n]), i32([0]), i32([0])))
+    assert torch.equal(outs[0], outs[1][:rows])
