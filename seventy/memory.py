@@ -936,7 +936,8 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
     activations = max(prompt, image)
     graph = families.of(cfg).graph_bytes(cfg, tp, dflash2, drafter, streams=streams, least=least) if graphs else 0
     pieces = fragmentation_estimate(families.of(cfg).name, tp, drafter or ("DFlash2" if dflash2 else None))
-    return activations + graph + (pieces.least if least else pieces.most) + SERVE_KEEP
+    frag = fragmentation_term(pieces.least if least else pieces.most, activations)
+    return activations + graph + frag + SERVE_KEEP
 
 
 def pending_image_bytes(row_bytes: int, image_rows: int, prefill_budget: int) -> tuple[int, int]:
@@ -3053,6 +3054,20 @@ prompts and images (seventy:gpu_outside_pool_growth_bytes); with no keep, that l
 (CUBLAS_STATUS_INTERNAL_ERROR in the vision tower's FP32-output product) and stopped the engine. 22 MiB is the 4 MiB
 plus EXPANDABLE_PASS (18 MiB), which one allocation in an expandable segment can take above the pool's limit."""
 
+FRAGMENTATION_FLOOR = 512 << 20
+"""The least memory that an activation reserve keeps for what the allocator maps beyond its allocations
+(fragmentation_term)."""
+
+
+def fragmentation_term(measured: int, activations: int) -> int:
+    """The memory that an activation reserve keeps for what the allocator maps beyond its allocations: what the
+    start's profile run measured (measured), at least FRAGMENTATION_FLOOR or a tenth of the activations (the margin of
+    seventy 2.1.1). Serving maps in patterns that the profile run does not have: a long mixed load of Qwen4-35B-A3B
+    NVFP4 on 4 GPUs, whose profile run mapped nothing beyond its allocations, retried 4 allocations with the measure
+    alone."""
+    return max(measured, FRAGMENTATION_FLOOR, activations // 10)
+
+
 
 def start_minimum(reserve: int | None = None) -> int:
     """GPU memory that every start needs besides the weights and the drafter: the least memory outside the weights
@@ -3062,7 +3077,7 @@ def start_minimum(reserve: int | None = None) -> int:
     start the model."""
     least = min(e["least"] for e in _start_overheads().values())
     pieces = min(e["least"] for e in _start_fragmentation().values())
-    return least + (pieces + SERVE_KEEP if reserve is None else reserve)
+    return least + (max(pieces, FRAGMENTATION_FLOOR) + SERVE_KEEP if reserve is None else reserve)
 
 
 def weights_shortage(per_gpu: int, total: int, gpus: int, drafter: bool, offload: bool,

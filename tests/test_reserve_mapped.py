@@ -97,13 +97,17 @@ def test_the_reserve_holds_what_the_profile_maps_beyond_its_allocations(monkeypa
     assert "mapped beyond the allocations 0.50 GiB" in capsys.readouterr().out
 
 
-def test_steps_that_map_what_they_allocate_add_nothing(monkeypatch):
-    """A profile whose steps map exactly what they allocate adds no allocator term: the reserve is the measured parts
-    and memory.SERVE_KEEP (the 2.1 margin added 512 MiB to every start)."""
+def test_steps_that_map_what_they_allocate_keep_the_least_allocator_term(monkeypatch):
+    """A profile whose steps map exactly what they allocate still keeps memory.FRAGMENTATION_FLOOR (or a tenth of the
+    activations) for the allocator: serving maps in patterns that the profile does not have (a long mixed load of
+    Qwen4-35B-A3B NVFP4 on 4 GPUs, whose profile mapped nothing beyond its allocations, retried 4 allocations with
+    the measure alone). The facts give the term and the measure."""
     e, gpu = _profile_engine(monkeypatch, [(GIB, 0), (GIB, 0)])
     reserve, measured = e._measure_reserve()
-    assert measured["fragmentation"] == 0
-    assert reserve == GIB + memory.table_bytes(8, 32768, 16) + 64 * MIB + memory.SERVE_KEEP
+    assert measured["fragmentation_measured"] == 0 and measured["fragmentation"] == memory.FRAGMENTATION_FLOOR
+    assert reserve == GIB + memory.table_bytes(8, 32768, 16) + 64 * MIB + memory.FRAGMENTATION_FLOOR + \
+        memory.SERVE_KEEP
+    assert memory.fragmentation_term(0, 10 * GIB) == GIB and memory.fragmentation_term(600 * MIB, GIB) == 600 * MIB
 
 
 def test_a_retry_in_the_profile_run_is_reported(monkeypatch, capsys):
@@ -146,7 +150,7 @@ def test_lora_engines_keep_room_for_the_adapters_that_load_later(monkeypatch):
     e.lora = SimpleNamespace(profile_stack=lambda: ())
     reserve, measured = e._measure_reserve()
     assert measured["lora_later"] == memory.lora_later_bytes(8192) == 8192 * 2048 * 4
-    assert reserve == GIB + memory.table_bytes(8, 32768, 16) + 64 * MIB + \
+    assert reserve == GIB + memory.table_bytes(8, 32768, 16) + 64 * MIB + memory.FRAGMENTATION_FLOOR + \
         memory.lora_later_bytes(8192) + memory.SERVE_KEEP
 
 
@@ -167,8 +171,8 @@ def test_the_planner_takes_the_measured_fragmentation_of_the_nearest_starts(monk
     assert (got.least, got.most) == (200 * MIB, 700 * MIB)
     got = memory.fragmentation_estimate("qwen", 1, "DFlash2")
     assert (got.least, got.most) == (300 * MIB, 700 * MIB)
-    assert memory.start_minimum() == min(e["least"] for e in memory._start_overheads().values()) + 100 * MIB + \
-        memory.SERVE_KEEP
+    assert memory.start_minimum() == min(e["least"] for e in memory._start_overheads().values()) + \
+        memory.FRAGMENTATION_FLOOR + memory.SERVE_KEEP
 
 
 @pytest.mark.fragmentation_table

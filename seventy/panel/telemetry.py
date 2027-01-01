@@ -33,6 +33,11 @@ KEEP_S = 3600
 STORE_EVERY = 5
 RETENTION_S = 30 * 86400
 SAME_RUN_S = 10.0
+RETRY_BURST = 10
+RETRY_WINDOW_S = 600.0
+"""An engine whose allocator retried RETRY_BURST allocations or more in the last RETRY_WINDOW_S seconds has a problem
+entry (alloc_retries): each retry stops the GPU for a moment, so a burst costs time; a few retries over a long run do
+not (the count stays in the readings)."""
 TOTALS = (("generated", "generation_tokens_total"), ("computed", "prompt_tokens_total"),
           ("cached", "prefix_cache_hit_tokens_total"), ("host", "host_cache_hit_tokens_total"),
           ("requests", "requests_total"), ("finished", "requests_finished_total"),
@@ -100,6 +105,7 @@ class Telemetry:
             row = db.execute("SELECT value FROM meta WHERE key = 'history_from'").fetchone()
         self.history_from = row[0] if row else 0.0
         self._prev_metrics: tuple[float, dict, dict] | None = None
+        self._retries: deque[tuple[float, float]] = deque()
         self._mark: dict | None = None
         self._energy: float | None = None
         self._run_energy: tuple[float, float | None, float] | None = None
@@ -135,6 +141,7 @@ class Telemetry:
         url = self.engine_url()
         if not url:
             self._prev_metrics = None
+            self._retries.clear()
             return None
         with urllib.request.urlopen(url + "/metrics", timeout=2) as r:
             values, buckets = parse_metrics(r.read().decode())
@@ -144,10 +151,16 @@ class Telemetry:
                "kv_usage": g("kv_cache_usage"), "kv_tokens": g("kv_cache_tokens"), "step_ms": g("step_time_ms"),
                "requests": g("requests_total"), "preemptions": g("preemptions_total"),
                "alloc_retries": g("gpu_alloc_retries_total")}
-        if out["alloc_retries"]:
-            self.problems.add("alloc_retries", f"the engine's GPU memory allocator retried {int(out['alloc_retries'])} "
-                                               "allocations: a step needed more memory than the activation reserve "
-                                               "holds, and each retry stops the GPU for a moment")
+        self._retries.append((now, out["alloc_retries"]))
+        while self._retries and self._retries[0][0] < now - RETRY_WINDOW_S:
+            self._retries.popleft()
+        burst = out["alloc_retries"] - self._retries[0][1]
+        if prev is None:
+            burst = out["alloc_retries"] if g("uptime_seconds") <= RETRY_WINDOW_S else 0
+        if burst >= RETRY_BURST:
+            self.problems.add("alloc_retries", f"the engine's GPU memory allocator retried {int(burst)} allocations in "
+                                               "the last 10 minutes: steps needed more memory than the activation "
+                                               "reserve holds, and each retry stops the GPU for a moment")
         else:
             self.problems.clear("alloc_retries")
         if prev is not None and now > prev[0] and g("uptime_seconds") >= prev[1].get("seventy:uptime_seconds", 0):

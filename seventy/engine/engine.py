@@ -1024,18 +1024,22 @@ class Engine:
             if self.vision else (0, 0)
         activations = max(vision + waiting, held + prompt)
         keep = memory.SERVE_KEEP
+        measured = fragmentation
+        fragmentation = memory.fragmentation_term(measured, activations)
         reserve = activations + graphs + fragmentation + later + keep
         gib = lambda b: f"{b / 2**30:.2f}"
         adapters = f", LoRA adapters loaded later {gib(later)} GiB" if later else ""
         _stage("memory", f"keeping {gib(reserve)} GiB free on each GPU: prompt step {gib(prompt)} GiB (one token "
                          f"repeated {gib(peaks[0])}, spread tokens {gib(peaks[1])}), largest image {gib(vision)} GiB, "
-                         f"CUDA graphs {gib(graphs)} GiB, mapped beyond the allocations {gib(fragmentation)} GiB"
+                         f"CUDA graphs {gib(graphs)} GiB, mapped beyond the allocations {gib(fragmentation)} GiB "
+                         f"(measured {gib(measured)})"
                          f"{adapters}, outside PyTorch's pool {gib(keep)} GiB")
         if retries:
             print(f"seventy: GPU memory: the allocator retried {retries} allocation(s) in the profile run (the GPU had "
                   "no free memory to map): the activation reserve counts less than the steps map", flush=True)
         return reserve, {"activations_prompt": prompt, "activations_vision": vision, "graphs_measured": graphs,
-                         "profile_kept": kept, "fragmentation": fragmentation, "profile_mapped": mapped,
+                         "profile_kept": kept, "fragmentation": fragmentation, "fragmentation_measured": measured,
+                         "profile_mapped": mapped,
                          "profile_alloc_retries": retries, "lora_later": later, "outside_keep": keep}
 
     def _vision_peak(self) -> tuple[int, int, int]:
