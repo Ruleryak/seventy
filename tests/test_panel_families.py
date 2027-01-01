@@ -15,7 +15,6 @@ import struct
 from pathlib import Path
 
 import pytest
-from conftest import RESERVE_MARGIN_21
 from huggingface_hub.errors import LocalEntryNotFoundError
 
 import seventy
@@ -1019,10 +1018,10 @@ def kept(reserve: int) -> int:
 
 
 INKLING_RESERVES = [
-    (1, "none", False, False, 3_154_724_864), (1, "none", True, False, 3_154_724_864),
-    (1, "dflash2", False, False, 3_511_240_704), (1, "dflash2", True, False, 3_498_658_304),
-    (1, "dflash2", True, True, 3_800_910_336), (1, "mtp", False, False, 3_488_172_032),
-    (1, "mtp", True, False, 3_395_897_856),
+    (1, "none", False, False, 2_950_880_256), (1, "none", True, False, 2_959_268_864),
+    (1, "dflash2", False, False, 3_315_142_144), (1, "dflash2", True, False, 3_302_559_744),
+    (1, "dflash2", True, True, 3_460_909_568), (1, "mtp", False, False, 3_273_710_592),
+    (1, "mtp", True, False, 3_225_345_024),
     (2, "none", False, False, 2_958_626_304), (2, "none", True, False, 2_958_626_304),
     (2, "dflash2", False, False, 3_216_576_000), (2, "dflash2", True, False, 3_208_187_904),
     (3, "none", False, False, 2_960_723_456), (3, "dflash2", False, False, 3_193_507_328),
@@ -1037,10 +1036,15 @@ UD-IQ1_S, UD-IQ1_M, UD-IQ2_XXS, UD-IQ3_XXS, UD-Q2_K_XL and UD-Q3_K_XL). Each val
 (prompt step, vision tower, CUDA graphs and the largest image's embeddings, 48,886,272 bytes on every GPU count) with
 the embeddings that a prompt step can hold (memory.pending_image_bytes): the start's reserve and 86,635,008 bytes
 (8192 rows of 4,608 bytes and one more image), as an engine start with that term measured on one GPU. The rows of
-the official build with DFlash2 on 1 and 4 GPUs and with its own DSpark drafter (mtp; 7 drafts on one GPU) are
-2026-12-23 starts whose CUDA graphs Engine._build measured after it gave the allocator's cached blocks back (before,
-the capture's own release hid them: DSpark 0 bytes measured on 1 and 2 GPUs, DFlash2 186 instead of 246 MiB on 1),
-and so are the 1-GPU DFlash2 rows of unsloth's UD-IQ4_XS and UD-IQ2_XXS (234 MiB of graphs each)."""
+the official build with DFlash2 on 4 GPUs and with its own DSpark drafter (mtp) on 2 to 4 GPUs are 2026-12-23 starts
+whose CUDA graphs Engine._build measured after it gave the allocator's cached blocks back (before, the capture's own
+release hid them: DSpark 0 bytes measured on 1 and 2 GPUs, DFlash2 186 instead of 246 MiB on 1). The 1-GPU rows are
+2026-12-31 starts of the code whose MoE layers keep the gate and up rows and the down rows in one buffer
+(moe.prompt_rows): the official build without a drafter, with DFlash2 and with its own drafter (7 drafts, 30 MiB above
+the default 2), unsloth's UD-IQ4_XS without a drafter, with DFlash2 and with its own drafter, and unsloth's UD-IQ1_S
+(.scale factors) with DFlash2. Each is the start's reserve with the allocator margin (memory.fragmentation_term: 512
+MiB or a tenth of the activations) in place of the measured term that the start held (its code reserved the memory
+that its profile run mapped beyond the allocations), less memory.SERVE_KEEP (the term that kept() adds)."""
 
 
 @pytest.mark.parametrize("tp, drafter, gguf, scaled, measured", INKLING_RESERVES)
@@ -1191,15 +1195,18 @@ MINICPM5_RESERVES = [
     ("openbmb/MiniCPM5-15B-A2.5B", 2, "none", False, 1_005_530_112),
     ("openbmb/MiniCPM5-15B-A2.5B", 3, "none", False, 1_005_100_032),
     ("openbmb/MiniCPM5-15B-A2.5B", 4, "none", False, 1_002_524_672),
-    ("openbmb/MiniCPM5-15B-A2.5B", 1, "dspark", True, 2_616_662_528),
-    ("openbmb/MiniCPM5-15B-A2.5B", 1, "none", True, 2_266_438_144),
-    ("openbmb/MiniCPM5-15B-A2.5B", 2, "dspark", True, 2_060_915_712),
+    ("openbmb/MiniCPM5-15B-A2.5B", 1, "dspark", True, 2_418_481_664),
+    ("openbmb/MiniCPM5-15B-A2.5B", 1, "none", True, 2_057_626_112),
+    ("openbmb/MiniCPM5-15B-A2.5B", 2, "dspark", True, 1_864_244_224),
     ("openbmb/MiniCPM5-2B", 1, "dspark", False, 1_288_088_576),
     ("openbmb/MiniCPM5-2B", 1, "dspark", True, 1_332_128_256),
     ("openbmb/MiniCPM5-1B", 1, "none", False, 923_184_128), ("openbmb/MiniCPM5-1B", 1, "none", True, 923_184_128)]
 """The largest reserve that engine starts of MiniCPM5 measured with the default settings (8 streams, 8192 prompt
 tokens per step), by (model, GPUs, drafter, GGUF): 2026-12-22 starts of the BF16 checkpoints and of 14 GGUF builds
-(Q4_K_M, Q8_0, IQ2_S and others) on V100-SXM2 32 GB and 16 GB."""
+(Q4_K_M, Q8_0, IQ2_S and others) on V100-SXM2 32 GB and 16 GB. The GGUF rows of MiniCPM5-15B-A2.5B are 2026-12-31
+starts of Q4_K_M on V100-SXM2 32 GB (the code with moe.prompt_rows): the start's reserve with the allocator margin
+(memory.fragmentation_term) in place of the measured term that it held, less memory.SERVE_KEEP (as the
+INKLING_RESERVES rows)."""
 
 
 @pytest.mark.parametrize("config, tp, drafter, gguf, measured", MINICPM5_RESERVES)
@@ -1219,17 +1226,17 @@ def test_the_minicpm5_estimate_holds_every_measured_reserve(config, tp, drafter,
 
 
 @pytest.mark.parametrize("tp, gguf, measured, pinned", [
-    (1, True, 2.42 * 2**30, 2_639_790_080), (2, True, 1.92 * 2**30, 2_099_137_536),
-    (3, True, 1.62 * 2**30, 1_894_315_690), (4, True, 1.57 * 2**30, 1_791_904_768),
-    (1, False, 1_336_323_072, 1_382_023_168), (2, False, 1_286_319_104, 1_321_205_760),
-    (3, False, 1_247_652_864, 1_300_933_290), (4, False, 1_245_787_136, 1_290_797_056)])
+    (1, True, 2_418_481_664, 2_443_706_368), (2, True, 1_864_244_224, 1_923_187_712),
+    (3, True, 1_637_751_808, 1_751_920_298), (4, True, 1_595_808_768, 1_666_286_592),
+    (1, False, 1_336_323_072, 1_386_217_472), (2, False, 1_286_319_104, 1_325_400_064),
+    (3, False, 1_247_652_864, 1_305_127_594), (4, False, 1_245_787_136, 1_294_991_360)])
 def test_the_minicpm5_estimate_holds_its_measured_reserve(tp, gguf, measured, pinned):
     """Before a first start, MiniCPM5-15B-A2.5B's activation reserve with the DSpark drafter is the pinned value (the
-    planner's estimate, in bytes) and holds what the engine measured, at most 0.3 GiB more: GGUF Q4_K_M and Q8_0 on
-    16 GB V100s (engine logs; the tiled GGUF expert kernel keeps a buffer per token and expert), BF16 on V100-SXM2 32
-    GB (the largest reserve of the 2026-12-22 starts with DSpark on each GPU count, 16 GB starts included). The pinned
-    values grew by memory.SERVE_KEEP (23,068,672 bytes) when the reserve began to keep it free outside PyTorch's pool;
-    the measured reserves are those of starts before it (kept)."""
+    planner's estimate, in bytes) and holds what the engine measured, at most 0.3 GiB more: GGUF Q4_K_M on V100-SXM2
+    32 GB (2026-12-31 starts on 1 to 4 GPUs, in the form of the MINICPM5_RESERVES rows), BF16 on V100-SXM2 32 GB (the
+    largest reserve of the 2026-12-22 starts with DSpark on each GPU count, 16 GB starts included). The pinned values
+    grew by memory.SERVE_KEEP (23,068,672 bytes) when the reserve began to keep it free outside PyTorch's pool; the
+    measured reserves are those of starts before it (kept)."""
     cfg = models.parse_config(models.catalog_facts()["configs"][MINICPM5])
     reserve = memory.activation_estimate(cfg, tp, 8192, dflash2=True, gguf=gguf)
     assert reserve == pinned
@@ -1242,7 +1249,7 @@ QWEN4_EXP_STARTS = [
     ("qwen4-35b-a3b-nvfp4", "DFlash2", False, 2, 1_448_650_752, 2_306_840_576),
     ("qwen4-35b-a3b-nvfp4", "DFlash2", False, 3, 1_349_347_840, 2_186_566_144),
     ("qwen4-35b-a3b-nvfp4", "DFlash2", False, 4, 1_297_557_504, 2_113_804_288),
-    ("qwen4-35b-a3b", "MTP", True, 1, 1_857_612_288, kept(2_685_987_328)),
+    ("qwen4-35b-a3b", "MTP", True, 1, 1_551_363_072, kept(2_395_073_024)),
     ("qwen4-35b-a3b", "MTP", True, 2, 1_448_651_264, 2_252_482_560),
     ("qwen4-35b-a3b", "MTP", True, 3, 1_349_348_352, 2_151_082_496),
     ("qwen4-35b-a3b", "MTP", True, 4, 1_297_558_016, 2_099_292_160),
@@ -1250,9 +1257,10 @@ QWEN4_EXP_STARTS = [
 """Starts of Qwen4-35B-A3B with the default settings on V100-SXM2 32 GB: (catalog key, drafter, GGUF, GPUs, the prompt
 step that the engine measured: activations_prompt, its reserve): RadixArk's NVFP4 build with its DFlash2 drafter and
 unsloth's UD-Q4_K_XL with the MTP layer in its own file. On 2 to 4 GPUs starts of the 2.1.0 code (2026-12-24 and
-2026-12-25); on one GPU starts of 2026-12-21, whose reserve took the CUDA graphs in full: the 2.1.0 starts on one GPU
-measured the graphs less the step's captured tensors that the model kept until the next step (155 to 173 MiB), which
-Qwen4ExpTextModel.forward no longer keeps."""
+2026-12-25); on one GPU the NVFP4 start of 2026-12-21, whose reserve took the CUDA graphs in full (the 2.1.0 starts on
+one GPU measured the graphs less the step's captured tensors that the model kept until the next step, 155 to 173 MiB,
+which Qwen4ExpTextModel.forward no longer keeps), and the UD-Q4_K_XL start of 2026-12-31 (the code with
+moe.prompt_rows; its reserve in the form of the INKLING_RESERVES rows)."""
 
 
 @pytest.mark.parametrize("key, drafter, gguf, tp, prompt, reserve", QWEN4_EXP_STARTS)
@@ -1260,8 +1268,10 @@ def test_the_qwen4_estimate_holds_its_measured_reserve(key, drafter, gguf, tp, p
     """Before a first start, the activation reserve of Qwen4-35B-A3B holds what engine starts measured, and at most 0.1
     GiB more. On one GPU RadixArk's NVFP4 build with its DFlash2 drafter peaks in the first Gated DeltaNet layer
     (Family.layer_peak_bytes, the allocations at the peak and the block tables: 1,551,342,080 bytes; this count 2.7
-    MB more) and unsloth's UD-Q4_K_XL build with the MTP layer in the MTP layer's GGUF experts
-    (memory.moe_gguf_pair_bytes: 512 + 128 + 64 MiB, as the allocations show); on 2 to 4 GPUs both peak in the n-gram
+    MB more), and so does unsloth's UD-Q4_K_XL build with the MTP layer (1,551,363,072 bytes): its MTP layer's GGUF
+    experts keep the down rows over the gate and up rows in one buffer (memory.moe_gguf_pair_bytes: 512 + 64 MiB;
+    moe.prompt_rows), and the MTP pass (qwen.exp_mtp_pass_bytes) takes less (before moe.prompt_rows the MTP layer's
+    experts took 512 + 128 + 64 MiB and the step 1.73 GiB there); on 2 to 4 GPUs both peak in the n-gram
     embedding layer (qwen.ple_layer_peak_bytes, the allocations at the peak of rank 0 on 2, 3 and 4 GPUs: this count
     is above them by the small buffers it counts, at most rows x STEP_ROW_BYTES and the block tables), the MTP
     layer's pass with UD-Q4_K_XL (qwen.exp_mtp_pass_bytes) taking less. Before, the estimate on 2 to 4 GPUs was 0.20
@@ -1275,32 +1285,34 @@ def test_the_qwen4_estimate_holds_its_measured_reserve(key, drafter, gguf, tp, p
     cfg = models.parse_config(facts["configs"][facts["entries"][key]["config"]])
     assert memory.expert_pool(cfg) == 16
     family = families.of(cfg)
-    if tp > 1 or drafter == "DFlash2":
-        peak = family.layer_peak_bytes(cfg, 8192, tp, drafter == "DFlash2", gguf)
-        if drafter == "MTP":
-            assert family.mtp_pass_bytes(cfg, 8192, tp, gguf) <= peak
-        small = 8192 * qwen.STEP_ROW_BYTES + memory.table_bytes(memory.AUTO_STREAMS, cfg.text.max_context, 16)
-        assert prompt <= peak <= prompt + small
-    else:
-        assert memory.moe_gguf_pair_bytes(cfg, 8192, 1) == (512 + 128 + 64) << 20
+    peak = family.layer_peak_bytes(cfg, 8192, tp, drafter == "DFlash2", gguf)
+    if drafter == "MTP":
+        assert family.mtp_pass_bytes(cfg, 8192, tp, gguf) <= peak
+    small = 8192 * qwen.STEP_ROW_BYTES + memory.table_bytes(memory.AUTO_STREAMS, cfg.text.max_context, 16)
+    assert prompt <= peak <= prompt + small
+    if gguf:
+        assert memory.moe_gguf_pair_bytes(cfg, 8192, 1) == (512 + 64) << 20
     estimate = memory.activation_estimate(cfg, tp, 8192, dflash2=drafter == "DFlash2", gguf=gguf, drafter=drafter)
     assert reserve <= estimate <= reserve + 0.1 * 2**30
 
 
 FLASH_NEXT_MTP_STARTS = [
-    ("nvidia/Qwen3.8-Flash-Next-FP4-Local", False, 2, 1_916_252_672, 2_780_893_696),
-    ("nvidia/Qwen3.8-Flash-Next-FP4-Local", False, 3, 1_801_063_936, 2_642_636_288),
-    ("nvidia/Qwen3.8-Flash-Next-FP4-Local", False, 4, 1_688_056_320, 2_510_754_304),
-    ("ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF", True, 3, 1_732_115_968, 2_584_173_568),
-    ("ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF", True, 4, 1_639_411_712, 2_472_594_944),
-    ("AtomicChat/Qwen3.8-Flash-Next-GGUF", True, 4, 1_646_536_192, 2_488_108_032),
+    ("nvidia/Qwen3.8-Flash-Next-FP4-Local", False, 2, 1_807_788_032, 2_672_470_016),
+    ("nvidia/Qwen3.8-Flash-Next-FP4-Local", False, 3, 1_683_675_648, 2_525_288_960),
+    ("nvidia/Qwen3.8-Flash-Next-FP4-Local", False, 4, 1_618_946_048, 2_441_684_992),
+    ("ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF", True, 3, 1_683_676_160, 2_535_774_720),
+    ("ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF", True, 4, 1_618_946_560, 2_452_170_752),
+    ("AtomicChat/Qwen3.8-Flash-Next-GGUF", True, 4, 1_618_946_048, 2_460_558_848),
     ("ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF", True, 2, 1_807_788_544, 2_678_720_512),
     ("ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF", True, 3, 1_683_676_160, 2_535_733_760),
     ("ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF", True, 4, 1_618_946_560, 2_450_032_640),
 ]
-"""Starts of Qwen3.8 Flash-Next builds with the MTP drafter on V100-SXM2 32 GB (2.1.0 code, 2026-12-24 and 2026-12-25,
-the default settings; FP4-Local on 2 GPUs with 40 % of the experts in host memory, the catalog's row): (build, GGUF,
-GPUs, the prompt step that the engine measured: activations_prompt, its reserve)."""
+"""Starts of Qwen3.8 Flash-Next builds with the MTP drafter on V100-SXM2 32 GB (the default settings; FP4-Local on 2
+GPUs with 40 % of the experts in host memory, the catalog's row): (build, GGUF, GPUs, the prompt step that the engine
+measured: activations_prompt, its reserve). FP4-Local, ISTA-DASLab's GSQ-RCO and AtomicChat's build: 2026-12-31 starts
+of the code with moe.prompt_rows, the reserve with the allocator margin (memory.fragmentation_term) in place of the
+measured term that the start held (as the INKLING_RESERVES rows, memory.SERVE_KEEP included); the Coder: starts of
+the 2.1.0 code (2026-12-24 and 2026-12-25)."""
 
 
 @pytest.mark.parametrize("build, gguf, tp, prompt, reserve", FLASH_NEXT_MTP_STARTS)
@@ -1354,7 +1366,7 @@ def test_the_qwen27_prompt_step_is_counted_from_its_layers(tp, dflash2, measured
     graphs = families.of(cfg).graph_bytes(cfg, tp, dflash2, "DFlash2" if dflash2 else "MTP")
     image_rows = families.of(cfg).largest_image(cfg, None)[1]
     held = memory.pending_image_bytes(2 * cfg.text.hidden_size, image_rows, 8192)[0]
-    assert estimate == peak + held + graphs + RESERVE_MARGIN_21 + memory.SERVE_KEEP
+    assert estimate == peak + held + graphs + memory.fragmentation_term(peak + held) + memory.SERVE_KEEP
 
 
 QWEN27_DECODE_GRAPHS = [(1, 42_807_296), (4, 42_844_160)]
@@ -1454,13 +1466,13 @@ def test_the_nano_tower_peak_is_counted_from_its_tensors(monkeypatch, tp, defaul
 def test_the_nano_image_term_binds_at_a_small_prefill_budget():
     """With a small prefill budget, the largest image is the reserve's largest activation: the estimate keeps the
     tower's peak on one GPU (471,633,920 bytes measured) with the embeddings that can wait meanwhile
-    (memory.pending_image_bytes), its CUDA graphs, the allocator term (the 2.1 margin of its starts) and the memory
+    (memory.pending_image_bytes), its CUDA graphs, the allocator margin (memory.fragmentation_term) and the memory
     kept outside PyTorch's pool."""
     cfg = models.parse_config(models.catalog_facts()["configs"][NANO])
     family = families.of(cfg)
     graphs = family.graph_bytes(cfg, 1, False)
     waiting = memory.pending_image_bytes(2 * cfg.text.hidden_size, family.largest_image(cfg, None)[1], 1024)[1]
-    assert memory.activation_estimate(cfg, 1, 1024) == (471_633_920 + waiting + graphs + RESERVE_MARGIN_21
+    assert memory.activation_estimate(cfg, 1, 1024) == (471_633_920 + waiting + graphs + memory.FRAGMENTATION_FLOOR
                                                         + memory.SERVE_KEEP)
 
 
@@ -1956,9 +1968,9 @@ def test_dense_q8_frees_two_bytes_less_34_per_32_values_of_the_dense_weights(tmp
 
 
 RANGE_STARTS = [
-    ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), None, 1, {}, 557_701_120, 3_170_047_488),
-    ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), "mtp", 1, {}, 785_170_432, 3_461_420_544),
-    ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), "mtp", 1, {"mtp_tokens": 7}, 814_530_560, 3_492_877_824),
+    ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), None, 1, {}, 557_949_291, 2_973_948_928),
+    ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), "mtp", 1, {}, 785_337_402, 3_265_321_984),
+    ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), "mtp", 1, {"mtp_tokens": 7}, 816_868_410, 3_296_779_264),
     ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), None, 2, {}, 699_317_760, 2_973_948_928),
     ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), (INKLING_DFLASH2, "SEVENTY_TEST_INKLING_DFLASH2"), 2, {},
      1_253_516_288, 3_239_644_672),
@@ -1977,9 +1989,11 @@ RANGE_STARTS = [
 of each row: (model, drafter, GPUs, settings, the start's memory outside the weights, the drafter, the KV cache and
 the activation reserve less the family's workspace (start_overheads.json counts it), the measured activation reserve).
 Inkling 2 Mini official without a drafter, with its own drafter (--mtp-tokens 7 in one row) and with incoai's DFlash2
-drafter; Qwen3.8 27B QUASAR NVFP4 with incoai's DFlash2 drafter and the MTP layer; RadixArk's Qwen4-35B-A3B NVFP4 with
-its DFlash2 drafter; unsloth's Qwen4-35B-A3B UD-Q4_K_XL with half of the experts in host memory, computed by the CPU;
-Qwen3.8 Flash-Next FP4-Local without a drafter."""
+drafter (the 1-GPU rows without DFlash2: 2026-12-31 starts of the code with moe.prompt_rows, the memory outside the
+weights as total less weights, drafter, KV cache, saved states and reserve); Qwen3.8 27B QUASAR NVFP4 with
+incoai's DFlash2 drafter and the MTP layer; RadixArk's Qwen4-35B-A3B NVFP4 with its DFlash2 drafter; unsloth's
+Qwen4-35B-A3B UD-Q4_K_XL with half of the experts in host memory, computed by the CPU; Qwen3.8 Flash-Next FP4-Local
+without a drafter."""
 
 
 @pytest.mark.parametrize("model, drafter, gpus, extra, overhead, reserve", RANGE_STARTS)

@@ -64,5 +64,4 @@ markers = [
     "gpu: needs a CUDA GPU and the kernel library; uses little GPU memory",
     "model: needs the model checkpoint on disk",
     "slow: runs for minutes",
-    "fragmentation_table: uses the measured fragmentation of start_fragmentation.json, not the 2.1 margin",
 ]

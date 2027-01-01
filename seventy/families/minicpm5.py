@@ -149,15 +149,22 @@ def parse_minicpm5(raw: dict, path, generation: dict | None, yarn_factor: float 
 
 GRAPHS_PLAIN = 36 << 20
 """MiniCPM5Family.graph_bytes without a drafter: the most of the measured starts (0 to 34 MiB)."""
-GRAPHS_DRAFT = 92 << 20
+GRAPHS_DRAFT = 28 << 20
+GRAPHS_DRAFT_MOE = 68 << 20
 GRAPHS_DRAFT_SPLIT = 116 << 20
-"""MiniCPM5Family.graph_bytes with DSpark: GRAPHS_DRAFT + GRAPHS_DRAFT_SPLIT / GPUs holds the measured 208 (Q8_0),
-150, 106 and 104 MiB on 1 to 4 GPUs."""
+"""MiniCPM5Family.graph_bytes with DSpark: GRAPHS_DRAFT + GRAPHS_DRAFT_SPLIT / GPUs, plus GRAPHS_DRAFT_MOE for a
+mixture of experts (the MoE layers' buffers of the verify rows), holds the measured graphs of MiniCPM5-15B-A2.5B (212
+MiB with Q8_0 and 210 with Q4_K_M on one GPU, 2026-12-26 to 2026-12-31; 150, 106 and 104 MiB on 2 to 4 GPUs) and of
+the dense MiniCPM5-2B (144 MiB with Q8_0 on one GPU, 2026-12-26 and 2026-12-28)."""
 GGUF_ROW_VALUE = 10
+GGUF_FINISH_VALUE = 4
 GGUF_ROW_BYTES = 6080
 """MiniCPM5Family.layer_peak_bytes of GGUF experts: per row 10 bytes per hidden value (two FP32 RMS norm buffers and
 the FP16 gathered rows) and 6080 bytes (the layer's products 5136, the FP32 router logits 640, the route, the plan and
-the step's own buffers 304), as the allocations at the MoE layer's peak showed (Q8_0, one GPU)."""
+the step's own buffers 304), as the allocations at the MoE layer's peak showed (Q8_0, one GPU). On one GPU the peak
+is in kernels.moe_finish, which adds GGUF_FINISH_VALUE bytes per hidden value: its FP16 output and the residual of
+its fused RMS norm, while the buffer of moe.prompt_rows and the SwiGLU product stay alive (the allocations at the
+peak of a Q4_K_M start with DSpark, 2026-12-31: 1,660,361,216 bytes, this count 58,880 more)."""
 GGUF_PAIR_SHARE = (0.3, 0.75)
 """The share of a prompt step's (token, expert) pairs on the fullest of tp GPUs with the engine's profile prompt (one
 token repeated: its 16 experts are where the router puts them): 0.3 + 0.75 / tp, which holds the 0.637 (Q4_K_M) and
@@ -273,11 +280,13 @@ class MiniCPM5Family(Family):
                     streams: int | None = None, least: bool = False) -> int:
         """Family.graph_bytes: the most that MiniCPM5's CUDA graphs took in starts with 8 streams (the 15B, 2B and 1B
         models, BF16 and GGUF builds): without a drafter 0 to 34 MiB on 1 to 4 GPUs (GRAPHS_PLAIN); with DSpark (its
-        blocks of verify rows and their logits, which split over the GPUs) up to 208, 150, 106 and 104 MiB on 1, 2, 3
-        and 4 GPUs: GRAPHS_DRAFT plus GRAPHS_DRAFT_SPLIT over the GPU count. least: Family.graph_bytes' least."""
+        blocks of verify rows and their logits, which split over the GPUs) GRAPHS_DRAFT plus GRAPHS_DRAFT_SPLIT over
+        the GPU count, plus GRAPHS_DRAFT_MOE for a mixture of experts. least: Family.graph_bytes' least."""
         if least:
             return super().graph_bytes(cfg, tp, captures, drafter, streams=streams, least=True)
-        return GRAPHS_DRAFT + GRAPHS_DRAFT_SPLIT // tp if captures else GRAPHS_PLAIN
+        if not captures:
+            return GRAPHS_PLAIN
+        return GRAPHS_DRAFT + GRAPHS_DRAFT_SPLIT // tp + (GRAPHS_DRAFT_MOE if cfg.text.is_moe else 0)
 
     def layer_peak_bytes(self, cfg, rows: int, tp: int = 1, captures: bool = False, gguf: bool = False,
                          scaled: bool = False, *, tower: bool = False, least: bool = False) -> int:
@@ -285,9 +294,11 @@ class MiniCPM5Family(Family):
         plus the captured features of 5 layers for a drafter (FP16). A mixture of experts with GGUF experts peaks in
         the MoE layer (moe.MoE._gguf_call, as the allocations at the peak showed: 1,693,915,648 bytes on one GPU with
         8192 rows): per row GGUF_ROW_VALUE bytes per hidden value (the normed rows, the residual and the gathered
-        rows) and GGUF_ROW_BYTES, and per (token, expert) pair of the GPU's experts the FP32 down output, the FP16 gate
-        and up values and their SwiGLU product (memory.moe_gguf_pair_bytes' 4 and 6 bytes); the pairs of the GPU are
-        its share of the step's pairs (GGUF_PAIR_SHARE). The buffers hold the GPU's pairs only: the slots of 64 pairs
+        rows) and GGUF_ROW_BYTES, on one GPU kernels.moe_finish's output and residual (GGUF_FINISH_VALUE), and per
+        (token, expert) pair of the GPU's experts the FP32 down output over the FP16 gate and up values in one buffer
+        and their SwiGLU product (memory.moe_gguf_pair_bytes); the pairs of the GPU are its share of the step's pairs
+        (GGUF_PAIR_SHARE); plus the block tables of AUTO_STREAMS streams at the model's context, which the engine adds
+        to the measured step (Engine._measure_reserve). The buffers hold the GPU's pairs only: the slots of 64 pairs
         index them (kernels.moe_plan_large) and add no rows, so the profile with spread tokens gave the same buffers
         (131,072 pairs on one GPU, Q4_K_M) as one token repeated. BF16 experts take a dense product per expert
         (moe.MoE._loop) and the dense models (MiniCPM5-2B, MiniCPM5-1B) peak in their MLP: BF16_MOE_VALUE and
@@ -300,9 +311,14 @@ class MiniCPM5Family(Family):
         elif not gguf:
             peak = rows * h * BF16_MOE_VALUE
         else:
+            from ..memory import AUTO_STREAMS, table_bytes
+
             share = 1.0 if tp == 1 else min(1.0, GGUF_PAIR_SHARE[0] + GGUF_PAIR_SHARE[1] / tp)
             pairs = int(rows * t.experts_per_token * share)
-            peak = rows * (h * GGUF_ROW_VALUE + GGUF_ROW_BYTES) + pairs * (4 * h + 6 * t.moe_intermediate_size)
+            pair = max(4 * t.moe_intermediate_size, 4 * h) + 2 * t.moe_intermediate_size
+            finish = rows * h * GGUF_FINISH_VALUE if tp == 1 else 0
+            peak = rows * (h * GGUF_ROW_VALUE + GGUF_ROW_BYTES) + finish + pairs * pair
+            peak += table_bytes(AUTO_STREAMS, t.max_context, 16)
         return peak + (rows * h * 10 if captures else 0)
 
     def panel_details(self, cfg) -> dict:
