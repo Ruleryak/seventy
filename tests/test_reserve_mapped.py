@@ -139,7 +139,8 @@ def test_the_profile_takes_the_most_that_a_rank_maps_beyond_its_allocations(monk
     while theirs.poll():
         sent.append(pickle.loads(theirs.recv_bytes())[0])
     assert sent[0] == "profile_start" and "profile" in sent
-    assert measured["fragmentation_measured"] == 3 * GIB - (2 * GIB + GIB // 4) and measured["profile_alloc_retries"] == 1
+    assert measured["fragmentation_measured"] == 3 * GIB - (2 * GIB + GIB // 4)
+    assert measured["profile_alloc_retries"] == 1
 
 
 def test_lora_engines_keep_room_for_the_adapters_that_load_later(monkeypatch):
