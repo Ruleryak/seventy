@@ -596,10 +596,14 @@ class Inkling2Family(Family):
         gave the same 65,536 pairs on one GPU. The captured features count at the loop core's peak only: at the MoE
         layer's peak the layers that a drafter reads hold no buffer of their own (the forward keeps references to the
         layer inputs), and UD-IQ1_S with DFlash2 on one GPU peaked there at 2,543,150,592 bytes (2026-12-31), this
-        count 7.2 MiB more."""
+        count 7.2 MiB more. least: the loop core and the captured features only. The MoE layer's row count is the most
+        that a start measured there, and the official build without a drafter on one GPU peaked in the loop core
+        below it: 2,235,902,464 bytes, this MoE count 12.2 MiB more (2026-12-31 and 2027-01-01)."""
         t, fc = cfg.text, cfg.text.family_config
         h, inter = t.hidden_size, fc.moe_intermediate_size
         core = rows * h * LOOP_CORE_THIRDS // 3 + rows * STEP_ROW_BYTES
+        if least:
+            return core + (rows * h * 10 if captures else 0)
         pairs = -(-rows * fc.experts_per_token // tp)
         pair = max(8 * inter, 4 * h) + (4 * inter if scaled else 0) + 2 * inter
         moe = rows * (h * MOE_ROW_VALUE + h * 8 // 3 + MOE_ROW_BYTES + STEP_ROW_BYTES) + pairs * pair
