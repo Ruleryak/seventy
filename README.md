@@ -3,7 +3,7 @@
 seventy is an inference engine for NVIDIA V100 (sm_70) GPUs. It has an OpenAI-compatible API and a control panel in
 the browser.
 
-**Status:** version 2.1.1, tested on 4 Tesla V100-SXM2-32GB GPUs with NVLink.
+**Status:** version 2.1.2, tested on 4 Tesla V100-SXM2-32GB GPUs with NVLink.
 
 More: [options and other setups](docs/ADVANCED.md), [mixture-of-experts models](docs/MOE.md),
 [design](docs/DESIGN.md), [build and test](docs/DEVELOPING.md).
@@ -49,7 +49,7 @@ You need Linux x86_64 (glibc 2.28 or later) and V100 GPUs with a working driver.
    ```bash
    uv venv --python 3.12 ~/seventy-env &&
    uv pip install --python ~/seventy-env --torch-backend=cu129 \
-     "seventy @ https://github.com/Ruleryak/seventy/releases/download/v2.1.1/seventy-2.1.1-py3-none-manylinux_2_28_x86_64.whl" &&
+     "seventy @ https://github.com/Ruleryak/seventy/releases/download/v2.1.2/seventy-2.1.2-py3-none-manylinux_2_28_x86_64.whl" &&
    ~/seventy-env/bin/seventy info
    ```
 
@@ -78,14 +78,14 @@ To update, run step 2 with the URL of the new release.
 
      ```bash
      docker run -d --name seventy --gpus all --ipc host -p 127.0.0.1:8270:8270 -p 127.0.0.1:8000:8000 \
-       -v ~/.cache/huggingface:/root/.cache/huggingface -v seventy-state:/state cr.hf.co/ruleryak/seventy:2.1.1
+       -v ~/.cache/huggingface:/root/.cache/huggingface -v seventy-state:/state cr.hf.co/ruleryak/seventy:2.1.2
      ```
 
    - Docker, browser on another computer (then open port 8270 of the GPU machine):
 
      ```bash
      docker run -d --name seventy --gpus all --ipc host -p 8270:8270 -p 127.0.0.1:8000:8000 \
-       -v ~/.cache/huggingface:/root/.cache/huggingface -v seventy-state:/state cr.hf.co/ruleryak/seventy:2.1.1
+       -v ~/.cache/huggingface:/root/.cache/huggingface -v seventy-state:/state cr.hf.co/ruleryak/seventy:2.1.2
      ```
 
 2. On **Models**, select **Download** next to a build, and next to its drafter.
