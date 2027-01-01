@@ -122,7 +122,6 @@ def test_installed_fit_is_computed_once_and_again_after_its_files_change(monkeyp
     assert counted == [path, path]
 
 
-@pytest.mark.fragmentation_table
 def test_recommended_rows_come_from_the_shipped_data(monkeypatch):
     """The Recommended tab's rows of a V100 32 GB machine are the shipped rows: no computation (catalog_rows) and no
     request; the shipped rows are those of build_catalog_rows, and a count's row does not depend on the GPU count."""

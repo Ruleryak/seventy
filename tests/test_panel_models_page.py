@@ -438,7 +438,7 @@ CATALOG_STARTS = {
     ("inkling-2-mini", 4, 0.0, 32): (4_683_824, 0),
     ("inkling-2-mini-nvfp4", 1, 0.0, 32): (318_208, 0),
     ("inkling-2-mini-nvfp4", 2, 0.0, 32): (1_832_672, 0),
-    ("inkling-2-mini-q4", 1, 0.0, 32): (307_408, 0),
+    ("inkling-2-mini-q4", 1, 0.0, 32): (319_136, 0),
     ("inkling-2-mini-q4", 2, 0.0, 32): (1_824_736, 0),
     ("inkling-2-mini-q4", 3, 0.0, 32): (2_904_864, 0),
     ("inkling-2-mini-q4", 4, 0.0, 32): (4_938_016, 0),
@@ -448,7 +448,7 @@ CATALOG_STARTS = {
     ("minicpm5-15b", 3, 0.0, 32): (2_724_640, 0),
     ("minicpm5-15b", 4, 0.0, 32): (3_082_976, 0),
     ("minicpm5-15b-q4", 1, 0.0, 32): (1_347_552, 0),
-    ("minicpm5-15b-q8", 1, 0.0, 32): (887_664, 0),
+    ("minicpm5-15b-q8", 1, 0.0, 32): (901_280, 0),
     ("minicpm5-1b-q8", 1, 0.0, 32): (2_496_704, 0),
     ("minicpm5-2b-q8", 1, 0.0, 32): (1_260_000, 0),
     ("nano", 1, 0.75, 32): (291_248, 0),
@@ -468,7 +468,7 @@ CATALOG_STARTS = {
     ("qwen4-35b-a3b-nvfp4", 1, 0.0, 32): (282_528, 0),
     ("qwen4-35b-a3b-nvfp4", 2, 0.0, 32): (2_495_488, 0),
     ("qwen4-35b-a3b-nvfp4", 4, 0.0, 32): (6_504_704, 0),
-    ("qwen4-35b-a3b", 1, 0.0, 32): (297_008, 0),
+    ("qwen4-35b-a3b", 1, 0.0, 32): (331_696, 0),
     ("qwen4-35b-a3b", 2, 0.0, 32): (2_406_512, 0),
     ("qwen4-35b-a3b", 4, 0.0, 32): (6_157_408, 0),
     ("27b", 1, 0.0, 32): (103_344, 0),
@@ -485,7 +485,10 @@ Nano builds (the dense weights in FP8 blocks); the 2026-12-25 starts of Qwen4-35
 UD-Q4_K_XL with its MTP file and Qwen3.8 27B QUASAR NVFP4 with incoai's DFlash2 (FIRST_PLAN_STARTS of
 test_panel_families). The rows whose engine keeps state slots for the checkpoints of long prompts
 (memory.checkpoint_slots: a KV cache past one request at the full context) are starts of 2026-12-28 with those slots,
-all builds at the catalog's default settings; the other rows keep no such slot, so their starts stand."""
+all builds at the catalog's default settings; the other rows keep no such slot, so their starts stand. The one-GPU
+rows of unsloth's Qwen4-35B-A3B UD-Q4_K_XL with its MTP file, unsloth's Inkling 2 Mini UD-Q4_K_XL and
+MiniCPM5-15B-A2.5B Q8_0 with the catalog's drafters are 2026-12-31 starts of the code whose MoE layers keep the pair
+stages in one buffer (moe.prompt_rows), with the allocator margin of this code (memory.fragmentation_term)."""
 
 RESERVE_SLACK = {"inkling2": (0.26, 0.07), "minicpm5": (0.04, 0.04), "nemochonk": (0.2, 0.2), "qwen": (0.1, 0.1)}
 """The most that the reserve estimate may exceed the measured reserve (GiB, on one GPU and on more), as the tests of
@@ -637,7 +640,6 @@ def hub_repo(monkeypatch, config: dict, names: dict, shards: int, shard_bytes: i
     monkeypatch.setattr(huggingface_hub, "HfFileSystem", hub.fs)
 
 
-@pytest.mark.fragmentation_table
 def test_a_hub_check_counts_the_drafter_that_start_picks(monkeypatch, tmp_path):
     """The GPU columns of a Hub check count the drafter that the Start page picks once the repository is on this
     machine (models.remote_drafter, the rule of default_drafter): a recommended build gives its catalog rows (openbmb's

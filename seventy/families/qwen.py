@@ -535,16 +535,17 @@ class QwenFamily(Family):
 
     def activation_bytes(self, cfg, rows: int, tp: int = 1, gguf: bool = False, least: bool = False) -> int:
         """The buffers of the tiled GGUF expert kernel of a mixture-of-experts model with GGUF experts
-        (memory.moe_gguf_pair_bytes); 0 otherwise. Qwen4-35B-A3B UD-Q4_K_XL with its MTP file on one GPU measured a
-        prompt step of 1.73 GiB at 8192 rows, in the MTP layer's experts. A Qwen4-Exp model on more than one GPU: 0,
-        its prompt step is layer_peak_bytes and mtp_pass_bytes (with these terms the estimate of UD-Q4_K_XL with MTP
-        was 165 MB above its measured steps on 2 to 4 GPUs). least: 0 (Family.activation_bytes): starts without the
-        MTP layer do not keep these buffers, and with it mtp_pass_bytes counts them. Qwen4-35B-A3B GGUF builds on one
-        GPU without a drafter (bartowski's Q4_K_M; unsloth's UD-Q4_K_XL with --expert-offload 0.5 and
-        --expert-compute cpu) measured prompt steps of 1,551,363,072 bytes, 2.5 MiB below layer_peak_bytes."""
+        (memory.moe_gguf_pair_bytes); 0 otherwise. A Qwen4-Exp model: 0 on every GPU count, its prompt step is
+        layer_peak_bytes and mtp_pass_bytes, which count the MTP layer's expert buffers (with these terms the estimate
+        of UD-Q4_K_XL with MTP was 165 MB above its measured steps on 2 to 4 GPUs, and 176 MiB on one GPU since the
+        buffers share one allocation: moe.prompt_rows). Qwen4-35B-A3B UD-Q4_K_XL with its MTP file on one GPU measured
+        a prompt step of 1,551,363,072 bytes (2026-12-31), as the GGUF builds on one GPU without a drafter
+        (bartowski's Q4_K_M; unsloth's UD-Q4_K_XL with --expert-offload 0.5 and --expert-compute cpu): 2.5 MiB below
+        layer_peak_bytes; before moe.prompt_rows the MTP layer's experts took 1.73 GiB. least: 0
+        (Family.activation_bytes)."""
         from ..memory import moe_gguf_pair_bytes
 
-        if least or cfg.text.exp is not None and tp > 1:
+        if least or cfg.text.exp is not None:
             return 0
         return moe_gguf_pair_bytes(cfg, rows, tp) if gguf else 0
 
@@ -1113,12 +1114,12 @@ def exp_mtp_pass_bytes(cfg, rows: int, tp: int) -> int:
     hyper-connection (pad8(hc_lowrank + hc_count) FP32 values, hc_lowrank FP16 values and hc_count FP32 values a
     row), and of its mixture of experts, with the features, the input streams, one normed copy, four of the five
     rows, the shared expert's output and the mixture's output (FP16) and the router logits (FP32), and for each (token,
-    expert) pair of the GPU's experts the FP32 down output, the gate and up values and their SwiGLU product (FP16;
-    memory.moe_gguf_pair_bytes' 4 and 6 bytes, also for NVFP4 experts: moe.MoE._large). The profile repeats one token,
-    so all of a row's pairs go to the experts of that token, and the GPUs that hold them take the pairs: the fullest
-    GPU's share is MTP_PAIR_SHARE. Plus the step's small buffers (STEP_ROW_BYTES a row) and the block tables of
-    AUTO_STREAMS streams at the model's context. Flash-Next Coder IQ1_M on 4 GPUs: the MLP hyper-connection
-    1,570,676,772 bytes (this count of its tensors 1,570,546,176); Flash-Next FP4-Local on one GPU at
+    expert) pair of the GPU's experts the FP32 down output over the gate and up values in one buffer and their SwiGLU
+    product (FP16; memory.moe_gguf_pair_bytes, also for NVFP4 experts: moe.MoE._large, moe.prompt_rows). The profile
+    repeats one token, so all of a row's pairs go to the experts of that token, and the GPUs that hold them take the
+    pairs: the fullest GPU's share is MTP_PAIR_SHARE. Plus the step's small buffers (STEP_ROW_BYTES a row) and the
+    block tables of AUTO_STREAMS streams at the model's context. Flash-Next Coder IQ1_M on 4 GPUs: the MLP
+    hyper-connection 1,570,676,772 bytes (this count of its tensors 1,570,546,176); Flash-Next FP4-Local on one GPU at
     --expert-offload 0.8: the mixture of experts, a prompt step of 2,265,284,608 bytes with the block tables (this
     count 2,266,497,024)."""
     from ..memory import AUTO_STREAMS, table_bytes
@@ -1129,7 +1130,7 @@ def exp_mtp_pass_bytes(cfg, rows: int, tp: int) -> int:
     mix = rows * (width * 4 * 3 + width * 2 * 2 + hidden * 2 * 5 + hc)
     share = 1.0 if tp == 1 else MTP_PAIR_SHARE.get(tp, MTP_PAIR_SHARE[max(MTP_PAIR_SHARE)])
     pairs = -(-rows * t.experts_per_token * int(share * 1000) // 1000)
-    pair = 4 * hidden + 6 * t.moe_intermediate_size
+    pair = max(4 * t.moe_intermediate_size, 4 * hidden) + 2 * t.moe_intermediate_size
     moe = rows * (width * 4 * 2 + width * 2 + hidden * 2 * 6 + t.num_experts * 4) + pairs * pair
     return max(mix, moe) + rows * STEP_ROW_BYTES + table_bytes(AUTO_STREAMS, t.max_context, 16)
 

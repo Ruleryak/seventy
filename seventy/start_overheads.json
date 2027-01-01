@@ -1,19 +1,22 @@
 {
- "about": "Memory outside the weights, the drafter, the KV cache and the activation reserve on the tightest GPU of engine starts (CUDA context, libraries, NCCL buffers, allocator blocks and kept buffers), less the family's workspace (Family.workspace_bytes) and less memory that other programs held: the least and the most of the starts of each family, GPU count and drafter class (none, mtp, draft: a DFlash2 or DSpark checkpoint), and the value of each start (overheads, bytes). Starts of the seventy 2.1.0 code on V100s (2026-12-24 to 2026-12-26) and of the code after seventy 2.1.1 (2026-12-28 and 2026-12-29) with their settings (default settings, shares of experts in host memory, 2 to 8 streams, CPU expert computation, Nano's 16-bit weights in FP8).",
+ "about": "Memory outside the weights, the drafter, the KV cache and the activation reserve on the tightest GPU of engine starts (CUDA context, libraries, NCCL buffers, allocator blocks and kept buffers), less the family's workspace (Family.workspace_bytes) and less memory that other programs held: the least and the most of the starts of each family, GPU count and drafter class (none, mtp, draft: a DFlash2 or DSpark checkpoint), and the value of each start (overheads, bytes). Starts of the seventy 2.1.0 code on V100s (2026-12-24 to 2026-12-26) and of the code after seventy 2.1.1 (2026-12-28 to 2026-12-31) with their settings (default settings, shares of experts in host memory, 2 to 8 streams, CPU expert computation, Nano's 16-bit weights in FP8).",
  "entries": [
   {
    "family": "inkling2",
    "gpus": 1,
    "drafter": "draft",
-   "least": 848962048,
+   "least": 785170432,
    "most": 1082421760,
-   "starts": 32,
+   "starts": 38,
    "overheads": [
+    785170432,
     848962048,
     848962048,
+    858945536,
     885459968,
     886112768,
     890169856,
+    900907008,
     900907008,
     900907008,
     900907008,
@@ -28,9 +31,11 @@
     936182272,
     940407808,
     953084928,
+    953084928,
     976059392,
     979585536,
     979585536,
+    1020330496,
     1020330496,
     1020330496,
     1022291968,
@@ -39,6 +44,7 @@
     1052432896,
     1077175808,
     1077175808,
+    1079272960,
     1080324608,
     1082421760
    ],
@@ -50,13 +56,17 @@
     "ggml-org/Inkling-2-Mini-GGUF",
     "lmstudio-community/Inkling-2-Mini-GGUF",
     "thinkingmachines/Inkling-2-Mini",
-    "unsloth/Inkling-2-Mini-GGUF"
+    "unsloth/Inkling-2-Mini-GGUF",
+    "unsloth/Inkling-2-Mini-GGUF Inkling-2-Mini-UD-IQ1_S.gguf",
+    "unsloth/Inkling-2-Mini-GGUF Inkling-2-Mini-UD-IQ4_XS.gguf",
+    "unsloth/Inkling-2-Mini-GGUF Inkling-2-Mini-UD-Q4_K_XL.gguf"
    ],
    "gpu": [
     "V100-SXM2-32GB"
    ],
    "code": [
-    "2.1.0"
+    "2.1.0",
+    "2.1.1+"
    ]
   },
   {
@@ -90,9 +100,10 @@
    "drafter": "none",
    "least": 549878272,
    "most": 688992768,
-   "starts": 26,
+   "starts": 28,
    "overheads": [
     549878272,
+    557701120,
     557701120,
     557701120,
     557701120,
@@ -101,6 +112,7 @@
     582617088,
     582617088,
     586392064,
+    586810368,
     586810368,
     591363584,
     591363584,
@@ -122,13 +134,15 @@
    "builds": [
     "lmstudio-community/Inkling-2-Mini-GGUF",
     "thinkingmachines/Inkling-2-Mini",
-    "unsloth/Inkling-2-Mini-GGUF"
+    "unsloth/Inkling-2-Mini-GGUF",
+    "unsloth/Inkling-2-Mini-GGUF Inkling-2-Mini-UD-IQ4_XS.gguf"
    ],
    "gpu": [
     "V100-SXM2-32GB"
    ],
    "code": [
-    "2.1.0"
+    "2.1.0",
+    "2.1.1+"
    ]
   },
   {
@@ -267,8 +281,9 @@
    "drafter": "none",
    "least": 866600960,
    "most": 866600960,
-   "starts": 3,
+   "starts": 4,
    "overheads": [
+    866600960,
     866600960,
     866600960,
     866600960
@@ -357,16 +372,18 @@
    "drafter": "draft",
    "least": 982769152,
    "most": 1321012224,
-   "starts": 11,
+   "starts": 13,
    "overheads": [
     982769152,
     1039993856,
     1045384192,
     1048382464,
+    1048382464,
     1058106368,
     1086155776,
     1091037184,
     1106482688,
+    1123118080,
     1123118080,
     1123118080,
     1321012224
@@ -395,22 +412,25 @@
    "drafter": "none",
    "least": 518076416,
    "most": 988875776,
-   "starts": 5,
+   "starts": 6,
    "overheads": [
     518076416,
+    520173568,
     632359936,
     663817216,
     710252544,
     988875776
    ],
    "builds": [
-    "openbmb/MiniCPM5-15B-A2.5B-GGUF"
+    "openbmb/MiniCPM5-15B-A2.5B-GGUF",
+    "openbmb/MiniCPM5-15B-A2.5B-GGUF MiniCPM5-15B-A2.5B-Q4_K_M.gguf"
    ],
    "gpu": [
     "V100-SXM2-32GB"
    ],
    "code": [
-    "2.1.0"
+    "2.1.0",
+    "2.1.1+"
    ]
   },
   {
@@ -418,17 +438,19 @@
    "gpus": 2,
    "drafter": "draft",
    "least": 1603583488,
-   "most": 1607777792,
-   "starts": 4,
+   "most": 1623835648,
+   "starts": 5,
    "overheads": [
     1603583488,
     1605680640,
     1605680640,
-    1607777792
+    1607777792,
+    1623835648
    ],
    "builds": [
     "openbmb/MiniCPM5-15B-A2.5B",
-    "openbmb/MiniCPM5-15B-A2.5B-GGUF"
+    "openbmb/MiniCPM5-15B-A2.5B-GGUF",
+    "openbmb/MiniCPM5-15B-A2.5B-GGUF MiniCPM5-15B-A2.5B-Q4_K_M.gguf"
    ],
    "gpu": [
     "V100-SXM2-32GB"
@@ -463,15 +485,17 @@
    "family": "minicpm5",
    "gpus": 3,
    "drafter": "draft",
-   "least": 1781102080,
+   "least": 1654656512,
    "most": 1783199232,
-   "starts": 2,
+   "starts": 3,
    "overheads": [
+    1654656512,
     1781102080,
     1783199232
    ],
    "builds": [
-    "openbmb/MiniCPM5-15B-A2.5B"
+    "openbmb/MiniCPM5-15B-A2.5B",
+    "openbmb/MiniCPM5-15B-A2.5B-GGUF MiniCPM5-15B-A2.5B-Q4_K_M.gguf"
    ],
    "gpu": [
     "V100-SXM2-32GB"
@@ -506,14 +530,16 @@
    "gpus": 4,
    "drafter": "draft",
    "least": 1677497856,
-   "most": 1681692160,
-   "starts": 2,
+   "most": 1726162432,
+   "starts": 3,
    "overheads": [
     1677497856,
-    1681692160
+    1681692160,
+    1726162432
    ],
    "builds": [
-    "openbmb/MiniCPM5-15B-A2.5B"
+    "openbmb/MiniCPM5-15B-A2.5B",
+    "openbmb/MiniCPM5-15B-A2.5B-GGUF MiniCPM5-15B-A2.5B-Q4_K_M.gguf"
    ],
    "gpu": [
     "V100-SXM2-32GB"
@@ -549,10 +575,11 @@
    "drafter": "mtp",
    "least": 1013066752,
    "most": 1269390848,
-   "starts": 5,
+   "starts": 6,
    "overheads": [
     1013066752,
     1013066752,
+    1015163904,
     1015163904,
     1070345216,
     1269390848
@@ -566,7 +593,8 @@
     "V100-SXM2-32GB"
    ],
    "code": [
-    "2.1.0"
+    "2.1.0",
+    "2.1.1+"
    ]
   },
   {
@@ -785,10 +813,11 @@
    "family": "qwen",
    "gpus": 1,
    "drafter": "draft",
-   "least": 894482432,
+   "least": 892385280,
    "most": 1238074368,
-   "starts": 8,
+   "starts": 9,
    "overheads": [
+    892385280,
     894482432,
     894482432,
     1170105856,
@@ -806,7 +835,8 @@
     "V100-SXM2-32GB"
    ],
    "code": [
-    "2.1.0"
+    "2.1.0",
+    "2.1.1+"
    ]
   },
   {
@@ -815,7 +845,7 @@
    "drafter": "mtp",
    "least": 677657088,
    "most": 1227997184,
-   "starts": 26,
+   "starts": 27,
    "overheads": [
     677657088,
     679754240,
@@ -827,6 +857,7 @@
     841310720,
     877786624,
     879883776,
+    939488256,
     967428096,
     1012504064,
     1051185152,
@@ -862,7 +893,8 @@
     "V100-SXM2-32GB"
    ],
    "code": [
-    "2.1.0"
+    "2.1.0",
+    "2.1.1+"
    ]
   },
   {
@@ -940,10 +972,11 @@
    "family": "qwen",
    "gpus": 2,
    "drafter": "mtp",
-   "least": 1262100480,
+   "least": 1260003328,
    "most": 1596690944,
-   "starts": 8,
+   "starts": 9,
    "overheads": [
+    1260003328,
     1262100480,
     1297467392,
     1298227200,
@@ -998,10 +1031,11 @@
    "family": "qwen",
    "gpus": 3,
    "drafter": "mtp",
-   "least": 1313038336,
+   "least": 1306746880,
    "most": 1770908672,
-   "starts": 10,
+   "starts": 12,
    "overheads": [
+    1306746880,
     1313038336,
     1381655552,
     1397027840,
@@ -1011,11 +1045,13 @@
     1726183936,
     1726183936,
     1768811520,
+    1770908672,
     1770908672
    ],
    "builds": [
     "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF",
     "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+    "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
     "Qwen/Qwen4-35B-A3B",
     "Qwen/Qwen4-35B-A3B-FP8",
     "nvidia/Qwen3.8-Flash-Next-FP4-Local",
@@ -1025,7 +1061,8 @@
     "V100-SXM2-32GB"
    ],
    "code": [
-    "2.1.0"
+    "2.1.0",
+    "2.1.1+"
    ]
   },
   {
@@ -1034,12 +1071,13 @@
    "drafter": "draft",
    "least": 1410943488,
    "most": 1587204608,
-   "starts": 9,
+   "starts": 10,
    "overheads": [
     1410943488,
     1413040640,
     1413040640,
     1413040640,
+    1568330239,
     1574621696,
     1583010304,
     1583010304,
@@ -1064,7 +1102,7 @@
    "drafter": "mtp",
    "least": 1248689152,
    "most": 1773019648,
-   "starts": 19,
+   "starts": 22,
    "overheads": [
     1248689152,
     1248689152,
@@ -1075,12 +1113,15 @@
     1519837184,
     1521934336,
     1528225792,
+    1589597696,
     1593792000,
     1593792000,
     1708869120,
     1710966272,
     1725393408,
+    1725393408,
     1727490560,
+    1763058176,
     1765155328,
     1765155328,
     1773019648,
@@ -1088,8 +1129,10 @@
    ],
    "builds": [
     "AtomicChat/Qwen3.8-Flash-Next-GGUF",
+    "AtomicChat/Qwen3.8-Flash-Next-GGUF Qwen3.8-Flash-Next-AD-3.84bpw-IQ4_XS-M64-00001-of-00003.gguf",
     "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF",
     "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+    "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
     "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4",
     "Qwen/Qwen4-35B-A3B",
     "Qwen/Qwen4-35B-A3B-FP8",

@@ -335,11 +335,12 @@ bytes, the message gates (24, 24, 6 and 1/3), the block's stream and its FP32 su
 convolutions (20), as the allocations at the peak showed (2,233 MB at 8192 rows)."""
 STEP_ROW_BYTES = 48
 """The step's own buffers per row (positions, slots, the attention's log scales: 41 bytes per row at the peaks)."""
-MOE_ROW_VALUE = 70
+MOE_ROW_VALUE = 76
 MOE_ROW_BYTES = 1040
-"""The tensors of each row at the MoE layer's peak besides the pair buffers, as the allocations at the peak showed:
-per hidden value 70 bytes (the block's stream and sums 20 and 4, the mix 20, the short convolutions 16, the message
-gates 8, the MoE output 2) and the attention buffer (8 / 3 bytes), and 1040 bytes per row (the layer's products)."""
+"""The tensors of each row at the MoE layer's peak besides the pair buffers, as the allocations at the peak showed
+(unsloth's UD-IQ1_S with DFlash2 on one GPU, 2026-12-31: the activation of Inkling2MoE._large): per hidden value 76
+bytes (the block's stream and sums 20 and 4, the mix 20, the short convolutions 24, the message gates 8) and the
+attention buffer (8 / 3 bytes), and 1040 bytes per row (the layer's products and the step's small buffers)."""
 
 
 def image_token_limit(tile: int, max_image_size: int, max_pixels: int | None) -> int:
@@ -582,18 +583,27 @@ class Inkling2Family(Family):
         convolutions and the block's streams: LOOP_CORE_THIRDS / 3 bytes per hidden value of each row; 2130 MiB measured
         on 2 to 4 GPUs) does not depend on the GPU count. The MoE layer holds, besides the block's tensors of each row
         (MOE_ROW_VALUE and 8 / 3 bytes per hidden value and MOE_ROW_BYTES), for each (token, expert) pair of the rank's
-        experts in slots of 64 (moe.Inkling2MoE._large) the FP32 output of the down projection, the gate and up values
-        (FP16, or FP32 when the experts have .scale factors: scaled) and their SwiGLU product (FP16): 2325 MiB measured
-        on one GPU with 65,536 pairs (2611 with .scale factors), the peak there. The pairs of a GPU are its share of the
-        step's pairs: the buffers have no rows for the slots' padding (kernels.moe_plan_large counts the local pairs),
-        and the profile with spread tokens (Engine._measure_reserve) gave the same 65,536 pairs on one GPU."""
+        experts in slots of 64 (moe.Inkling2MoE._large) one buffer (moe.prompt_rows) for the gate and up values (FP16,
+        or FP32 when the experts have .scale factors: scaled) with their copy in [gate | up] order (interleaved rows;
+        counted for every build without .scale factors) and then for the FP32 output of the down projection, the
+        larger of the two, and the SwiGLU product (FP16), with .scale factors also the FP16 copy of the gate and up
+        values that the activation reads. Before moe.prompt_rows each had a buffer of its own: 2325 MiB measured on
+        one GPU with 65,536 pairs (2611 with .scale factors), the peak there; now 2145 MiB (2433 with .scale factors)
+        by this count, 14 MiB above the loop core without .scale factors (the 2026-12-31 starts without a drafter
+        peaked in the loop core: 2,233,805,312 bytes and the block tables, LOOP_CORE_THIRDS 54,784 more). The pairs
+        of a GPU are its share of the step's pairs: the buffers have no rows for the slots' padding
+        (kernels.moe_plan_large counts the local pairs), and the profile with spread tokens (Engine._measure_reserve)
+        gave the same 65,536 pairs on one GPU. The captured features count at the loop core's peak only: at the MoE
+        layer's peak the layers that a drafter reads hold no buffer of their own (the forward keeps references to the
+        layer inputs), and UD-IQ1_S with DFlash2 on one GPU peaked there at 2,543,150,592 bytes (2026-12-31), this
+        count 7.2 MiB more."""
         t, fc = cfg.text, cfg.text.family_config
         h, inter = t.hidden_size, fc.moe_intermediate_size
         core = rows * h * LOOP_CORE_THIRDS // 3 + rows * STEP_ROW_BYTES
         pairs = -(-rows * fc.experts_per_token // tp)
-        pair = 4 * h + (8 if scaled else 4) * inter + 2 * inter
+        pair = max(8 * inter, 4 * h) + (4 * inter if scaled else 0) + 2 * inter
         moe = rows * (h * MOE_ROW_VALUE + h * 8 // 3 + MOE_ROW_BYTES + STEP_ROW_BYTES) + pairs * pair
-        return max(core, moe) + (rows * h * 10 if captures else 0)
+        return max(core + (rows * h * 10 if captures else 0), moe)
 
     def vision_peak_bytes(self, cfg, max_image_pixels: int | None, tp: int = 1, row_invariant: bool | None = None
                           ) -> int:

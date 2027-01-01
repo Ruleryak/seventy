@@ -1,5 +1,6 @@
-"""The activation reserve counts the memory that the steps map, not only the memory that they allocate
-(Engine._measure_reserve, distributed.PoolProfile, memory.fragmentation_estimate). PyTorch's allocator maps more
+"""The profile run measures the memory that the steps map beyond the memory that they allocate
+(Engine._measure_reserve, distributed.PoolProfile), and the activation reserve keeps the allocator margin of seventy
+2.1.1 for it (memory.fragmentation_term). PyTorch's allocator maps more
 memory than the steps allocate when blocks that steps freed are in pieces too small for later allocations: a
 reserve of the allocated peak lets the allocator run out of memory to map, give its cached blocks back with a device
 synchronization and retry the allocation. CPU tests with the allocator's statistics replaced, and a GPU test of the
@@ -153,38 +154,6 @@ def test_lora_engines_keep_room_for_the_adapters_that_load_later(monkeypatch):
     assert measured["lora_later"] == memory.lora_later_bytes(8192) == 8192 * 2048 * 4
     assert reserve == GIB + memory.table_bytes(8, 32768, 16) + 64 * MIB + memory.FRAGMENTATION_FLOOR + \
         memory.lora_later_bytes(8192) + memory.SERVE_KEEP
-
-
-@pytest.mark.fragmentation_table
-def test_the_planner_takes_the_measured_fragmentation_of_the_nearest_starts(monkeypatch):
-    """memory.fragmentation_estimate gives the least and the most of the measured starts of the family, GPU count and
-    drafter (start_fragmentation.json), else the nearest starts by start_overhead's rules, else those of the other
-    drafters; activation_estimate adds the most (least=True: the least) in place of the 2.1 margin."""
-    table = {("inkling2", 1, "none"): {"least": 200 * MIB, "most": 500 * MIB, "starts": 3},
-             ("inkling2", 4, "none"): {"least": 100 * MIB, "most": 150 * MIB, "starts": 1},
-             ("qwen", 1, "DFlash2"): {"least": 300 * MIB, "most": 700 * MIB, "starts": 2}}
-    monkeypatch.setattr(memory, "_start_fragmentation", lambda: table)
-    got = memory.fragmentation_estimate("inkling2", 1, None)
-    assert (got.least, got.most) == (200 * MIB, 500 * MIB) and "3 measured starts" in got.basis
-    got = memory.fragmentation_estimate("inkling2", 2, None)
-    assert (got.least, got.most) == (100 * MIB, 500 * MIB) and "other GPU counts" in got.basis
-    got = memory.fragmentation_estimate("qwen", 1, "MTP")
-    assert (got.least, got.most) == (200 * MIB, 700 * MIB)
-    got = memory.fragmentation_estimate("qwen", 1, "DFlash2")
-    assert (got.least, got.most) == (300 * MIB, 700 * MIB)
-    assert memory.start_minimum() == min(e["least"] for e in memory._start_overheads().values()) + \
-        memory.FRAGMENTATION_FLOOR + memory.SERVE_KEEP
-
-
-@pytest.mark.fragmentation_table
-def test_every_entry_of_the_fragmentation_table_is_its_measured_starts():
-    """Each entry of start_fragmentation.json is the least and the most of its starts' values, names its builds,
-    and its drafter is one of the engine's drafter methods."""
-    entries = memory._start_fragmentation()
-    assert entries
-    for (family, gpus, drafter), e in entries.items():
-        assert e["least"] == min(e["values"]) and e["most"] == max(e["values"]) and e["starts"] == len(e["values"])
-        assert drafter in ("none", "MTP", "DFlash2", "DSpark") and gpus >= 1 and e["builds"]
 
 
 @pytest.mark.gpu

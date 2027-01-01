@@ -952,16 +952,17 @@ def pending_image_bytes(row_bytes: int, image_rows: int, prefill_budget: int) ->
 
 def moe_gguf_pair_bytes(cfg: ModelConfig, rows: int, tp: int = 1) -> int:
     """The buffers of moe.MoE's tiled GGUF expert kernel in a prompt step of rows tokens on the fullest of tp GPUs
-    (the Qwen and MiniCPM5 families; 0 for a model without routed experts): for each (token, expert) pair, the FP32
-    output of the down projection (4 bytes per hidden value) and the FP16 gate and up values and their SwiGLU product
-    (6 bytes per expert intermediate value). Each GPU computes the pairs of its own experts, and the engine's profile
-    prompt (one token repeated) sends them to few experts: the share of the pairs on the fullest GPU is 0.25 + 0.8 /
-    tp (at most 1). Qwen4-35B-A3B UD-Q4_K_XL on one GPU: 0.69 GiB at 8192 rows, as the engine's allocations show
-    (moe.MoE._gguf_call 512 + 128 MiB, silu_mul 64 MiB)."""
+    (the Qwen and MiniCPM5 families; 0 for a model without routed experts): for each (token, expert) pair, one buffer
+    for the FP16 gate and up values (4 bytes per expert intermediate value) and then the FP32 output of the down
+    projection (4 bytes per hidden value), the larger of the two (moe.prompt_rows), and the SwiGLU product (2 bytes
+    per expert intermediate value). Each GPU computes the pairs of its own experts, and the engine's profile prompt
+    (one token repeated) sends them to few experts: the share of the pairs on the fullest GPU is 0.25 + 0.8 / tp (at
+    most 1). Qwen4-35B-A3B UD-Q4_K_XL on one GPU: 576 MiB at 8192 rows (512 MiB of down rows over the 128 MiB of
+    gate and up rows, 64 MiB of SwiGLU product; 704 MiB with a buffer for each before moe.prompt_rows)."""
     t = cfg.text
     if not t.is_moe:
         return 0
-    pair = 4 * t.hidden_size + 6 * t.moe_intermediate_size
+    pair = max(4 * t.moe_intermediate_size, 4 * t.hidden_size) + 2 * t.moe_intermediate_size
     share = min(1.0, 0.25 + 0.8 / max(1, tp))
     return int(rows * t.experts_per_token * pair * share)
 
@@ -2975,56 +2976,25 @@ def start_overhead(family: str, tp: int, drafter: str) -> StartOverhead:
     and drafter class on the other GPU counts (the most of them) when tp is within the counts measured for the
     family, else those of all families with tp GPUs and the drafter class, else those of all families and GPU counts
     with the drafter class (8 GPUs: no start measured); basis says which."""
-    return _nearest_starts(_start_overheads(), family, tp, drafter, "drafter class", START_OVERHEADS.name)
-
-
-def _nearest_starts(table: dict[tuple[str, int, str], dict], family: str, tp: int, drafter: str, kind: str,
-                    name: str, other_drafters: bool = False) -> StartOverhead:
-    """The least and the most of the measured starts of table (keys (family, GPUs, drafter)) for a model of family on
-    tp GPUs with drafter (start_overhead's rules; kind names the drafter key in basis); other_drafters: without a
-    start of that drafter, the starts of all drafters by the same rules."""
+    table = _start_overheads()
     got = table.get((family, tp, drafter))
     if got is not None:
         return StartOverhead(got["least"], got["most"], f"{got['starts']} measured starts of this family on {tp} "
-                                                        f"GPU{'s' if tp > 1 else ''} with this {kind}")
-    for same in ((lambda d: d == drafter), (lambda d: True)) if other_drafters else ((lambda d: d == drafter),):
-        counts = [n for (f, n, d) in table if f == family and same(d)]
-        within = bool(counts) and tp < max(counts)
-        rules = ((lambda f, n: within and f == family, f"no measured start of this family on {tp} "
-                                                       f"GPU{'s' if tp > 1 else ''}; the starts of this family on "
-                                                       f"other GPU counts"),
-                 (lambda f, n: n == tp, f"no measured start of this family; the starts of the other families on {tp} "
-                                        f"GPU{'s' if tp > 1 else ''}"),
-                 (lambda f, n: True, f"no measured start on {tp} GPU{'s' if tp > 1 else ''}; the starts of all "
-                                     f"families and GPU counts"))
-        for keep, basis in rules:
-            near = [e for (f, n, d), e in table.items() if same(d) and keep(f, n)]
-            if near:
-                return StartOverhead(min(e["least"] for e in near), max(e["most"] for e in near), basis)
-    raise ValueError(f"{name} has no start with the {kind} {drafter}")
-
-
-START_FRAGMENTATION = Path(__file__).with_name("start_fragmentation.json")
-"""The memory that the profile run of engine starts mapped beyond the memory that it allocated at its peak, on the
-rank with the most (Engine._measure_reserve, distributed.PoolProfile): the least and the most of each family, GPU
-count and drafter (fragmentation_estimate). Each entry names the builds, settings and code of its starts."""
-
-
-@functools.lru_cache(maxsize=1)
-def _start_fragmentation() -> dict[tuple[str, int, str], dict]:
-    return {(e["family"], e["gpus"], e["drafter"]): e for e in json.loads(START_FRAGMENTATION.read_text())["entries"]}
-
-
-def fragmentation_estimate(family: str, tp: int, drafter: str | None) -> StartOverhead:
-    """The least and the most memory that measured starts (START_FRAGMENTATION) of a model of family on tp GPUs with
-    drafter (the drafter's method, drafter_method; None without one) mapped beyond their allocated peak in the
-    profile run, the term of the activation reserve that Engine._measure_reserve measures in place of a margin. The
-    allocator maps more than the steps allocate: blocks that steps freed are in pieces too small for later
-    allocations, buffers that stay sit between free blocks, a stream's cached blocks serve that stream only, and an
-    expandable segment maps whole pages. Without starts of that key, the nearest starts by start_overhead's rules,
-    then those of the other drafters."""
-    return _nearest_starts(_start_fragmentation(), family, tp, drafter or "none", "drafter",
-                           START_FRAGMENTATION.name, other_drafters=True)
+                                                        f"GPU{'s' if tp > 1 else ''} with this drafter class")
+    counts = [n for (f, n, d) in table if f == family and d == drafter]
+    within = bool(counts) and tp < max(counts)
+    rules = ((lambda f, n: within and f == family, f"no measured start of this family on {tp} "
+                                                   f"GPU{'s' if tp > 1 else ''}; the starts of this family on other "
+                                                   f"GPU counts"),
+             (lambda f, n: n == tp, f"no measured start of this family; the starts of the other families on {tp} "
+                                    f"GPU{'s' if tp > 1 else ''}"),
+             (lambda f, n: True, f"no measured start on {tp} GPU{'s' if tp > 1 else ''}; the starts of all families "
+                                 f"and GPU counts"))
+    for keep, basis in rules:
+        near = [e for (f, n, d), e in table.items() if d == drafter and keep(f, n)]
+        if near:
+            return StartOverhead(min(e["least"] for e in near), max(e["most"] for e in near), basis)
+    raise ValueError(f"start_overheads.json has no start with the drafter class {drafter}")
 
 
 def lora_later_bytes(rows: int) -> int:

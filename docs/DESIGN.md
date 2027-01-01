@@ -381,15 +381,15 @@ The planner and the engine use one memory model. Per GPU:
   pieces too small for a later allocation, buffers that stay between free blocks, cached blocks that serve one
   stream only, whole pages). The profile run gives the allocator's cached blocks back, then measures on each rank
   the most memory mapped over the whole run (vision tower, both prompt steps, their decode steps) less the most
-  allocated; the reserve adds the largest of the ranks (`fragmentation` in `/info`). Without it, a step that needs
-  more mapped memory than the reserve holds makes the allocator give back its cached blocks with a device
-  synchronization and retry: Inkling 2 Mini on one GPU mapped 0.21 to 0.54 GiB beyond an 8,192-token prompt step's
-  allocations and retried up to 23 allocations a prompt. Before a first start the plan adds the most of the
-  measured starts of the family, GPU count and drafter (`seventy/start_fragmentation.json`,
-  `memory.fragmentation_estimate`). An engine with a LoRA runtime adds `memory.lora_later_bytes` for adapters that
-  load while it runs. Retries stay visible: `start_alloc_retries`, `profile_alloc_retries` and `alloc_retries`
-  (every rank, since ready) in `/info` memory, `seventy:gpu_alloc_retries_total` (every rank), a log line when the
-  count grows, and an entry in the panel's problems.
+  allocated, and reports the largest of the ranks (`fragmentation_measured` in `/info`). A step that needs more
+  mapped memory than the reserve holds makes the allocator give back its cached blocks with a device
+  synchronization and retry. The reserve and the plan keep the margin of 2.1.1 for it (`memory.fragmentation_term`:
+  512 MiB or a tenth of the activations; `fragmentation` in `/info`), not the measure: Mistral 5 Nano with MTP on
+  one 32 GB GPU measured 1.33 GiB, and reserving it took 58 % of its KV cache to spare retries that cost about 1 %
+  of a long mixed load. An engine with a LoRA runtime adds `memory.lora_later_bytes` for adapters that load while
+  it runs. Retries stay visible: `start_alloc_retries`, `profile_alloc_retries` and `alloc_retries` (every rank,
+  since ready) in `/info` memory, `seventy:gpu_alloc_retries_total` (every rank), a log line when the count grows,
+  and the panel's readings.
 - Prefix-cache entries (`memory.prefix_entries`): 3 states per stream, fewer when memory is tight, never so many
   that one request at the full context does not fit (`memory.entry_floor`).
 - Checkpoints (`Scheduler` `checkpoint_tokens`, `checkpoint_tail`; `memory.checkpoint_slots`): the prefill of a long
