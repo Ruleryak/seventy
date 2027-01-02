@@ -669,11 +669,14 @@ class ReferenceLatentMoE:
 
 def latent_moe_layer(nano, cfg, ckpt: Checkpoint, p: str, par: Parallel, dtype, device, keep_dense: bool):
     """The latent MoE of a block: seventy.model.latent_moe.LatentMoE (MXFP4 experts on the tensor cores, FP8 block-32
-    shared expert) on a GPU in FP16, else ReferenceLatentMoE. Both are called as layer(r, f)."""
+    shared expert) on a GPU in FP16, with the device's pair buffers for the engine's prompt steps
+    (LatentMoE.make_pair_buffers), else ReferenceLatentMoE. Both are called as layer(r, f)."""
     if torch.device(device).type == "cuda" and dtype == torch.float16 and not keep_dense:
-        from .latent_moe import LatentMoE, nano_spec
+        from .latent_moe import LatentMoE, nano_spec, prompt_rows
 
-        return LatentMoE(nano_spec(cfg), ckpt, p, par, device)
+        layer = LatentMoE(nano_spec(cfg), ckpt, p, par, device)
+        layer.make_pair_buffers(prompt_rows())
+        return layer
     return ReferenceLatentMoE(nano, cfg, ckpt, p, par, dtype, device, keep_dense)
 
 

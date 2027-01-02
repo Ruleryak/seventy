@@ -548,6 +548,7 @@ class Engine:
         self._keep = 0
         self._pool_peak = 0
         kv_dtype = torch.float16 if config.kv_dtype == "fp16" else torch.int8
+        os.environ["SEVENTY_PROMPT_ROWS"] = str(config.prefill_budget)  # the ranks' model buffers for prompt steps
         self.workers, peers = [], []
         self._store = distributed.master_store(tp) if tp > 1 else None
         port = self._store.port if self._store is not None else 0

@@ -299,3 +299,37 @@ def test_a_prompt_steps_pair_buffers_come_from_the_callers_stream():
     mapped = [seg["total_size"] for seg in torch.cuda.memory_snapshot() if seg["stream"] == side]
     assert torch.equal(got, direct)
     assert max(mapped, default=0) < pair, f"side stream segments {sorted(mapped)[-4:]}, pair buffer {pair}"
+
+
+def test_prompt_steps_reuse_the_devices_pair_buffers_made_at_load():
+    """make_pair_buffers (at load, for the engine's prefill budget) makes the device's pair buffers; prompt steps of
+    up to that many tokens take them, make no tensor of a pair buffer's size (the allocator's records of the step:
+    the activated w1 rows and the weighted w2 rows of its pairs; the side stream's first product also makes cuBLAS's
+    workspace, 8,519,680 bytes), and give the direct call's output. A new 640 MiB tensor in each prompt step left the
+    allocator's pool in pieces that a later step could not use."""
+    t = random_layer(SPEC, 9)
+    layer = lm.LatentMoE(SPEC, DictCheckpoint(t), "layers.0", Parallel(), "cuda")
+    layer.make_pair_buffers(4096)
+    dev = torch.cuda.current_device()
+    act, sums = lm._PAIR_BUFFERS[(dev, "act")], lm._PAIR_BUFFERS[(dev, "sums")]
+    assert act.numel() >= 4096 * SPEC.top_k * layer.gate_up.n and sums.numel() >= 4096 * SPEC.top_k * SPEC.latent
+    for tokens, seed in ((4096, 11), (3000, 12)):
+        r, f = _inputs(tokens, seed)
+        r, f = r.cuda(), f.cuda()
+        direct = layer(r, f)
+        torch.cuda.synchronize()
+        torch.cuda.memory._record_memory_history(enabled="all", context="alloc", stacks="python",
+                                                 max_entries=20000)
+        try:
+            got = layer.finish(layer.end(layer.begin(r)), f)
+            torch.cuda.synchronize()
+            trace = torch.cuda.memory._snapshot()["device_traces"][dev]
+        finally:
+            torch.cuda.memory._record_memory_history(enabled=None)
+        pairs = {tokens * SPEC.top_k * layer.gate_up.n * 2, tokens * SPEC.top_k * SPEC.latent * 4}
+        made = [(e["size"], [f"{f['filename'].rsplit('/', 1)[-1]}:{f['line']} {f['name']}"
+                             for f in e.get("frames", [])[:4]])
+                for e in trace if e["action"] == "alloc" and e["size"] in pairs]
+        assert torch.equal(got, direct), tokens
+        assert not made, f"{tokens} tokens: pair buffers made in the step ({sorted(pairs)} bytes): {made}"
+        assert lm._PAIR_BUFFERS[(dev, "act")] is act and lm._PAIR_BUFFERS[(dev, "sums")] is sums

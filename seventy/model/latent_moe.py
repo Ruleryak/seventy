@@ -65,6 +65,32 @@ def _sums_view(t: int, width: int, device: torch.device) -> torch.Tensor | None:
         buf = torch.empty(need, dtype=torch.float32, device=device)
         _SUMS_BUFFERS[key] = buf
     return buf[: t * width].view(t, width)
+
+
+_PAIR_BUFFERS: dict[tuple, torch.Tensor] = {}
+
+
+def prompt_rows() -> int:
+    """The rows of the engine's largest prompt step (its prefill budget), which the engine gives its ranks in
+    SEVENTY_PROMPT_ROWS before they load the model; 0 without it (the pair buffers are then made at the first prompt
+    step)."""
+    return int(os.environ.get("SEVENTY_PROMPT_ROWS", "0") or 0)
+
+
+def _pair_buffer(slot: str, numel: int, dtype: torch.dtype, device) -> torch.Tensor:
+    """The device's pair buffer slot ("act": FP16, "sums": FP32) with room for numel values, made once and kept: the
+    prompt steps of every latent MoE layer on the device take its start in turn (LatentMoE._pair_buffers). A step
+    that needs more makes it again, larger (the smaller one is let go first)."""
+    device = torch.device(device)
+    key = (device.index if device.index is not None else torch.cuda.current_device(), slot)
+    buf = _PAIR_BUFFERS.get(key)
+    if buf is None or buf.dtype != dtype or buf.numel() < numel:
+        _PAIR_BUFFERS.pop(key, None)
+        buf = torch.empty(numel, dtype=dtype, device=device)
+        _PAIR_BUFFERS[key] = buf
+    return buf
+
+
 SCALE_GROUP = 32
 """The repacked MXFP4 experts keep one E4M3 scale byte per 32 values (3.34 MB per expert, as stored)."""
 FP8_SHARED = os.environ.get("SEVENTY_NANO_FP8", "0") == "1"
@@ -352,8 +378,8 @@ class LatentMoE(moe.MoE):
     names of moe.MoE, so that its expert offload, expert cache, prefill stage and expert profiles apply)."""
 
     _pairs: dict | None = None
-    """The pair buffers of the prompt step whose routed part begin started on the side stream ("act": FP16 [pairs,
-    activated width], "sums": FP32 [pairs, latent]), made on the calling stream; end lets them go (_pair_tensor)."""
+    """The pair buffers of the prompt step whose routed part begin started on the side stream ("act": FP16, "sums":
+    FP32; the device's, _pair_buffers), from begin to end (_pair_tensor)."""
 
     def __init__(self, spec: LatentMoESpec, ckpt, p: str, par: Parallel, device, fp8_shared: bool | None = None,
                  offload: float | None = None):
@@ -1262,8 +1288,8 @@ class LatentMoE(moe.MoE):
         (routed_sums; the caller all-reduces them, for example with the mixer's all-reduce, then calls normalize).
         The returned tensor is ready after end(). Works in CUDA graph capture. The CPU runs it at once, and so does
         a step whose adapters have terms on the latent input when the step has no side LoRA workspaces
-        (LoraRuntime.side_ready: eager steps of more than 64 rows). A prompt step's pair buffers come from the
-        current stream (_pair_buffers)."""
+        (LoraRuntime.side_ready: eager steps of more than 64 rows). A prompt step takes the device's pair buffers
+        (_pair_buffers)."""
         runtime = LORA_HOOK.runtime
         if not r.is_cuda or (self.lora_down.takes_terms() and not runtime.side_ready()):
             self._pending = self._pairs = None
@@ -1278,23 +1304,40 @@ class LatentMoE(moe.MoE):
         self._pending = out
         return out
 
+    def _pair_widths(self) -> tuple[int, int]:
+        """(values per pair of the activated w1 rows, 0 for GGUF experts without the exact kernel, which take no such
+        buffer; values per pair of the weighted w2 rows)."""
+        if self.gguf is not None:
+            return (self.gguf["w1"][0].shape[1] if self.gguf_exact else 0), self.spec.latent
+        return self.gate_up.n, self.spec.latent
+
+    def make_pair_buffers(self, rows: int) -> None:
+        """The device's pair buffers for prompt steps of up to rows tokens (prompt_rows: the engine's prefill budget),
+        made when the model loads, before the start's profile run: the profile then counts them once, with the
+        loaded memory, and no prompt step makes or frees them (_pair_buffers)."""
+        if self.device.type != "cuda" or rows <= SMALL_TOKENS:
+            return
+        act, sums = self._pair_widths()
+        if act:
+            _pair_buffer("act", rows * self.top_k * act, torch.float16, self.device)
+        _pair_buffer("sums", rows * self.top_k * sums, torch.float32, self.device)
+
     def _pair_buffers(self, r: torch.Tensor) -> dict:
-        """The pair buffers of a prompt step of r's tokens, made on the current stream before begin hands the routed
-        part to the side stream: PyTorch's allocator gives a stream's cached blocks only to that stream's
-        allocations, and the 880 MiB of a prompt step of Mistral 5 Nano on 4 GPUs made on the side stream stayed
-        there (1.2 GiB mapped, 8 MiB in use): with the main stream's own cached blocks the GPU's pool reached its
-        limit, and the allocator gave every cached block back with a device synchronization and tried again in the
-        prompt steps (about 1,400 times in a 512K-token prompt on a full prefix cache, 15 % of its prefill speed).
-        end lets them go after the current stream waited for the side stream, so the current stream takes them
-        again at once. They stay allocated while the mixer runs beside the routed part, as the GPU uses them then,
-        so the profile run's prompt step counts them in the activation reserve (Nano on 4 GPUs: 1.56 GiB instead of
-        1.35, 1.7 % less KV cache). GGUF experts without the exact kernel (_gguf_pairs_dequantized) take the sums
-        buffer only."""
+        """The pair buffers of a prompt step of r's tokens (the activated w1 rows and the weighted w2 rows: 880 MiB
+        at the prefill budget of Mistral 5 Nano on 4 GPUs): the device's buffers that every layer's prompt steps
+        take in turn (_pair_buffer; the current stream waited for the side stream at the end of the layer before).
+        A new tensor in each prompt step (880 MiB made and let go 50 times a step) left the allocator's pools in
+        pieces: on the side stream they stayed cached where the main stream could not take them (1.2 GiB mapped, 8
+        MiB in use), made on the main stream other allocations split the freed blocks, and a later step found no
+        piece of 640 MiB. At the pool's limit the allocator then gave every cached block back with a device
+        synchronization and tried again (about 1,400 times in a 512K-token prompt on a full prefix cache, 15 % of
+        its prefill speed; 128 times in the first 512K-token prompt of a fresh engine with the buffers made on the
+        main stream in each step)."""
         pairs = r.shape[0] * self.top_k
-        out = {"sums": torch.empty(pairs * self.spec.latent, dtype=torch.float32, device=r.device)}
-        if self.gguf is None or self.gguf_exact:
-            width = self.gguf["w1"][0].shape[1] if self.gguf is not None else self.gate_up.n
-            out["act"] = torch.empty(pairs * width, dtype=torch.float16, device=r.device)
+        act, sums = self._pair_widths()
+        out = {"sums": _pair_buffer("sums", pairs * sums, torch.float32, r.device)}
+        if act:
+            out["act"] = _pair_buffer("act", pairs * act, torch.float16, r.device)
         return out
 
     def _pair_tensor(self, slot: str, shape: tuple, dtype: torch.dtype, device) -> torch.Tensor:
