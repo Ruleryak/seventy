@@ -276,3 +276,26 @@ def test_begin_end_overlaps_the_routed_part():
     busy = torch.randn(512, 512, device="cuda") @ torch.randn(512, 512, device="cuda")
     z = layer.end(handle)
     assert torch.equal(layer.finish(z, f), direct) and busy.shape == (512, 512)
+
+
+def test_a_prompt_steps_pair_buffers_come_from_the_callers_stream():
+    """A prompt step's routed part on the side stream (begin with more than SMALL_TOKENS tokens): its pair buffers
+    come from the stream that called begin, so the side stream's pool maps no segment of their size (a side pool of
+    1.2 GiB took Mistral 5 Nano on 4 GPUs past its activation reserve: allocator retries in every prompt step), and
+    the output is the direct call's. 16,384 tokens: each pair buffer (32 MiB) is above the allocator's 20 MiB
+    segments for allocations of 1 to 10 MiB, so only a pair buffer maps a segment of its size."""
+    t = random_layer(SPEC, 9)
+    layer = lm.LatentMoE(SPEC, DictCheckpoint(t), "layers.0", Parallel(), "cuda")
+    tokens = 16384
+    r, f = _inputs(tokens, 10)
+    r, f = r.cuda(), f.cuda()
+    direct = layer(r, f)
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    side = lm.side_stream(r.device, 4).cuda_stream
+    got = layer.finish(layer.end(layer.begin(r)), f)
+    torch.cuda.synchronize()
+    pair = tokens * SPEC.top_k * SPEC.latent * 4
+    mapped = [seg["total_size"] for seg in torch.cuda.memory_snapshot() if seg["stream"] == side]
+    assert torch.equal(got, direct)
+    assert max(mapped, default=0) < pair, f"side stream segments {sorted(mapped)[-4:]}, pair buffer {pair}"

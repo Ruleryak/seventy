@@ -351,6 +351,10 @@ class LatentMoE(moe.MoE):
     """The latent MoE layer of one rank (module docstring). gate_up and down are the up and down expert stacks (the
     names of moe.MoE, so that its expert offload, expert cache, prefill stage and expert profiles apply)."""
 
+    _pairs: dict | None = None
+    """The pair buffers of the prompt step whose routed part begin started on the side stream ("act": FP16 [pairs,
+    activated width], "sums": FP32 [pairs, latent]), made on the calling stream; end lets them go (_pair_tensor)."""
+
     def __init__(self, spec: LatentMoESpec, ckpt, p: str, par: Parallel, device, fp8_shared: bool | None = None,
                  offload: float | None = None):
         self.spec, self.par, self.device = spec, par, torch.device(device)
@@ -930,9 +934,9 @@ class LatentMoE(moe.MoE):
         if lora is not None:
             a = self._act_terms(lora, lat, plan, 64, ids, prow=rows, compact=2, ptrs=ptrs[0], m=m)
         else:
-            a = torch.empty(m, self.gate_up.n, dtype=torch.float16, device=r.device)
+            a = self._pair_tensor("act", (m, self.gate_up.n), torch.float16, r.device)
             latent_moe.moe_mma_act(lat, k, self.gate_up, plan, a, 64, s.clamp, compact=2, ptrs=ptrs[0])
-        y = torch.empty(m, s.latent, dtype=torch.float32, device=r.device)
+        y = self._pair_tensor("sums", (m, s.latent), torch.float32, r.device)
         latent_moe.moe_mma_act(a, 1, self.down, plan, y, 64, 0.0, pair_weight=weights.reshape(-1), compact=3,
                                ptrs=ptrs[1], act=0)
         if lora is not None:
@@ -954,7 +958,7 @@ class LatentMoE(moe.MoE):
         Returns (y FP32 [pairs, latent]: the ranges' rows one after the other, rows int32 [pairs]: each pick's row
         of y, -1 for picks of other ranks). A pick's products do not depend on the other picks of its slot."""
         k, s = self.top_k, self.spec
-        y = torch.empty(ids.numel(), s.latent, dtype=torch.float32, device=lat.device)
+        y = self._pair_tensor("sums", (ids.numel(), s.latent), torch.float32, lat.device)
         rows = torch.empty(ids.numel(), dtype=torch.int32, device=lat.device)
         w = weights.reshape(-1)
         for t0, t1 in spans:
@@ -978,7 +982,7 @@ class LatentMoE(moe.MoE):
         into the launch's FP32 products before its clamped squared ReLU (act 3 of moe_mma_act), so rows without terms
         keep the bits of the plain launch."""
         m = ids.numel() if m is None else m
-        a = torch.empty(m, self.gate_up.n, dtype=torch.float16, device=lat.device)
+        a = self._pair_tensor("act", (m, self.gate_up.n), torch.float16, lat.device)
         latent_moe.moe_mma_act(lat, self.top_k, self.gate_up, plan, a, per, self.spec.clamp, compact=compact,
                                ptrs=ptrs, addend=lora.expert_addend(self, lat, ids, rows=m, prow=prow))
         return a
@@ -1091,12 +1095,12 @@ class LatentMoE(moe.MoE):
                 moe.stageless_sync(self.pool)
                 static = tuple(self.pool.store_bases(t, self.pool.slot_place(t)) for t in static)
             ptrs = self.pool.prefill_pointers(*static)
-        a = torch.empty(m, w1.shape[1], dtype=torch.float16, device=r.device)
+        a = self._pair_tensor("act", (m, w1.shape[1]), torch.float16, r.device)
         kernels.gguf_moe_gemm(lat, w1, kind1, k1, a, plan, row_div=k, compact=2, ptrs=ptrs[0])
         if lora is not None:
             lora.moe_terms(self, "gate_up", lat, a, ids, prow=rows)
         latent_moe.relu2_clamp(a, s.clamp, out=a)
-        y = torch.empty(m, s.latent, dtype=torch.float32, device=r.device)
+        y = self._pair_tensor("sums", (m, s.latent), torch.float32, r.device)
         kernels.gguf_moe_gemm(a, w2, kind2, k2, y, plan, pair_weight=weights, compact=3, ptrs=ptrs[1])
         if lora is not None:
             lora.moe_terms(self, "down", a, y, ids, prow=rows, pair_weight=weights.float())
@@ -1155,7 +1159,7 @@ class LatentMoE(moe.MoE):
         expert's weights in FP16 (_expert_fp16), its pairs on cuBLAS."""
         k, s = self.top_k, self.spec
         experts = self.e1 - self.e0
-        y = torch.zeros(ids.numel(), s.latent, dtype=torch.float32, device=lat.device)
+        y = self._pair_tensor("sums", (ids.numel(), s.latent), torch.float32, lat.device).zero_()
         local = ids.long() - self.e0
         mine = torch.nonzero((local >= 0) & (local < experts)).reshape(-1)
         order = mine[torch.argsort(local[mine], stable=True)]
@@ -1187,7 +1191,7 @@ class LatentMoE(moe.MoE):
             self, lora, lat, ids, weights, lambda e, x: mm_fp16(x, self._expert_fp16("w1", e, arrays)),
             lambda h: latent_moe.relu2_clamp(h, s.clamp),
             lambda e, a: torch.mm(a, self._expert_fp16("w2", e, arrays).T, out_dtype=torch.float32))
-        y = torch.zeros(ids.numel(), s.latent, dtype=torch.float32, device=lat.device)
+        y = self._pair_tensor("sums", (ids.numel(), s.latent), torch.float32, lat.device).zero_()
         y[order] = rows
         if bank is not None:
             self.stage.release(self, bank)
@@ -1258,18 +1262,50 @@ class LatentMoE(moe.MoE):
         (routed_sums; the caller all-reduces them, for example with the mixer's all-reduce, then calls normalize).
         The returned tensor is ready after end(). Works in CUDA graph capture. The CPU runs it at once, and so does
         a step whose adapters have terms on the latent input when the step has no side LoRA workspaces
-        (LoraRuntime.side_ready: eager steps of more than 64 rows)."""
+        (LoraRuntime.side_ready: eager steps of more than 64 rows). A prompt step's pair buffers come from the
+        current stream (_pair_buffers)."""
         runtime = LORA_HOOK.runtime
         if not r.is_cuda or (self.lora_down.takes_terms() and not runtime.side_ready()):
-            self._pending = None
+            self._pending = self._pairs = None
             return self.routed_normed(r) if self.par.size == 1 else self.routed_sums(r)
         cur = torch.cuda.current_stream(r.device)
         side = side_stream(r.device, 4)
+        eager = r.shape[0] > SMALL_TOKENS and not torch.cuda.is_current_stream_capturing()
+        self._pairs = self._pair_buffers(r) if eager else None
         side.wait_stream(cur)
         with torch.cuda.stream(side), runtime.side() if runtime is not None else contextlib.nullcontext():
             out = self.routed_normed(r) if self.par.size == 1 else self.routed_sums(r)
         self._pending = out
         return out
+
+    def _pair_buffers(self, r: torch.Tensor) -> dict:
+        """The pair buffers of a prompt step of r's tokens, made on the current stream before begin hands the routed
+        part to the side stream: PyTorch's allocator gives a stream's cached blocks only to that stream's
+        allocations, and the 880 MiB of a prompt step of Mistral 5 Nano on 4 GPUs made on the side stream stayed
+        there (1.2 GiB mapped, 8 MiB in use): with the main stream's own cached blocks the GPU's pool reached its
+        limit, and the allocator gave every cached block back with a device synchronization and tried again in the
+        prompt steps (about 1,400 times in a 512K-token prompt on a full prefix cache, 15 % of its prefill speed).
+        end lets them go after the current stream waited for the side stream, so the current stream takes them
+        again at once. They stay allocated while the mixer runs beside the routed part, as the GPU uses them then,
+        so the profile run's prompt step counts them in the activation reserve (Nano on 4 GPUs: 1.56 GiB instead of
+        1.35, 1.7 % less KV cache). GGUF experts without the exact kernel (_gguf_pairs_dequantized) take the sums
+        buffer only."""
+        pairs = r.shape[0] * self.top_k
+        out = {"sums": torch.empty(pairs * self.spec.latent, dtype=torch.float32, device=r.device)}
+        if self.gguf is None or self.gguf_exact:
+            width = self.gguf["w1"][0].shape[1] if self.gguf is not None else self.gate_up.n
+            out["act"] = torch.empty(pairs * width, dtype=torch.float16, device=r.device)
+        return out
+
+    def _pair_tensor(self, slot: str, shape: tuple, dtype: torch.dtype, device) -> torch.Tensor:
+        """A tensor of shape for a pair buffer (slot "act" or "sums"): the start of the buffer that begin made for
+        this step when it holds shape (_pair_buffers; the side stream uses it in order, so the token ranges of
+        _prompt_ranges reuse it), else a new tensor."""
+        buf = (self._pairs or {}).get(slot)
+        n = math.prod(shape)
+        if buf is not None and buf.dtype == dtype and buf.numel() >= n:
+            return buf[:n].view(shape)
+        return torch.empty(shape, dtype=dtype, device=device)
 
     def end(self, out: torch.Tensor) -> torch.Tensor:
         """Make the current stream wait for the routed part that begin started on the side stream; returns its
@@ -1281,6 +1317,7 @@ class LatentMoE(moe.MoE):
             if not torch.cuda.is_current_stream_capturing():
                 out.record_stream(cur)
         self._pending = None
+        self._pairs = None
         return out
 
     def shared(self, f: torch.Tensor) -> torch.Tensor:
