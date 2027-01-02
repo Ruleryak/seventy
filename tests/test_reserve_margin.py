@@ -278,6 +278,7 @@ def test_a_long_mixed_load_stays_within_the_activation_reserve(tmp_path):
                                     f"reserve {reserve >> 20} MiB")
 
 
+
 def _chat(base: str, text: str, max_tokens: int) -> tuple[int, int, float]:
     """(status, prompt tokens, seconds) of one chat request with temperature 0.7."""
     body = {"model": "m", "messages": [{"role": "user", "content": text}], "max_tokens": max_tokens,
@@ -301,43 +302,86 @@ def _text(seed: int, words: int) -> str:
     return f"Document {seed}. Summarize it in one line: " + " ".join(local.choice(WORDS) for _ in range(words))
 
 
+def _sweep():
+    """bench/sweep.py (the speed charts' requests: prompts cut from the Python sources, messages, seeds, streamed
+    requests that check their token counts)."""
+    import importlib.util
+    from pathlib import Path
+
+    bench = Path(__file__).resolve().parents[1] / "bench"
+    spec = importlib.util.spec_from_file_location("sweep_reserve_under_test", bench / "sweep.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.path.insert(0, str(bench))
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.path.remove(str(bench))
+    return mod
+
+
+def _chart_cells(sw, base: str, kv: int, contexts: tuple, counts: tuple = (1, 4, 8), output: int = 1024) -> None:
+    """The speed charts' cells at contexts in their order (bench/sweep.py, method 4) from an empty cache: the warm-up
+    request, then per context the cold prefill of each stream's prompt and, for the stream counts that fit the KV
+    cache, four runs: each prompt again with one output token, then all streams at once with output tokens and the
+    run's sampling seeds. A reply of another length than asked raises (sweep.SweepError)."""
+    model = json.loads(_get(f"{base}/v1/models")[1])["data"][0]["id"]
+    prompts = sw.Prompts(base, None)
+    sw.request(base, None, model, sw.messages(prompts.body(sw.WARMUP_TOKENS, -1), -1, 0), 1, True)
+    for ctx in contexts:
+        cells = [n for n in counts if n * (ctx + output + 64) <= kv]
+        if not cells:
+            continue
+        bodies = [prompts.body(ctx, 7919 * i + ctx) for i in range(max(cells))]
+        for i, b in enumerate(bodies):
+            sw.request(base, None, model, sw.messages(b, i, 0), 1, True)
+        for streams in cells:
+            for rep, seed in enumerate(sw.SAMPLE_SEEDS):
+                msgs = [sw.messages(bodies[j], j, 0, rep) for j in range(streams)]
+                for m in msgs:
+                    sw.request(base, None, model, m, 1, True)
+                sw.together(lambda j, msgs=msgs, seed=seed: sw.request(base, None, model, msgs[j], output, True,
+                                                                       seed + j), streams)
+
+
 def test_a_full_prefix_cache_keeps_long_prompts_fast_without_allocator_retries(tmp_path):
-    """A long prompt on the fresh engine; then streams of 1, 4 and 8 at 2,000 and 32,000 words that decode 256
-    tokens each, and prompts of half the long one until the prompts sent are 1.2 times the KV cache (the prefix cache
-    is full, moves entries and checkpoints to host memory and drops them); then a long prompt of the same length
-    again. Every request succeeds, the second long prompt keeps FULL_CACHE_SPEED of the first one's prefill speed,
-    and no GPU's allocator retried an allocation after ready."""
-    proc, base, log, env = _start(tmp_path)
+    """Two starts of the server. The first times a long prompt on the fresh engine. The second runs the speed
+    charts' cells at 2,000 and 32,000 tokens from an empty cache (the order in which Mistral 5 Nano with MTP on 4
+    GPUs retried allocations within three minutes: small prompt steps and decode first, then longer prompt steps),
+    fills the prefix cache to 1.2 times the KV cache with prompts of half the long one (checkpoints, entries moved to
+    host memory and dropped), and times a long prompt of the same length. Every request succeeds, no GPU's allocator
+    retried an allocation after ready, the engine printed no GPU memory warning, and the long prompt on the full cache
+    keeps FULL_CACHE_SPEED of the fresh engine's speed. A load with the long prompt first and one short run of 256
+    tokens per stream count passed on the code with that defect."""
+    sw = _sweep()
+    (tmp_path / "fresh").mkdir()
+    proc, base, log, env = _start(tmp_path / "fresh")
     try:
         info = json.loads(_get(f"{base}/info")[1])
         kv = info["kv_tokens"]
         long = min(LONG_PROMPT, info["max_model_len"] // 2, kv // 4)
-        failed = []
-
-        def timed(seed: int) -> float:
-            code, tokens, seconds = _chat(base, _text(seed, long), 1)
-            assert code == 200 and tokens >= long, f"long prompt: status {code}, {tokens} tokens"
-            return tokens / seconds
-
-        fresh = timed(1)
-        seed = 100
-        with ThreadPoolExecutor(8) as pool:
-            for words in (2000, 32000):
-                for streams in (1, 4, 8):
-                    if streams * (words + 256) > kv // 2:
-                        continue
-                    codes = list(pool.map(lambda i: _chat(base, _text(seed + i, words), 256)[0], range(streams)))
-                    failed += [(words, streams, c) for c in codes if c != 200]
-                    seed += streams
-        sent = 0
+        code, tokens, seconds = _chat(base, _text(1, long), 1)
+        assert code == 200 and tokens >= long, f"fresh long prompt: status {code}, {tokens} tokens"
+        fresh = tokens / seconds
+        first = json.loads(_get(f"{base}/info")[1])["memory"]
+    finally:
+        _stop(proc)
+        log.close()
+    _assert_no_retries(first, tmp_path / "fresh" / "server.log")
+    failed = []
+    proc, base, log, env = _start(tmp_path)
+    try:
+        _chart_cells(sw, base, kv, (2000, 32000))
+        sent, seed = 0, 100
         while sent < 1.2 * kv:
-            code, tokens, _ = _chat(base, _text(seed, long // 2), 16)
+            code, got, _ = _chat(base, _text(seed, long // 2), 16)
             seed += 1
             if code != 200:
-                failed.append((long // 2, 1, code))
+                failed.append((long // 2, code))
                 break
-            sent += tokens
-        full = timed(2)
+            sent += got
+        code, tokens, seconds = _chat(base, _text(2, long), 1)
+        assert code == 200 and tokens >= long, f"long prompt on the full cache: status {code}, {tokens} tokens"
+        full = tokens / seconds
         time.sleep(STATS_SECONDS)
         after = json.loads(_get(f"{base}/info")[1])["memory"]
     finally:
@@ -345,7 +389,7 @@ def test_a_full_prefix_cache_keeps_long_prompts_fast_without_allocator_retries(t
         log.close()
     print(json.dumps({"long": long, "kv_tokens": kv, "fresh_tok_s": round(fresh), "full_tok_s": round(full),
                       "retries_ranks": after.get("alloc_retries_ranks"), "failed": failed[:8]}))
-    assert not failed, f"requests that failed (words, streams, status): {failed[:8]}"
+    assert not failed, f"fill prompts that failed (words, status): {failed[:8]}"
     _assert_no_retries(after, tmp_path / "server.log")
     assert full >= FULL_CACHE_SPEED * fresh, (f"{long:,}-word prompt on the full prefix cache {full:,.0f} tok/s, on "
                                               f"the fresh engine {fresh:,.0f} tok/s")
