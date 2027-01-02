@@ -18,6 +18,12 @@ from .cache import ModelCache
 from .penalties import CLOSE_MAX, NEUTRAL, NO_FORCE
 from .step import StepInput
 
+CAPTURE_MODE = "thread_local"
+"""The capture_error_mode of every CUDA graph capture of the engine (torch.cuda.graph). The filler thread of the GPU
+expert cache queues its copies on a stream of its own and polls them (cudaEventQuery) while the engine captures: in
+PyTorch's default mode ("global") such a call from another thread voids the capture ("operation failed due to a
+previous error during capture"), when a warm-up step's fills are still in flight at the capture."""
+
 
 def spec_buckets(limit: int, mode: str | None = None) -> tuple[int, ...]:
     """Batch sizes that get a graph of a whole speculative step, up to limit sequences: every size (mode "all", the
@@ -225,7 +231,7 @@ class DecodeGraphs:
                 self._body(*args)
             torch.cuda.current_stream(self.device).wait_stream(side)
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=pool), self.lora.run(tables):
+            with torch.cuda.graph(graph, pool=pool, capture_error_mode=CAPTURE_MODE), self.lora.run(tables):
                 logits = self._body(*args)
             (self.copy_graphs if kind == "copies" else self.lora_graphs)[b] = (graph, logits)
         if not self.copies:
@@ -241,7 +247,8 @@ class DecodeGraphs:
                 self._body(*args)
             torch.cuda.current_stream(self.device).wait_stream(side)
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=pool), self.lora.run(tables), torch.inference_mode():
+            with torch.cuda.graph(graph, pool=pool, capture_error_mode=CAPTURE_MODE), self.lora.run(tables), \
+                    torch.inference_mode():
                 shared.copy_(self._body(*args))  # shared: the copy graph's logits, an inference tensor of the model
             self.lane_graphs[(b, g)] = graph
 
@@ -266,7 +273,7 @@ class DecodeGraphs:
                     self._body(static, pen, ones, leaving, force)
             torch.cuda.current_stream(self.device).wait_stream(side)
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=pool):
+            with torch.cuda.graph(graph, pool=pool, capture_error_mode=CAPTURE_MODE):
                 logits = self._body(static, pen, ones, leaving, force)
             self.graphs[b] = (graph, static, logits)
             if self.lora is not None:

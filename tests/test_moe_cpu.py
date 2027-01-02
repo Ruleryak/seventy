@@ -156,7 +156,7 @@ def test_cpu_decode_runs_in_a_cuda_graph(monkeypatch):
     torch.cuda.current_stream().wait_stream(s)
     gc.collect()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    with torch.cuda.graph(graph, capture_error_mode="thread_local"):
         out = cpu(x)
     graph.replay()
     torch.cuda.synchronize()
@@ -254,7 +254,7 @@ def test_nvfp4_cpu_prefill_and_graph(monkeypatch):
     torch.cuda.current_stream().wait_stream(s)
     gc.collect()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    with torch.cuda.graph(graph, capture_error_mode="thread_local"):
         out = cpu(x)
     graph.replay()
     torch.cuda.synchronize()
@@ -678,7 +678,7 @@ def test_one_host_copy_moves_experts_in_cuda_graphs(monkeypatch):
     graphs, outs = [], []
     for x in xs:
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+        with torch.cuda.graph(graph, capture_error_mode="thread_local"):
             outs.append(one(x))
         graphs.append(graph)
     moves = 0

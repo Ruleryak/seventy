@@ -88,6 +88,7 @@ import torch
 from ..lora_mix import step_entries
 from ..model.mtp import STEP_ROWS_KERNEL
 from .cache import ModelCache
+from .graphs import CAPTURE_MODE
 from .noise import draft_noise
 from .penalties import BAN_SLOTS, BIAS_SLOTS, CLOSE_MAX, NO_FORCE
 from .sampling import host_only
@@ -500,7 +501,7 @@ class SpecGraphs:
             torch.cuda.current_stream(self.device).wait_stream(side)
             graph = torch.cuda.CUDAGraph()
             before = _outside(self.device)
-            with torch.cuda.graph(graph, pool=pool), self._lora(tables):
+            with torch.cuda.graph(graph, pool=pool, capture_error_mode=CAPTURE_MODE), self._lora(tables):
                 out = self._body(key, x, wide)
             self._count("wide" if wide else "narrow", _outside(self.device) - before)
             (wide_set if wide else narrow_set)[key] = (graph, x, out)
@@ -512,7 +513,7 @@ class SpecGraphs:
                 torch.cuda.current_stream(self.device).wait_stream(side)
                 graph = torch.cuda.CUDAGraph()
                 before = _outside(self.device)
-                with torch.cuda.graph(graph, pool=pool):
+                with torch.cuda.graph(graph, pool=pool, capture_error_mode=CAPTURE_MODE):
                     lp = self._lp_body(out)
                 self._count("lp", _outside(self.device) - before)
                 lp_set[key] = (graph, lp)
