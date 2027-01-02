@@ -2,7 +2,7 @@
 <rect x="0.5" y="0.5" width="879" height="339" rx="10" fill="#0a0d18" stroke="#2a2f3d"/>
 <text x="24.0" y="34.0" font-size="19" font-weight="600" fill="#f0efec" text-anchor="start">Prefill speed</text>
 <text x="24.0" y="56.0" font-size="14" font-weight="400" fill="#c3c2b7" text-anchor="start">Prompt tokens per second for one prompt that is not in the cache</text>
-<text x="860.0" y="34.0" font-size="13" font-weight="400" fill="#9a998f" text-anchor="end">seventy 2.1.0 (Mistral 5 Nano MXFP4, MTP drafter, 4 GPUs, 250 W)</text>
+<text x="860.0" y="34.0" font-size="13" font-weight="400" fill="#9a998f" text-anchor="end">seventy 2.1.2 (Mistral 5 Nano MXFP4, MTP drafter, 4 GPUs, 250 W)</text>
 <line x1="58" x2="864" y1="292.0" y2="292.0" stroke="#3a3f4e" stroke-width="1"/>
 <text x="50.0" y="296.5" font-size="13" font-weight="400" fill="#9a998f" text-anchor="end">0</text>
 <line x1="58" x2="864" y1="254.4" y2="254.4" stroke="#1d2130" stroke-width="1"/>
@@ -25,18 +25,17 @@
 <text x="763.2" y="312.0" font-size="13" font-weight="400" fill="#9a998f" text-anchor="middle">896K</text>
 <text x="864.0" y="312.0" font-size="13" font-weight="400" fill="#9a998f" text-anchor="end">1M</text>
 <text x="461.0" y="332.0" font-size="13" font-weight="400" fill="#9a998f" text-anchor="middle">Context length (tokens)</text>
-<polyline points="59.5,162.6 82.6,119.8 134.9,121.2 156.4,123.4 254.8,129.4 451.6,143.5 826.7,164.9" fill="none" stroke="#3987e5" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
-<line x1="59.5" x2="59.5" y1="164.2" y2="159.9" stroke="#3987e5" stroke-opacity="0.45" stroke-width="2" stroke-linecap="round"/>
-<circle cx="59.5" cy="162.6" r="4.5" fill="#3987e5" stroke="#0a0d18" stroke-width="2"/>
-<line x1="82.6" x2="82.6" y1="134.2" y2="116.7" stroke="#3987e5" stroke-opacity="0.45" stroke-width="2" stroke-linecap="round"/>
-<circle cx="82.6" cy="119.8" r="4.5" fill="#3987e5" stroke="#0a0d18" stroke-width="2"/>
-<line x1="134.9" x2="134.9" y1="121.9" y2="119.9" stroke="#3987e5" stroke-opacity="0.45" stroke-width="2" stroke-linecap="round"/>
-<circle cx="134.9" cy="121.2" r="4.5" fill="#3987e5" stroke="#0a0d18" stroke-width="2"/>
-<line x1="156.4" x2="156.4" y1="124.5" y2="121.9" stroke="#3987e5" stroke-opacity="0.45" stroke-width="2" stroke-linecap="round"/>
-<circle cx="156.4" cy="123.4" r="4.5" fill="#3987e5" stroke="#0a0d18" stroke-width="2"/>
-<line x1="254.8" x2="254.8" y1="135.1" y2="128.0" stroke="#3987e5" stroke-opacity="0.45" stroke-width="2" stroke-linecap="round"/>
-<circle cx="254.8" cy="129.4" r="4.5" fill="#3987e5" stroke="#0a0d18" stroke-width="2"/>
-<line x1="451.6" x2="451.6" y1="151.3" y2="140.8" stroke="#3987e5" stroke-opacity="0.45" stroke-width="2" stroke-linecap="round"/>
-<circle cx="451.6" cy="143.5" r="4.5" fill="#3987e5" stroke="#0a0d18" stroke-width="2"/>
-<circle cx="826.7" cy="164.9" r="4.5" fill="#3987e5" stroke="#0a0d18" stroke-width="2"/>
+<polyline points="59.5,163.4 82.6,116.7 134.9,119.7 156.4,121.0 254.8,126.8 451.6,142.7 826.7,161.7" fill="none" stroke="#3987e5" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<line x1="59.5" x2="59.5" y1="167.2" y2="160.4" stroke="#3987e5" stroke-opacity="0.45" stroke-width="2" stroke-linecap="round"/>
+<circle cx="59.5" cy="163.4" r="4.5" fill="#3987e5" stroke="#0a0d18" stroke-width="2"/>
+<line x1="82.6" x2="82.6" y1="117.5" y2="116.2" stroke="#3987e5" stroke-opacity="0.45" stroke-width="2" stroke-linecap="round"/>
+<circle cx="82.6" cy="116.7" r="4.5" fill="#3987e5" stroke="#0a0d18" stroke-width="2"/>
+<circle cx="134.9" cy="119.7" r="4.5" fill="#3987e5" stroke="#0a0d18" stroke-width="2"/>
+<line x1="156.4" x2="156.4" y1="122.3" y2="120.3" stroke="#3987e5" stroke-opacity="0.45" stroke-width="2" stroke-linecap="round"/>
+<circle cx="156.4" cy="121.0" r="4.5" fill="#3987e5" stroke="#0a0d18" stroke-width="2"/>
+<line x1="254.8" x2="254.8" y1="127.4" y2="126.3" stroke="#3987e5" stroke-opacity="0.45" stroke-width="2" stroke-linecap="round"/>
+<circle cx="254.8" cy="126.8" r="4.5" fill="#3987e5" stroke="#0a0d18" stroke-width="2"/>
+<line x1="451.6" x2="451.6" y1="144.4" y2="140.9" stroke="#3987e5" stroke-opacity="0.45" stroke-width="2" stroke-linecap="round"/>
+<circle cx="451.6" cy="142.7" r="4.5" fill="#3987e5" stroke="#0a0d18" stroke-width="2"/>
+<circle cx="826.7" cy="161.7" r="4.5" fill="#3987e5" stroke="#0a0d18" stroke-width="2"/>
 </svg>

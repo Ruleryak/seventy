@@ -107,7 +107,8 @@ CUDACXX=/usr/local/cuda-12.9/bin/nvcc uv build --wheel
 
 ## Speed charts
 
-`bench/results/` has one results file per release and model. `MODELS` in `bench/report.py` lists the model keys.
+`bench/results/` has one results file per release and model. `MODELS` in `bench/report.py` lists the model keys;
+the README block and its pictures leave out the keys in `RETIRED`.
 
 1. Start the engine, then measure it (2K, 32K and 100K tokens of context with 1, 4 and 8 streams; `--contexts` sets
    other lengths; cells that do not fit are listed under `omitted`, and the sweep exits with code 3):

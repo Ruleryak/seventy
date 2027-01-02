@@ -113,6 +113,9 @@ MODELS = {
 }
 """Every model key of the results files, in the order of the README speed section. bench/sweep.py accepts only these
 keys: add a model here before its first sweep."""
+RETIRED = {"27b", "flash-next-offload"}
+"""Models whose charts left the README (their results files stay readable and bench/sweep.py still takes their keys):
+the README speed block and its pictures leave them out."""
 
 
 def load(folder: Path) -> list[dict]:
@@ -555,11 +558,12 @@ def chart(kind: str, run: dict, prev: dict | None, theme: str, width: int, heigh
 
 
 def newest(runs: list[dict]) -> dict[str, dict]:
-    """The newest run of each model (key), in the order of MODELS; keys that MODELS does not list come last, in the
-    order of their first runs."""
+    """The newest run of each model (key) that is not RETIRED, in the order of MODELS; keys that MODELS does not list
+    come last, in the order of their first runs."""
     out: dict[str, dict] = {}
     for r in runs:
-        out[key(r)] = r
+        if key(r) not in RETIRED:
+            out[key(r)] = r
     order = list(MODELS)
     return dict(sorted(out.items(), key=lambda kv: order.index(kv[0]) if kv[0] in order else len(order)))
 
