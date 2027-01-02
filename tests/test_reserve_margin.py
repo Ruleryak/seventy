@@ -2,9 +2,10 @@
 up to the prefill budget and beyond, prompt log probabilities, one long prompt beside short ones, and images of
 mixed sizes (vision models), three times over, so that the allocator's cached blocks are freed and taken again in
 other sizes. Every request succeeds, the allocator of the first GPU has no failed allocation
-(seventy:gpu_alloc_ooms_total); the allocators' retries are printed, not asserted (each costs a moment of GPU time:
-in this load Mistral 5 Nano UD-IQ2_XXS with MTP retried 9 times, Inkling 2 Mini with DFlash2 on one GPU 0 to 78
-times; 254 and 144 with seventy 2.1.1's reserve), the steps allocate on the first GPU
+(seventy:gpu_alloc_ooms_total), no GPU's allocator retries an allocation after the engine is ready (/info memory
+alloc_retries_ranks: a retry gives the cached blocks back with a device synchronization; Mistral 5 Nano with MTP on
+4 GPUs retried about 1,400 times in one 512K-token prompt on a full prefix cache and lost 15 % of its prefill speed,
+while the first GPU alone retried once), the engine prints no GPU memory warning, the steps allocate on the first GPU
 at most the activations that the engine measured at its start (seventy:gpu_activation_peak_bytes against /info
 memory: the reserve less the CUDA graphs, the memory mapped beyond the allocations, the room for LoRA adapters loaded
 later and the memory kept outside PyTorch's pool), the memory in use outside the pool grows at most by what the
@@ -14,6 +15,11 @@ stays within the reserve above the memory used at ready. The long prompt follows
 with a margin of 256 MiB (a 32K-token prompt after a few requests, 406 MiB free in pieces of 18 MiB at most); this
 load took Inkling 2 Mini with DFlash2 on one GPU out of memory while a prompt step kept the drafter features of the
 step before.
+
+The second test fills the prefix cache the way a long session does (streams of 1, 4 and 8 at short and long
+contexts, then long prompts past the checkpoint spacing until the KV cache is full and the prefix cache moves entries
+to host memory) and times the same length of prompt on the fresh engine and on the full cache: the second keeps at
+least FULL_CACHE_SPEED of the first, with no allocator retry and no GPU memory warning.
 
 Needs the model (SEVENTY_TEST_RESERVE_MODEL: a folder or a model ID in the Hugging Face cache) and its GPUs
 (CUDA_VISIBLE_DEVICES, physical ids); SEVENTY_TEST_RESERVE_ARGS adds engine arguments, for example
@@ -51,6 +57,11 @@ WORDS = ("river stone market window garden yellow quickly measure number engine 
 IMAGE_SIZES = ((256, 256), (640, 480), (1024, 1024), (1920, 1080), (2048, 2048), (4096, 4096))
 READY_SECONDS = 1800
 REQUEST_SECONDS = 900
+FULL_CACHE_SPEED = 0.95
+"""The least prefill speed of a long prompt on a full prefix cache, as a share of the same length on the fresh engine
+(Mistral 5 Nano with MTP on 4 GPUs, 512K tokens: 0.99 without allocator retries, 0.82 with them)."""
+LONG_PROMPT = 524288
+"""The longest prompt of the full-cache test (at most half of the context and a quarter of the KV cache)."""
 STATS_SECONDS = 2.5
 """The wait for an idle stats message of the engine (one a second when idle, allocator counters at most a second
 old) before /metrics is read."""
@@ -151,22 +162,9 @@ def _metric(text: str, name: str) -> float:
     raise AssertionError(f"/metrics has no seventy:{name}")
 
 
-def _stop(proc: subprocess.Popen) -> None:
-    """SIGINT to the server's process group (the API process, the engine and its tensor-parallel workers), then
-    SIGKILL after 90 s."""
-    try:
-        os.killpg(proc.pid, signal.SIGINT)
-        proc.wait(timeout=90)
-    except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, signal.SIGKILL)
-        proc.wait(timeout=30)
-    except ProcessLookupError:
-        pass
-
-
-def test_a_long_mixed_load_stays_within_the_activation_reserve(tmp_path):
-    """The module's load on one server start: no failed request, no failed allocation, and on each GPU at most the
-    measured reserve above the memory used at ready."""
+def _start(tmp_path) -> tuple[subprocess.Popen, str, object, dict]:
+    """A server of SEVENTY_TEST_RESERVE_MODEL (with SEVENTY_TEST_RESERVE_ARGS) on a free port, ready: (process, base
+    URL, its open log file tmp_path/server.log, its environment)."""
     model = os.environ.get("SEVENTY_TEST_RESERVE_MODEL")
     if not model:
         pytest.skip("set SEVENTY_TEST_RESERVE_MODEL to a model folder or ID (and the GPUs with CUDA_VISIBLE_DEVICES)")
@@ -187,6 +185,41 @@ def test_a_long_mixed_load_stays_within_the_activation_reserve(tmp_path):
             assert proc.poll() is None, (tmp_path / "server.log").read_text()[-3000:]
             assert time.monotonic() < deadline, "the server was not ready in time"
             time.sleep(2)
+    except BaseException:
+        _stop(proc)
+        log.close()
+        raise
+    return proc, base, log, env
+
+
+def _assert_no_retries(memory: dict, log_path) -> None:
+    """No GPU's allocator retried an allocation after the engine was ready (/info memory), and the engine printed no
+    GPU memory warning."""
+    ranks = memory.get("alloc_retries_ranks") or []
+    assert memory.get("alloc_retries", 0) == 0 and not any(ranks), \
+        f"allocator retries after ready on each GPU: {ranks} (the steps mapped more than the activation reserve)"
+    warnings = [line for line in log_path.read_text().splitlines() if line.startswith("seventy: GPU memory")]
+    assert not warnings, "\n".join(warnings[:5])
+
+
+def _stop(proc: subprocess.Popen) -> None:
+    """SIGINT to the server's process group (the API process, the engine and its tensor-parallel workers), then
+    SIGKILL after 90 s."""
+    try:
+        os.killpg(proc.pid, signal.SIGINT)
+        proc.wait(timeout=90)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=30)
+    except ProcessLookupError:
+        pass
+
+
+def test_a_long_mixed_load_stays_within_the_activation_reserve(tmp_path):
+    """The module's load on one server start: no failed request, no failed allocation, and on each GPU at most the
+    measured reserve above the memory used at ready."""
+    proc, base, log, env = _start(tmp_path)
+    try:
         info = json.loads(_get(f"{base}/info")[1])
         reserve, tp = info["memory"]["reserve"], info["tensor_parallel"]
         visible = [g for g in env.get("CUDA_VISIBLE_DEVICES", "").split(",") if g.strip()] or \
@@ -217,6 +250,7 @@ def test_a_long_mixed_load_stays_within_the_activation_reserve(tmp_path):
         most = used.end()
         time.sleep(STATS_SECONDS)
         metrics = _get(f"{base}/metrics")[1]
+        after = json.loads(_get(f"{base}/info")[1])["memory"]
     finally:
         _stop(proc)
         log.close()
@@ -235,9 +269,83 @@ def test_a_long_mixed_load_stays_within_the_activation_reserve(tmp_path):
                       "failed": failed[:8]}))
     assert not failed, f"requests that failed (round, words, image, status): {failed[:8]}"
     assert _metric(metrics, "gpu_alloc_ooms_total") == 0
+    _assert_no_retries(after, tmp_path / "server.log")
     assert peak <= activations, f"steps allocated {peak / 2**20:.1f} MiB, measured activations {activations >> 20} MiB"
     assert outside <= keep - EXPANDABLE_PASS, (f"memory outside the pool grew {outside / 2**20:.1f} MiB; the pool "
                                                f"keeps {keep >> 20} MiB free, less {EXPANDABLE_PASS >> 20} MiB that "
                                                f"an expandable segment can take above its limit")
     assert max(growth) <= reserve, (f"device memory used beyond the ready state {[g >> 20 for g in growth]} MiB, "
                                     f"reserve {reserve >> 20} MiB")
+
+
+def _chat(base: str, text: str, max_tokens: int) -> tuple[int, int, float]:
+    """(status, prompt tokens, seconds) of one chat request with temperature 0.7."""
+    body = {"model": "m", "messages": [{"role": "user", "content": text}], "max_tokens": max_tokens,
+            "temperature": 0.7}
+    req = urllib.request.Request(f"{base}/v1/chat/completions", data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    start = time.monotonic()
+    try:
+        with urllib.request.urlopen(req, timeout=REQUEST_SECONDS) as r:
+            usage = json.loads(r.read()).get("usage") or {}
+            return r.status, int(usage.get("prompt_tokens", 0)), time.monotonic() - start
+    except urllib.error.HTTPError as e:
+        return e.code, 0, time.monotonic() - start
+    except (urllib.error.URLError, OSError):
+        return -1, 0, time.monotonic() - start
+
+
+def _text(seed: int, words: int) -> str:
+    """A prompt of random words that shares no prefix with another seed's prompt."""
+    local = random.Random(seed)
+    return f"Document {seed}. Summarize it in one line: " + " ".join(local.choice(WORDS) for _ in range(words))
+
+
+def test_a_full_prefix_cache_keeps_long_prompts_fast_without_allocator_retries(tmp_path):
+    """A long prompt on the fresh engine; then streams of 1, 4 and 8 at 2,000 and 32,000 words that decode 256
+    tokens each, and prompts of half the long one until the prompts sent are 1.2 times the KV cache (the prefix cache
+    is full, moves entries and checkpoints to host memory and drops them); then a long prompt of the same length
+    again. Every request succeeds, the second long prompt keeps FULL_CACHE_SPEED of the first one's prefill speed,
+    and no GPU's allocator retried an allocation after ready."""
+    proc, base, log, env = _start(tmp_path)
+    try:
+        info = json.loads(_get(f"{base}/info")[1])
+        kv = info["kv_tokens"]
+        long = min(LONG_PROMPT, info["max_model_len"] // 2, kv // 4)
+        failed = []
+
+        def timed(seed: int) -> float:
+            code, tokens, seconds = _chat(base, _text(seed, long), 1)
+            assert code == 200 and tokens >= long, f"long prompt: status {code}, {tokens} tokens"
+            return tokens / seconds
+
+        fresh = timed(1)
+        seed = 100
+        with ThreadPoolExecutor(8) as pool:
+            for words in (2000, 32000):
+                for streams in (1, 4, 8):
+                    if streams * (words + 256) > kv // 2:
+                        continue
+                    codes = list(pool.map(lambda i: _chat(base, _text(seed + i, words), 256)[0], range(streams)))
+                    failed += [(words, streams, c) for c in codes if c != 200]
+                    seed += streams
+        sent = 0
+        while sent < 1.2 * kv:
+            code, tokens, _ = _chat(base, _text(seed, long // 2), 16)
+            seed += 1
+            if code != 200:
+                failed.append((long // 2, 1, code))
+                break
+            sent += tokens
+        full = timed(2)
+        time.sleep(STATS_SECONDS)
+        after = json.loads(_get(f"{base}/info")[1])["memory"]
+    finally:
+        _stop(proc)
+        log.close()
+    print(json.dumps({"long": long, "kv_tokens": kv, "fresh_tok_s": round(fresh), "full_tok_s": round(full),
+                      "retries_ranks": after.get("alloc_retries_ranks"), "failed": failed[:8]}))
+    assert not failed, f"requests that failed (words, streams, status): {failed[:8]}"
+    _assert_no_retries(after, tmp_path / "server.log")
+    assert full >= FULL_CACHE_SPEED * fresh, (f"{long:,}-word prompt on the full prefix cache {full:,.0f} tok/s, on "
+                                              f"the fresh engine {fresh:,.0f} tok/s")
